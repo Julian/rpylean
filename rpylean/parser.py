@@ -638,22 +638,22 @@ def _raw_read_fd(fd, dst, count):
 
 @dont_inline
 def _grow_raw_buf(buf, used, min_cap):
-    cap = min_cap
-    new_buf = lltype.malloc(rffi.CCHARP.TO, cap, flavor='raw')
+    new_buf = lltype.malloc(rffi.CCHARP.TO, min_cap, flavor='raw')
     if used > 0:
-        if we_are_translated():
-            rffi.c_memcpy(
-                rffi.cast(rffi.VOIDP, new_buf),
-                rffi.cast(rffi.CONST_VOIDP, buf),
-                used,
-            )
-        else:
-            k = 0
-            while k < used:
-                new_buf[k] = buf[k]
-                k += 1
+        rffi.c_memcpy(
+            rffi.cast(rffi.VOIDP, new_buf),
+            rffi.cast(rffi.CONST_VOIDP, buf),
+            used,
+        )
     lltype.free(buf, flavor='raw')
     return new_buf
+
+
+@always_inline
+def _first_msb_byte_idx(mask):
+    """Return byte index ``0..7`` of the lowest byte with bit 7 set in ``mask``."""
+    u = (mask - r_uint(1)) ^ mask
+    return intmask((((u >> 8) & _U64_01) * _U64_01) >> 56)
 
 
 @always_inline
@@ -664,8 +664,7 @@ def _find_nl(line, p, end):
             x = _load_u64(line, p) ^ _U64_NL
             m = (x - _U64_01) & (~x) & _U64_80
             if m != r_uint(0):
-                u = (m - r_uint(1)) ^ m
-                return p + intmask((((u >> 8) & _U64_01) * _U64_01) >> 56) + 1
+                return p + _first_msb_byte_idx(m) + 1
             p += 8
     while p < end:
         if _load_u8(line, p) == 10:
@@ -711,8 +710,7 @@ def _read_uint(line, p, end):
         if non_digit != r_uint(0):
             if (non_digit & r_uint(0x80)) != r_uint(0):
                 return -1, p
-            u = (non_digit - r_uint(1)) ^ non_digit
-            k = intmask((((u >> 8) & _U64_01) * _U64_01) >> 56)
+            k = _first_msb_byte_idx(non_digit)
             a = a << ((8 - k) << 3)
             p += k
             ok = True
@@ -751,8 +749,7 @@ def _skip_uint(line, p, end):
         if non_digit != r_uint(0):
             if (non_digit & r_uint(0x80)) != r_uint(0):
                 return -1
-            u = (non_digit - r_uint(1)) ^ non_digit
-            return p + intmask((((u >> 8) & _U64_01) * _U64_01) >> 56)
+            return p + _first_msb_byte_idx(non_digit)
         p += 8
         while p < end and r_uint(_load_u8(line, p) - 48) <= r_uint(9):
             p += 1
@@ -818,34 +815,34 @@ def _match_close_ie_eol(line, q, end):
     return q, -1
 
 
-@always_inline
-def _match_binder_fields(line, q, end):
-    """Match ``,"body":B,"name":N,"type":T`` starting at ``q``.
-    Returns ``(body_eidx, name_idx, type_eidx, q)`` or ``(q, -1, -1, -1)``."""
-    if q + 8 <= end and _load_u64(line, q) == _W8_BODY:
-        body_eidx, q = _read_uint(line, q + 8, end)
-        if body_eidx >= 0 and q + 8 <= end and _load_u64(line, q) == _W8_NAME:
-            name_idx, q = _read_uint(line, q + 8, end)
-            if name_idx >= 0 and q + 8 <= end and _load_u64(line, q) == _W8_TYPE:
-                type_eidx, q = _read_uint(line, q + 8, end)
-                if type_eidx >= 0:
-                    return body_eidx, name_idx, type_eidx, q
-    return q, -1, -1, -1
+def _make_match_binder_fields(prescan):
+    """Generate ``_match_binder_fields`` (reads ``name``) and
+    ``_match_binder_fields_prescan`` (skips ``name`` digits)."""
+    @always_inline
+    def _match(line, q, end):
+        if q + 8 <= end and _load_u64(line, q) == _W8_BODY:
+            body_eidx, q = _read_uint(line, q + 8, end)
+            if body_eidx >= 0 and q + 8 <= end and _load_u64(line, q) == _W8_NAME:
+                if prescan:
+                    q = _skip_uint(line, q + 8, end)
+                    name_idx = 0
+                else:
+                    name_idx, q = _read_uint(line, q + 8, end)
+                if (q >= 0 and name_idx >= 0 and q + 8 <= end
+                        and _load_u64(line, q) == _W8_TYPE):
+                    type_eidx, q = _read_uint(line, q + 8, end)
+                    if type_eidx >= 0:
+                        return body_eidx, name_idx, type_eidx, q
+        return q, -1, -1, -1
+
+    _match.__name__ = (
+        "_match_binder_fields_prescan" if prescan else "_match_binder_fields"
+    )
+    return _match
 
 
-@always_inline
-def _match_binder_fields_prescan(line, q, end):
-    """Prescan variant of ``_match_binder_fields``: skips ``name`` digits without
-    decimal conversion. Returns ``(body_eidx, type_eidx, q)`` or ``(q, -1, -1)``."""
-    if q + 8 <= end and _load_u64(line, q) == _W8_BODY:
-        body_eidx, q = _read_uint(line, q + 8, end)
-        if body_eidx >= 0 and q + 8 <= end and _load_u64(line, q) == _W8_NAME:
-            q = _skip_uint(line, q + 8, end)
-            if q >= 0 and q + 8 <= end and _load_u64(line, q) == _W8_TYPE:
-                type_eidx, q = _read_uint(line, q + 8, end)
-                if type_eidx >= 0:
-                    return body_eidx, type_eidx, q
-    return q, -1, -1
+_match_binder_fields = _make_match_binder_fields(False)
+_match_binder_fields_prescan = _make_match_binder_fields(True)
 
 
 @always_inline
@@ -1519,10 +1516,27 @@ _CHUNK_PLAIN = 1
 _CHUNK_PRESCAN = 2
 
 
+@always_inline
+def _prescan_record2(target, rc_data, rc_len, rc_cap, eidx, a, b):
+    if (eidx == rc_len and eidx < rc_cap
+            and r_uint(a) < r_uint(rc_len)
+            and r_uint(b) < r_uint(rc_len)):
+        rc_len = eidx + 1
+        c1 = rffi.cast(lltype.Signed, rc_data[a])
+        rc_data[a] = rffi.cast(rffi.UCHAR, c1 + (1 if c1 < _RC_SAT else 0))
+        c2 = rffi.cast(lltype.Signed, rc_data[b])
+        rc_data[b] = rffi.cast(rffi.UCHAR, c2 + (1 if c2 < _RC_SAT else 0))
+        return rc_data, rc_len, rc_cap
+    target.length = rc_len
+    target._record2_slow(eidx, a, b)
+    return target.data, target.length, target.cap
+
+
 def _make_chunk_fast(mode):
     """Import-time factory generating the 3 monomorphic hot SWAR chunk loops:
-    ``_parse_chunk_fast_rc`` (hoisted refcount registers), ``_parse_chunk_fast``
-    (plain / scanning), and ``_prescan_chunk_fast`` (refcount pre-scanner)."""
+    ``_parse_chunk_fast_rc_raw`` (hoisted refcount registers),
+    ``_parse_chunk_fast_raw`` (plain / scanning), and
+    ``_prescan_chunk_fast_raw`` (refcount pre-scanner)."""
     is_rc = mode == _CHUNK_RC
     is_plain = mode == _CHUNK_PLAIN
     is_prescan = mode == _CHUNK_PRESCAN
@@ -1548,9 +1562,7 @@ def _make_chunk_fast(mode):
             rc_cap = target.cap
         while pos < end:
             if pos + 8 > end:
-                if is_prescan:
-                    target.length = rc_len
-                return ~pos
+                break
             w0 = _load_u64(line, pos)
             if w0 == _W8_APP_0:
                 # {"app":{"arg":A,"fn":F},"ie":E}  (~73% of all lines)
@@ -1563,26 +1575,10 @@ def _make_chunk_fast(mode):
                             eidx, np = _match_close_ie_eol(line, q, end)
                             if np >= 0:
                                 if is_prescan:
-                                    if (eidx == rc_len and eidx < rc_cap
-                                            and r_uint(fn_eidx) < r_uint(rc_len)
-                                            and r_uint(arg_eidx) < r_uint(rc_len)):
-                                        rc_len = eidx + 1
-                                        c1 = rffi.cast(lltype.Signed, rc_data[fn_eidx])
-                                        rc_data[fn_eidx] = rffi.cast(
-                                            rffi.UCHAR,
-                                            c1 + (1 if c1 < _RC_SAT else 0),
-                                        )
-                                        c2 = rffi.cast(lltype.Signed, rc_data[arg_eidx])
-                                        rc_data[arg_eidx] = rffi.cast(
-                                            rffi.UCHAR,
-                                            c2 + (1 if c2 < _RC_SAT else 0),
-                                        )
-                                    else:
-                                        target.length = rc_len
-                                        target._record2_slow(eidx, fn_eidx, arg_eidx)
-                                        rc_data = target.data
-                                        rc_len = target.length
-                                        rc_cap = target.cap
+                                    rc_data, rc_len, rc_cap = _prescan_record2(
+                                        target, rc_data, rc_len, rc_cap,
+                                        eidx, fn_eidx, arg_eidx,
+                                    )
                                 elif is_rc:
                                     _reg_expr_rc(
                                         target, exprs, eidx,
@@ -1601,9 +1597,7 @@ def _make_chunk_fast(mode):
                                     )
                                 pos = np
                                 continue
-                if is_prescan:
-                    target.length = rc_len
-                return ~pos
+                break
             w6 = w0 & _MASK48
             if w6 == _W6_IE:
                 # {"ie":E,"lam":{"binderInfo":"...","body":B,"name":N,"type":T}}
@@ -1615,38 +1609,21 @@ def _make_chunk_fast(mode):
                     bcode, q = _match_binfo_at(line, q + 22, end)
                     if bcode >= 0:
                         if is_prescan:
-                            body_eidx, type_eidx, q = _match_binder_fields_prescan(
-                                line, q, end,
+                            body_eidx, name_idx, type_eidx, q = (
+                                _match_binder_fields_prescan(line, q, end)
                             )
-                            name_idx = 0
                         else:
-                            body_eidx, name_idx, type_eidx, q = _match_binder_fields(
-                                line, q, end,
+                            body_eidx, name_idx, type_eidx, q = (
+                                _match_binder_fields(line, q, end)
                             )
                         if q >= 0:
                             np = _match_close2_eol(line, q, end)
                             if np >= 0:
                                 if is_prescan:
-                                    if (eidx == rc_len and eidx < rc_cap
-                                            and r_uint(type_eidx) < r_uint(rc_len)
-                                            and r_uint(body_eidx) < r_uint(rc_len)):
-                                        rc_len = eidx + 1
-                                        c1 = rffi.cast(lltype.Signed, rc_data[type_eidx])
-                                        rc_data[type_eidx] = rffi.cast(
-                                            rffi.UCHAR,
-                                            c1 + (1 if c1 < _RC_SAT else 0),
-                                        )
-                                        c2 = rffi.cast(lltype.Signed, rc_data[body_eidx])
-                                        rc_data[body_eidx] = rffi.cast(
-                                            rffi.UCHAR,
-                                            c2 + (1 if c2 < _RC_SAT else 0),
-                                        )
-                                    else:
-                                        target.length = rc_len
-                                        target._record2_slow(eidx, type_eidx, body_eidx)
-                                        rc_data = target.data
-                                        rc_len = target.length
-                                        rc_cap = target.cap
+                                    rc_data, rc_len, rc_cap = _prescan_record2(
+                                        target, rc_data, rc_len, rc_cap,
+                                        eidx, type_eidx, body_eidx,
+                                    )
                                 elif is_rc:
                                     _reg_expr_rc(
                                         target, exprs, eidx,
@@ -1685,9 +1662,7 @@ def _make_chunk_fast(mode):
                         if (rr & 1) and stop_on_decl:
                             return pos
                         continue
-                if is_prescan:
-                    target.length = rc_len
-                return ~pos
+                break
             if w0 == _W8_FORALL_0:
                 # {"forallE":{"binderInfo":"...","body":B,"name":N,"type":T},"ie":E}
                 if (pos + 26 <= end
@@ -1697,38 +1672,21 @@ def _make_chunk_fast(mode):
                     bcode, q = _match_binfo_at(line, pos + 26, end)
                     if bcode >= 0:
                         if is_prescan:
-                            body_eidx, type_eidx, q = _match_binder_fields_prescan(
-                                line, q, end,
+                            body_eidx, name_idx, type_eidx, q = (
+                                _match_binder_fields_prescan(line, q, end)
                             )
-                            name_idx = 0
                         else:
-                            body_eidx, name_idx, type_eidx, q = _match_binder_fields(
-                                line, q, end,
+                            body_eidx, name_idx, type_eidx, q = (
+                                _match_binder_fields(line, q, end)
                             )
                         if q >= 0:
                             eidx, np = _match_close_ie_eol(line, q, end)
                             if np >= 0:
                                 if is_prescan:
-                                    if (eidx == rc_len and eidx < rc_cap
-                                            and r_uint(type_eidx) < r_uint(rc_len)
-                                            and r_uint(body_eidx) < r_uint(rc_len)):
-                                        rc_len = eidx + 1
-                                        c1 = rffi.cast(lltype.Signed, rc_data[type_eidx])
-                                        rc_data[type_eidx] = rffi.cast(
-                                            rffi.UCHAR,
-                                            c1 + (1 if c1 < _RC_SAT else 0),
-                                        )
-                                        c2 = rffi.cast(lltype.Signed, rc_data[body_eidx])
-                                        rc_data[body_eidx] = rffi.cast(
-                                            rffi.UCHAR,
-                                            c2 + (1 if c2 < _RC_SAT else 0),
-                                        )
-                                    else:
-                                        target.length = rc_len
-                                        target._record2_slow(eidx, type_eidx, body_eidx)
-                                        rc_data = target.data
-                                        rc_len = target.length
-                                        rc_cap = target.cap
+                                    rc_data, rc_len, rc_cap = _prescan_record2(
+                                        target, rc_data, rc_len, rc_cap,
+                                        eidx, type_eidx, body_eidx,
+                                    )
                                 elif is_rc:
                                     _reg_expr_rc(
                                         target, exprs, eidx,
@@ -1751,9 +1709,7 @@ def _make_chunk_fast(mode):
                                     )
                                 pos = np
                                 continue
-                if is_prescan:
-                    target.length = rc_len
-                return ~pos
+                break
             if is_prescan and (w6 == _W6_IN or w6 == _W6_IL):
                 # Name / Level lines have zero expr definitions and zero expr refs.
                 pos = _find_nl(line, pos + 6, end)
@@ -1774,19 +1730,17 @@ def _make_chunk_fast(mode):
                     if (rr & 1) and stop_on_decl:
                         return pos
                     continue
-            if is_prescan:
-                target.length = rc_len
-            return ~pos
+            break
         if is_prescan:
             target.length = rc_len
-        return pos
+        return pos if pos >= end else ~pos
 
     if is_rc:
-        _chunk_fast.__name__ = "_parse_chunk_fast_rc"
+        _chunk_fast.__name__ = "_parse_chunk_fast_rc_raw"
     elif is_plain:
-        _chunk_fast.__name__ = "_parse_chunk_fast"
+        _chunk_fast.__name__ = "_parse_chunk_fast_raw"
     else:
-        _chunk_fast.__name__ = "_prescan_chunk_fast"
+        _chunk_fast.__name__ = "_prescan_chunk_fast_raw"
     return _chunk_fast
 
 
@@ -3082,12 +3036,20 @@ def _make_stream_driver(prescan):
                         end = rem
                         if _load_u8(buf, end - 1) == 13:
                             end -= 1
-                        tail = _slice_buf(buf, 0, end)
-                        cursor.reset(tail, 0, end)
                         if prescan:
-                            _prescan_line(cursor, target)
+                            res = _prescan_chunk_fast_raw(buf, 0, end, target)
+                            if res < 0:
+                                tail = _slice_buf(buf, 0, end)
+                                cursor.reset(tail, 0, end)
+                                _prescan_line_general(cursor, target)
                         else:
-                            parse_cursor(cursor, target)
+                            res = _parse_chunk_fast_raw(
+                                buf, 0, end, target, False,
+                            )
+                            if res < 0:
+                                tail = _slice_buf(buf, 0, end)
+                                cursor.reset(tail, 0, end)
+                                parse_cursor_general(cursor, target)
                             if hook is not None:
                                 while n < len(target.declarations):
                                     if hook.on_declaration(target.declarations[n]):
@@ -3095,7 +3057,7 @@ def _make_stream_driver(prescan):
                                     n += 1
                     return
                 clen = rem + got
-                last_nl = _rfind_nl(buf, 0, clen)
+                last_nl = _rfind_nl(buf, rem, clen)
                 if last_nl < 0:
                     if clen == cap:
                         buf = _grow_raw_buf(buf, clen, cap * 2)
@@ -3135,7 +3097,7 @@ def _make_stream_driver(prescan):
                             n += 1
                 rem = clen - pos
                 if rem > 0:
-                    if we_are_translated() and rem <= pos:
+                    if rem <= pos:
                         rffi.c_memcpy(
                             rffi.cast(rffi.VOIDP, buf),
                             rffi.cast(rffi.CONST_VOIDP, rffi.ptradd(buf, pos)),

@@ -17,6 +17,8 @@ from __future__ import print_function
 
 import errno
 import os
+import signal
+import sys
 
 from rpython.rlib import rgc, rposix
 from rpython.rlib.objectmodel import we_are_translated
@@ -26,26 +28,13 @@ from rpylean._rlib.rcli import UsageError
 
 
 HAVE_FORK = hasattr(os, "fork")
+_HAVE_KILL = hasattr(os, "kill")
+_SIGTERM = getattr(signal, "SIGTERM", 15)
 
 _SC_NPROCESSORS_ONLN = getattr(rposix, "sysconf_names", {}).get(
     "SC_NPROCESSORS_ONLN", -1,
 )
 
-#: Ramp-up batch sizes: start small so workers launch immediately during
-#: pipelined parsing, then grow to amortize fork and COW overhead.
-INITIAL_BATCH_SIZE = 8192
-DEFAULT_BATCH_SIZE = 98304
-#: Minimum declarations in a batch before auto-parallel mode forks workers
-#: (avoids paying `fork()` startup overhead on tiny export files).
-MIN_FORK_DECLS = 256
-#: Minimum declarations in a batch before memory-growth flushing triggers.
-MIN_MEM_FLUSH_BATCH = 4096
-#: Flush early if live heap grew by at least this many bytes during a batch.
-MAX_BATCH_LIVE_GROWTH = 512 * 1024 * 1024
-#: Initial live-heap threshold before running a non-COW major GC between waves.
-GC_INITIAL_COLLECT_THRESHOLD = 1024 * 1024 * 1024
-GC_MIN_HEADROOM = 512 * 1024 * 1024
-GC_MAX_HEADROOM = 1536 * 1024 * 1024
 #: Cap chunk count so the entire work queue (4 bytes/chunk <= 4096 B) fits
 #: in a single POSIX pipe buffer write before forking.
 _MAX_CHUNKS = 1024
@@ -63,22 +52,32 @@ def detect_cpus():
     return 1
 
 
+def parse_jobs_spec(jobs_arg):
+    """Parse ``-j`` / ``--jobs`` into ``(worker_count, is_auto)``.
+
+    ``None``, ``"auto"``, or zero (``"0"``, ``"00"``, ``"+0"``) selects the
+    online CPU count with ``is_auto=True``.
+    """
+    if jobs_arg is None or jobs_arg == "auto":
+        return detect_cpus(), True
+    try:
+        n = int(jobs_arg)
+    except (ValueError, OverflowError):
+        raise UsageError("Invalid --jobs: %s" % (jobs_arg,))
+    if n < 0 or (not we_are_translated() and n > sys.maxint):
+        raise UsageError("Invalid --jobs: %s" % (jobs_arg,))
+    if n == 0:
+        return detect_cpus(), True
+    return n, False
+
+
 def parse_jobs(jobs_arg):
     """Parse ``-j`` / ``--jobs`` into a positive worker count.
 
     ``None``, ``"auto"``, or ``"0"`` selects the online CPU count.
     """
-    if jobs_arg is None or jobs_arg == "auto" or jobs_arg == "0":
-        return detect_cpus()
-    try:
-        n = int(jobs_arg)
-    except ValueError:
-        raise UsageError("Invalid --jobs: %s" % (jobs_arg,))
-    if n < 0:
-        raise UsageError("Invalid --jobs: %s" % (jobs_arg,))
-    if n == 0:
-        return detect_cpus()
-    return n
+    jobs, _ = parse_jobs_spec(jobs_arg)
+    return jobs
 
 
 def _pack_u32(v):
@@ -188,14 +187,17 @@ class WorkerSink(object):
     def record_checked(self):
         self.n_checked += 1
 
+    def _append_child_record(self, tag, idx, text):
+        buf = self._buf
+        assert buf is not None
+        buf.append(tag)
+        buf.append(_pack_u32(idx))
+        buf.append(_pack_u32(len(text)))
+        buf.append(text)
+
     def record_error(self, idx, text):
         if self._is_child:
-            buf = self._buf
-            assert buf is not None
-            buf.append("E")
-            buf.append(_pack_u32(idx))
-            buf.append(_pack_u32(len(text)))
-            buf.append(text)
+            self._append_child_record("E", idx, text)
         else:
             errors = self.errors
             if errors is None:
@@ -205,12 +207,7 @@ class WorkerSink(object):
 
     def record_output(self, idx, text):
         if self._is_child:
-            buf = self._buf
-            assert buf is not None
-            buf.append("O")
-            buf.append(_pack_u32(idx))
-            buf.append(_pack_u32(len(text)))
-            buf.append(text)
+            self._append_child_record("O", idx, text)
         else:
             outputs = self.outputs
             if outputs is None:
@@ -372,14 +369,28 @@ def _start_fork_pool(
     n, nworkers, chunk_starts, chunk_ends, runner, disable_major_gc_in_child,
 ):
     nchunks = len(chunk_starts)
-    work_r, work_w = os.pipe()
+    try:
+        work_r, work_w = os.pipe()
+    except OSError as err:
+        raise UsageError(
+            "Parallel worker setup failed: %s" % (os.strerror(err.errno),)
+        )
     try:
         qbuf = StringBuilder(nchunks * 4)
         for cid in range(nchunks):
             qbuf.append(_pack_u32(cid))
         _write_all(work_w, qbuf.build())
-    finally:
+    except OSError as err:
         _close_quiet(work_w)
+        _close_quiet(work_r)
+        raise UsageError(
+            "Parallel worker setup failed: %s" % (os.strerror(err.errno),)
+        )
+    except:
+        _close_quiet(work_w)
+        _close_quiet(work_r)
+        raise
+    _close_quiet(work_w)
 
     pids = []
     res_rfds = []
@@ -395,8 +406,9 @@ def _start_fork_pool(
             _close_quiet(res_w)
             break
         if pid == 0:
-            # Child worker: never return into the caller.
-            exit_code = 0
+            # Child worker: never return into the caller. Default exit_code to
+            # 2 so even BaseException (e.g. KeyboardInterrupt) exits non-zero.
+            exit_code = 2
             try:
                 _close_quiet(res_r)
                 for fd in res_rfds:
@@ -415,6 +427,7 @@ def _start_fork_pool(
                         chunk_starts[cid], chunk_ends[cid], child_sink,
                     )
                 _write_all(res_w, child_sink.build_payload())
+                exit_code = 0
             except Exception:
                 exit_code = 2
             finally:
@@ -469,7 +482,7 @@ def _finish_fork_pool(inflight):
             if cid < 0:
                 break
             runner.run_chunk(chunk_starts[cid], chunk_ends[cid], parent_sink)
-    except Exception:
+    except:
         _close_quiet(work_r)
         abort_parallel_batch(inflight)
         raise
@@ -477,49 +490,53 @@ def _finish_fork_pool(inflight):
 
     total_checked = parent_sink.n_checked
     worker_errors = None
-    for i in range(len(pids)):
-        rfd = res_rfds[i]
-        pid = pids[i]
-        res_rfds[i] = -1
-        pids[i] = -1
-        data = ""
-        read_err = None
-        try:
-            data = _read_all(rfd)
-        except OSError as err:
-            read_err = "parallel worker pipe read failed: %s" % (
-                os.strerror(err.errno),
-            )
-        finally:
-            _close_quiet(rfd)
-        status = _waitpid_eintr(pid)
-        if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
-            if worker_errors is None:
-                worker_errors = []
-            if os.WIFSIGNALED(status):
-                worker_errors.append(
-                    "parallel worker killed by signal %d" % os.WTERMSIG(status)
+    try:
+        for i in range(len(pids)):
+            rfd = res_rfds[i]
+            pid = pids[i]
+            res_rfds[i] = -1
+            data = ""
+            read_err = None
+            try:
+                data = _read_all(rfd)
+            except OSError as err:
+                read_err = "parallel worker pipe read failed: %s" % (
+                    os.strerror(err.errno),
                 )
-            elif os.WIFEXITED(status):
-                worker_errors.append(
-                    "parallel worker exited with code %d" % os.WEXITSTATUS(status)
-                )
-            else:
-                worker_errors.append(
-                    "parallel worker terminated abnormally (status=%d)" % status
-                )
-            continue
-        if read_err is not None:
-            if worker_errors is None:
-                worker_errors = []
-            worker_errors.append(read_err)
-            continue
-        child_checked, parse_err = _merge_child_payload(data, parent_sink, n)
-        total_checked += child_checked
-        if parse_err is not None:
-            if worker_errors is None:
-                worker_errors = []
-            worker_errors.append(parse_err)
+            finally:
+                _close_quiet(rfd)
+            pids[i] = -1
+            status = _waitpid_eintr(pid)
+            if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
+                if worker_errors is None:
+                    worker_errors = []
+                if os.WIFSIGNALED(status):
+                    worker_errors.append(
+                        "parallel worker killed by signal %d" % os.WTERMSIG(status)
+                    )
+                elif os.WIFEXITED(status):
+                    worker_errors.append(
+                        "parallel worker exited with code %d" % os.WEXITSTATUS(status)
+                    )
+                else:
+                    worker_errors.append(
+                        "parallel worker terminated abnormally (status=%d)" % status
+                    )
+                continue
+            if read_err is not None:
+                if worker_errors is None:
+                    worker_errors = []
+                worker_errors.append(read_err)
+                continue
+            child_checked, parse_err = _merge_child_payload(data, parent_sink, n)
+            total_checked += child_checked
+            if parse_err is not None:
+                if worker_errors is None:
+                    worker_errors = []
+                worker_errors.append(parse_err)
+    except:
+        abort_parallel_batch(inflight)
+        raise
 
     return BatchResult(
         total_checked, parent_sink.errors, parent_sink.outputs, worker_errors,
@@ -539,6 +556,14 @@ def abort_parallel_batch(inflight):
         if res_rfds[i] >= 0:
             _close_quiet(res_rfds[i])
             res_rfds[i] = -1
+    if _HAVE_KILL:
+        for i in range(len(pids)):
+            pid = pids[i]
+            if pid > 0:
+                try:
+                    os.kill(pid, _SIGTERM)
+                except OSError:
+                    pass
     for i in range(len(pids)):
         pid = pids[i]
         if pid > 0:
@@ -547,10 +572,3 @@ def abort_parallel_batch(inflight):
                 _waitpid_eintr(pid)
             except OSError:
                 pass
-
-
-def run_parallel_batch(batch, jobs, runner, disable_major_gc_in_child=True):
-    """Synchronous convenience wrapper: start and immediately finish a batch."""
-    return finish_parallel_batch(
-        start_parallel_batch(batch, jobs, runner, disable_major_gc_in_child),
-    )

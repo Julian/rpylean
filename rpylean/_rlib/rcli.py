@@ -197,7 +197,7 @@ class Command(_CommandLike):
                     options[opt] = self._flags[opt][2]
                     i += 1
                 elif opt in options:
-                    if i + 1 >= len(args) or args[i + 1].startswith("--"):
+                    if self._missing_option_arg(args, i):
                         self.usage_error("Option --%s requires an argument" % opt)
                     options[opt] = args[i + 1]
                     i += 2
@@ -215,7 +215,7 @@ class Command(_CommandLike):
                         options[opt] = arg[2:]
                     i += 1
                 else:
-                    if i + 1 >= len(args) or args[i + 1].startswith("--"):
+                    if self._missing_option_arg(args, i):
                         self.usage_error("Option -%s requires an argument" % short)
                     options[opt] = args[i + 1]
                     i += 2
@@ -241,6 +241,14 @@ class Command(_CommandLike):
 
         combined = Args(args=parsed_args, varargs=varargs, options=options)
         return self._run(self, combined, stdin, stdout, stderr)
+
+    def _missing_option_arg(self, args, i):
+        if i + 1 >= len(args):
+            return True
+        nxt = args[i + 1]
+        if nxt.startswith("--"):
+            return True
+        return len(nxt) >= 2 and nxt[0] == "-" and nxt[1] in self._short_options
 
     def help(self, executable):
         executable = _format_executable(executable, self._executable)

@@ -3,12 +3,15 @@ from StringIO import StringIO
 import os
 import threading
 
+from rpylean._checker import (
+    MIN_FORK_DECLS, _DeclChunkRunner, _ParallelChecker, _parse_bytes,
+    _parse_seconds, _write_progress_heap_dump,
+)
+from rpylean._printers import Printer, _HEAT_LEVELS, _heat_level
 from rpylean._rlib.rcli import CLI, Args, UsageError
 from rpylean._tokens import FORMAT_COLOR, FORMAT_PLAIN, TokenWriter
-from rpylean.cli import (
-    Printer, _HEAT_LEVELS, _heat_level, _json_escape, _parse_bytes,
-    _parse_seconds, _write_progress_heap_dump, cli as rpylean_cli,
-)
+from rpylean.cli import cli as rpylean_cli
+from rpylean.exporter import json_escape as _json_escape
 from rpylean.environment import CheckResult, Environment
 from rpylean.objects import TYPE, Name
 
@@ -821,13 +824,73 @@ class TestShortOptionsAndJobs(object):
         assert parse_jobs("4") == 4
         assert parse_jobs("auto") == detect_cpus()
         assert parse_jobs("0") == detect_cpus()
-        for bad in ["-1", "nope", ""]:
+        for bad in ["-1", "nope", "", "99999999999999999999999999999"]:
             try:
                 parse_jobs(bad)
             except UsageError as err:
                 assert "Invalid --jobs" in err.message
             else:
                 assert False, "expected UsageError for %r" % (bad,)
+
+        from rpylean._parallel import parse_jobs_spec
+        assert parse_jobs_spec("00") == (detect_cpus(), True)
+        assert parse_jobs_spec("+0") == (detect_cpus(), True)
+        assert parse_jobs_spec("2") == (2, False)
+
+    def test_missing_option_arg_before_short_option(self):
+        cli = CLI()
+
+        @cli.subcommand(
+            ["*ARGS"],
+            options=[("jobs", "Worker count."), ("print", "Print mode.")],
+            short_options=[("j", "jobs")],
+            help="Test missing arg.",
+        )
+        def work(self, args, stdin, stdout, stderr):
+            return 0
+
+        _, err = run(cli, ["prog", "work", "--print", "-j", "2"], exit=1)
+        assert "Option --print requires an argument" in err
+
+    def test_print_none_parallel_no_output_buffer(self, tmpdir):
+        path = self._write_multi_export(tmpdir)
+        out, err = run(
+            rpylean_cli,
+            ["rpylean", "check", "--color=no", "-j", "4", "--print", "none", path],
+        )
+        assert out == ""
+        assert "8/8 decls checked" in err
+        runner = _DeclChunkRunner(
+            Environment.EMPTY, [], FORMAT_PLAIN, FORMAT_PLAIN, "none", -1.0,
+        )
+        assert runner.print_mode is None
+
+    def test_parallel_child_base_exception_exits_nonzero(self):
+        from rpylean._parallel import (
+            ChunkRunner, finish_parallel_batch, start_parallel_batch,
+        )
+        from rpylean.objects import W_Axiom, W_Declaration, W_LEVEL_ZERO
+
+        class _RaiseKeyboardInterrupt(ChunkRunner):
+            def run_chunk(self, start, end, sink):
+                if os.getpid() != parent_pid:
+                    raise KeyboardInterrupt()
+                for _ in range(start, end):
+                    sink.record_checked()
+
+        parent_pid = os.getpid()
+        batch = [
+            W_Declaration(Name.simple("K%d" % i), W_LEVEL_ZERO.sort(), W_Axiom(), [])
+            for i in range(6)
+        ]
+        import time
+
+        inflight = start_parallel_batch(batch, 2, _RaiseKeyboardInterrupt())
+        # Give the forked worker time to claim a chunk before parent drains.
+        time.sleep(0.05)
+        res = finish_parallel_batch(inflight)
+        assert res.worker_errors is not None
+        assert any("exited with code 2" in m for m in res.worker_errors)
 
     def test_break_at_falls_back_on_default_jobs_and_rejects_explicit_parallel(self, tmpdir):
         export = tmpdir.join("ok.ndjson")
@@ -849,8 +912,7 @@ class TestShortOptionsAndJobs(object):
         assert "--break-at cannot be combined with --jobs > 1" in err
 
     def test_auto_default_skips_fork_for_tiny_batches(self, tmpdir):
-        from rpylean._parallel import MIN_FORK_DECLS, start_parallel_batch, finish_parallel_batch
-        from rpylean.cli import _DeclChunkRunner
+        from rpylean._parallel import start_parallel_batch, finish_parallel_batch
         from rpylean.objects import name_dict
 
         path = self._write_multi_export(tmpdir)
@@ -1005,7 +1067,6 @@ class TestShortOptionsAndJobs(object):
     def test_parallel_inductive_block_and_multi_batch_drop(self, tmpdir):
         # Valid inductive `Unit` + 6 theorems checked with tiny batch_size=2
         # to exercise multiple fork waves and proof dropping.
-        from rpylean.cli import _ParallelChecker
         from rpylean.parser import EnvironmentBuilder, validate_export_metadata
         from rpylean.objects import W_Theorem, name_dict
         from rpython.rlib.streamio import open_file_as_stream
@@ -1060,12 +1121,10 @@ class TestShortOptionsAndJobs(object):
             env=env,
             stdoutw=TokenWriter(out_s, FORMAT_PLAIN),
             stderrw=TokenWriter(err_s, FORMAT_PLAIN),
-            printer=None,
             slow_secs=-1.0,
             filter_match=None,
             filter_names=None,
             abort_at=0,
-            break_at=None,
             jobs=2,
             print_mode=None,
             batch_size=2,
@@ -1079,6 +1138,7 @@ class TestShortOptionsAndJobs(object):
             stream.close()
         assert checker.failures == 0, err_s.getvalue()
         assert checker.n_checked == 7
+        assert not env.cow_mode
         for tname in ["T1", "T2", "T3", "T4"]:
             wk = env.declarations[Name.simple(tname)].w_kind
             assert isinstance(wk, W_Theorem)

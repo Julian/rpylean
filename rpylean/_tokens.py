@@ -256,7 +256,8 @@ class _TokenWriterBase(object):
         """
         Write a plain string to the output.
         """
-        return self.write([PLAIN.emit(string)])
+        assert string is not None
+        self._write_raw(string)
 
     def flush(self):
         """Flush any buffered output."""
@@ -292,7 +293,8 @@ class BufferTokenWriter(_TokenWriterBase):
         self._buf.append(string)
 
     def reset(self):
-        self._buf = StringBuilder()
+        if self._buf.getlength() > 0:
+            self._buf = StringBuilder()
 
     def getvalue(self):
         return self._buf.build()
