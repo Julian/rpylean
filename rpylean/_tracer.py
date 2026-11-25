@@ -5,6 +5,12 @@ Reduction and def_eq tracing hooks for `Environment`.
 from rpylean._tokens import TRACE
 from rpylean.objects import name_dict
 
+KLIKE_FIRED = 0
+KLIKE_BAIL_HEAD = 1
+KLIKE_BAIL_MUTUAL = 2
+KLIKE_BAIL_CTORS = 3
+KLIKE_BAIL_DEFEQ = 4
+
 
 class Tracer(object):
     """
@@ -97,21 +103,8 @@ class Tracer(object):
     def identity_hit(self):
         """Called when def_eq resolves via `expr1 is expr2` at entry."""
 
-    def klike_fired(self):
-        """Called when K-like reduction replaces a stuck major."""
-
-    def klike_bail_head(self):
-        """Called when K-like bails: major's type head is not a const."""
-
-    def klike_bail_mutual(self):
-        """Called when K-like bails: recursor belongs to a mutual block."""
-
-    def klike_bail_ctors(self):
-        """Called when K-like bails: inductive is not single-ctor."""
-
-    def klike_bail_defeq(self):
-        """Called when K-like bails: ctor type is not def-eq to the
-        major's type."""
+    def klike(self, kind):
+        """Called on K-like reduction fire or bail (see `KLIKE_*`)."""
 
     def print_summary(self, writer):
         """Called by the progress signal handler (and end-of-run with
@@ -136,10 +129,7 @@ class StreamTracer(Tracer):
         'def_eq_count', 'whnf_step_count', 'beta_count',
         'iota_by_name', 'delta_by_name', 'nat_reduce_by_name',
         'eqv_hit_count', 'pi_hit_count', 'false_count',
-        'identity_hit_count',
-        'klike_fired_count', 'klike_bail_head_count',
-        'klike_bail_mutual_count', 'klike_bail_ctors_count',
-        'klike_bail_defeq_count',
+        'identity_hit_count', 'klike_counts',
         'table_max', 'phases', '_phase_mark',
         'argchecks', '_arg_mark',
     ]
@@ -167,11 +157,7 @@ class StreamTracer(Tracer):
         self.pi_hit_count = 0
         self.false_count = 0
         self.identity_hit_count = 0
-        self.klike_fired_count = 0
-        self.klike_bail_head_count = 0
-        self.klike_bail_mutual_count = 0
-        self.klike_bail_ctors_count = 0
-        self.klike_bail_defeq_count = 0
+        self.klike_counts = [0] * 5
 
     def _flush_pending(self):
         if self._pending_newline:
@@ -255,20 +241,8 @@ class StreamTracer(Tracer):
     def identity_hit(self):
         self.identity_hit_count += 1
 
-    def klike_fired(self):
-        self.klike_fired_count += 1
-
-    def klike_bail_head(self):
-        self.klike_bail_head_count += 1
-
-    def klike_bail_mutual(self):
-        self.klike_bail_mutual_count += 1
-
-    def klike_bail_ctors(self):
-        self.klike_bail_ctors_count += 1
-
-    def klike_bail_defeq(self):
-        self.klike_bail_defeq_count += 1
+    def klike(self, kind):
+        self.klike_counts[kind] += 1
 
     def census(self, nrecs, nleaves, inst, shift, bind, eqv, neq, failed):
         sizes = [nrecs, nleaves, inst, shift, bind, eqv, neq, failed]
@@ -315,13 +289,10 @@ class StreamTracer(Tracer):
         for key, count in self.argchecks.iteritems():
             if count > 0:
                 writer.write_plain("  %d\t%s\n" % (count, key))
+        kc = self.klike_counts
         writer.write_plain(
             "k-like fired/bail head/mutual/ctors/defeq: %d/%d/%d/%d/%d\n" % (
-                self.klike_fired_count,
-                self.klike_bail_head_count,
-                self.klike_bail_mutual_count,
-                self.klike_bail_ctors_count,
-                self.klike_bail_defeq_count,
+                kc[0], kc[1], kc[2], kc[3], kc[4],
             ),
         )
         writer.write_plain("whnf steps:     %d\n" % self.whnf_step_count)

@@ -27,6 +27,13 @@ from rpython.rtyper.lltypesystem import lltype, rffi
 from rpython.rlib.rbigint import rbigint
 
 from rpylean._eval import eval_closed_scalar
+from rpylean._tracer import (
+    KLIKE_BAIL_CTORS,
+    KLIKE_BAIL_DEFEQ,
+    KLIKE_BAIL_HEAD,
+    KLIKE_BAIL_MUTUAL,
+    KLIKE_FIRED,
+)
 from rpylean.exceptions import (
     IncorrectLevelCount,
     InvalidProjection,
@@ -682,35 +689,25 @@ def _canonical_sort(sort):
     return sort if n is sort.level else n.sort()
 
 
-class IntMap(object):
-    """
-    An open-addressed int -> int map in unmanaged memory. Keys must be
-    non-zero (zero marks an empty slot). Key and value are interleaved in
-    a single array so probes touch one cache line, and small populations
-    clear via a dirty-offset list without `memset` or shrink/grow churn.
-    """
+class _RawOpenTable(object):
+    """Shared unmanaged open-addressed hash table storage with sparse dirty
+    clearing for `IntMap`, `IntSet`, and `U32Map`."""
 
-    _attrs_ = [
-        'entries', 'dirty', '_dirty_count', 'mask', 'size',
-        'initial', 'keep_cap', 'limit',
-    ]
+    _attrs_ = ['entries', 'dirty', '_dirty_count', 'mask', 'size', 'keep_cap']
 
-    def __init__(self, capacity=1 << 10, keep_cap=1 << 15):
+    def _init_raw(self, capacity, keep_cap, words_per_slot):
         cap = 1
         while cap < capacity:
             cap <<= 1
-        self.initial = cap
         self.keep_cap = keep_cap if keep_cap >= cap else cap
-        self.limit = 0
-        self.entries = _alloc_words(cap << 1)
+        self.entries = _alloc_words(cap * words_per_slot)
         self.dirty = _alloc_words(_DIRTY_CAP)
         self._dirty_count = 0
         self.mask = cap - 1
         self.size = 0
 
-    def clear(self):
-        """Forget every entry, clearing sparsely when small and keeping up
-        to ``keep_cap`` slots allocated to avoid repeated grow/shrink churn."""
+    @always_inline
+    def _clear_raw(self, words_per_slot):
         sz = self.size
         if sz == 0:
             self._dirty_count = 0
@@ -719,7 +716,7 @@ class IntMap(object):
         if cap > self.keep_cap and sz * 8 < cap:
             _free_words(self.entries)
             cap = self.keep_cap
-            self.entries = _alloc_words(cap << 1)
+            self.entries = _alloc_words(cap * words_per_slot)
             self.mask = cap - 1
         elif self._dirty_count >= 0:
             entries = self.entries
@@ -730,9 +727,45 @@ class IntMap(object):
                 entries[dirty[i]] = 0
                 i += 1
         else:
-            _zero_words(self.entries, cap << 1)
+            _zero_words(self.entries, cap * words_per_slot)
         self.size = 0
         self._dirty_count = 0
+
+    @always_inline
+    def _record_dirty(self, off):
+        dc = self._dirty_count
+        if dc >= 0:
+            if dc < _DIRTY_CAP:
+                self.dirty[dc] = off
+                self._dirty_count = dc + 1
+            else:
+                self._dirty_count = -1
+
+    def free(self):
+        if self.mask >= 0:
+            _free_words(self.entries)
+            _free_words(self.dirty)
+            self.mask = -1
+            self.size = 0
+            self._dirty_count = 0
+
+
+class IntMap(_RawOpenTable):
+    """
+    An open-addressed int -> int map in unmanaged memory. Keys must be
+    non-zero (zero marks an empty slot). Key and value are interleaved in
+    a single array so probes touch one cache line, and small populations
+    clear via a dirty-offset list without `memset` or shrink/grow churn.
+    """
+
+    _attrs_ = ['limit']
+
+    def __init__(self, capacity=1 << 10, keep_cap=1 << 15):
+        self._init_raw(capacity, keep_cap, 2)
+        self.limit = 0
+
+    def clear(self):
+        self._clear_raw(2)
 
     @always_inline
     def get(self, key, default):
@@ -767,13 +800,7 @@ class IntMap(object):
             if k == 0:
                 entries[off] = key
                 entries[off + 1] = val
-                dc = self._dirty_count
-                if dc >= 0:
-                    if dc < _DIRTY_CAP:
-                        self.dirty[dc] = off
-                        self._dirty_count = dc + 1
-                    else:
-                        self._dirty_count = -1
+                self._record_dirty(off)
                 self.size += 1
                 return
             i = (i + 1) & mask
@@ -781,8 +808,6 @@ class IntMap(object):
     def _grow(self):
         old_cap = self.mask + 1
         if self.limit > 0 and old_cap >= self.limit:
-            # Only ever a way to skip work already done: start over
-            # rather than outgrow the caches.
             _zero_words(self.entries, old_cap << 1)
             self.size = 0
             self._dirty_count = 0
@@ -808,63 +833,22 @@ class IntMap(object):
         self._dirty_count = -1
         _free_words(old_entries)
 
-    def free(self):
-        if self.mask >= 0:
-            _free_words(self.entries)
-            _free_words(self.dirty)
-            self.mask = -1
-            self.size = 0
-            self._dirty_count = 0
 
-
-class IntSet(object):
+class IntSet(_RawOpenTable):
     """
     A compact 8-byte/slot open-addressed set of non-zero signed 64-bit keys
     (16 entries per 128-byte cache line), with sparse clearing and an optional
     capacity limit for pure caches like `Machine._neq` and `Machine._failed`.
     """
 
-    _attrs_ = [
-        'entries', 'dirty', '_dirty_count', 'mask', 'size',
-        'initial', 'keep_cap', 'limit',
-    ]
+    _attrs_ = ['limit']
 
     def __init__(self, capacity=1 << 10, keep_cap=1 << 15, limit=0):
-        cap = 1
-        while cap < capacity:
-            cap <<= 1
-        self.initial = cap
-        self.keep_cap = keep_cap if keep_cap >= cap else cap
+        self._init_raw(capacity, keep_cap, 1)
         self.limit = limit
-        self.entries = _alloc_words(cap)
-        self.dirty = _alloc_words(_DIRTY_CAP)
-        self._dirty_count = 0
-        self.mask = cap - 1
-        self.size = 0
 
     def clear(self):
-        sz = self.size
-        if sz == 0:
-            self._dirty_count = 0
-            return
-        cap = self.mask + 1
-        if cap > self.keep_cap and sz * 8 < cap:
-            _free_words(self.entries)
-            cap = self.keep_cap
-            self.entries = _alloc_words(cap)
-            self.mask = cap - 1
-        elif self._dirty_count >= 0:
-            entries = self.entries
-            dirty = self.dirty
-            dc = self._dirty_count
-            i = 0
-            while i < dc:
-                entries[dirty[i]] = 0
-                i += 1
-        else:
-            _zero_words(self.entries, cap)
-        self.size = 0
-        self._dirty_count = 0
+        self._clear_raw(1)
 
     @always_inline
     def contains(self, key):
@@ -895,13 +879,7 @@ class IntSet(object):
                 return
             if k == 0:
                 entries[i] = key
-                dc = self._dirty_count
-                if dc >= 0:
-                    if dc < _DIRTY_CAP:
-                        self.dirty[dc] = i
-                        self._dirty_count = dc + 1
-                    else:
-                        self._dirty_count = -1
+                self._record_dirty(i)
                 self.size += 1
                 return
             i = (i + 1) & mask
@@ -931,16 +909,8 @@ class IntSet(object):
         self._dirty_count = -1
         _free_words(old_entries)
 
-    def free(self):
-        if self.mask >= 0:
-            _free_words(self.entries)
-            _free_words(self.dirty)
-            self.mask = -1
-            self.size = 0
-            self._dirty_count = 0
 
-
-class U32Map(object):
+class U32Map(_RawOpenTable):
     """
     A compact 8-byte/slot open-addressed map for positive 31-bit keys ->
     unsigned 32-bit values (`(key << 32) | val`). Halves cache footprint
@@ -948,49 +918,16 @@ class U32Map(object):
     losslessly to a lazy `IntMap` for out-of-range keys or values.
     """
 
-    _attrs_ = [
-        'entries', 'dirty', '_dirty_count', 'mask', 'size',
-        'initial', 'keep_cap', 'overflow',
-    ]
+    _attrs_ = ['overflow']
 
     def __init__(self, capacity=1 << 10, keep_cap=1 << 15):
-        cap = 1
-        while cap < capacity:
-            cap <<= 1
-        self.initial = cap
-        self.keep_cap = keep_cap if keep_cap >= cap else cap
-        self.entries = _alloc_words(cap)
-        self.dirty = _alloc_words(_DIRTY_CAP)
-        self._dirty_count = 0
-        self.mask = cap - 1
-        self.size = 0
+        self._init_raw(capacity, keep_cap, 1)
         self.overflow = None
 
     def clear(self):
         if self.overflow is not None:
             self.overflow.clear()
-        sz = self.size
-        if sz == 0:
-            self._dirty_count = 0
-            return
-        cap = self.mask + 1
-        if cap > self.keep_cap and sz * 8 < cap:
-            _free_words(self.entries)
-            cap = self.keep_cap
-            self.entries = _alloc_words(cap)
-            self.mask = cap - 1
-        elif self._dirty_count >= 0:
-            entries = self.entries
-            dirty = self.dirty
-            dc = self._dirty_count
-            i = 0
-            while i < dc:
-                entries[dirty[i]] = 0
-                i += 1
-        else:
-            _zero_words(self.entries, cap)
-        self.size = 0
-        self._dirty_count = 0
+        self._clear_raw(1)
 
     @dont_inline
     def _get_overflow(self, key, default):
@@ -1042,13 +979,7 @@ class U32Map(object):
                 return
             if entry == 0:
                 entries[i] = packed
-                dc = self._dirty_count
-                if dc >= 0:
-                    if dc < _DIRTY_CAP:
-                        self.dirty[dc] = i
-                        self._dirty_count = dc + 1
-                    else:
-                        self._dirty_count = -1
+                self._record_dirty(i)
                 self.size += 1
                 return
             i = (i + 1) & mask
@@ -1077,12 +1008,7 @@ class U32Map(object):
         if self.overflow is not None:
             self.overflow.free()
             self.overflow = None
-        if self.mask >= 0:
-            _free_words(self.entries)
-            _free_words(self.dirty)
-            self.mask = -1
-            self.size = 0
-            self._dirty_count = 0
+        _RawOpenTable.free(self)
 
 
 class PairMap(object):
@@ -1851,76 +1777,54 @@ class TermStore(object):
         return rec_handle(idx)
 
     @dont_inline
+    def _rebuild_app_wide(self, wcap):
+        app_wide = _alloc_words(wcap << 1)
+        wmask = wcap - 1
+        recs = self.recs
+        idx = 0
+        n = self.nrecs
+        while idx < n:
+            base = idx << 2
+            if (_s32(recs[base]) & _KIND_MASK) == KIND_APP:
+                key = (_s32(recs[base + F_A]) << 32) | _s32(recs[base + F_B])
+                i = _spread(key) & wmask
+                while app_wide[i << 1] != 0:
+                    i = (i + 1) & wmask
+                p = i << 1
+                app_wide[p] = key
+                app_wide[p + 1] = rec_handle(idx)
+            idx += 1
+        self.app_wide = app_wide
+        self.app_wide_mask = wmask
+
+    @dont_inline
     def _promote_apps_to_wide(self):
         wcap = self.app_mask + 1
         while wcap < self.napps * 2 + 2:
             wcap *= 2
-        app_wide = _alloc_words(wcap << 1)
-        wmask = wcap - 1
-        recs = self.recs
-        idx = 0
-        n = self.nrecs
-        while idx < n:
-            base = idx << 2
-            if (_s32(recs[base]) & _KIND_MASK) == KIND_APP:
-                key = (_s32(recs[base + F_A]) << 32) | _s32(recs[base + F_B])
-                i = _spread(key) & wmask
-                while app_wide[i << 1] != 0:
-                    i = (i + 1) & wmask
-                p = i << 1
-                app_wide[p] = key
-                app_wide[p + 1] = rec_handle(idx)
-            idx += 1
+        self._rebuild_app_wide(wcap)
         _free_words(self.app_table)
         self.app_table = lltype.nullptr(_SIGNED_ARRAY)
         self.app_mask = 0
         self._app_limit = 0
-        self.app_wide = app_wide
-        self.app_wide_mask = wmask
 
     @dont_inline
     def _rehash_app_wide(self):
         _free_words(self.app_wide)
-        wcap = (self.app_wide_mask + 1) * 2
-        app_wide = _alloc_words(wcap << 1)
-        wmask = wcap - 1
-        recs = self.recs
-        idx = 0
-        n = self.nrecs
-        while idx < n:
-            base = idx << 2
-            if (_s32(recs[base]) & _KIND_MASK) == KIND_APP:
-                key = (_s32(recs[base + F_A]) << 32) | _s32(recs[base + F_B])
-                i = _spread(key) & wmask
-                while app_wide[i << 1] != 0:
-                    i = (i + 1) & wmask
-                p = i << 1
-                app_wide[p] = key
-                app_wide[p + 1] = rec_handle(idx)
-            idx += 1
-        self.app_wide = app_wide
-        self.app_wide_mask = wmask
+        self._rebuild_app_wide((self.app_wide_mask + 1) * 2)
 
     @dont_inline
-    def _cons_app_promote_and_insert(self, fn, arg):
+    def _cons_app_promote_and_retry(self, fn, arg):
+        # Kept out-of-line so `_cons_app_wide` only makes tail calls and
+        # Clang cannot spoil `cons_app`'s zero-frame leaf prologue if it
+        # inlines `_cons_app_wide`.
         self._promote_apps_to_wide()
-        key = (fn << 32) | arg
-        app_wide = self.app_wide
-        wmask = self.app_wide_mask
-        i = _spread(key) & wmask
-        while True:
-            p = i << 1
-            k = app_wide[p]
-            if k == key:
-                return app_wide[p + 1]
-            if k == 0:
-                return self._cons_app_wide_miss(fn, arg, key, i)
-            i = (i + 1) & wmask
+        return self._cons_app_wide(fn, arg)
 
     @dont_inline
     def _cons_app_wide(self, fn, arg):
         if self._app_limit != 0:
-            return self._cons_app_promote_and_insert(fn, arg)
+            return self._cons_app_promote_and_retry(fn, arg)
         key = (fn << 32) | arg
         app_wide = self.app_wide
         wmask = self.app_wide_mask
@@ -2018,11 +1922,8 @@ class TermStore(object):
                 return self._cons_general_miss(kind, a, b, info, key, i)
             i = (i + 1) & tmask
 
-    @dont_inline
-    def _cons_general_miss(self, kind, a, b, info, key, i, binder=None):
-        idx = self.nrecs
-        if idx + 1 >= _OTHER_PACK_LIMIT:
-            return self._cons_general_wide(kind, a, b, info, binder)
+    @always_inline
+    def _append_general_rec(self, idx, kind, a, b, info, binder):
         if binder is not None:
             info = self._info_index(binder) if self.record_nodes else 0
         if idx == self.cap:
@@ -2036,6 +1937,13 @@ class TermStore(object):
         recs[base + F_B] = _u32(b)
         recs[base + F_INFO] = _u32((sz << _SIZE_SHIFT) | (info & _INFO_MASK))
         self.nrecs = idx + 1
+
+    @dont_inline
+    def _cons_general_miss(self, kind, a, b, info, key, i, binder=None):
+        idx = self.nrecs
+        if idx + 1 >= _OTHER_PACK_LIMIT:
+            return self._cons_general_wide(kind, a, b, info, binder)
+        self._append_general_rec(idx, kind, a, b, info, binder)
         nother = self.nother + 1
         self.nother = nother
         if nother * 2 > self.tmask + 1:
@@ -2045,55 +1953,35 @@ class TermStore(object):
         return rec_handle(idx)
 
     @dont_inline
+    def _rebuild_other_wide(self, cap):
+        table = _alloc_words(cap)
+        tmask = cap - 1
+        recs = self.recs
+        idx = 0
+        n = self.nrecs
+        while idx < n:
+            base = idx << 2
+            kind = _s32(recs[base]) & _KIND_MASK
+            if kind != KIND_APP:
+                hh = _hash_rec(
+                    kind, _s32(recs[base + F_A]), _s32(recs[base + F_B]),
+                )
+                i = hh & tmask
+                while table[i] != 0:
+                    i = (i + 1) & tmask
+                table[i] = (((hh >> 32) & _TABLE_TAG_MASK) << 32) | (idx + 1)
+            idx += 1
+        _free_words(self.table)
+        self.table = table
+        self.tmask = tmask
+
+    @dont_inline
     def _promote_other_to_wide(self):
         cap = self.tmask + 1
         while cap < self.nother * 2 + 2:
             cap *= 2
-        table = _alloc_words(cap)
-        tmask = cap - 1
-        recs = self.recs
-        idx = 0
-        n = self.nrecs
-        while idx < n:
-            base = idx << 2
-            kind = _s32(recs[base]) & _KIND_MASK
-            if kind != KIND_APP:
-                hh = _hash_rec(
-                    kind, _s32(recs[base + F_A]), _s32(recs[base + F_B]),
-                )
-                i = hh & tmask
-                while table[i] != 0:
-                    i = (i + 1) & tmask
-                table[i] = (((hh >> 32) & _TABLE_TAG_MASK) << 32) | (idx + 1)
-            idx += 1
-        _free_words(self.table)
-        self.table = table
-        self.tmask = tmask
+        self._rebuild_other_wide(cap)
         self._other_limit = 0
-
-    @dont_inline
-    def _rehash_wide(self):
-        _free_words(self.table)
-        cap = (self.tmask + 1) * 2
-        table = _alloc_words(cap)
-        tmask = cap - 1
-        recs = self.recs
-        idx = 0
-        n = self.nrecs
-        while idx < n:
-            base = idx << 2
-            kind = _s32(recs[base]) & _KIND_MASK
-            if kind != KIND_APP:
-                hh = _hash_rec(
-                    kind, _s32(recs[base + F_A]), _s32(recs[base + F_B]),
-                )
-                i = hh & tmask
-                while table[i] != 0:
-                    i = (i + 1) & tmask
-                table[i] = (((hh >> 32) & _TABLE_TAG_MASK) << 32) | (idx + 1)
-            idx += 1
-        self.table = table
-        self.tmask = tmask
 
     @dont_inline
     def _cons_general_wide(self, kind, a, b, info, binder=None):
@@ -2117,24 +2005,12 @@ class TermStore(object):
                         and _s32(recs[base + F_B]) == b):
                     return rec_handle(slot - 1)
             i = (i + 1) & tmask
-        if binder is not None:
-            info = self._info_index(binder) if self.record_nodes else 0
         idx = self.nrecs
-        if idx == self.cap:
-            self._grow_records()
-            recs = self.recs
-        meta = self._meta_for(kind, a, b)
-        sz = self._size_enc_for(kind, a, b)
-        base = idx << 2
-        recs[base] = _u32((meta << 3) | kind)
-        recs[base + F_A] = _u32(a)
-        recs[base + F_B] = _u32(b)
-        recs[base + F_INFO] = _u32((sz << _SIZE_SHIFT) | (info & _INFO_MASK))
-        self.nrecs = idx + 1
+        self._append_general_rec(idx, kind, a, b, info, binder)
         nother = self.nother + 1
         self.nother = nother
         if nother * 2 > tmask + 1:
-            self._rehash_wide()
+            self._rebuild_other_wide((tmask + 1) * 2)
         else:
             table[i] = (tag << 32) | (idx + 1)
         return rec_handle(idx)
@@ -3594,14 +3470,48 @@ class TermStore(object):
             if self._import_spine_len > mark:
                 self._clear_import_spine(mark)
 
+    @dont_inline
+    def _depth_gen_for_depth(self, gens, depth):
+        while depth >= len(gens):
+            gens.append(0)
+        g = gens[depth]
+        if g == 0:
+            g = _next_cache_gen()
+            gens[depth] = g
+        return g
+
+    @dont_inline
+    def _depth_multi_put(self, mm, e, depth, h):
+        if mm is None:
+            n = depth + 1 if depth >= 16 else 16
+            mm = [None] * n
+        else:
+            while depth >= len(mm):
+                mm.append(None)
+        dm = mm[depth]
+        if dm is None:
+            dm = mm[depth] = {}
+        dm[e] = h
+        return mm
+
+    @dont_inline
+    def _depth_multi_get(self, mm, e, depth):
+        if mm is not None and depth < len(mm):
+            dm = mm[depth]
+            if dm is not None:
+                return dm.get(e, 0)
+        return 0
+
+    def _clear_depth_gens(self, gens, n):
+        i = 0
+        while i < n:
+            gens[i] = 0
+            i += 1
+
     def clear_fvar_gens(self):
         n = self._fvar_gens_len
         if n > 0:
-            gens = self._fvar_gens
-            i = 0
-            while i < n:
-                gens[i] = 0
-                i += 1
+            self._clear_depth_gens(self._fvar_gens, n)
             self._fvar_gens_len = 0
         self._fvar_base_gen = 0
         if self._fvar_multi is not None:
@@ -3611,42 +3521,27 @@ class TermStore(object):
 
     def _fvar_gen_for_depth(self, depth):
         gens = self._fvar_gens
-        while depth >= len(gens):
-            gens.append(0)
-        g = gens[depth]
-        if g == 0:
-            g = _next_cache_gen()
-            gens[depth] = g
-            if depth + 1 > self._fvar_gens_len:
-                self._fvar_gens_len = depth + 1
+        if depth < len(gens):
+            g = gens[depth]
+            if g != 0:
+                return g
+        g = self._depth_gen_for_depth(gens, depth)
+        if depth + 1 > self._fvar_gens_len:
+            self._fvar_gens_len = depth + 1
         return g
 
+    @dont_inline
     def _fvar_cache_put(self, e, depth, dgen, h):
         if dgen > 0:
             base = self._fvar_base_gen
             if base > 0 and (e._cache >> 32) >= base and (e._cache >> 32) != dgen:
-                mm = self._fvar_multi
-                if mm is None:
-                    n = depth + 1 if depth >= 16 else 16
-                    mm = self._fvar_multi = [None] * n
-                else:
-                    while depth >= len(mm):
-                        mm.append(None)
-                dm = mm[depth]
-                if dm is None:
-                    dm = mm[depth] = {}
-                dm[e] = h
+                self._fvar_multi = self._depth_multi_put(self._fvar_multi, e, depth, h)
                 return
             e._cache = (dgen << 32) | h
 
     @dont_inline
     def _fvar_multi_get(self, e, depth):
-        mm = self._fvar_multi
-        if mm is not None and depth < len(mm):
-            dm = mm[depth]
-            if dm is not None:
-                return dm.get(e, 0)
-        return 0
+        return self._depth_multi_get(self._fvar_multi, e, depth)
 
     def import_term_fvars(self, e, fvars, nf, fgen):
         """Import ``e`` while substituting outer telescope bound variables
@@ -3793,11 +3688,7 @@ class TermStore(object):
     def _clear_cs_state(self):
         n = self._cs_gens_len
         if n > 0:
-            gens = self._cs_gens
-            i = 0
-            while i < n:
-                gens[i] = 0
-                i += 1
+            self._clear_depth_gens(self._cs_gens, n)
             self._cs_gens_len = 0
         self._cs_base_gen = 0
         if self._cs_multi is not None:
@@ -3813,42 +3704,27 @@ class TermStore(object):
 
     def _cs_gen_for_depth(self, depth):
         gens = self._cs_gens
-        while depth >= len(gens):
-            gens.append(0)
-        g = gens[depth]
-        if g == 0:
-            g = _next_cache_gen()
-            gens[depth] = g
-            if depth + 1 > self._cs_gens_len:
-                self._cs_gens_len = depth + 1
+        if depth < len(gens):
+            g = gens[depth]
+            if g != 0:
+                return g
+        g = self._depth_gen_for_depth(gens, depth)
+        if depth + 1 > self._cs_gens_len:
+            self._cs_gens_len = depth + 1
         return g
 
+    @dont_inline
     def _cs_cache_put(self, e, depth, dgen, h):
         if dgen > 0:
             base = self._cs_base_gen
             if base > 0 and (e._cache >> 32) >= base and (e._cache >> 32) != dgen:
-                mm = self._cs_multi
-                if mm is None:
-                    n = depth + 1 if depth >= 16 else 16
-                    mm = self._cs_multi = [None] * n
-                else:
-                    while depth >= len(mm):
-                        mm.append(None)
-                dm = mm[depth]
-                if dm is None:
-                    dm = mm[depth] = {}
-                dm[e] = h
+                self._cs_multi = self._depth_multi_put(self._cs_multi, e, depth, h)
                 return
             e._cache = (dgen << 32) | h
 
     @dont_inline
     def _cs_multi_get(self, e, depth):
-        mm = self._cs_multi
-        if mm is not None and depth < len(mm):
-            dm = mm[depth]
-            if dm is not None:
-                return dm.get(e, 0)
-        return 0
+        return self._depth_multi_get(self._cs_multi, e, depth)
 
     @dont_inline
     def import_const_subst_buf(self, const, decl, target, arg_base, m):
@@ -6729,88 +6605,42 @@ class Machine(object):
         finally:
             store.unapp_pop(mark)
 
+    @always_inline
     def _unfold_fast(self, h, head, const, packed, tag):
         """Direct delta unfold for argument-picker (`λ... => BVar(b)`) and
         structure-projection (`λ... => Proj(S, idx, BVar(b))`) definitions,
         bypassing `import_const_term` and `instantiate`."""
-        store = self.store
         if tag == 1:
-            m = (packed >> 32) & 0xFFFFFFF
-            b = packed & 0xFFFFFFFF
-            fn = store.field_a(h)
-            if m == 2 and store.kind(fn) == KIND_APP and store.field_a(fn) == head:
+            return self._unfold_fast_bvar(h, head, const, packed)
+        return self._unfold_fast_proj(h, head, const, packed)
+
+    def _apply_minor_extra(self, minor, mark, extra):
+        store = self.store
+        if extra == 0:
+            return minor
+        if store.kind(minor) == KIND_LAMBDA:
+            return self._beta_spine_buf(minor, mark, extra)
+        return store.apply_buf_rev(minor, mark, extra - 1)
+
+    def _apply_minor_one(self, minor, arg, mark, extra):
+        store = self.store
+        if store.kind(minor) == KIND_LAMBDA:
+            if extra == 0:
                 if self.tc.tracer.recording:
                     self.tc.tracer.beta()
-                    self.tc.tracer.beta()
-                return store.field_b(h) if b == 0 else store.field_b(fn)
-            if m == 1 and fn == head:
-                if self.tc.tracer.recording:
-                    self.tc.tracer.beta()
-                return store.field_b(h)
-            mark = store._spine_top
-            store.unapp_push(h)
+                return store.instantiate(store.field_b(minor), arg, 0)
+            rmark = store._spine_top
             try:
-                n = store._spine_top - mark
-                if n >= m:
-                    if self.tc.tracer.recording:
-                        k = 0
-                        while k < m:
-                            self.tc.tracer.beta()
-                            k += 1
-                    res = store.spine_arg(mark + n - m + b)
-                    if n > m and store.kind(res) == KIND_LAMBDA:
-                        return self._beta_spine_buf(res, mark, n - m)
-                    return store.apply_buf_rev(res, mark, n - 1 - m)
-                val = self._delta_value(head, const)
-                if val == 0:
-                    return 0
-                return self._beta_spine_buf(val, mark, n)
+                i = 0
+                while i < extra:
+                    store.spine_push(store.spine_arg(mark + i))
+                    i += 1
+                store.spine_push(arg)
+                return self._beta_spine_buf(minor, rmark, store._spine_top - rmark)
             finally:
-                store.unapp_pop(mark)
-        # tag == 2: structure/typeclass projection `λ... => Proj(S, idx, BVar(b))`
-        m = (packed >> 52) & 0xFF
-        b = (packed >> 44) & 0xFF
-        name_id = (packed >> 24) & 0xFFFFF
-        proj_packed = packed & 0xFFFFFF
-        fn = store.field_a(h)
-        if m == 2 and store.kind(fn) == KIND_APP and store.field_a(fn) == head:
-            if self.tc.tracer.recording:
-                self.tc.tracer.beta()
-                self.tc.tracer.beta()
-            arg = store.field_b(h) if b == 0 else store.field_b(fn)
-            return store._cons_general(KIND_PROJ, arg, proj_packed, name_id)
-        if m == 1 and fn == head:
-            if self.tc.tracer.recording:
-                self.tc.tracer.beta()
-            return store._cons_general(KIND_PROJ, store.field_b(h), proj_packed, name_id)
-        mark = store._spine_top
-        store.unapp_push(h)
-        try:
-            n = store._spine_top - mark
-            if n >= m:
-                if self.tc.tracer.recording:
-                    k = 0
-                    while k < m:
-                        self.tc.tracer.beta()
-                        k += 1
-                arg = store.spine_arg(mark + n - m + b)
-                if not self.tc.tracer.recording:
-                    arg_hd = arg if is_leaf(arg) else store.head(arg)
-                    if (self._leaf_flags(arg_hd) & _LF_DELTA) != 0:
-                        fast = self._try_proj_app_rule(
-                            arg, store.proj_index_from_packed(proj_packed),
-                            mark, n - m,
-                        )
-                        if fast != 0:
-                            return fast
-                res = store._cons_general(KIND_PROJ, arg, proj_packed, name_id)
-                return store.apply_buf_rev(res, mark, n - 1 - m)
-            val = self._delta_value(head, const)
-            if val == 0:
-                return 0
-            return self._beta_spine_buf(val, mark, n)
-        finally:
-            store.unapp_pop(mark)
+                store.unapp_pop(rmark)
+        res = store.cons_app(minor, arg)
+        return store.apply_buf_rev(res, mark, extra - 1)
 
     @dont_inline
     def _try_cases_unfold(self, h, head, const, j):
@@ -6847,23 +6677,10 @@ class Machine(object):
             lit = store.litnat_leaf(major)
             if lit is not None:
                 if rec_decl.name.syntactic_eq(_NAT_REC_NAME):
-                    if lit.val.eq(rbigint.fromint(0)):
-                        rule = rec.rule_for_ctor(NAT_ZERO.name)
-                        if rule is None or rule._simple_minor < 0:
-                            return 0
-                        mb = minor_bvars[rule._simple_minor]
-                        if mb < 0:
-                            return 0
-                        if tc.tracer.recording:
-                            tc.tracer.delta(const.name)
-                            tc.tracer.iota(rec_decl.name)
-                        minor = store.spine_arg(mark + extra + mb)
-                        if extra == 0:
-                            return minor
-                        if store.kind(minor) == KIND_LAMBDA:
-                            return self._beta_spine_buf(minor, mark, extra)
-                        return store.apply_buf_rev(minor, mark, extra - 1)
-                    rule = rec.rule_for_ctor(_NAT_SUCC_NAME)
+                    is_zero = lit.val.eq(rbigint.fromint(0))
+                    rule = rec.rule_for_ctor(
+                        NAT_ZERO.name if is_zero else _NAT_SUCC_NAME,
+                    )
                     if rule is None or rule._simple_minor < 0:
                         return 0
                     mb = minor_bvars[rule._simple_minor]
@@ -6872,29 +6689,13 @@ class Machine(object):
                     if tc.tracer.recording:
                         tc.tracer.delta(const.name)
                         tc.tracer.iota(rec_decl.name)
+                    minor = store.spine_arg(mark + extra + mb)
+                    if is_zero:
+                        return self._apply_minor_extra(minor, mark, extra)
                     pred = store.leaf_for(
                         _mk_w_litnat(lit.val.sub(rbigint.fromint(1))),
                     )
-                    minor = store.spine_arg(mark + extra + mb)
-                    if store.kind(minor) == KIND_LAMBDA:
-                        if extra == 0:
-                            if tc.tracer.recording:
-                                tc.tracer.beta()
-                            return store.instantiate(store.field_b(minor), pred, 0)
-                        rmark = store._spine_top
-                        try:
-                            i = 0
-                            while i < extra:
-                                store.spine_push(store.spine_arg(mark + i))
-                                i += 1
-                            store.spine_push(pred)
-                            return self._beta_spine_buf(
-                                minor, rmark, store._spine_top - rmark,
-                            )
-                        finally:
-                            store.unapp_pop(rmark)
-                    res = store.cons_app(minor, pred)
-                    return store.apply_buf_rev(res, mark, extra - 1)
+                    return self._apply_minor_one(minor, pred, mark, extra)
                 major = store.import_term(lit.one_step_constructor())
             elif rec.k == 0:
                 expanded = self._to_cnstr_when_structure(rec_decl, rec, major)
@@ -6932,18 +6733,12 @@ class Machine(object):
                     tc.tracer.iota(rec_decl.name)
                 minor = store.spine_arg(mark + extra + mb)
                 if nf == 0:
-                    if extra == 0:
-                        return minor
-                    if store.kind(minor) == KIND_LAMBDA:
-                        return self._beta_spine_buf(minor, mark, extra)
-                    return store.apply_buf_rev(minor, mark, extra - 1)
+                    return self._apply_minor_extra(minor, mark, extra)
+                if nf == 1:
+                    return self._apply_minor_one(
+                        minor, store.spine_arg(cmark + hi), mark, extra,
+                    )
                 if store.kind(minor) == KIND_LAMBDA:
-                    if nf == 1 and extra == 0:
-                        if tc.tracer.recording:
-                            tc.tracer.beta()
-                        return store.instantiate(
-                            store.field_b(minor), store.spine_arg(cmark + hi), 0,
-                        )
                     rmark = store._spine_top
                     i = 0
                     while i < extra:
@@ -6966,6 +6761,33 @@ class Machine(object):
                 store.unapp_pop(cmark)
         finally:
             store.unapp_pop(mark)
+
+    def _encode_fast_delta(self, m, cur):
+        """Pack an argument-picker (`_DB_BVAR_TAG`) or structure-projection
+        (`_DB_PROJ_TAG`) lambda body, or return 0 if neither matches."""
+        if m <= 0:
+            return 0
+        if isinstance(cur, W_BVar):
+            bid = cur.id
+            if 0 <= bid < m and m < (1 << 28):
+                return _DB_BVAR_TAG | (m << 32) | bid
+        elif isinstance(cur, W_Proj) and m < 256:
+            inner = cur.struct_expr
+            if isinstance(inner, W_BVar):
+                bid = inner.id
+                if 0 <= bid < m:
+                    store = self.store
+                    name_id = store._name_index(cur.struct_name)
+                    proj_packed = store._proj_pack(name_id, cur.field_index)
+                    if name_id < (1 << 20) and proj_packed < (1 << 24):
+                        return (
+                            _DB_PROJ_TAG
+                            | (m << 52)
+                            | (bid << 44)
+                            | (name_id << 24)
+                            | proj_packed
+                        )
+        return 0
 
     @dont_inline
     def _try_unfold_first_use(self, h, head, const, j):
@@ -6992,34 +6814,14 @@ class Machine(object):
             while isinstance(cur, W_Lambda):
                 cur = cur.body
                 m += 1
-            if m > 0:
-                if isinstance(cur, W_BVar):
-                    bid = cur.id
-                    if 0 <= bid < m and m < (1 << 28):
-                        if self.tc.tracer.recording:
-                            self.tc.tracer.delta(const.name)
-                        packed = _DB_BVAR_TAG | (m << 32) | bid
-                        store.leaf_delta_body[j] = packed
-                        return self._unfold_fast(h, head, const, packed, 1)
-                elif isinstance(cur, W_Proj) and m < 256:
-                    inner = cur.struct_expr
-                    if isinstance(inner, W_BVar):
-                        bid = inner.id
-                        if 0 <= bid < m:
-                            name_id = store._name_index(cur.struct_name)
-                            proj_packed = store._proj_pack(name_id, cur.field_index)
-                            if name_id < (1 << 20) and proj_packed < (1 << 24):
-                                if self.tc.tracer.recording:
-                                    self.tc.tracer.delta(const.name)
-                                packed = (
-                                    _DB_PROJ_TAG
-                                    | (m << 52)
-                                    | (bid << 44)
-                                    | (name_id << 24)
-                                    | proj_packed
-                                )
-                                store.leaf_delta_body[j] = packed
-                                return self._unfold_fast(h, head, const, packed, 2)
+            fast_packed = self._encode_fast_delta(m, cur)
+            if fast_packed != 0:
+                if self.tc.tracer.recording:
+                    self.tc.tracer.delta(const.name)
+                store.leaf_delta_body[j] = fast_packed
+                return self._unfold_fast(
+                    h, head, const, fast_packed, fast_packed >> _DB_TAG_SHIFT,
+                )
             if (m >= 2 and isinstance(cur, W_App)
                     and (_s32(store.leaf_head_kind[j]) & _LF_CASES) == 0):
                 dkind = decl.w_kind
@@ -7152,30 +6954,10 @@ class Machine(object):
         while isinstance(cur, W_Lambda):
             cur = cur.body
             m += 1
-        if m > 0:
-            if isinstance(cur, W_BVar):
-                bid = cur.id
-                if 0 <= bid < m and m < (1 << 28):
-                    packed = _DB_BVAR_TAG | (m << 32) | bid
-                    store.leaf_delta_body[j] = packed
-                    return packed
-            elif isinstance(cur, W_Proj) and m < 256:
-                inner = cur.struct_expr
-                if isinstance(inner, W_BVar):
-                    bid = inner.id
-                    if 0 <= bid < m:
-                        name_id = store._name_index(cur.struct_name)
-                        proj_packed = store._proj_pack(name_id, cur.field_index)
-                        if name_id < (1 << 20) and proj_packed < (1 << 24):
-                            packed = (
-                                _DB_PROJ_TAG
-                                | (m << 52)
-                                | (bid << 44)
-                                | (name_id << 24)
-                                | proj_packed
-                            )
-                            store.leaf_delta_body[j] = packed
-                            return packed
+        fast_packed = self._encode_fast_delta(m, cur)
+        if fast_packed != 0:
+            store.leaf_delta_body[j] = fast_packed
+            return fast_packed
         body_h = store.import_const_term(const, decl, cur)
         if m == 0:
             store.leaf_delta[j] = _i32(body_h)
@@ -7230,96 +7012,6 @@ class Machine(object):
                     return ev
         return self.whnf(arg)
 
-    def try_reduce_nat(self, h):
-        """Native evaluation of a binary Nat op on literal arguments, or
-        0 when ``h`` isn't one."""
-        store = self.store
-        fn = store.field_a(h)
-        if store.kind(fn) != KIND_APP:
-            return 0
-        head = store.field_a(fn)
-        if (self._leaf_flags(head) & _LF_NAT_BINOP) == 0:
-            return 0
-        const = store.leaves[leaf_index(head)]
-        assert isinstance(const, W_Const)
-        v1 = self._nat_value(self._whnf_nat_arg(store.field_b(fn)))
-        if v1 is None:
-            return 0
-        v2 = self._nat_value(self._whnf_nat_arg(store.field_b(h)))
-        if v2 is None:
-            return 0
-        result = nat_binop_value(const.name, v1, v2)
-        if result is None:
-            return 0
-        if self.tc.tracer.recording:
-            self.tc.tracer.nat_reduce(const.name)
-        return store.leaf_for(result)
-
-    def _nat_value_cheap(self, h):
-        """The Nat value of ``h`` if it is already a syntactic literal,
-        `Nat.zero`, or `Nat.succ` chain without unfolding definitions."""
-        store = self.store
-        succs = 0
-        while True:
-            if is_leaf(h):
-                if (self._leaf_flags(h) & _LF_NAT_ZERO) != 0:
-                    return rbigint.fromint(succs)
-                lit = store.litnat_leaf(h)
-                if lit is not None:
-                    return lit.val.add(rbigint.fromint(succs))
-                return None
-            if store.kind(h) == KIND_APP:
-                if (self._leaf_flags(store.field_a(h)) & _LF_NAT_SUCC) != 0:
-                    succs += 1
-                    h = store.field_b(h)
-                    continue
-            return None
-
-    def try_reduce_nat_cheap(self, h):
-        """Native evaluation of a binary Nat op only when both arguments
-        are already syntactic Nat numerals (never unfolding definitions)."""
-        store = self.store
-        fn = store.field_a(h)
-        if store.kind(fn) != KIND_APP:
-            return 0
-        head = store.field_a(fn)
-        if (self._leaf_flags(head) & _LF_NAT_BINOP) == 0:
-            return 0
-        const = store.leaves[leaf_index(head)]
-        assert isinstance(const, W_Const)
-        v1 = self._nat_value_cheap(store.field_b(fn))
-        if v1 is None:
-            return 0
-        v2 = self._nat_value_cheap(store.field_b(h))
-        if v2 is None:
-            return 0
-        result = nat_binop_value(const.name, v1, v2)
-        if result is None:
-            return 0
-        if self.tc.tracer.recording:
-            self.tc.tracer.nat_reduce(const.name)
-        return store.leaf_for(result)
-
-    def _nat_value(self, h):
-        """The Nat value of a WHNF ``h`` (a literal, `Nat.zero`, or
-        `Nat.succ` of such), or ``None``."""
-        store = self.store
-        succs = 0
-        while True:
-            if is_leaf(h):
-                if (self._leaf_flags(h) & _LF_NAT_ZERO) != 0:
-                    return rbigint.fromint(succs)
-                lit = store.litnat_leaf(h)
-                if lit is not None:
-                    return lit.val.add(rbigint.fromint(succs))
-                return None
-            if store.kind(h) == KIND_APP:
-                if (self._leaf_flags(store.field_a(h)) & _LF_NAT_SUCC) != 0:
-                    succs += 1
-                    h = self.whnf(store.field_b(h))
-                    continue
-            return None
-
     def _is_nat_zero(self, h):
         if not is_leaf(h):
             return False
@@ -7346,35 +7038,76 @@ class Machine(object):
                 return store.field_b(h)
         return 0
 
-    def _import_proj_field(self, j, popped, fidxs, ptop, const, decl, raw_field):
-        """Import ``raw_field`` instantiated at ``const.levels``, memoized per
-        `(const_leaf_index, projection_chain)` for the current store epoch."""
-        key = 0
+    @always_inline
+    def _pack_proj_cache_key(self, j, popped, fidxs, ptop):
         if popped == 1:
             f0 = fidxs[ptop - 1]
             if 0 <= f0 < 1024:
-                key = ((j + 1) << 28) | (1 << 24) | f0
+                return ((j + 1) << 28) | (1 << 24) | f0
         elif popped == 2:
             f0 = fidxs[ptop - 1]
             f1 = fidxs[ptop - 2]
             if 0 <= f0 < 1024 and 0 <= f1 < 1024:
-                key = ((j + 1) << 28) | (2 << 24) | (f0 << 10) | f1
+                return ((j + 1) << 28) | (2 << 24) | (f0 << 10) | f1
         elif popped == 3:
             f0 = fidxs[ptop - 1]
             f1 = fidxs[ptop - 2]
             f2 = fidxs[ptop - 3]
             if 0 <= f0 < 64 and 0 <= f1 < 64 and 0 <= f2 < 64:
-                key = ((j + 1) << 28) | (3 << 24) | (f0 << 12) | (f1 << 6) | f2
+                return ((j + 1) << 28) | (3 << 24) | (f0 << 12) | (f1 << 6) | f2
         elif popped == 4:
             f0 = fidxs[ptop - 1]
             f1 = fidxs[ptop - 2]
             f2 = fidxs[ptop - 3]
             f3 = fidxs[ptop - 4]
             if 0 <= f0 < 64 and 0 <= f1 < 64 and 0 <= f2 < 64 and 0 <= f3 < 64:
-                key = (
+                return (
                     ((j + 1) << 28) | (4 << 24)
                     | (f0 << 18) | (f1 << 12) | (f2 << 6) | f3
                 )
+        return 0
+
+    def _emit_proj_chain(self, res, names, indices):
+        store = self.store
+        i = 0
+        nchain = len(names)
+        while i < nchain:
+            res = store.proj(names[i], indices[i], res)
+            i += 1
+        return res
+
+    def _eval_cb_let_vals(self, const, decl, let_vals, need_mask, base, nlets, m):
+        store = self.store
+        if need_mask == 0:
+            li = 0
+            while li < nlets:
+                store._spine_buf[base + li] = _u32(self.h_prop)
+                li += 1
+            return
+        li = 0
+        while li < nlets:
+            if (need_mask & (1 << li)) == 0:
+                store._spine_buf[base + nlets - 1 - li] = _u32(self.h_prop)
+                li += 1
+                continue
+            vh = store.import_const_term(const, decl, let_vals[li])
+            cnt = li + m
+            if cnt > 0 and store.loose_bvar_range(vh) > 0:
+                if cnt == 1:
+                    vh = store.instantiate(
+                        vh, store.spine_arg(base + nlets - li), 0,
+                    )
+                else:
+                    vh = store.instantiate_multi_buf(
+                        vh, base + nlets - li, cnt, 0,
+                    )
+            store._spine_buf[base + nlets - 1 - li] = _u32(vh)
+            li += 1
+
+    def _import_proj_field(self, j, popped, fidxs, ptop, const, decl, raw_field):
+        """Import ``raw_field`` instantiated at ``const.levels``, memoized per
+        `(const_leaf_index, projection_chain)` for the current store epoch."""
+        key = self._pack_proj_cache_key(j, popped, fidxs, ptop)
         if key != 0:
             fh = self._proj_field_cache.get(key, 0)
             if 0 < fh < _LEAF_INFER_SEEN:
@@ -7418,32 +7151,7 @@ class Machine(object):
                 if 0 <= bid < m:
                     return store.spine_arg(arg_base + bid)
             if m > 0 and raw_field.loose_bvar_range() > 0:
-                key = 0
-                if popped == 1:
-                    f0 = fidxs[ptop - 1]
-                    if 0 <= f0 < 1024:
-                        key = ((j + 1) << 28) | (1 << 24) | f0
-                elif popped == 2:
-                    f0 = fidxs[ptop - 1]
-                    f1 = fidxs[ptop - 2]
-                    if 0 <= f0 < 1024 and 0 <= f1 < 1024:
-                        key = ((j + 1) << 28) | (2 << 24) | (f0 << 10) | f1
-                elif popped == 3:
-                    f0 = fidxs[ptop - 1]
-                    f1 = fidxs[ptop - 2]
-                    f2 = fidxs[ptop - 3]
-                    if 0 <= f0 < 64 and 0 <= f1 < 64 and 0 <= f2 < 64:
-                        key = ((j + 1) << 28) | (3 << 24) | (f0 << 12) | (f1 << 6) | f2
-                elif popped == 4:
-                    f0 = fidxs[ptop - 1]
-                    f1 = fidxs[ptop - 2]
-                    f2 = fidxs[ptop - 3]
-                    f3 = fidxs[ptop - 4]
-                    if 0 <= f0 < 64 and 0 <= f1 < 64 and 0 <= f2 < 64 and 0 <= f3 < 64:
-                        key = (
-                            ((j + 1) << 28) | (4 << 24)
-                            | (f0 << 18) | (f1 << 12) | (f2 << 6) | f3
-                        )
+                key = self._pack_proj_cache_key(j, popped, fidxs, ptop)
                 if key != 0:
                     fh = self._proj_field_cache.get(key, 0)
                     if fh == 0:
@@ -7489,31 +7197,9 @@ class Machine(object):
                 need_mask = 0
         store._spine_top = smark + total
         try:
-            if need_mask == 0:
-                li = 0
-                while li < nlets:
-                    store._spine_buf[smark + li] = _u32(self.h_prop)
-                    li += 1
-            else:
-                li = 0
-                while li < nlets:
-                    if (need_mask & (1 << li)) == 0:
-                        store._spine_buf[smark + nlets - 1 - li] = _u32(self.h_prop)
-                        li += 1
-                        continue
-                    vh = store.import_const_term(const, decl, let_vals[li])
-                    cnt = li + m
-                    if cnt > 0 and store.loose_bvar_range(vh) > 0:
-                        if cnt == 1:
-                            vh = store.instantiate(
-                                vh, store.spine_arg(smark + nlets - li), 0,
-                            )
-                        else:
-                            vh = store.instantiate_multi_buf(
-                                vh, smark + nlets - li, cnt, 0,
-                            )
-                    store._spine_buf[smark + nlets - 1 - li] = _u32(vh)
-                    li += 1
+            self._eval_cb_let_vals(
+                const, decl, let_vals, need_mask, smark, nlets, m,
+            )
             fh = self._import_proj_field(
                 j, popped, fidxs, ptop, const, decl, raw_field,
             )
@@ -7606,11 +7292,7 @@ class Machine(object):
                 cur_fidx = last_idx
                 matched = True
                 continue
-            res = base
-            i = 0
-            while i < nchain:
-                res = store.proj(names[i], indices[i], res)
-                i += 1
+            res = self._emit_proj_chain(base, names, indices)
             return store.apply_buf_rev(res, mark, cur_extra - 1)
         if matched:
             assert last_name is not None
@@ -7631,16 +7313,11 @@ class Machine(object):
         if let_vals is None and ptop == pbase + 1:
             rule = cb.proj_field_rule(fidx, self.tc.declarations)
             if rule is not None and rule.req_extra == 0 and rule.target_bvar >= 0:
-                res = self.store.spine_arg(arg_base + rule.target_bvar)
-                names = rule.struct_names
-                indices = rule.field_indices
-                i = 0
-                nchain = len(names)
-                while i < nchain:
-                    res = self.store.proj(names[i], indices[i], res)
-                    i += 1
                 self._proj_popped = 1
-                return res
+                return self._emit_proj_chain(
+                    self.store.spine_arg(arg_base + rule.target_bvar),
+                    rule.struct_names, rule.field_indices,
+                )
             self._proj_popped = 1
             return self._eval_raw_field(
                 j, const, decl, cb, idx, raw, 1, arg_base, m, ptop, 0,
@@ -7668,16 +7345,11 @@ class Machine(object):
         if extra == 0 and let_vals is None:
             rule = cb.proj_field_rule(fidx, self.tc.declarations)
             if rule is not None and rule.req_extra == 0 and rule.target_bvar >= 0:
-                res = self.store.spine_arg(arg_base + rule.target_bvar)
-                names = rule.struct_names
-                indices = rule.field_indices
-                i = 0
-                nchain = len(names)
-                while i < nchain:
-                    res = self.store.proj(names[i], indices[i], res)
-                    i += 1
                 self._proj_popped = 1
-                return res
+                return self._emit_proj_chain(
+                    self.store.spine_arg(arg_base + rule.target_bvar),
+                    rule.struct_names, rule.field_indices,
+                )
         self._proj_popped = popped
         return self._eval_raw_field(
             j, const, decl, cb, idx, raw_field,
@@ -7779,31 +7451,9 @@ class Machine(object):
                     buf[env_base + nlets + k] = buf[arg_base + k]
                     k += 1
                 store._spine_top = env_base + env_total
-                if need_mask == 0:
-                    li = 0
-                    while li < nlets:
-                        store._spine_buf[env_base + li] = _u32(self.h_prop)
-                        li += 1
-                else:
-                    li = 0
-                    while li < nlets:
-                        if (need_mask & (1 << li)) == 0:
-                            store._spine_buf[env_base + nlets - 1 - li] = _u32(self.h_prop)
-                            li += 1
-                            continue
-                        vh = store.import_const_term(const, decl, let_vals[li])
-                        cnt = li + m
-                        if cnt > 0 and store.loose_bvar_range(vh) > 0:
-                            if cnt == 1:
-                                vh = store.instantiate(
-                                    vh, store.spine_arg(env_base + nlets - li), 0,
-                                )
-                            else:
-                                vh = store.instantiate_multi_buf(
-                                    vh, env_base + nlets - li, cnt, 0,
-                                )
-                        store._spine_buf[env_base + nlets - 1 - li] = _u32(vh)
-                        li += 1
+                self._eval_cb_let_vals(
+                    const, decl, let_vals, need_mask, env_base, nlets, m,
+                )
             imark = store._spine_top
             store.ensure_spine_room(inner_m)
             buf = store._spine_buf
@@ -8427,17 +8077,17 @@ class Machine(object):
         old_const = store.const_leaf(store.head(old_ty))
         if old_const is None:
             if tracer.recording:
-                tracer.klike_bail_head()
+                tracer.klike(KLIKE_BAIL_HEAD)
             return 0
         if len(rec.all) != 1:
             if tracer.recording:
-                tracer.klike_bail_mutual()
+                tracer.klike(KLIKE_BAIL_MUTUAL)
             return 0
         ind_kind = get_decl(tc.declarations, rec.all[0]).w_kind
         assert isinstance(ind_kind, W_Inductive)
         if len(ind_kind.ctor_names) != 1:
             if tracer.recording:
-                tracer.klike_bail_ctors()
+                tracer.klike(KLIKE_BAIL_CTORS)
             return 0
         ctor_decl = get_decl(tc.declarations, ind_kind.ctor_names[0])
         ctor_kind = ctor_decl.w_kind
@@ -8451,10 +8101,10 @@ class Machine(object):
         new_ty = self.infer(ctor, False)
         if not self.def_eq(old_ty, new_ty):
             if tracer.recording:
-                tracer.klike_bail_defeq()
+                tracer.klike(KLIKE_BAIL_DEFEQ)
             return 0
         if tracer.recording:
-            tracer.klike_fired()
+            tracer.klike(KLIKE_FIRED)
         return ctor
 
     def _to_cnstr_when_structure(self, rec_decl, rec, major):
@@ -8697,15 +8347,9 @@ class Machine(object):
         t = self.infer_expected(body, expected)
         child_np = self._saw_nonperm
         self._saw_nonperm = prev_np or child_np
-        memos = store.memos
         if t != expected or not store.has_fvar(expected):
-            memos[mbase + M_INFER] = _u32(t)
-        if (not child_np
-                and self._can_perm
-                and (_s32(store.recs[ri << 2]) >> 3) == 0):
-            memos[mbase + M_CHECKED_GEN] = _u32(_CHECKED_PERM)
-        else:
-            memos[mbase + M_CHECKED_GEN] = _u32(self.check_gen)
+            store.memos[mbase + M_INFER] = _u32(t)
+        self._mark_checked_rec(ri, mbase, child_np)
         return t
 
     @dont_inline
@@ -8790,15 +8434,9 @@ class Machine(object):
                 t = r
         child_np = self._saw_nonperm
         self._saw_nonperm = prev_np or child_np
-        memos = store.memos
         if t != expected or not store.has_fvar(expected):
-            memos[mbase + M_INFER] = _u32(t)
-        if (not child_np
-                and self._can_perm
-                and (_s32(store.recs[ri << 2]) >> 3) == 0):
-            memos[mbase + M_CHECKED_GEN] = _u32(_CHECKED_PERM)
-        else:
-            memos[mbase + M_CHECKED_GEN] = _u32(self.check_gen)
+            store.memos[mbase + M_INFER] = _u32(t)
+        self._mark_checked_rec(ri, mbase, child_np)
         return t
 
     @dont_inline
@@ -8812,15 +8450,8 @@ class Machine(object):
         t = self._infer_app(h, True, expected)
         child_np = self._saw_nonperm
         self._saw_nonperm = prev_np or child_np
-        store = self.store
-        memos = store.memos
-        memos[mbase + M_INFER] = _u32(t)
-        if (not child_np
-                and self._can_perm
-                and (_s32(store.recs[ri << 2]) >> 3) == 0):
-            memos[mbase + M_CHECKED_GEN] = _u32(_CHECKED_PERM)
-        else:
-            memos[mbase + M_CHECKED_GEN] = _u32(self.check_gen)
+        self.store.memos[mbase + M_INFER] = _u32(t)
+        self._mark_checked_rec(ri, mbase, child_np)
         return t
 
     @dont_inline
@@ -8853,15 +8484,9 @@ class Machine(object):
         t = self._infer_app(h, True, exp_pat, exp_start, exp_n)
         child_np = self._saw_nonperm
         self._saw_nonperm = prev_np or child_np
-        memos = store.memos
         if t != 0:
-            memos[mbase + M_INFER] = _u32(t)
-        if (not child_np
-                and self._can_perm
-                and (_s32(store.recs[ri << 2]) >> 3) == 0):
-            memos[mbase + M_CHECKED_GEN] = _u32(_CHECKED_PERM)
-        else:
-            memos[mbase + M_CHECKED_GEN] = _u32(self.check_gen)
+            store.memos[mbase + M_INFER] = _u32(t)
+        self._mark_checked_rec(ri, mbase, child_np)
         return t
 
     @dont_inline
@@ -8918,15 +8543,9 @@ class Machine(object):
             t = self.infer(body, True)
         child_np = self._saw_nonperm
         self._saw_nonperm = prev_np or child_np
-        memos = store.memos
         if t != 0:
-            memos[mbase + M_INFER] = _u32(t)
-        if (not child_np
-                and self._can_perm
-                and (_s32(store.recs[ri << 2]) >> 3) == 0):
-            memos[mbase + M_CHECKED_GEN] = _u32(_CHECKED_PERM)
-        else:
-            memos[mbase + M_CHECKED_GEN] = _u32(self.check_gen)
+            store.memos[mbase + M_INFER] = _u32(t)
+        self._mark_checked_rec(ri, mbase, child_np)
         return t
 
     @dont_inline
@@ -8970,17 +8589,11 @@ class Machine(object):
             t = self._infer_proj(h, [], 0, check)
         else:
             raise RuntimeError("infer: internal pair record")
-        memos = store.memos
-        memos[mbase + M_INFER] = _u32(t)
+        store.memos[mbase + M_INFER] = _u32(t)
         if check:
             child_np = self._saw_nonperm
             self._saw_nonperm = prev_np or child_np
-            if (not child_np
-                    and self._can_perm
-                    and (_s32(store.recs[ri << 2]) >> 3) == 0):
-                memos[mbase + M_CHECKED_GEN] = _u32(_CHECKED_PERM)
-            else:
-                memos[mbase + M_CHECKED_GEN] = _u32(self.check_gen)
+            self._mark_checked_rec(ri, mbase, child_np)
         return t
 
     # Under the binders of a heavy term nothing is substituted into it:
@@ -9186,6 +8799,35 @@ class Machine(object):
         self._pop(ctx, pushed)
         return t
 
+    @always_inline
+    def _mark_checked_rec(self, ri, mbase, child_np):
+        store = self.store
+        memos = store.memos
+        if (not child_np
+                and self._can_perm
+                and (_s32(store.recs[ri << 2]) >> 3) == 0):
+            memos[mbase + M_CHECKED_GEN] = _u32(_CHECKED_PERM)
+        else:
+            memos[mbase + M_CHECKED_GEN] = _u32(self.check_gen)
+
+    def _check_const_leaf(self, j, e, decl):
+        tc = self.tc
+        tc.check_reference(e, decl)
+        if e.has_level_param():
+            for lvl in e.levels:
+                if lvl.has_param:
+                    tc.check_level(lvl)
+            self.store.leaf_checked[j] = _u32(self.check_gen)
+            self._saw_nonperm = True
+        elif (self._can_perm
+                and decl.safety == SAFETY_SAFE
+                and decl.index >= 0
+                and decl.index < tc.decl.index):
+            self.store.leaf_checked[j] = _u32(_CHECKED_PERM)
+        else:
+            self.store.leaf_checked[j] = _u32(self.check_gen)
+            self._saw_nonperm = True
+
     @dont_inline
     def _check_leaf(self, h, t):
         store = self.store
@@ -9196,21 +8838,7 @@ class Machine(object):
             decl = self._leaf_decl(h, e)
             if decl is None:
                 decl = get_decl(tc.declarations, e.name)
-            tc.check_reference(e, decl)
-            if e.has_level_param():
-                for lvl in e.levels:
-                    if lvl.has_param:
-                        tc.check_level(lvl)
-                store.leaf_checked[j] = _u32(self.check_gen)
-                self._saw_nonperm = True
-            elif (self._can_perm
-                    and decl.safety == SAFETY_SAFE
-                    and decl.index >= 0
-                    and decl.index < tc.decl.index):
-                store.leaf_checked[j] = _u32(_CHECKED_PERM)
-            else:
-                store.leaf_checked[j] = _u32(self.check_gen)
-                self._saw_nonperm = True
+            self._check_const_leaf(j, e, decl)
         elif isinstance(e, W_Sort):
             if e.level.has_param:
                 tc.check_level(e.level)
@@ -9236,21 +8864,7 @@ class Machine(object):
             if decl is None:
                 decl = get_decl(tc.declarations, e.name)
             if check:
-                tc.check_reference(e, decl)
-                if e.has_level_param():
-                    for lvl in e.levels:
-                        if lvl.has_param:
-                            tc.check_level(lvl)
-                    store.leaf_checked[j] = _u32(self.check_gen)
-                    self._saw_nonperm = True
-                elif (self._can_perm
-                        and decl.safety == SAFETY_SAFE
-                        and decl.index >= 0
-                        and decl.index < tc.decl.index):
-                    store.leaf_checked[j] = _u32(_CHECKED_PERM)
-                else:
-                    store.leaf_checked[j] = _u32(self.check_gen)
-                    self._saw_nonperm = True
+                self._check_const_leaf(j, e, decl)
             t = store.import_const_term(e, decl, decl.type)
         elif isinstance(e, W_Sort):
             if check:
@@ -9528,21 +9142,7 @@ class Machine(object):
             decl = get_decl(tc.declarations, e.name)
         cg = _s32(store.leaf_checked[j])
         if cg < self.check_gen:
-            tc.check_reference(e, decl)
-            if e.has_level_param():
-                for lvl in e.levels:
-                    if lvl.has_param:
-                        tc.check_level(lvl)
-                store.leaf_checked[j] = _u32(self.check_gen)
-                self._saw_nonperm = True
-            elif (self._can_perm
-                    and decl.safety == SAFETY_SAFE
-                    and decl.index >= 0
-                    and decl.index < tc.decl.index):
-                store.leaf_checked[j] = _u32(_CHECKED_PERM)
-            else:
-                store.leaf_checked[j] = _u32(self.check_gen)
-                self._saw_nonperm = True
+            self._check_const_leaf(j, e, decl)
         elif cg != _CHECKED_PERM:
             self._saw_nonperm = True
         dt = decl.type
@@ -9651,21 +9251,7 @@ class Machine(object):
             decl = get_decl(tc.declarations, e.name)
         cg = _s32(store.leaf_checked[j])
         if cg < self.check_gen:
-            tc.check_reference(e, decl)
-            if e.has_level_param():
-                for lvl in e.levels:
-                    if lvl.has_param:
-                        tc.check_level(lvl)
-                store.leaf_checked[j] = _u32(self.check_gen)
-                self._saw_nonperm = True
-            elif (self._can_perm
-                    and decl.safety == SAFETY_SAFE
-                    and decl.index >= 0
-                    and decl.index < tc.decl.index):
-                store.leaf_checked[j] = _u32(_CHECKED_PERM)
-            else:
-                store.leaf_checked[j] = _u32(self.check_gen)
-                self._saw_nonperm = True
+            self._check_const_leaf(j, e, decl)
         elif cg != _CHECKED_PERM:
             self._saw_nonperm = True
         cur = decl.type
@@ -10327,85 +9913,6 @@ class Machine(object):
             return True
         return self._def_eq_slow(h1, h2)
 
-    @dont_inline
-    def _def_eq_slow(self, h1, h2):
-        if self._def_eq_hooked:
-            return self._def_eq_hooked_slow(h1, h2)
-        if self._eqv_count > 0 and self._find(h1) == self._find(h2):
-            return True
-        key = self._sym_pair_key(h1, h2)
-        if self._neq.size > 0 and key != 0 and self._neq.contains(key):
-            return False
-        store = self.store
-        if (self._eqv_count > 0
-                and store.kind(h1) == KIND_APP
-                and store.kind(h2) == KIND_APP):
-            if self._spine_cheap_eq(h1, h2):
-                self._union(h1, h2)
-                return True
-        tick = (self._stack_tick + 1) & 31
-        self._stack_tick = tick
-        if tick == 0:
-            self._check_stack_slow("def_eq")
-        result = self._def_eq_uncached(h1, h2)
-        if result:
-            self._union(h1, h2)
-        elif key != 0:
-            self._neq.add(key)
-        return result
-
-    @dont_inline
-    def _def_eq_hooked_slow(self, h1, h2):
-        tc = self.tc
-        if tc.has_limits:
-            tc.tick_wall_time()
-        tracer = tc.tracer
-        tracing = tracer.recording
-        if tracing:
-            # Rendering both sides is only worth it when the tracer
-            # writes them out; a counting tracer just takes the tally.
-            if tracer.writes:
-                tracer.enter(self.export(h1), self.export(h2), tc.declarations)
-            else:
-                tracer.counted_enter()
-        if h1 == h2:
-            if tracing:
-                tracer.identity_hit()
-                return self._traced_result(True)
-            return True
-        if self._eqv_count > 0 and self._find(h1) == self._find(h2):
-            if tracing:
-                tracer.eqv_hit()
-                return self._traced_result(True)
-            return True
-        key = self._sym_pair_key(h1, h2)
-        if self._neq.size > 0 and key != 0 and self._neq.contains(key):
-            if tracing:
-                return self._traced_result(False)
-            return False
-        store = self.store
-        if (self._eqv_count > 0
-                and store.kind(h1) == KIND_APP
-                and store.kind(h2) == KIND_APP):
-            if self._spine_cheap_eq(h1, h2):
-                self._union(h1, h2)
-                if tracing:
-                    tracer.eqv_hit()
-                    return self._traced_result(True)
-                return True
-        tick = (self._stack_tick + 1) & 31
-        self._stack_tick = tick
-        if tick == 0:
-            self._check_stack_slow("def_eq")
-        result = self._def_eq_uncached(h1, h2)
-        if result:
-            self._union(h1, h2)
-        elif key != 0:
-            self._neq.add(key)
-        if tracing:
-            return self._traced_result(result)
-        return result
-
     def _traced_result(self, result):
         tracer = self.tc.tracer
         if tracer.writes:
@@ -10470,8 +9977,19 @@ class Machine(object):
             and self.store.loose_bvar_range(h) == 0
         )
 
-    def _def_eq_uncached(self, h1, h2):
+    @always_inline
+    def _eval_closed_scalar_cached(self, h):
         store = self.store
+        ev = store.memo(h, M_WHNF)
+        if ev == 0:
+            ev = self.try_reduce_nat_cheap(h)
+            if ev == 0:
+                ev = eval_closed_scalar(self, h)
+            if ev != 0:
+                store.set_memo(h, M_WHNF, ev)
+        return ev
+
+    def _def_eq_uncached(self, h1, h2):
         tracer = self.tc.tracer
         # Closed-term call-by-need fast path: when comparing a closed
         # compound term against a Bool or Nat scalar (e.g. `decide +kernel`
@@ -10480,26 +9998,14 @@ class Machine(object):
         if not tracer.recording:
             if (self._is_scalar_target(h2) and self._is_closed_compound(h1)
                     and self._nat_succ_pred(h1) == 0):
-                ev = store.memo(h1, M_WHNF)
-                if ev == 0:
-                    ev = self.try_reduce_nat_cheap(h1)
-                    if ev == 0:
-                        ev = eval_closed_scalar(self, h1)
-                    if ev != 0:
-                        store.set_memo(h1, M_WHNF, ev)
+                ev = self._eval_closed_scalar_cached(h1)
                 if ev != 0:
                     if ev == h2:
                         return True
                     h1 = ev
             elif (self._is_scalar_target(h1) and self._is_closed_compound(h2)
                     and self._nat_succ_pred(h2) == 0):
-                ev = store.memo(h2, M_WHNF)
-                if ev == 0:
-                    ev = self.try_reduce_nat_cheap(h2)
-                    if ev == 0:
-                        ev = eval_closed_scalar(self, h2)
-                    if ev != 0:
-                        store.set_memo(h2, M_WHNF, ev)
+                ev = self._eval_closed_scalar_cached(h2)
                 if ev != 0:
                     if ev == h1:
                         return True
@@ -11484,16 +10990,6 @@ def _install_infer_lambda_expected(machine_cls):
     """Import-time factory installing `_infer_lambda_expected_pat` (`is_ast=False`)
     and `_infer_lambda_expected_ast` (`is_ast=True`) onto `Machine`."""
     def _make(is_ast):
-        @always_inline
-        def _mark_checked_perm(self, store, ri, mbase, child_np):
-            memos = store.memos
-            if (not child_np
-                    and self._can_perm
-                    and (_s32(store.recs[ri << 2]) >> 3) == 0):
-                memos[mbase + M_CHECKED_GEN] = _u32(_CHECKED_PERM)
-            else:
-                memos[mbase + M_CHECKED_GEN] = _u32(self.check_gen)
-
         def _body(self, h, exp_pat, const_e, decl, dom_ast,
                   params, clevels, exp_start, exp_n):
             store = self.store
@@ -11659,13 +11155,13 @@ def _install_infer_lambda_expected(machine_cls):
                 child_np = self._saw_nonperm
                 self._saw_nonperm = prev_np or child_np
                 if matched:
-                    _mark_checked_perm(self, store, ri, mbase, child_np)
+                    self._mark_checked_rec(ri, mbase, child_np)
                     return 0
                 if fvar != 0:
                     r = store.bind_fvar(r, fvar, 0)
                 r = store.cons(KIND_FORALL, domain, r, store.info(h))
                 store.memos[mbase + M_INFER] = _u32(r)
-                _mark_checked_perm(self, store, ri, mbase, child_np)
+                self._mark_checked_rec(ri, mbase, child_np)
                 return r
             # Multi-binder telescope
             k = 2
@@ -11812,7 +11308,7 @@ def _install_infer_lambda_expected(machine_cls):
             child_np = self._saw_nonperm
             self._saw_nonperm = prev_np or child_np
             if matched:
-                _mark_checked_perm(self, store, ri, mbase, child_np)
+                self._mark_checked_rec(ri, mbase, child_np)
                 return 0
             r = store.bind_fvars(r, fvars, 0, m)
             i = m - 1
@@ -11821,7 +11317,7 @@ def _install_infer_lambda_expected(machine_cls):
                 r = store.cons(KIND_FORALL, store.field_a(rec), r, store.info(rec))
                 i -= 1
             store.memos[mbase + M_INFER] = _u32(r)
-            _mark_checked_perm(self, store, ri, mbase, child_np)
+            self._mark_checked_rec(ri, mbase, child_np)
             return r
 
         _body = always_inline(_body)
@@ -11842,6 +11338,221 @@ def _install_infer_lambda_expected(machine_cls):
 
 
 _install_infer_lambda_expected(Machine)
+
+
+def _install_def_eq_slow(machine_cls):
+    """Import-time factory installing `_def_eq_slow` (`hooked=False`) and
+    `_def_eq_hooked_slow` (`hooked=True`) onto `Machine`."""
+    def _make(hooked):
+        @dont_inline
+        def _fn(self, h1, h2):
+            if not hooked:
+                if self._def_eq_hooked:
+                    return self._def_eq_hooked_slow(h1, h2)
+                tracing = False
+                tracer = None
+            else:
+                tc = self.tc
+                if tc.has_limits:
+                    tc.tick_wall_time()
+                tracer = tc.tracer
+                tracing = tracer.recording
+                if tracing:
+                    if tracer.writes:
+                        tracer.enter(
+                            self.export(h1), self.export(h2), tc.declarations,
+                        )
+                    else:
+                        tracer.counted_enter()
+                if h1 == h2:
+                    if tracing:
+                        tracer.identity_hit()
+                        return self._traced_result(True)
+                    return True
+            if self._eqv_count > 0 and self._find(h1) == self._find(h2):
+                if hooked and tracing:
+                    assert tracer is not None
+                    tracer.eqv_hit()
+                    return self._traced_result(True)
+                return True
+            key = self._sym_pair_key(h1, h2)
+            if self._neq.size > 0 and key != 0 and self._neq.contains(key):
+                if hooked and tracing:
+                    return self._traced_result(False)
+                return False
+            store = self.store
+            if (self._eqv_count > 0
+                    and store.kind(h1) == KIND_APP
+                    and store.kind(h2) == KIND_APP):
+                if self._spine_cheap_eq(h1, h2):
+                    self._union(h1, h2)
+                    if hooked and tracing:
+                        assert tracer is not None
+                        tracer.eqv_hit()
+                        return self._traced_result(True)
+                    return True
+            tick = (self._stack_tick + 1) & 31
+            self._stack_tick = tick
+            if tick == 0:
+                self._check_stack_slow("def_eq")
+            result = self._def_eq_uncached(h1, h2)
+            if result:
+                self._union(h1, h2)
+            elif key != 0:
+                self._neq.add(key)
+            if hooked and tracing:
+                return self._traced_result(result)
+            return result
+        _fn.__name__ = "_def_eq_hooked_slow" if hooked else "_def_eq_slow"
+        return _fn
+
+    machine_cls._def_eq_slow = _make(False)
+    machine_cls._def_eq_hooked_slow = _make(True)
+
+
+_install_def_eq_slow(Machine)
+
+
+def _install_nat_reducers(machine_cls):
+    """Import-time factory installing `_nat_value`, `_nat_value_cheap`,
+    `try_reduce_nat`, and `try_reduce_nat_cheap` onto `Machine`."""
+    def _make_nat_value(eval_succ):
+        def _fn(self, h):
+            store = self.store
+            succs = 0
+            while True:
+                if is_leaf(h):
+                    if (self._leaf_flags(h) & _LF_NAT_ZERO) != 0:
+                        return rbigint.fromint(succs)
+                    lit = store.litnat_leaf(h)
+                    if lit is not None:
+                        return lit.val.add(rbigint.fromint(succs))
+                    return None
+                if store.kind(h) == KIND_APP:
+                    if (self._leaf_flags(store.field_a(h)) & _LF_NAT_SUCC) != 0:
+                        succs += 1
+                        h = store.field_b(h)
+                        if eval_succ:
+                            h = self.whnf(h)
+                        continue
+                return None
+        _fn.__name__ = "_nat_value" if eval_succ else "_nat_value_cheap"
+        return _fn
+
+    def _make_try_reduce(eval_args):
+        def _fn(self, h):
+            store = self.store
+            fn = store.field_a(h)
+            if store.kind(fn) != KIND_APP:
+                return 0
+            head = store.field_a(fn)
+            if (self._leaf_flags(head) & _LF_NAT_BINOP) == 0:
+                return 0
+            const = store.leaves[leaf_index(head)]
+            assert isinstance(const, W_Const)
+            if eval_args:
+                v1 = self._nat_value(self._whnf_nat_arg(store.field_b(fn)))
+            else:
+                v1 = self._nat_value_cheap(store.field_b(fn))
+            if v1 is None:
+                return 0
+            if eval_args:
+                v2 = self._nat_value(self._whnf_nat_arg(store.field_b(h)))
+            else:
+                v2 = self._nat_value_cheap(store.field_b(h))
+            if v2 is None:
+                return 0
+            result = nat_binop_value(const.name, v1, v2)
+            if result is None:
+                return 0
+            if self.tc.tracer.recording:
+                self.tc.tracer.nat_reduce(const.name)
+            return store.leaf_for(result)
+        _fn.__name__ = "try_reduce_nat" if eval_args else "try_reduce_nat_cheap"
+        return _fn
+
+    machine_cls._nat_value = _make_nat_value(True)
+    machine_cls._nat_value_cheap = _make_nat_value(False)
+    machine_cls.try_reduce_nat = _make_try_reduce(True)
+    machine_cls.try_reduce_nat_cheap = _make_try_reduce(False)
+
+
+_install_nat_reducers(Machine)
+
+
+def _install_unfold_fast(machine_cls):
+    """Import-time factory installing `_unfold_fast_bvar` (`is_proj=False`)
+    and `_unfold_fast_proj` (`is_proj=True`) onto `Machine`."""
+    def _make(is_proj):
+        @dont_inline
+        def _fn(self, h, head, const, packed):
+            store = self.store
+            if not is_proj:
+                m = (packed >> 32) & 0xFFFFFFF
+                b = packed & 0xFFFFFFFF
+                name_id = 0
+                proj_packed = 0
+            else:
+                m = (packed >> 52) & 0xFF
+                b = (packed >> 44) & 0xFF
+                name_id = (packed >> 24) & 0xFFFFF
+                proj_packed = packed & 0xFFFFFF
+            fn = store.field_a(h)
+            if m == 2 and store.kind(fn) == KIND_APP and store.field_a(fn) == head:
+                if self.tc.tracer.recording:
+                    self.tc.tracer.beta()
+                    self.tc.tracer.beta()
+                arg = store.field_b(h) if b == 0 else store.field_b(fn)
+                if not is_proj:
+                    return arg
+                return store._cons_general(KIND_PROJ, arg, proj_packed, name_id)
+            if m == 1 and fn == head:
+                if self.tc.tracer.recording:
+                    self.tc.tracer.beta()
+                arg = store.field_b(h)
+                if not is_proj:
+                    return arg
+                return store._cons_general(KIND_PROJ, arg, proj_packed, name_id)
+            mark = store._spine_top
+            store.unapp_push(h)
+            try:
+                n = store._spine_top - mark
+                if n >= m:
+                    if self.tc.tracer.recording:
+                        k = 0
+                        while k < m:
+                            self.tc.tracer.beta()
+                            k += 1
+                    arg = store.spine_arg(mark + n - m + b)
+                    if not is_proj:
+                        if n > m and store.kind(arg) == KIND_LAMBDA:
+                            return self._beta_spine_buf(arg, mark, n - m)
+                        return store.apply_buf_rev(arg, mark, n - 1 - m)
+                    if not self.tc.tracer.recording:
+                        arg_hd = arg if is_leaf(arg) else store.head(arg)
+                        if (self._leaf_flags(arg_hd) & _LF_DELTA) != 0:
+                            fast = self._try_proj_app_rule(
+                                arg, store.proj_index_from_packed(proj_packed),
+                                mark, n - m,
+                            )
+                            if fast != 0:
+                                return fast
+                    res = store._cons_general(KIND_PROJ, arg, proj_packed, name_id)
+                    return store.apply_buf_rev(res, mark, n - 1 - m)
+                val = self._delta_value(head, const)
+                if val == 0:
+                    return 0
+                return self._beta_spine_buf(val, mark, n)
+            finally:
+                store.unapp_pop(mark)
+        _fn.__name__ = "_unfold_fast_proj" if is_proj else "_unfold_fast_bvar"
+        return _fn
+
+    machine_cls._unfold_fast_bvar = _make(False)
+    machine_cls._unfold_fast_proj = _make(True)
+
+
+_install_unfold_fast(Machine)
 
 class _Spare(object):
     """The machine of the last declaration checked, emptied."""
