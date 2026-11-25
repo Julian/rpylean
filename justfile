@@ -70,6 +70,10 @@ test-translated *ARGS=translated_tests:
 bench *ARGS:
     "{{ justfile_directory() }}/scripts/bench_ab.py" {{ ARGS }}
 
+# Run the full refactoring performance & soundness gate (single-threaded + parallel/COW + JIT/DAG).
+bench-gate *ARGS:
+    "{{ justfile_directory() }}/scripts/bench_ab.py" --refactor-gate {{ ARGS }}
+
 # Run diagnostic profiler (native sampling, PyPy alloc attribution, GC nursery).
 xray *ARGS:
     "{{ justfile_directory() }}/scripts/xray.py" {{ ARGS }}
