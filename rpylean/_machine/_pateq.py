@@ -1,0 +1,847 @@
+"""
+Zero-allocation structural pattern-equality mixin and factory for `TermStore`.
+"""
+
+from rpython.rlib.objectmodel import always_inline, dont_inline
+
+from rpylean.objects import (
+    W_App,
+    W_BVar,
+    W_Const,
+    W_ForAll,
+    W_Lambda,
+    W_Let,
+    W_LitNat,
+    W_LitStr,
+    W_Proj,
+    W_Sort,
+)
+
+from rpylean._machine._ll import (
+    F_A,
+    F_B,
+    KIND_APP,
+    KIND_FORALL,
+    KIND_LAMBDA,
+    KIND_LET,
+    KIND_PROJ,
+    _KIND_MASK,
+    _TABLE_SLOT_MASK,
+    _level_subst_eq,
+    _s32,
+    is_leaf,
+    leaf_index,
+    rec_index,
+)
+
+
+class _PatEqMixin(object):
+    """Zero-allocation structural pattern equality for `TermStore`."""
+
+    @dont_inline
+    def inst_eq_buf(self, pat, start, n, target):
+        """Return True only when ``instantiate_multi_buf(pat, start, n, 0)``
+        would produce the exact handle ``target``, without allocating records
+        or probing consing tables. Bounded by a step budget so heavily shared
+        DAGs fall back cleanly to memoized instantiation."""
+        return self._inst_eq_d0(pat, self._spine_buf, start, n, target, 512) >= 0
+
+    @dont_inline
+    def ast_inst_eq_buf(self, pat, params, clevels, start, n, target):
+        """Return True only when instantiating raw AST ``pat`` with universe
+        levels ``params -> clevels`` and ``_spine_buf[start:start+n]`` produces
+        a term structurally equal to handle ``target`` (modulo binder names/info),
+        without importing ``pat`` or allocating any `TermStore` records."""
+        if self._cow_mode:
+            return self._ast_inst_eq_cow(
+                pat, params, clevels, self._spine_buf, start, n, target, 0, 512,
+            ) >= 0
+        return self._ast_inst_eq(
+            pat, params, clevels, self._spine_buf, start, n, target, 0, 512,
+        ) >= 0
+
+    @dont_inline
+    def ast_inst_eq_inst_buf(self, pat, params, clevels, s1, n1, h2, s2, n2):
+        """Return True only when instantiating raw AST ``pat`` with levels
+        ``params -> clevels`` and ``_spine_buf[s1:s1+n1]`` produces a term
+        structurally equal to ``instantiate_multi_buf(h2, s2, n2, 0)`` (modulo
+        binder names/info), without importing ``pat`` or allocating records."""
+        if self._cow_mode:
+            return self._ast_inst_eq_inst_cow(
+                pat, params, clevels, self._spine_buf, s1, n1, h2, s2, n2, 0, 512,
+            ) >= 0
+        return self._ast_inst_eq_inst(
+            pat, params, clevels, self._spine_buf, s1, n1, h2, s2, n2, 0, 512,
+        ) >= 0
+
+    def inst_eq_inst_buf(self, p1, s1, n1, p2, s2, n2):
+        """Return True only when ``instantiate_multi_buf(p1, s1, n1, 0)`` and
+        ``instantiate_multi_buf(p2, s2, n2, 0)`` would produce the exact same
+        handle, without allocating records or probing consing tables. Bounded
+        by a step budget so heavily shared DAGs fall back cleanly."""
+        return self._inst_eq_inst_d0(
+            p1, self._spine_buf, s1, n1, p2, s2, n2, 512,
+        ) >= 0
+
+
+def _install_ast_inst_eq(store_cls, cow):
+    """Import-time factory installing `_ast_inst_eq`, `_ast_inst_eq_cold`, and
+    `_ast_inst_eq_inst` (`cow=False`) or their `_cow` counterparts (`cow=True`).
+    Keeping COW lookup out of the non-COW variant keeps `_ast_inst_eq` free of
+    `_cow_mode` branches and register spills on `-j 1`."""
+    suffix = "_cow" if cow else ""
+
+    def _ast_inst_eq(self, pat, params, clevels, buf, start, n, target, depth, budget):
+        if not pat.has_level_param() and pat.loose_bvar_range() <= depth:
+            c = pat._cache
+            if (c >> 32) == self._store_gen:
+                return budget if (c & _TABLE_SLOT_MASK) == target else -1
+            if cow:
+                ch = self._cached_handle_cow(pat)
+                if ch != 0:
+                    return budget if ch == target else -1
+        cls = pat.__class__
+        if cls is W_BVar:
+            assert isinstance(pat, W_BVar)
+            bid = pat.id
+            if bid < depth:
+                if (is_leaf(target)
+                        and _s32(self.leaf_meta[leaf_index(target)]) == ((bid + 1) << 1)):
+                    return budget
+                return -1
+            rel = bid - depth
+            if rel < n:
+                sub = _s32(buf[start + rel])
+                if sub == target and (depth == 0 or self.loose_bvar_range(sub) == 0):
+                    return budget
+                return -1
+            if (is_leaf(target)
+                    and _s32(self.leaf_meta[leaf_index(target)]) == ((bid - n + 1) << 1)):
+                return budget
+            return -1
+        recs = self.recs
+        leaf_meta = self.leaf_meta
+        if cls is W_App:
+            if is_leaf(target):
+                return -1
+            tbase = rec_index(target) << 2
+            if (_s32(recs[tbase]) & _KIND_MASK) != KIND_APP:
+                return -1
+            cur = pat
+            while True:
+                if budget <= 0:
+                    return -1
+                budget -= 1
+                assert isinstance(cur, W_App)
+                pa = cur.arg
+                tb = _s32(recs[tbase + F_B])
+                if pa.__class__ is W_BVar:
+                    assert isinstance(pa, W_BVar)
+                    bid = pa.id
+                    if bid < depth:
+                        if not (is_leaf(tb)
+                                and _s32(leaf_meta[leaf_index(tb)]) == ((bid + 1) << 1)):
+                            return -1
+                    else:
+                        rel = bid - depth
+                        if rel < n:
+                            sub = _s32(buf[start + rel])
+                            if sub != tb or (depth > 0 and self.loose_bvar_range(sub) != 0):
+                                return -1
+                        elif not (is_leaf(tb)
+                                  and _s32(leaf_meta[leaf_index(tb)]) == ((bid - n + 1) << 1)):
+                            return -1
+                else:
+                    budget = _ast_inst_eq(
+                        self, pa, params, clevels, buf, start, n, tb, depth, budget,
+                    )
+                    if budget < 0:
+                        return -1
+                pf = cur.fn
+                ta = _s32(recs[tbase + F_A])
+                if pf.__class__ is W_App:
+                    if not pf.has_level_param() and pf.loose_bvar_range() <= depth:
+                        fc = pf._cache
+                        if (fc >> 32) == self._store_gen:
+                            return budget if (fc & _TABLE_SLOT_MASK) == ta else -1
+                        if cow:
+                            fch = self._cached_handle_cow(pf)
+                            if fch != 0:
+                                return budget if fch == ta else -1
+                    if is_leaf(ta):
+                        return -1
+                    tbase = rec_index(ta) << 2
+                    if (_s32(recs[tbase]) & _KIND_MASK) != KIND_APP:
+                        return -1
+                    cur = pf
+                    continue
+                return _ast_inst_eq(
+                    self, pf, params, clevels, buf, start, n, ta, depth, budget,
+                )
+        if cls is W_Const:
+            if not is_leaf(target):
+                return -1
+            te = self.leaves[leaf_index(target)]
+            if te.__class__ is not W_Const:
+                return -1
+            assert isinstance(pat, W_Const)
+            assert isinstance(te, W_Const)
+            if pat.name is not te.name:
+                return -1
+            plvls = pat.levels
+            tlvls = te.levels
+            nl = len(plvls)
+            if nl != len(tlvls):
+                return -1
+            if nl == 0:
+                return budget
+            if not pat.has_level_param():
+                k = 0
+                while k < nl:
+                    if plvls[k] is not tlvls[k] and not plvls[k].eq(tlvls[k]):
+                        return -1
+                    k += 1
+                return budget
+            k = 0
+            while k < nl:
+                if not _level_subst_eq(plvls[k], params, clevels, tlvls[k]):
+                    return -1
+                k += 1
+            return budget
+        if cls is W_Sort:
+            if not is_leaf(target):
+                return -1
+            te = self.leaves[leaf_index(target)]
+            if te.__class__ is not W_Sort:
+                return -1
+            assert isinstance(pat, W_Sort)
+            assert isinstance(te, W_Sort)
+            if _level_subst_eq(pat.level, params, clevels, te.level):
+                return budget
+            return -1
+        if cls is W_ForAll or cls is W_Lambda:
+            if is_leaf(target) or budget <= 0:
+                return -1
+            budget -= 1
+            tbase = rec_index(target) << 2
+            want = KIND_FORALL if cls is W_ForAll else KIND_LAMBDA
+            if (_s32(recs[tbase]) & _KIND_MASK) != want:
+                return -1
+            assert isinstance(pat, W_ForAll) or isinstance(pat, W_Lambda)
+            budget = _ast_inst_eq(
+                self, pat.type, params, clevels, buf, start, n,
+                _s32(recs[tbase + F_A]), depth, budget,
+            )
+            if budget < 0:
+                return -1
+            return _ast_inst_eq(
+                self, pat.body, params, clevels, buf, start, n,
+                _s32(recs[tbase + F_B]), depth + 1, budget,
+            )
+        return _ast_inst_eq_cold(
+            self, pat, params, clevels, buf, start, n, target, depth, budget,
+        )
+
+    @dont_inline
+    def _ast_inst_eq_cold(self, pat, params, clevels, buf, start, n, target, depth, budget):
+        cls = pat.__class__
+        recs = self.recs
+        if cls is W_Proj:
+            if is_leaf(target) or budget <= 0:
+                return -1
+            budget -= 1
+            tbase = rec_index(target) << 2
+            if (_s32(recs[tbase]) & _KIND_MASK) != KIND_PROJ:
+                return -1
+            assert isinstance(pat, W_Proj)
+            if self.proj_index(target) != pat.field_index:
+                return -1
+            if self.name_of(target) is not pat.struct_name:
+                return -1
+            return _ast_inst_eq(
+                self, pat.struct_expr, params, clevels, buf, start, n,
+                _s32(recs[tbase + F_A]), depth, budget,
+            )
+        if cls is W_Let:
+            if is_leaf(target) or budget <= 0:
+                return -1
+            budget -= 1
+            tbase = rec_index(target) << 2
+            if (_s32(recs[tbase]) & _KIND_MASK) != KIND_LET:
+                return -1
+            assert isinstance(pat, W_Let)
+            budget = _ast_inst_eq(
+                self, pat.type, params, clevels, buf, start, n,
+                _s32(recs[tbase + F_A]), depth, budget,
+            )
+            if budget < 0:
+                return -1
+            tpair = _s32(recs[tbase + F_B])
+            budget = _ast_inst_eq(
+                self, pat.value, params, clevels, buf, start, n,
+                self.field_a(tpair), depth, budget,
+            )
+            if budget < 0:
+                return -1
+            return _ast_inst_eq(
+                self, pat.body, params, clevels, buf, start, n,
+                self.field_b(tpair), depth + 1, budget,
+            )
+        if cls is W_LitNat or cls is W_LitStr:
+            if not is_leaf(target):
+                return -1
+            te = self.leaves[leaf_index(target)]
+            if te.__class__ is cls and pat.syntactic_eq(te):
+                return budget
+            return -1
+        return -1
+
+    def _ast_inst_eq_inst(self, pat, params, clevels, buf, s1, n1, h2, s2, n2, depth, budget):
+        if n2 == 0:
+            return _ast_inst_eq(
+                self, pat, params, clevels, buf, s1, n1, h2, depth, budget,
+            )
+        recs = self.recs
+        leaf_meta = self.leaf_meta
+        if is_leaf(h2):
+            lo2 = _s32(leaf_meta[leaf_index(h2)]) >> 1
+            if lo2 <= depth:
+                return _ast_inst_eq(
+                    self, pat, params, clevels, buf, s1, n1, h2, depth, budget,
+                )
+            bid2 = lo2 - 1
+            rel2 = bid2 - depth
+            if rel2 < n2:
+                sub2 = _s32(buf[s2 + rel2])
+                if depth == 0 or self.loose_bvar_range(sub2) == 0:
+                    return _ast_inst_eq(
+                        self, pat, params, clevels, buf, s1, n1, sub2, depth, budget,
+                    )
+                return -1
+            if pat.__class__ is W_BVar:
+                assert isinstance(pat, W_BVar)
+                bid1 = pat.id
+                if bid1 < depth:
+                    return -1
+                rel1 = bid1 - depth
+                if rel1 < n1:
+                    sub1 = _s32(buf[s1 + rel1])
+                    if ((depth == 0 or self.loose_bvar_range(sub1) == 0)
+                            and is_leaf(sub1)
+                            and _s32(leaf_meta[leaf_index(sub1)]) == ((bid2 - n2 + 1) << 1)):
+                        return budget
+                    return -1
+                return budget if (bid1 - n1) == (bid2 - n2) else -1
+            return -1
+        b2 = rec_index(h2) << 2
+        hdr2 = _s32(recs[b2])
+        if (hdr2 >> 4) <= depth:
+            return _ast_inst_eq(
+                self, pat, params, clevels, buf, s1, n1, h2, depth, budget,
+            )
+        if not pat.has_level_param() and pat.loose_bvar_range() <= depth:
+            c = pat._cache
+            if (c >> 32) == self._store_gen:
+                v1 = c & _TABLE_SLOT_MASK
+                if depth == 0:
+                    return self._inst_eq_d0(h2, buf, s2, n2, v1, budget)
+                return self._inst_eq_depth(h2, buf, s2, n2, v1, depth, budget)
+            if cow:
+                v1 = self._cached_handle_cow(pat)
+                if v1 != 0:
+                    if depth == 0:
+                        return self._inst_eq_d0(h2, buf, s2, n2, v1, budget)
+                    return self._inst_eq_depth(h2, buf, s2, n2, v1, depth, budget)
+        cls = pat.__class__
+        if cls is W_BVar:
+            assert isinstance(pat, W_BVar)
+            bid1 = pat.id
+            if bid1 < depth:
+                return -1
+            rel1 = bid1 - depth
+            if rel1 < n1:
+                sub1 = _s32(buf[s1 + rel1])
+                if depth == 0:
+                    return self._inst_eq_d0(h2, buf, s2, n2, sub1, budget)
+                if self.loose_bvar_range(sub1) == 0:
+                    return self._inst_eq_depth(h2, buf, s2, n2, sub1, depth, budget)
+            return -1
+        if cls is W_App:
+            if (hdr2 & _KIND_MASK) != KIND_APP:
+                return -1
+            cur = pat
+            while True:
+                if budget <= 0:
+                    return -1
+                budget -= 1
+                assert isinstance(cur, W_App)
+                pa = cur.arg
+                tb = _s32(recs[b2 + F_B])
+                if pa.__class__ is W_BVar and is_leaf(tb):
+                    assert isinstance(pa, W_BVar)
+                    bid1 = pa.id
+                    tm = _s32(leaf_meta[leaf_index(tb)])
+                    if bid1 >= depth and bid1 - depth < n1:
+                        sub1 = _s32(buf[s1 + bid1 - depth])
+                        if (tm >> 1) <= depth:
+                            if sub1 != tb or (depth > 0 and self.loose_bvar_range(sub1) != 0):
+                                return -1
+                        else:
+                            tbid = (tm >> 1) - 1
+                            trel = tbid - depth
+                            if trel < n2:
+                                sub2 = _s32(buf[s2 + trel])
+                                if sub1 != sub2 or (depth > 0 and self.loose_bvar_range(sub1) != 0):
+                                    return -1
+                            else:
+                                if ((depth > 0 and self.loose_bvar_range(sub1) != 0)
+                                        or not is_leaf(sub1)
+                                        or _s32(leaf_meta[leaf_index(sub1)]) != ((tbid - n2 + 1) << 1)):
+                                    return -1
+                    else:
+                        budget = _ast_inst_eq_inst(
+                            self, pa, params, clevels, buf, s1, n1, tb, s2, n2, depth, budget,
+                        )
+                        if budget < 0:
+                            return -1
+                else:
+                    budget = _ast_inst_eq_inst(
+                        self, pa, params, clevels, buf, s1, n1, tb, s2, n2, depth, budget,
+                    )
+                    if budget < 0:
+                        return -1
+                pf = cur.fn
+                ta = _s32(recs[b2 + F_A])
+                if pf.__class__ is W_App and not is_leaf(ta):
+                    b2 = rec_index(ta) << 2
+                    hdr2 = _s32(recs[b2])
+                    if (hdr2 >> 4) <= depth:
+                        return _ast_inst_eq(
+                            self, pf, params, clevels, buf, s1, n1, ta, depth, budget,
+                        )
+                    if (hdr2 & _KIND_MASK) != KIND_APP:
+                        return -1
+                    cur = pf
+                    continue
+                return _ast_inst_eq_inst(
+                    self, pf, params, clevels, buf, s1, n1, ta, s2, n2, depth, budget,
+                )
+        if cls is W_ForAll or cls is W_Lambda:
+            want = KIND_FORALL if cls is W_ForAll else KIND_LAMBDA
+            if (hdr2 & _KIND_MASK) != want or budget <= 0:
+                return -1
+            assert isinstance(pat, W_ForAll) or isinstance(pat, W_Lambda)
+            budget = _ast_inst_eq_inst(
+                self, pat.type, params, clevels, buf, s1, n1,
+                _s32(recs[b2 + F_A]), s2, n2, depth, budget - 1,
+            )
+            if budget < 0:
+                return -1
+            return _ast_inst_eq_inst(
+                self, pat.body, params, clevels, buf, s1, n1,
+                _s32(recs[b2 + F_B]), s2, n2, depth + 1, budget,
+            )
+        if cls is W_Proj:
+            if (hdr2 & _KIND_MASK) != KIND_PROJ or budget <= 0:
+                return -1
+            assert isinstance(pat, W_Proj)
+            if self.proj_index(h2) != pat.field_index:
+                return -1
+            if self.name_of(h2) is not pat.struct_name:
+                return -1
+            return _ast_inst_eq_inst(
+                self, pat.struct_expr, params, clevels, buf, s1, n1,
+                _s32(recs[b2 + F_A]), s2, n2, depth, budget - 1,
+            )
+        return -1
+
+    for name, fn in [
+        ("_ast_inst_eq" + suffix, _ast_inst_eq),
+        ("_ast_inst_eq_cold" + suffix, _ast_inst_eq_cold),
+        ("_ast_inst_eq_inst" + suffix, _ast_inst_eq_inst),
+    ]:
+        fn.__name__ = name
+        setattr(store_cls, name, fn)
+
+
+def _install_inst_eq_family(store_cls):
+    """Import-time factory installing `_inst_eq_{d0,depth}` and
+    `_inst_eq_inst_{d0,depth}` onto `TermStore`."""
+    def _make_inst_eq(d0):
+        @always_inline
+        def _rec(self, p, buf, start, n, t, depth, budget):
+            if d0:
+                return self._inst_eq_d0(p, buf, start, n, t, budget)
+            return self._inst_eq_depth(p, buf, start, n, t, depth, budget)
+
+        @always_inline
+        def _leaf_match(self, leaf_meta, p, buf, start, n, t, depth):
+            if d0:
+                pm = _s32(leaf_meta[leaf_index(p)])
+                if pm <= 1:
+                    return p == t
+                bid = (pm >> 1) - 1
+                if bid < n:
+                    return _s32(buf[start + bid]) == t
+                return (
+                    is_leaf(t)
+                    and _s32(leaf_meta[leaf_index(t)]) == ((bid - n + 1) << 1)
+                )
+            lo = _s32(leaf_meta[leaf_index(p)]) >> 1
+            if lo <= depth:
+                return p == t
+            bid = lo - 1
+            rel = bid - depth
+            if rel < n:
+                sub = _s32(buf[start + rel])
+                return sub == t and self.loose_bvar_range(sub) == 0
+            return (
+                is_leaf(t)
+                and _s32(leaf_meta[leaf_index(t)]) == ((bid - n + 1) << 1)
+            )
+
+        @always_inline
+        def _is_closed_hdr(hdr, depth):
+            if d0:
+                return hdr < 16
+            return (hdr >> 4) <= depth
+
+        @always_inline
+        def _body(self, pat, buf, start, n, target, depth, budget):
+            recs = self.recs
+            leaf_meta = self.leaf_meta
+            if is_leaf(pat):
+                return budget if _leaf_match(self, leaf_meta, pat, buf, start, n, target, depth) else -1
+            pbase = rec_index(pat) << 2
+            phdr = _s32(recs[pbase])
+            if _is_closed_hdr(phdr, depth):
+                return budget if pat == target else -1
+            if is_leaf(target):
+                return -1
+            tbase = rec_index(target) << 2
+            thdr = _s32(recs[tbase])
+            pkind = phdr & _KIND_MASK
+            if pkind != (thdr & _KIND_MASK):
+                return -1
+            if pkind == KIND_APP:
+                while True:
+                    if budget <= 0:
+                        return -1
+                    budget -= 1
+                    pb = _s32(recs[pbase + F_B])
+                    tb = _s32(recs[tbase + F_B])
+                    if is_leaf(pb):
+                        if not _leaf_match(self, leaf_meta, pb, buf, start, n, tb, depth):
+                            return -1
+                    else:
+                        if _is_closed_hdr(_s32(recs[rec_index(pb) << 2]), depth):
+                            if pb != tb:
+                                return -1
+                        else:
+                            budget = _rec(self, pb, buf, start, n, tb, depth, budget)
+                            if budget < 0:
+                                return -1
+                    pa = _s32(recs[pbase + F_A])
+                    ta = _s32(recs[tbase + F_A])
+                    if is_leaf(pa):
+                        return budget if _leaf_match(self, leaf_meta, pa, buf, start, n, ta, depth) else -1
+                    pbase = rec_index(pa) << 2
+                    pahdr = _s32(recs[pbase])
+                    if _is_closed_hdr(pahdr, depth):
+                        return budget if pa == ta else -1
+                    if is_leaf(ta):
+                        return -1
+                    tbase = rec_index(ta) << 2
+                    tahdr = _s32(recs[tbase])
+                    pk = pahdr & _KIND_MASK
+                    if pk != (tahdr & _KIND_MASK):
+                        return -1
+                    if pk == KIND_APP:
+                        continue
+                    return _rec(self, pa, buf, start, n, ta, depth, budget)
+            if budget <= 0:
+                return -1
+            budget -= 1
+            ndepth = 1 if d0 else depth + 1
+            if pkind == KIND_LAMBDA or pkind == KIND_FORALL:
+                budget = _rec(
+                    self, _s32(recs[pbase + F_A]), buf, start, n,
+                    _s32(recs[tbase + F_A]), depth, budget,
+                )
+                if budget < 0:
+                    return -1
+                pb = _s32(recs[pbase + F_B])
+                tb = _s32(recs[tbase + F_B])
+                if self.loose_bvar_range(pb) <= ndepth:
+                    return budget if pb == tb else -1
+                return self._inst_eq_depth(pb, buf, start, n, tb, ndepth, budget)
+            if pkind == KIND_PROJ:
+                if _s32(recs[pbase + F_B]) != _s32(recs[tbase + F_B]):
+                    return -1
+                return _rec(
+                    self, _s32(recs[pbase + F_A]), buf, start, n,
+                    _s32(recs[tbase + F_A]), depth, budget,
+                )
+            assert pkind == KIND_LET
+            budget = _rec(
+                self, _s32(recs[pbase + F_A]), buf, start, n,
+                _s32(recs[tbase + F_A]), depth, budget,
+            )
+            if budget < 0:
+                return -1
+            ppair = _s32(recs[pbase + F_B])
+            tpair = _s32(recs[tbase + F_B])
+            budget = _rec(
+                self, self.field_a(ppair), buf, start, n,
+                self.field_a(tpair), depth, budget,
+            )
+            if budget < 0:
+                return -1
+            pbody = self.field_b(ppair)
+            tbody = self.field_b(tpair)
+            if self.loose_bvar_range(pbody) <= ndepth:
+                return budget if pbody == tbody else -1
+            return self._inst_eq_depth(pbody, buf, start, n, tbody, ndepth, budget)
+
+        if d0:
+            def _inst_eq_d0(self, pat, buf, start, n, target, budget):
+                return _body(self, pat, buf, start, n, target, 0, budget)
+            return _inst_eq_d0
+
+        def _inst_eq_depth(self, pat, buf, start, n, target, depth, budget):
+            return _body(self, pat, buf, start, n, target, depth, budget)
+        return _inst_eq_depth
+
+    def _make_inst_eq_inst(d0):
+        @always_inline
+        def _rec(self, a1, buf, s1, n1, a2, s2, n2, depth, budget):
+            if d0:
+                return self._inst_eq_inst_d0(a1, buf, s1, n1, a2, s2, n2, budget)
+            return self._inst_eq_inst_depth(a1, buf, s1, n1, a2, s2, n2, depth, budget)
+
+        @always_inline
+        def _rec_one(self, p, buf, s, n, t, depth, budget):
+            if d0:
+                return self._inst_eq_d0(p, buf, s, n, t, budget)
+            return self._inst_eq_depth(p, buf, s, n, t, depth, budget)
+
+        @always_inline
+        def _is_closed_hdr(hdr, depth):
+            if d0:
+                return hdr < 16
+            return (hdr >> 4) <= depth
+
+        @always_inline
+        def _body(self, p1, buf, s1, n1, p2, s2, n2, depth, budget):
+            recs = self.recs
+            leaf_meta = self.leaf_meta
+            v1 = 0
+            b1 = 0
+            h1 = 0
+            if is_leaf(p1):
+                if d0:
+                    pm1 = _s32(leaf_meta[leaf_index(p1)])
+                    if pm1 <= 1:
+                        v1 = p1
+                    else:
+                        bid1 = (pm1 >> 1) - 1
+                        if bid1 < n1:
+                            v1 = _s32(buf[s1 + bid1])
+                        else:
+                            if not is_leaf(p2):
+                                return -1
+                            pm2 = _s32(leaf_meta[leaf_index(p2)])
+                            if pm2 <= 1:
+                                return -1
+                            bid2 = (pm2 >> 1) - 1
+                            tmeta = (bid1 - n1 + 1) << 1
+                            if bid2 < n2:
+                                v2 = _s32(buf[s2 + bid2])
+                                if is_leaf(v2) and _s32(leaf_meta[leaf_index(v2)]) == tmeta:
+                                    return budget
+                                return -1
+                            return budget if (bid1 - n1) == (bid2 - n2) else -1
+                else:
+                    lo1 = _s32(leaf_meta[leaf_index(p1)]) >> 1
+                    if lo1 <= depth:
+                        v1 = p1
+                    else:
+                        id1 = lo1 - 1
+                        rel1 = id1 - depth
+                        if rel1 < n1:
+                            sub1 = _s32(buf[s1 + rel1])
+                            if self.loose_bvar_range(sub1) != 0:
+                                return -1
+                            v1 = sub1
+                        else:
+                            if not is_leaf(p2):
+                                return -1
+                            lo2 = _s32(leaf_meta[leaf_index(p2)]) >> 1
+                            if lo2 <= depth:
+                                return -1
+                            id2 = lo2 - 1
+                            rel2 = id2 - depth
+                            if rel2 < n2:
+                                return -1
+                            return budget if (id1 - n1) == (id2 - n2) else -1
+            else:
+                b1 = rec_index(p1) << 2
+                h1 = _s32(recs[b1])
+                if _is_closed_hdr(h1, depth):
+                    v1 = p1
+            if v1 != 0:
+                if d0:
+                    if is_leaf(p2):
+                        pm2 = _s32(leaf_meta[leaf_index(p2)])
+                        if pm2 <= 1:
+                            return budget if v1 == p2 else -1
+                        bid2 = (pm2 >> 1) - 1
+                        if bid2 < n2:
+                            return budget if v1 == _s32(buf[s2 + bid2]) else -1
+                        if (is_leaf(v1)
+                                and _s32(leaf_meta[leaf_index(v1)]) == ((bid2 - n2 + 1) << 1)):
+                            return budget
+                        return -1
+                    if _s32(recs[rec_index(p2) << 2]) < 16:
+                        return budget if v1 == p2 else -1
+                return _rec_one(self, p2, buf, s2, n2, v1, depth, budget)
+            if is_leaf(p2):
+                if d0:
+                    pm2 = _s32(leaf_meta[leaf_index(p2)])
+                    if pm2 <= 1:
+                        return -1
+                    bid2 = (pm2 >> 1) - 1
+                    if bid2 < n2:
+                        return self._inst_eq_d0(p1, buf, s1, n1, _s32(buf[s2 + bid2]), budget)
+                    return -1
+                lo2 = _s32(leaf_meta[leaf_index(p2)]) >> 1
+                if lo2 <= depth:
+                    return -1
+                id2 = lo2 - 1
+                rel2 = id2 - depth
+                if rel2 < n2:
+                    sub2 = _s32(buf[s2 + rel2])
+                    if self.loose_bvar_range(sub2) != 0:
+                        return -1
+                    return self._inst_eq_depth(p1, buf, s1, n1, sub2, depth, budget)
+                return -1
+            b2 = rec_index(p2) << 2
+            h2 = _s32(recs[b2])
+            if _is_closed_hdr(h2, depth):
+                return _rec_one(self, p1, buf, s1, n1, p2, depth, budget)
+            k1 = h1 & _KIND_MASK
+            if k1 != (h2 & _KIND_MASK):
+                return -1
+            if k1 == KIND_APP:
+                while True:
+                    if budget <= 0:
+                        return -1
+                    budget -= 1
+                    pb1 = _s32(recs[b1 + F_B])
+                    pb2 = _s32(recs[b2 + F_B])
+                    if d0 and is_leaf(pb1) and is_leaf(pb2):
+                        pm1 = _s32(leaf_meta[leaf_index(pb1)])
+                        pm2 = _s32(leaf_meta[leaf_index(pb2)])
+                        if pm1 > 1 and pm2 > 1:
+                            bid1 = (pm1 >> 1) - 1
+                            bid2 = (pm2 >> 1) - 1
+                            if bid1 < n1 and bid2 < n2:
+                                if _s32(buf[s1 + bid1]) != _s32(buf[s2 + bid2]):
+                                    return -1
+                            else:
+                                budget = _rec(self, pb1, buf, s1, n1, pb2, s2, n2, depth, budget)
+                                if budget < 0:
+                                    return -1
+                        elif pm1 <= 1 and pm2 <= 1:
+                            if pb1 != pb2:
+                                return -1
+                        else:
+                            budget = _rec(self, pb1, buf, s1, n1, pb2, s2, n2, depth, budget)
+                            if budget < 0:
+                                return -1
+                    else:
+                        budget = _rec(self, pb1, buf, s1, n1, pb2, s2, n2, depth, budget)
+                        if budget < 0:
+                            return -1
+                    pa1 = _s32(recs[b1 + F_A])
+                    pa2 = _s32(recs[b2 + F_A])
+                    if not is_leaf(pa1) and not is_leaf(pa2):
+                        nb1 = rec_index(pa1) << 2
+                        nb2 = rec_index(pa2) << 2
+                        nh1 = _s32(recs[nb1])
+                        nh2 = _s32(recs[nb2])
+                        if not _is_closed_hdr(nh1, depth) and not _is_closed_hdr(nh2, depth):
+                            nk1 = nh1 & _KIND_MASK
+                            if nk1 != (nh2 & _KIND_MASK):
+                                return -1
+                            if nk1 == KIND_APP:
+                                b1 = nb1
+                                b2 = nb2
+                                continue
+                    elif d0 and pa1 == pa2 and is_leaf(pa1):
+                        if _s32(leaf_meta[leaf_index(pa1)]) <= 1:
+                            return budget
+                    return _rec(self, pa1, buf, s1, n1, pa2, s2, n2, depth, budget)
+            if budget <= 0:
+                return -1
+            budget -= 1
+            ndepth = 1 if d0 else depth + 1
+            if k1 == KIND_LAMBDA or k1 == KIND_FORALL:
+                budget = _rec(
+                    self, _s32(recs[b1 + F_A]), buf, s1, n1,
+                    _s32(recs[b2 + F_A]), s2, n2, depth, budget,
+                )
+                if budget < 0:
+                    return -1
+                pb1 = _s32(recs[b1 + F_B])
+                pb2 = _s32(recs[b2 + F_B])
+                if (self.loose_bvar_range(pb1) <= ndepth
+                        and self.loose_bvar_range(pb2) <= ndepth):
+                    return budget if pb1 == pb2 else -1
+                return self._inst_eq_inst_depth(
+                    pb1, buf, s1, n1, pb2, s2, n2, ndepth, budget,
+                )
+            if k1 == KIND_PROJ:
+                if _s32(recs[b1 + F_B]) != _s32(recs[b2 + F_B]):
+                    return -1
+                return _rec(
+                    self, _s32(recs[b1 + F_A]), buf, s1, n1,
+                    _s32(recs[b2 + F_A]), s2, n2, depth, budget,
+                )
+            assert k1 == KIND_LET
+            budget = _rec(
+                self, _s32(recs[b1 + F_A]), buf, s1, n1,
+                _s32(recs[b2 + F_A]), s2, n2, depth, budget,
+            )
+            if budget < 0:
+                return -1
+            pp1 = _s32(recs[b1 + F_B])
+            pp2 = _s32(recs[b2 + F_B])
+            budget = _rec(
+                self, self.field_a(pp1), buf, s1, n1,
+                self.field_a(pp2), s2, n2, depth, budget,
+            )
+            if budget < 0:
+                return -1
+            pbody1 = self.field_b(pp1)
+            pbody2 = self.field_b(pp2)
+            if (self.loose_bvar_range(pbody1) <= ndepth
+                    and self.loose_bvar_range(pbody2) <= ndepth):
+                return budget if pbody1 == pbody2 else -1
+            return self._inst_eq_inst_depth(
+                pbody1, buf, s1, n1, pbody2, s2, n2, ndepth, budget,
+            )
+
+        if d0:
+            def _inst_eq_inst_d0(self, p1, buf, s1, n1, p2, s2, n2, budget):
+                return _body(self, p1, buf, s1, n1, p2, s2, n2, 0, budget)
+            return _inst_eq_inst_d0
+
+        def _inst_eq_inst_depth(self, p1, buf, s1, n1, p2, s2, n2, depth, budget):
+            return _body(self, p1, buf, s1, n1, p2, s2, n2, depth, budget)
+        return _inst_eq_inst_depth
+
+    store_cls._inst_eq_d0 = _make_inst_eq(True)
+    store_cls._inst_eq_depth = _make_inst_eq(False)
+    store_cls._inst_eq_inst_d0 = _make_inst_eq_inst(True)
+    store_cls._inst_eq_inst_depth = _make_inst_eq_inst(False)

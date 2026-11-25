@@ -1,0 +1,1107 @@
+"""
+Definitional equality, union-find, lazy delta/projection, eta, and unit
+equality mixin and factory for `Machine`.
+"""
+
+from rpython.rlib.objectmodel import always_inline, dont_inline
+
+from rpylean._eval import eval_closed_scalar
+from rpylean.objects import (
+    HINT_ABBREV,
+    W_Const,
+    W_Constructor,
+    W_Definition,
+    W_FVar,
+    W_Inductive,
+    W_LitNat,
+    W_LitStr,
+    W_Sort,
+    find_decl,
+)
+
+from rpylean._machine._ll import (
+    KIND_APP,
+    KIND_FORALL,
+    KIND_LAMBDA,
+    KIND_PROJ,
+    M_WHNF,
+    _LF_BOOL_ARG0,
+    _LF_CTOR,
+    _LF_DELTA,
+    _LF_HINT_OVF,
+    _LF_HINT_SHIFT,
+    _LF_ITE,
+    _LF_NAT_BINOP,
+    _LF_SHORT_BOOL,
+    _grow_u32,
+    _s32,
+    _u32,
+    is_leaf,
+    leaf_index,
+)
+
+
+_OFFSET_UNDEF = 0
+_OFFSET_TRUE = 1
+_OFFSET_FALSE = 2
+_LD_TRUE = 1
+_LD_UNDEF = 0
+
+
+class _DefEqMixin(object):
+    """Union-find, definitional equality, lazy delta/proj, eta, and unit."""
+
+    # ---- definitional equality --------------------------------------------
+
+    def _find(self, h):
+        if self._eqv_count == 0:
+            return h
+        store = self.store
+        parent = store.eqv_get(h)
+        if parent == 0:
+            return h
+        root = parent
+        while True:
+            p = store.eqv_get(root)
+            if p == 0:
+                break
+            root = p
+        if parent != root:
+            cur = h
+            while cur != root:
+                nxt = store.eqv_get(cur)
+                store.eqv_set(cur, root)
+                cur = nxt
+        return root
+
+    def _union(self, h1, h2):
+        r1 = self._find(h1)
+        r2 = self._find(h2)
+        if r1 != r2:
+            self.store.eqv_set(r1, r2)
+            self._eqv_count += 1
+
+    @staticmethod
+    @always_inline
+    def _pair_key(h1, h2):
+        if (h1 | h2) >= (1 << 31):
+            return 0
+        return (h1 << 31) | h2
+
+    @staticmethod
+    @always_inline
+    def _sym_pair_key(h1, h2):
+        if (h1 | h2) >= (1 << 31):
+            return 0
+        return ((h1 << 31) | h2) if h1 < h2 else ((h2 << 31) | h1)
+
+    def def_eq(self, h1, h2):
+        """Whether ``h1`` and ``h2`` are definitionally equal."""
+        if h1 == h2 and not self._def_eq_hooked:
+            return True
+        return self._def_eq_slow(h1, h2)
+
+    def _traced_result(self, result):
+        tracer = self.tc.tracer
+        if tracer.writes:
+            return tracer.result(result)
+        return tracer.counted_result(result)
+
+    def _spine_cheap_eq(self, h1, h2):
+        store = self.store
+        while True:
+            a1 = store.field_b(h1)
+            a2 = store.field_b(h2)
+            if a1 != a2 and self._find(a1) != self._find(a2):
+                return False
+            f1 = store.field_a(h1)
+            f2 = store.field_a(h2)
+            if f1 == f2:
+                return True
+            app1 = store.kind(f1) == KIND_APP
+            app2 = store.kind(f2) == KIND_APP
+            if app1 and app2:
+                h1 = f1
+                h2 = f2
+                continue
+            if app1 or app2:
+                return False
+            return self._find(f1) == self._find(f2)
+
+    def _head_label(self, h):
+        """A short label for a comparison histogram: the head constant's
+        name, or the kind of the head."""
+        store = self.store
+        head = store.head(h)
+        const = store.const_leaf(head)
+        if const is not None:
+            return const.name.str()
+        kind = store.kind(head)
+        if kind == 0:
+            e = store.leaf(head)
+            if isinstance(e, W_FVar):
+                return "<fvar>"
+            if isinstance(e, W_Sort):
+                return "<sort>"
+            return "<lit>"
+        if kind == KIND_LAMBDA:
+            return "<lambda>"
+        if kind == KIND_FORALL:
+            return "<pi>"
+        if kind == KIND_PROJ:
+            return "<proj " + store.name_of(head).str() + ">"
+        return "<let>"
+
+    def _is_scalar_target(self, h):
+        if h == self.h_true or h == self.h_false or h == self.h_nat_zero:
+            return True
+        return self.store.litnat_leaf(h) is not None
+
+    def _is_closed_compound(self, h):
+        if is_leaf(h):
+            return False
+        return (
+            not self.store.has_fvar(h)
+            and self.store.loose_bvar_range(h) == 0
+        )
+
+    @always_inline
+    def _eval_closed_scalar_cached(self, h):
+        store = self.store
+        ev = store.memo(h, M_WHNF)
+        if ev == 0:
+            ev = self.try_reduce_nat_cheap(h)
+            if ev == 0:
+                ev = eval_closed_scalar(self, h)
+            if ev != 0:
+                store.set_memo(h, M_WHNF, ev)
+        return ev
+
+    def _def_eq_uncached(self, h1, h2):
+        tracer = self.tc.tracer
+        # Closed-term call-by-need fast path: when comparing a closed
+        # compound term against a Bool or Nat scalar (e.g. `decide +kernel`
+        # or `beta-ladder`), evaluate it in the meta-traced abstract machine
+        # before eager substitution touches it.
+        if not tracer.recording:
+            if (self._is_scalar_target(h2) and self._is_closed_compound(h1)
+                    and self._nat_succ_pred(h1) == 0):
+                ev = self._eval_closed_scalar_cached(h1)
+                if ev != 0:
+                    if ev == h2:
+                        return True
+                    h1 = ev
+            elif (self._is_scalar_target(h1) and self._is_closed_compound(h2)
+                    and self._nat_succ_pred(h2) == 0):
+                ev = self._eval_closed_scalar_cached(h2)
+                if ev != 0:
+                    if ev == h1:
+                        return True
+                    h2 = ev
+        h1 = self.whnf_core(h1, True)
+        h2 = self.whnf_core(h2, True)
+        if h1 == h2:
+            return True
+
+        # Proof irrelevance, before any unfolding.
+        t1 = self.infer(h1, False)
+        s1 = self.infer(t1, False)
+        if s1 != self.h_prop:
+            s1 = self.whnf(s1)
+        if s1 == self.h_prop:
+            t2 = self.infer(h2, False)
+            s2 = self.infer(t2, False)
+            if s2 != self.h_prop:
+                s2 = self.whnf(s2)
+            if s2 == self.h_prop:
+                if self.def_eq(t1, t2):
+                    if tracer.recording:
+                        tracer.pi_hit()
+                    return True
+
+        offset = self._def_eq_offset(h1, h2)
+        if offset == _OFFSET_TRUE:
+            return True
+        if offset == _OFFSET_FALSE:
+            return False
+
+        if h2 == self.h_true:
+            if self.whnf(h1) == self.h_true:
+                return True
+        elif h1 == self.h_true:
+            if self.whnf(h2) == self.h_true:
+                return True
+
+        status = self._try_lazy_delta(h1, h2)
+        if status == _LD_TRUE:
+            return True
+        h1 = self._ld_h1
+        h2 = self._ld_h2
+        if h1 == h2:
+            return True
+        # Before evaluating projected structures in full, try matching two
+        # projections (bare or applied) of the same struct/field lazily.
+        if self._def_eq_proj_lazy(h1, h2):
+            return True
+        # Now with projections evaluated in full: if that changes either
+        # side, start the comparison over on the new forms.
+        n1 = self.whnf_core(h1)
+        n2 = self.whnf_core(h2)
+        if n1 != h1 or n2 != h2:
+            return self.def_eq(n1, n2)
+        return self._def_eq_core(h1, h2)
+
+    def _is_ctor_body_leaf(self, head):
+        """Whether ``head`` (already known `_LF_DELTA`) is a `W_Definition`
+        with a `_CtorBody` (so unfolding it in full inside `_proj_lazy_eq`
+        would materialize unused sibling/proof fields instead of letting
+        `try_proj` extract only the projected field lazily)."""
+        j = leaf_index(head)
+        e = self.store.leaves[j]
+        if not isinstance(e, W_Const):
+            return False
+        decl = self._leaf_decl(head, e)
+        if decl is None:
+            return False
+        wk = decl.w_kind
+        if not isinstance(wk, W_Definition):
+            return False
+        cb = wk._ctor_body
+        if cb is None:
+            cb = wk.init_ctor_body(self.tc.declarations)
+        return cb.m >= 0
+
+    def _proj_lazy_eq(self, h1, h2, depth):
+        """Bounded cheap definitional equality check for two projected
+        structures (no full projection reduction, no unbounded recursion).
+        Uses the shared step budget ``self._proj_rem`` across all recursive
+        calls so wide Mathlib typeclass diamonds never branch exponentially."""
+        store = self.store
+        while True:
+            if h1 == h2 or (self._eqv_count > 0 and self._find(h1) == self._find(h2)):
+                return True
+            h1 = self.whnf_core(h1, True)
+            h2 = self.whnf_core(h2, True)
+            if h1 == h2 or (self._eqv_count > 0 and self._find(h1) == self._find(h2)):
+                return True
+            head1 = store.head(h1)
+            head2 = store.head(h2)
+            if depth > 0 and self._same_const(head1, head2):
+                m1 = store._spine_top
+                store.unapp_push(h1)
+                try:
+                    n1 = store._spine_top - m1
+                    m2 = store._spine_top
+                    store.unapp_push(h2)
+                    n2 = store._spine_top - m2
+                    if n1 == n2:
+                        all_eq = True
+                        pmask = -1
+                        j = n1 - 1
+                        k = 0
+                        while j >= 0:
+                            a1 = store.spine_arg(m1 + j)
+                            a2 = store.spine_arg(m2 + j)
+                            if a1 != a2:
+                                if pmask == -1:
+                                    pmask = self._prop_mask_for(head1)
+                                if k < 62 and (pmask & (1 << k)) != 0:
+                                    j -= 1
+                                    k += 1
+                                    continue
+                                if not self._proj_lazy_eq(a1, a2, depth - 1):
+                                    all_eq = False
+                                    break
+                            j -= 1
+                            k += 1
+                        if all_eq:
+                            self._union(h1, h2)
+                            return True
+                finally:
+                    store.unapp_pop(m1)
+            if self._proj_rem <= 0:
+                return False
+            f1 = self._leaf_flags(head1)
+            f2 = self._leaf_flags(head2)
+            d1 = (f1 & _LF_DELTA) != 0
+            d2 = (f2 & _LF_DELTA) != 0
+            if d1 and self._is_ctor_body_leaf(head1):
+                d1 = False
+            if d2 and self._is_ctor_body_leaf(head2):
+                d2 = False
+            if not d1 and not d2:
+                return False
+            self._proj_rem -= 1
+            if not d1:
+                new2 = self.try_unfold_head(h2)
+                if new2 == 0:
+                    return False
+                h2 = new2
+            elif not d2:
+                new1 = self.try_unfold_head(h1)
+                if new1 == 0:
+                    return False
+                h1 = new1
+            else:
+                e1 = f1 >> _LF_HINT_SHIFT
+                e2 = f2 >> _LF_HINT_SHIFT
+                hint1 = (e1 - 2) if e1 < _LF_HINT_OVF else self._delta_hint_slow(head1)
+                hint2 = (e2 - 2) if e2 < _LF_HINT_OVF else self._delta_hint_slow(head2)
+                if (hint1 == HINT_ABBREV and hint2 != HINT_ABBREV) or hint1 > hint2:
+                    new1 = self.try_unfold_head(h1)
+                    if new1 == 0:
+                        return False
+                    h1 = new1
+                elif (hint2 == HINT_ABBREV and hint1 != HINT_ABBREV) or hint2 > hint1:
+                    new2 = self.try_unfold_head(h2)
+                    if new2 == 0:
+                        return False
+                    h2 = new2
+                else:
+                    new1 = self.try_unfold_head(h1)
+                    new2 = self.try_unfold_head(h2)
+                    if new1 == 0 and new2 == 0:
+                        return False
+                    if new1 != 0:
+                        h1 = new1
+                    if new2 != 0:
+                        h2 = new2
+
+    def _def_eq_proj_lazy(self, h1, h2):
+        """Compare two bare or applied projections of the same structure
+        and field using a bounded cheap check on their underlying structures
+        before forcing full projection reduction."""
+        store = self.store
+        k1 = store.kind(h1)
+        k2 = store.kind(h2)
+        if k1 == KIND_PROJ and k2 == KIND_PROJ:
+            if store.field_b(h1) == store.field_b(h2):
+                if self._failed_before(h1, h2):
+                    return False
+                saved_rem = self._proj_rem
+                self._proj_rem = 8
+                ok = self._proj_lazy_eq(
+                    store.field_a(h1), store.field_a(h2), 3,
+                )
+                self._proj_rem = saved_rem
+                if ok:
+                    return True
+                self._cache_failure(h1, h2)
+            return False
+        if k1 == KIND_APP and k2 == KIND_APP:
+            head1 = store.head(h1)
+            head2 = store.head(h2)
+            if (store.kind(head1) == KIND_PROJ
+                    and store.kind(head2) == KIND_PROJ
+                    and store.field_b(head1) == store.field_b(head2)):
+                if self._failed_before(h1, h2) or self._failed_before(head1, head2):
+                    return False
+                m1 = store._spine_top
+                store.unapp_push(h1)
+                saved_rem = self._proj_rem
+                try:
+                    n1 = store._spine_top - m1
+                    m2 = store._spine_top
+                    store.unapp_push(h2)
+                    n2 = store._spine_top - m2
+                    if n1 != n2:
+                        return False
+                    self._proj_rem = 8
+                    if not self._proj_lazy_eq(
+                        store.field_a(head1), store.field_a(head2), 3,
+                    ):
+                        self._cache_failure(head1, head2)
+                        return False
+                    self._union(head1, head2)
+                    j = n1 - 1
+                    while j >= 0:
+                        a1 = store.spine_arg(m1 + j)
+                        a2 = store.spine_arg(m2 + j)
+                        if a1 != a2:
+                            if not self._proj_lazy_eq(a1, a2, 2):
+                                self._cache_failure(h1, h2)
+                                return False
+                        j -= 1
+                    return True
+                finally:
+                    self._proj_rem = saved_rem
+                    store.unapp_pop(m1)
+        return False
+
+    def _def_eq_offset(self, h1, h2):
+        store = self.store
+        while True:
+            lit1 = store.litnat_leaf(h1)
+            lit2 = store.litnat_leaf(h2)
+            if lit1 is not None and lit2 is not None:
+                if lit1.val.eq(lit2.val):
+                    return _OFFSET_TRUE
+                return _OFFSET_FALSE
+            z1 = self._is_nat_zero(h1)
+            z2 = self._is_nat_zero(h2)
+            if z1 and z2:
+                return _OFFSET_TRUE
+            pred1 = self._nat_succ_pred(h1)
+            if pred1 == 0:
+                if z1 and self._nat_succ_pred(h2) != 0:
+                    return _OFFSET_FALSE
+                return _OFFSET_UNDEF
+            pred2 = self._nat_succ_pred(h2)
+            if pred2 == 0:
+                if z2:
+                    return _OFFSET_FALSE
+                return _OFFSET_UNDEF
+            if self.tc.has_limits:
+                self.tc.tick_wall_time()
+            h1 = pred1
+            h2 = pred2
+
+    @always_inline
+    def _unfold_or_nat(self, h):
+        """Try native Nat arithmetic before delta-unfolding a closed Nat op."""
+        store = self.store
+        if store.kind(h) == KIND_APP and not store.has_fvar(h):
+            reduced = self.try_reduce_nat(h)
+            if reduced != 0:
+                return reduced
+        return self.try_unfold_head(h)
+
+    def _is_closed_ite(self, h, flags):
+        """Whether ``h`` is a fully-applied `ite`/`dite` whose `Decidable`
+        instance argument is closed (no free variables), so unfolding it
+        can take a branch without reducing an open condition."""
+        if (flags & _LF_ITE) == 0:
+            return False
+        store = self.store
+        if store.kind(h) != KIND_APP:
+            return False
+        mark = store._spine_top
+        store.unapp_push(h)
+        try:
+            n = store._spine_top - mark
+            if n < 5:
+                return False
+            inst_idx = n - 3
+            assert inst_idx >= 0
+            return not store.has_fvar(store.spine_arg(mark + inst_idx))
+        finally:
+            store.unapp_pop(mark)
+
+    def _bool_arg0_reducible(self, fn):
+        """Whether the first argument of a 2-arg boolean op ``(op a) b``
+        is a concrete Bool constructor or a reducible boolean combinator."""
+        store = self.store
+        arg0 = store.field_b(fn)
+        if arg0 == self.h_true or arg0 == self.h_false:
+            return True
+        return (self._leaf_flags(store.head(arg0)) & _LF_BOOL_ARG0) != 0
+
+    def _try_lazy_delta(self, h1, h2):
+        store = self.store
+        for _ in range(self._LAZY_DELTA_MAX_ITER):
+            if h1 == h2:
+                return _LD_TRUE
+            peeled = False
+            while True:
+                lit1 = store.litnat_leaf(h1)
+                lit2 = store.litnat_leaf(h2)
+                if lit1 is not None and lit2 is not None:
+                    if lit1.val.eq(lit2.val):
+                        return _LD_TRUE
+                    break
+                pred1 = self._nat_succ_pred(h1)
+                if pred1 == 0:
+                    break
+                pred2 = self._nat_succ_pred(h2)
+                if pred2 == 0:
+                    break
+                if self.tc.has_limits:
+                    self.tc.tick_wall_time()
+                h1 = pred1
+                h2 = pred2
+                peeled = True
+            if peeled:
+                h1 = self.whnf_core(h1, True)
+                h2 = self.whnf_core(h2, True)
+                if h1 == h2:
+                    return _LD_TRUE
+
+            if not store.has_fvar(h1) and not store.has_fvar(h2):
+                if store.kind(h1) == KIND_APP:
+                    reduced = self.try_reduce_nat_cheap(h1)
+                    if reduced != 0:
+                        h1 = reduced
+                        continue
+                if store.kind(h2) == KIND_APP:
+                    reduced = self.try_reduce_nat_cheap(h2)
+                    if reduced != 0:
+                        h2 = reduced
+                        continue
+
+            head1 = store.head(h1)
+            head2 = store.head(h2)
+            f1 = self._leaf_flags(head1)
+            f2 = self._leaf_flags(head2)
+            d1 = (f1 & _LF_DELTA) != 0
+            d2 = (f2 & _LF_DELTA) != 0
+            if not d1 and not d2:
+                self._ld_h1 = h1
+                self._ld_h2 = h2
+                return _LD_UNDEF
+
+            if not d1:
+                new2 = self._unfold_or_nat(h2)
+                if new2 == 0:
+                    self._ld_h1 = h1
+                    self._ld_h2 = h2
+                    return _LD_UNDEF
+                if store.kind(head1) == KIND_PROJ:
+                    c2 = self.whnf_core(new2, True)
+                    if self._def_eq_proj_lazy(h1, c2):
+                        return _LD_TRUE
+                    h2 = self.whnf_core(c2)
+                else:
+                    h2 = self.whnf_core(new2)
+                continue
+            if not d2:
+                new1 = self._unfold_or_nat(h1)
+                if new1 == 0:
+                    self._ld_h1 = h1
+                    self._ld_h2 = h2
+                    return _LD_UNDEF
+                if store.kind(head2) == KIND_PROJ:
+                    c1 = self.whnf_core(new1, True)
+                    if self._def_eq_proj_lazy(c1, h2):
+                        return _LD_TRUE
+                    h1 = self.whnf_core(c1)
+                else:
+                    h1 = self.whnf_core(new1)
+                continue
+
+            e1 = f1 >> _LF_HINT_SHIFT
+            e2 = f2 >> _LF_HINT_SHIFT
+            hint1 = (e1 - 2) if e1 < _LF_HINT_OVF else self._delta_hint_slow(head1)
+            hint2 = (e2 - 2) if e2 < _LF_HINT_OVF else self._delta_hint_slow(head2)
+            if hint1 == HINT_ABBREV and hint2 != HINT_ABBREV:
+                new1 = self._unfold_or_nat(h1)
+                if new1 == 0:
+                    self._ld_h1 = h1
+                    self._ld_h2 = h2
+                    return _LD_UNDEF
+                h1 = self.whnf_core(new1)
+                continue
+            if hint2 == HINT_ABBREV and hint1 != HINT_ABBREV:
+                new2 = self._unfold_or_nat(h2)
+                if new2 == 0:
+                    self._ld_h1 = h1
+                    self._ld_h2 = h2
+                    return _LD_UNDEF
+                h2 = self.whnf_core(new2)
+                continue
+
+            # Unfold a closed-condition `ite`/`dite` before an unrelated
+            # regular definition so taking a branch (e.g.
+            # `if true = true then big else other = big`) resolves without
+            # evaluating the taken branch.
+            ite1 = self._is_closed_ite(h1, f1)
+            ite2 = self._is_closed_ite(h2, f2)
+            if ite1 and not ite2:
+                new1 = self.try_unfold_head(h1)
+                if new1 != 0:
+                    h1 = self.whnf_core(new1)
+                    continue
+            if ite2 and not ite1:
+                new2 = self.try_unfold_head(h2)
+                if new2 != 0:
+                    h2 = self.whnf_core(new2)
+                    continue
+
+            if hint1 >= 0 and self._same_const(head1, head2):
+                # Short-circuit `Bool.and`/`Bool.or` when the first argument
+                # is already a concrete Bool or boolean combinator, instead of
+                # comparing potentially expensive discarded second arguments.
+                skip_same_head = False
+                if ((f1 & _LF_SHORT_BOOL) != 0
+                        and store.kind(h1) == KIND_APP
+                        and store.kind(h2) == KIND_APP):
+                    fn1 = store.field_a(h1)
+                    fn2 = store.field_a(h2)
+                    if (store.kind(fn1) == KIND_APP
+                            and store.kind(fn2) == KIND_APP
+                            and (self._bool_arg0_reducible(fn1)
+                                 or self._bool_arg0_reducible(fn2))):
+                        skip_same_head = True
+                if not skip_same_head:
+                    m1 = store._spine_top
+                    store.unapp_push(h1)
+                    try:
+                        n1 = store._spine_top - m1
+                        m2 = store._spine_top
+                        store.unapp_push(h2)
+                        n2 = store._spine_top - m2
+                        if n1 == n2:
+                            if not self._failed_before(h1, h2):
+                                all_eq = True
+                                pmask = -1
+                                j = n1 - 1
+                                k = 0
+                                while j >= 0:
+                                    a1 = store.spine_arg(m1 + j)
+                                    a2 = store.spine_arg(m2 + j)
+                                    if a1 != a2:
+                                        if pmask == -1:
+                                            pmask = self._prop_mask_for(head1)
+                                        if k < 62 and (pmask & (1 << k)) != 0:
+                                            j -= 1
+                                            k += 1
+                                            continue
+                                        if not self.def_eq(a1, a2):
+                                            all_eq = False
+                                            break
+                                    elif self._def_eq_hooked:
+                                        if not self.def_eq(a1, a2):
+                                            all_eq = False
+                                            break
+                                    j -= 1
+                                    k += 1
+                                if all_eq:
+                                    return _LD_TRUE
+                                self._cache_failure(h1, h2)
+                    finally:
+                        store.unapp_pop(m1)
+
+            # Unfold a regular non-Nat-binop definition before forcing native
+            # Nat reduction on the other side's potentially expensive args
+            # (e.g. `[slowA, 1].sum = slowA + (1 + 0)`).
+            nat1 = (f1 & _LF_NAT_BINOP) != 0
+            nat2 = (f2 & _LF_NAT_BINOP) != 0
+            if nat2 and not nat1:
+                new1 = self.try_unfold_head(h1)
+                if new1 != 0:
+                    h1 = self.whnf_core(new1)
+                    continue
+            if nat1 and not nat2:
+                new2 = self.try_unfold_head(h2)
+                if new2 != 0:
+                    h2 = self.whnf_core(new2)
+                    continue
+
+            if hint1 > hint2:
+                new1 = self._unfold_or_nat(h1)
+                if new1 == 0:
+                    self._ld_h1 = h1
+                    self._ld_h2 = h2
+                    return _LD_UNDEF
+                h1 = self.whnf_core(new1)
+                continue
+            if hint1 < hint2:
+                new2 = self._unfold_or_nat(h2)
+                if new2 == 0:
+                    self._ld_h1 = h1
+                    self._ld_h2 = h2
+                    return _LD_UNDEF
+                h2 = self.whnf_core(new2)
+                continue
+
+            new1 = self._unfold_or_nat(h1)
+            new2 = self._unfold_or_nat(h2)
+            if new1 == 0 and new2 == 0:
+                self._ld_h1 = h1
+                self._ld_h2 = h2
+                return _LD_UNDEF
+            if new1 != 0 and new2 != 0:
+                c1 = self.whnf_core(new1, True)
+                c2 = self.whnf_core(new2, True)
+                if c1 == c2 or self._def_eq_proj_lazy(c1, c2):
+                    return _LD_TRUE
+                h1 = self.whnf_core(c1)
+                h2 = self.whnf_core(c2)
+            elif new1 != 0:
+                h1 = self.whnf_core(new1)
+            elif new2 != 0:
+                h2 = self.whnf_core(new2)
+        self._ld_h1 = h1
+        self._ld_h2 = h2
+        return _LD_UNDEF
+
+    @always_inline
+    def _same_const(self, head1, head2):
+        """Whether two constant heads name the same declaration at
+        universes that are equal, if not identical, level expressions."""
+        if head1 == head2:
+            return True
+        c1 = self.store.const_leaf(head1)
+        c2 = self.store.const_leaf(head2)
+        if c1 is None or c2 is None:
+            return False
+        return c1.name.syntactic_eq(c2.name) and c1.def_eq(c2)
+
+    def _failed_before(self, h1, h2):
+        if self._failed.size == 0:
+            return False
+        key = self._sym_pair_key(h1, h2)
+        return key != 0 and self._failed.contains(key)
+
+    def _cache_failure(self, h1, h2):
+        key = self._sym_pair_key(h1, h2)
+        if key != 0:
+            self._failed.add(key)
+
+    def _def_eq_core(self, h1, h2):
+        store = self.store
+        kind1 = store.kind(h1)
+        kind2 = store.kind(h2)
+        if kind1 == 0 and kind2 == 0:
+            e1 = store.leaf(h1)
+            e2 = store.leaf(h2)
+            cls1 = e1.__class__
+            if cls1 is e2.__class__:
+                if cls1 is W_LitNat or cls1 is W_LitStr:
+                    # Distinct canonical literal leaves are unequal.
+                    return False
+                if cls1 is W_Sort:
+                    assert isinstance(e1, W_Sort)
+                    assert isinstance(e2, W_Sort)
+                    if e1.level.eq(e2.level):
+                        return True
+                elif cls1 is W_Const:
+                    assert isinstance(e1, W_Const)
+                    assert isinstance(e2, W_Const)
+                    if e1.name.syntactic_eq(e2.name) and e1.def_eq(e2):
+                        return True
+                # Free variables are canonical by identity: unequal.
+        elif kind1 == kind2:
+            if kind1 == KIND_APP:
+                if self._def_eq_app(h1, h2):
+                    return True
+            elif kind1 == KIND_LAMBDA or kind1 == KIND_FORALL:
+                if self._def_eq_binders(h1, h2):
+                    return True
+            elif kind1 == KIND_PROJ:
+                if (store.field_b(h1) == store.field_b(h2)
+                        and self.def_eq(store.field_a(h1), store.field_a(h2))):
+                    return True
+
+        eta2 = self.try_eta_expand(h1, h2)
+        if eta2 != 0:
+            return self.def_eq(h1, eta2)
+        eta1 = self.try_eta_expand(h2, h1)
+        if eta1 != 0:
+            return self.def_eq(eta1, h2)
+
+        if self.try_struct_eta(h1, h2):
+            return True
+        if self.try_struct_eta(h2, h1):
+            return True
+
+        if self.def_eq_unit(h1, h2):
+            return True
+
+        lit1 = store.litnat_leaf(h1)
+        if lit1 is not None:
+            return self.def_eq(
+                store.import_term(lit1.one_step_constructor()), h2,
+            )
+        lit2 = store.litnat_leaf(h2)
+        if lit2 is not None:
+            return self.def_eq(
+                h1, store.import_term(lit2.one_step_constructor()),
+            )
+        if is_leaf(h1):
+            s1 = store.leaf(h1)
+            if isinstance(s1, W_LitStr):
+                return self.def_eq(
+                    store.import_term(s1.build_str_expr()), h2,
+                )
+        if is_leaf(h2):
+            s2 = store.leaf(h2)
+            if isinstance(s2, W_LitStr):
+                return self.def_eq(
+                    h1, store.import_term(s2.build_str_expr()),
+                )
+        return False
+
+    def _def_eq_app(self, h1, h2):
+        store = self.store
+        fn1 = store.field_a(h1)
+        if store.kind(fn1) == KIND_LAMBDA:
+            if self.def_eq(store.instantiate(store.field_b(fn1), store.field_b(h1), 0), h2):
+                return True
+        fn2 = store.field_a(h2)
+        if store.kind(fn2) == KIND_LAMBDA:
+            if self.def_eq(h1, store.instantiate(store.field_b(fn2), store.field_b(h2), 0)):
+                return True
+        if store.kind(fn1) != KIND_APP or store.kind(fn2) != KIND_APP:
+            if not self.def_eq(fn1, fn2):
+                return False
+            a1 = store.field_b(h1)
+            a2 = store.field_b(h2)
+            if a1 != a2:
+                pmask = self._prop_mask_for(fn1)
+                if pmask == 0 and is_leaf(fn2):
+                    pmask = self._prop_mask_for(fn2)
+                if (pmask & 1) != 0:
+                    return True
+                return self.def_eq(a1, a2)
+            if self._def_eq_hooked:
+                return self.def_eq(a1, a2)
+            return True
+        mark = store._spine_top
+        top = mark
+        buf = store._spine_buf
+        cap = store._spine_cap
+        try:
+            while store.kind(h1) == KIND_APP and store.kind(h2) == KIND_APP:
+                if top + 2 > cap:
+                    new_cap = cap * 2
+                    buf = _grow_u32(buf, top, new_cap)
+                    store._spine_buf = buf
+                    store._spine_cap = new_cap
+                    cap = new_cap
+                buf[top] = _u32(store.field_b(h1))
+                buf[top + 1] = _u32(store.field_b(h2))
+                top += 2
+                h1 = store.field_a(h1)
+                h2 = store.field_a(h2)
+            store._spine_top = top
+            if not self.def_eq(h1, h2):
+                return False
+            pmask = -1
+            i = top - 2
+            k = 0
+            while i >= mark:
+                a1 = store.spine_arg(i)
+                a2 = store.spine_arg(i + 1)
+                if a1 != a2:
+                    if pmask == -1:
+                        pmask = self._prop_mask_for(h1)
+                        if pmask == 0 and is_leaf(h2):
+                            pmask = self._prop_mask_for(h2)
+                    if k < 62 and (pmask & (1 << k)) != 0:
+                        i -= 2
+                        k += 1
+                        continue
+                    if not self.def_eq(a1, a2):
+                        return False
+                elif self._def_eq_hooked:
+                    if not self.def_eq(a1, a2):
+                        return False
+                i -= 2
+                k += 1
+            return True
+        finally:
+            store.unapp_pop(mark)
+
+    def _def_eq_binders(self, h1, h2):
+        store = self.store
+        kind = store.kind(h1)
+        b1 = store.field_b(h1)
+        b2 = store.field_b(h2)
+        if store.kind(b1) != kind or store.kind(b2) != kind:
+            if not self.def_eq(store.field_a(h1), store.field_a(h2)):
+                return False
+            if b1 == b2 and not self._def_eq_hooked:
+                return True
+            if store.loose_bvar_range(b1) == 0 and store.loose_bvar_range(b2) == 0:
+                return self.def_eq(b1, b2)
+            fvar = self.fvar_for(h1)
+            return self.def_eq(
+                store.instantiate(b1, fvar, 0),
+                store.instantiate(b2, fvar, 0),
+            )
+        fvars = []
+        while store.kind(h1) == kind and store.kind(h2) == kind:
+            if h1 == h2 and not self._def_eq_hooked:
+                return True
+            d1 = store.field_a(h1)
+            d2 = store.field_a(h2)
+            same_d = (d1 == d2)
+            nf = len(fvars)
+            if nf > 0:
+                if store.loose_bvar_range(d1) > 0:
+                    if is_leaf(d1):
+                        bid = (_s32(store.leaf_meta[leaf_index(d1)]) >> 1) - 1
+                        d1 = fvars[nf - 1 - bid] if bid < nf else store.bvar(bid - nf)
+                    else:
+                        d1 = store.instantiate_multi_rev(d1, fvars, nf, 0)
+                if same_d:
+                    d2 = d1
+                elif store.loose_bvar_range(d2) > 0:
+                    if is_leaf(d2):
+                        bid = (_s32(store.leaf_meta[leaf_index(d2)]) >> 1) - 1
+                        d2 = fvars[nf - 1 - bid] if bid < nf else store.bvar(bid - nf)
+                    else:
+                        d2 = store.instantiate_multi_rev(d2, fvars, nf, 0)
+            if not same_d or self._def_eq_hooked:
+                if not self.def_eq(d1, d2):
+                    return False
+            nxt1 = store.field_b(h1)
+            nxt2 = store.field_b(h2)
+            if nxt1 == nxt2 and not self._def_eq_hooked:
+                return True
+            if (store.loose_bvar_range(nxt1) == 0
+                    and store.loose_bvar_range(nxt2) == 0):
+                if nf > 0:
+                    fvars = []
+            else:
+                fvars.append(self.fvar_for_domain(h1, d1))
+            h1 = nxt1
+            h2 = nxt2
+        if h1 == h2 and not self._def_eq_hooked:
+            return True
+        nf = len(fvars)
+        if nf > 0:
+            if store.loose_bvar_range(h1) > 0:
+                h1 = store.instantiate_multi_rev(h1, fvars, nf, 0)
+            if store.loose_bvar_range(h2) > 0:
+                h2 = store.instantiate_multi_rev(h2, fvars, nf, 0)
+        return self.def_eq(h1, h2)
+
+    def try_eta_expand(self, h1, h2):
+        """``fun x => h2 x`` when ``h1`` is a lambda and ``h2`` is not
+        but has a function type; 0 otherwise."""
+        store = self.store
+        if store.kind(h1) != KIND_LAMBDA or store.kind(h2) == KIND_LAMBDA:
+            return 0
+        t2 = self.whnf(self.infer(h2, False))
+        if store.kind(t2) != KIND_FORALL:
+            return 0
+        body = store.cons_app(store.shift(h2, 1, 0), store.bvar(0))
+        return store.cons(KIND_LAMBDA, store.field_a(t2), body, store.info(t2))
+
+    def try_struct_eta(self, ctor_side, other_side):
+        """``S.mk (S.p₁ x) … (S.pₙ x) ≟ x``."""
+        store = self.store
+        tc = self.tc
+        head = store.head(ctor_side)
+        if (self._leaf_flags(head) & _LF_CTOR) == 0:
+            return False
+        ctor_decl = store.leaf_decl[leaf_index(head)]
+        assert ctor_decl is not None
+        ctor_kind = ctor_decl.w_kind
+        assert isinstance(ctor_kind, W_Constructor)
+        num_params = ctor_kind.num_params
+        num_fields = ctor_kind.num_fields
+        mark = store._spine_top
+        store.unapp_push(ctor_side)
+        try:
+            n = store._spine_top - mark
+            if n != num_params + num_fields:
+                return False
+            ctor_ty = self.whnf(self.infer(ctor_side, False))
+            result_const = store.const_leaf(store.head(ctor_ty))
+            if result_const is None:
+                return False
+            struct_name = result_const.name
+            ind_decl = find_decl(tc.declarations, struct_name)
+            if ind_decl is None or not isinstance(ind_decl.w_kind, W_Inductive):
+                return False
+            ind = ind_decl.w_kind
+            assert isinstance(ind, W_Inductive)
+            if not ind.is_non_recursive_structure():
+                return False
+            if not self.def_eq(ctor_ty, self.infer(other_side, False)):
+                return False
+            i = 0
+            while i < num_fields:
+                proj = store.proj(struct_name, i, other_side)
+                if not self.def_eq(proj, store.spine_arg(mark + n - 1 - (num_params + i))):
+                    return False
+                i += 1
+            return True
+        finally:
+            store.unapp_pop(mark)
+
+    def def_eq_unit(self, h1, h2):
+        store = self.store
+        tc = self.tc
+        t1 = self.whnf(self.infer(h1, False))
+        t1_head = store.head(t1)
+        const = store.const_leaf(t1_head)
+        if const is None:
+            return False
+        decl = self._leaf_decl(t1_head, const)
+        if decl is None:
+            return False
+        ind = decl.w_kind
+        if not isinstance(ind, W_Inductive):
+            return False
+        if not ind.is_non_recursive_structure():
+            return False
+        if ind.num_indices != 0:
+            return False
+        first_ctor = ind.constructor_decls(tc.declarations)[0].w_kind
+        assert isinstance(first_ctor, W_Constructor)
+        if first_ctor.num_fields != 0:
+            return False
+        return self.def_eq(t1, self.infer(h2, False))
+
+
+def _install_def_eq_slow(machine_cls):
+    """Import-time factory installing `_def_eq_slow` (`hooked=False`) and
+    `_def_eq_hooked_slow` (`hooked=True`) onto `Machine`."""
+    def _make(hooked):
+        @dont_inline
+        def _fn(self, h1, h2):
+            if not hooked:
+                if self._def_eq_hooked:
+                    return self._def_eq_hooked_slow(h1, h2)
+                tracing = False
+                tracer = None
+            else:
+                tc = self.tc
+                if tc.has_limits:
+                    tc.tick_wall_time()
+                tracer = tc.tracer
+                tracing = tracer.recording
+                if tracing:
+                    if tracer.writes:
+                        tracer.enter(
+                            self.export(h1), self.export(h2), tc.declarations,
+                        )
+                    else:
+                        tracer.counted_enter()
+                if h1 == h2:
+                    if tracing:
+                        tracer.identity_hit()
+                        return self._traced_result(True)
+                    return True
+            if self._eqv_count > 0 and self._find(h1) == self._find(h2):
+                if hooked and tracing:
+                    assert tracer is not None
+                    tracer.eqv_hit()
+                    return self._traced_result(True)
+                return True
+            key = self._sym_pair_key(h1, h2)
+            if self._neq.size > 0 and key != 0 and self._neq.contains(key):
+                if hooked and tracing:
+                    return self._traced_result(False)
+                return False
+            store = self.store
+            if (self._eqv_count > 0
+                    and store.kind(h1) == KIND_APP
+                    and store.kind(h2) == KIND_APP):
+                if self._spine_cheap_eq(h1, h2):
+                    self._union(h1, h2)
+                    if hooked and tracing:
+                        assert tracer is not None
+                        tracer.eqv_hit()
+                        return self._traced_result(True)
+                    return True
+            tick = (self._stack_tick + 1) & 31
+            self._stack_tick = tick
+            if tick == 0:
+                self._check_stack_slow("def_eq")
+            result = self._def_eq_uncached(h1, h2)
+            if result:
+                self._union(h1, h2)
+            elif key != 0:
+                self._neq.add(key)
+            if hooked and tracing:
+                return self._traced_result(result)
+            return result
+        _fn.__name__ = "_def_eq_hooked_slow" if hooked else "_def_eq_slow"
+        return _fn
+
+    machine_cls._def_eq_slow = _make(False)
+    machine_cls._def_eq_hooked_slow = _make(True)

@@ -1,0 +1,808 @@
+"""
+Structure projection and `_CtorBody` lazy/fused projection mixin for `Machine`.
+"""
+
+from rpython.rlib.objectmodel import always_inline, dont_inline
+
+from rpylean.objects import (
+    W_BVar,
+    W_Const,
+    W_Constructor,
+    W_Definition,
+    W_LitStr,
+    _expr_has_bvar_lt,
+    pack_proj_chain_key,
+)
+
+from rpylean._machine._ll import (
+    KIND_APP,
+    KIND_LET,
+    KIND_PROJ,
+    M_WHNF,
+    M_WHNF_CORE,
+    _DB_BVAR_TAG,
+    _DB_PROJ_TAG,
+    _DB_TAG_SHIFT,
+    _LEAF_INFER_SEEN,
+    _LF_CTOR,
+    _LF_DELTA,
+    _LF_NAT_BINOP,
+    _LF_QUOT_LIFT,
+    _LF_RECURSOR,
+    _s32,
+    _u32,
+    is_leaf,
+    leaf_index,
+)
+
+
+class _ProjMixin(object):
+    """Projection and lazy constructor-body reduction for `Machine`."""
+
+    @always_inline
+    def _pack_proj_cache_key(self, j, popped, fidxs, ptop):
+        if popped == 1:
+            f0 = fidxs[ptop - 1]
+            if 0 <= f0 < 1024:
+                return ((j + 1) << 28) | (1 << 24) | f0
+        elif popped == 2:
+            f0 = fidxs[ptop - 1]
+            f1 = fidxs[ptop - 2]
+            if 0 <= f0 < 1024 and 0 <= f1 < 1024:
+                return ((j + 1) << 28) | (2 << 24) | (f0 << 10) | f1
+        elif popped == 3:
+            f0 = fidxs[ptop - 1]
+            f1 = fidxs[ptop - 2]
+            f2 = fidxs[ptop - 3]
+            if 0 <= f0 < 64 and 0 <= f1 < 64 and 0 <= f2 < 64:
+                return ((j + 1) << 28) | (3 << 24) | (f0 << 12) | (f1 << 6) | f2
+        elif popped == 4:
+            f0 = fidxs[ptop - 1]
+            f1 = fidxs[ptop - 2]
+            f2 = fidxs[ptop - 3]
+            f3 = fidxs[ptop - 4]
+            if 0 <= f0 < 64 and 0 <= f1 < 64 and 0 <= f2 < 64 and 0 <= f3 < 64:
+                return (
+                    ((j + 1) << 28) | (4 << 24)
+                    | (f0 << 18) | (f1 << 12) | (f2 << 6) | f3
+                )
+        return 0
+
+    @always_inline
+    def _emit_proj_chain(self, res, names, indices):
+        store = self.store
+        i = 0
+        nchain = len(names)
+        while i < nchain:
+            res = store.proj(names[i], indices[i], res)
+            i += 1
+        return res
+
+    def _eval_cb_let_vals(self, const, decl, let_vals, need_mask, base, nlets, m):
+        store = self.store
+        if need_mask == 0:
+            li = 0
+            while li < nlets:
+                store._spine_buf[base + li] = _u32(self.h_prop)
+                li += 1
+            return
+        li = 0
+        while li < nlets:
+            if (need_mask & (1 << li)) == 0:
+                store._spine_buf[base + nlets - 1 - li] = _u32(self.h_prop)
+                li += 1
+                continue
+            vh = store.import_const_term(const, decl, let_vals[li])
+            cnt = li + m
+            if cnt > 0 and store.loose_bvar_range(vh) > 0:
+                if cnt == 1:
+                    vh = store.instantiate(
+                        vh, store.spine_arg(base + nlets - li), 0,
+                    )
+                else:
+                    vh = store.instantiate_multi_buf(
+                        vh, base + nlets - li, cnt, 0,
+                    )
+            store._spine_buf[base + nlets - 1 - li] = _u32(vh)
+            li += 1
+
+    def _import_proj_field(self, j, popped, fidxs, ptop, const, decl, raw_field):
+        """Import ``raw_field`` instantiated at ``const.levels``, memoized per
+        `(const_leaf_index, projection_chain)` for the current store epoch."""
+        key = self._pack_proj_cache_key(j, popped, fidxs, ptop)
+        if key != 0:
+            fh = self._proj_field_cache.get(key, 0)
+            if 0 < fh < _LEAF_INFER_SEEN:
+                return fh
+        fh = self.store.import_const_term(const, decl, raw_field)
+        if key != 0:
+            self._proj_field_cache.set(key, fh)
+        return fh
+
+    def _extract_ctor_field(self, struct, head, fidx):
+        """Extract field ``fidx`` from an already-materialized constructor
+        application ``struct`` with head ``head``, or return 0."""
+        store = self.store
+        decl = store.leaf_decl[leaf_index(head)]
+        assert decl is not None
+        kind = decl.w_kind
+        assert isinstance(kind, W_Constructor)
+        mark = store._spine_top
+        store.unapp_push(struct)
+        try:
+            n = store._spine_top - mark
+            idx = kind.num_params + fidx
+            if idx < n:
+                return store.spine_arg(mark + n - 1 - idx)
+            return 0
+        finally:
+            store.unapp_pop(mark)
+
+    def _eval_raw_field(self, j, const, decl, cb, raw_idx, raw_field,
+                        popped, arg_base, m, ptop, cur_nlets=-1):
+        """Import and instantiate ``raw_field`` (originally ``cb.args[raw_idx]``,
+        after ``popped`` projection peels) in ``cb``'s environment with ``m``
+        lambda arguments at `_spine_buf[arg_base:arg_base+m]`."""
+        store = self.store
+        fidxs = self._proj_fidxs
+        let_vals = cb.let_vals
+        nlets = 0 if let_vals is None else (len(let_vals) if cur_nlets < 0 else cur_nlets)
+        if nlets == 0:
+            if isinstance(raw_field, W_BVar):
+                bid = raw_field.id
+                if 0 <= bid < m:
+                    return store.spine_arg(arg_base + bid)
+            if m > 0 and raw_field.loose_bvar_range() > 0:
+                key = self._pack_proj_cache_key(j, popped, fidxs, ptop)
+                if key != 0:
+                    fh = self._proj_field_cache.get(key, 0)
+                    if fh == 0:
+                        self._proj_field_cache.set(key, _LEAF_INFER_SEEN)
+                        return store.import_const_subst_buf(
+                            const, decl, raw_field, arg_base, m,
+                        )
+                    if fh == _LEAF_INFER_SEEN:
+                        fh = store.import_const_term(const, decl, raw_field)
+                        self._proj_field_cache.set(key, fh)
+                    if m == 1:
+                        return store.instantiate(fh, store.spine_arg(arg_base), 0)
+                    return store.instantiate_multi_buf(fh, arg_base, m, 0)
+                return store.import_const_subst_buf(
+                    const, decl, raw_field, arg_base, m,
+                )
+            fh = self._import_proj_field(
+                j, popped, fidxs, ptop, const, decl, raw_field,
+            )
+            if m == 0 or store.loose_bvar_range(fh) == 0:
+                return fh
+            if m == 1:
+                return store.instantiate(fh, store.spine_arg(arg_base), 0)
+            return store.instantiate_multi_buf(fh, arg_base, m, 0)
+        assert let_vals is not None
+        if isinstance(raw_field, W_BVar):
+            bid = raw_field.id
+            if nlets <= bid < nlets + m:
+                return store.spine_arg(arg_base + (bid - nlets))
+        smark = store._spine_top
+        total = nlets + m
+        store.ensure_spine_room(total)
+        buf = store._spine_buf
+        k = 0
+        while k < m:
+            buf[smark + nlets + k] = buf[arg_base + k]
+            k += 1
+        uses = cb.uses_lets
+        assert uses is not None
+        need_mask = uses[raw_idx] & ((1 << nlets) - 1)
+        if need_mask != 0 and popped > 1:
+            if not _expr_has_bvar_lt(raw_field, nlets, 0):
+                need_mask = 0
+        store._spine_top = smark + total
+        try:
+            self._eval_cb_let_vals(
+                const, decl, let_vals, need_mask, smark, nlets, m,
+            )
+            fh = self._import_proj_field(
+                j, popped, fidxs, ptop, const, decl, raw_field,
+            )
+            if total == 0 or store.loose_bvar_range(fh) == 0:
+                return fh
+            if is_leaf(fh):
+                bid = (_s32(store.leaf_meta[leaf_index(fh)]) >> 1) - 1
+                return (
+                    store.spine_arg(smark + bid)
+                    if bid < total
+                    else store.bvar(bid - total)
+                )
+            if total == 1:
+                return store.instantiate(fh, store.spine_arg(smark), 0)
+            return store.instantiate_multi_buf(fh, smark, total, 0)
+        finally:
+            store.unapp_pop(smark)
+
+    @dont_inline
+    def _try_proj_app_rule(self, raw, fidx, mark, extra):
+        """Fast path for `Proj(S, fidx, raw)` applied to `extra` arguments at
+        `_spine_buf[mark .. mark + extra)` (outermost-first): when ``raw`` is
+        a saturated `DirectCB` whose field ``fidx`` statically collapses to a
+        pure projection chain (e.g. `LinearMap.instFunLike`,
+        `ContinuousLinearMap.funLike`, `instHAdd`, `instHSMul`,
+        `EquivLike.toFunLike`), emit that projection chain directly without
+        instantiating the wrapper body or unfolding intermediate projections."""
+        store = self.store
+        cur = raw
+        cur_fidx = fidx
+        cur_extra = extra
+        matched = False
+        last_name = None
+        last_idx = 0
+        hops = 0
+        while hops < 8:
+            hops += 1
+            head = cur if is_leaf(cur) else store.head(cur)
+            if (self._leaf_flags(head) & _LF_DELTA) == 0:
+                break
+            j = leaf_index(head)
+            const = store.leaves[j]
+            assert isinstance(const, W_Const)
+            decl = self._leaf_decl(head, const)
+            if decl is None or len(const.levels) != len(decl.levels):
+                break
+            wk = decl.w_kind
+            if not isinstance(wk, W_Definition):
+                break
+            cb = wk._ctor_body
+            if cb is None:
+                cb = wk.init_ctor_body(self.tc.declarations)
+            cm = cb.m
+            if cm < 0 or cb.delegate_const is not None or cb.let_vals is not None:
+                break
+            rule = cb.proj_field_rule(cur_fidx, self.tc.declarations)
+            if rule is None or cur_extra < rule.req_extra:
+                break
+            if rule.target_bvar >= 0:
+                if is_leaf(cur):
+                    break
+                amark = store._spine_top
+                store.unapp_push(cur)
+                na = store._spine_top - amark
+                if na < cm:
+                    store.unapp_pop(amark)
+                    break
+                base = store.spine_arg(amark + na - cm + rule.target_bvar)
+                store.unapp_pop(amark)
+            else:
+                if cm > 0:
+                    if is_leaf(cur):
+                        break
+                    na = 0
+                    t = cur
+                    while na < cm and store.kind(t) == KIND_APP:
+                        t = store.field_a(t)
+                        na += 1
+                    if na < cm:
+                        break
+                base = store.spine_arg(mark + cur_extra - 1 - rule.target_extra)
+            cur_extra -= rule.tail_start
+            names = rule.struct_names
+            indices = rule.field_indices
+            nchain = len(names)
+            if nchain == 1:
+                last_name = names[0]
+                last_idx = indices[0]
+                cur = base
+                cur_fidx = last_idx
+                matched = True
+                continue
+            res = self._emit_proj_chain(base, names, indices)
+            return store.apply_buf_rev(res, mark, cur_extra - 1)
+        if matched:
+            assert last_name is not None
+            res = store.proj(last_name, last_idx, cur)
+            return store.apply_buf_rev(res, mark, cur_extra - 1)
+        return 0
+
+    def _eval_direct_ctor_proj(self, j, const, decl, cb, arg_base, m, pbase, ptop):
+        """Evaluate a direct `_CtorBody` (``cb.delegate_const is None``) with
+        its ``m`` lambda arguments sitting at `_spine_buf[arg_base:arg_base+m]`."""
+        fidxs = self._proj_fidxs
+        fidx = fidxs[ptop - 1]
+        idx = cb.num_params + fidx
+        if idx >= len(cb.args):
+            return 0
+        raw = cb.args[idx]
+        let_vals = cb.let_vals
+        if let_vals is None and ptop == pbase + 1:
+            rule = cb.proj_field_rule(fidx, self.tc.declarations)
+            if rule is not None and rule.req_extra == 0 and rule.target_bvar >= 0:
+                self._proj_popped = 1
+                return self._emit_proj_chain(
+                    self.store.spine_arg(arg_base + rule.target_bvar),
+                    rule.struct_names, rule.field_indices,
+                )
+            self._proj_popped = 1
+            return self._eval_raw_field(
+                j, const, decl, cb, idx, raw, 1, arg_base, m, ptop, 0,
+            )
+        ckey = pack_proj_chain_key(fidxs, pbase, ptop)
+        if ckey != 0:
+            peel = cb.get_peel_result(
+                ckey, fidxs, ptop - (ckey & 7), ptop, self.tc.declarations,
+            )
+            raw_field = peel.raw_field
+            if raw_field is None:
+                return 0
+            popped = peel.popped
+            if peel.bvar_id >= 0 and peel.bvar_id < m:
+                self._proj_popped = popped
+                return self.store.spine_arg(arg_base + peel.bvar_id)
+            cur_nlets = peel.cur_nlets
+            extra = popped - 1
+        else:
+            cur_nlets = 0 if let_vals is None else len(let_vals)
+            raw_field, cur_nlets, extra = cb._peel_ast_expr(
+                raw, cur_nlets, fidxs, pbase, ptop - 1, self.tc.declarations,
+            )
+            popped = 1 + extra
+        if extra == 0 and let_vals is None:
+            rule = cb.proj_field_rule(fidx, self.tc.declarations)
+            if rule is not None and rule.req_extra == 0 and rule.target_bvar >= 0:
+                self._proj_popped = 1
+                return self._emit_proj_chain(
+                    self.store.spine_arg(arg_base + rule.target_bvar),
+                    rule.struct_names, rule.field_indices,
+                )
+        self._proj_popped = popped
+        return self._eval_raw_field(
+            j, const, decl, cb, idx, raw_field,
+            popped, arg_base, m, ptop, cur_nlets,
+        )
+
+    def _eval_delegate_ctor_proj(self, j, const, decl, cb, arg_base, m, pbase, ptop):
+        """Evaluate a delegating `_CtorBody` (`Outer := Inner a_0 ... a_{k-1}`)
+        using cached static projection-chain peel/mask analysis on `_CtorBody`."""
+        store = self.store
+        fidxs = self._proj_fidxs
+        decls = self.tc.declarations
+        inner_decl = cb.delegate_decl
+        assert inner_decl is not None
+        inner_kind = inner_decl.w_kind
+        assert isinstance(inner_kind, W_Definition)
+        inner_cb = inner_kind._ctor_body
+        assert inner_cb is not None
+        inner_m = inner_cb.m
+        ckey = pack_proj_chain_key(fidxs, pbase, ptop)
+        if ckey != 0:
+            pbase_eff = ptop - (ckey & 7)
+            peel = cb.get_peel_result(ckey, fidxs, pbase_eff, ptop, decls)
+            raw_field = peel.raw_field
+            if raw_field is not None:
+                popped = peel.popped
+                self._proj_popped = popped
+                if peel.bvar_id >= 0 and peel.bvar_id < m:
+                    return store.spine_arg(arg_base + peel.bvar_id)
+                return self._eval_raw_field(
+                    j, const, decl, cb, peel.arg_idx, raw_field,
+                    popped, arg_base, m, ptop, peel.cur_nlets,
+                )
+            inner_mask = peel.inner_mask
+            if inner_mask < 0:
+                return 0
+        else:
+            pbase_eff = pbase
+            ibid, ipop = inner_cb.bvar_field_chain(fidxs, pbase, ptop, decls)
+            if ibid >= 0:
+                arg_idx = inner_m - 1 - ibid
+                raw = cb.args[arg_idx]
+                let_vals = cb.let_vals
+                cur_nlets = 0 if let_vals is None else len(let_vals)
+                raw_field, cur_nlets, extra = cb._peel_ast_expr(
+                    raw, cur_nlets, fidxs, pbase, ptop - ipop, decls,
+                )
+                popped = ipop + extra
+                self._proj_popped = popped
+                return self._eval_raw_field(
+                    j, const, decl, cb, arg_idx, raw_field,
+                    popped, arg_base, m, ptop, cur_nlets,
+                )
+            inner_mask = inner_cb.field_mask_chain(fidxs, pbase, ptop, decls)
+            if inner_mask < 0:
+                return 0
+            if inner_m <= 62:
+                if inner_mask == ((1 << inner_m) - 1):
+                    return 0
+                used_cnt = 0
+                tmp_m = inner_mask
+                while tmp_m != 0:
+                    tmp_m &= tmp_m - 1
+                    used_cnt += 1
+                if used_cnt > 8 and used_cnt * 2 > inner_m:
+                    return 0
+        dkey = ((j + 1) << 28) | 1023
+        inner_head = self._proj_field_cache.get(dkey, 0)
+        if inner_head == 0:
+            del_const = cb.delegate_const
+            assert del_const is not None
+            inner_head = store.import_const_term(const, decl, del_const)
+            self._proj_field_cache.set(dkey, inner_head)
+        inner_j = leaf_index(inner_head)
+        inner_const = store.leaves[inner_j]
+        assert isinstance(inner_const, W_Const)
+        save_top = store._spine_top
+        try:
+            let_vals = cb.let_vals
+            if let_vals is None:
+                env_base = arg_base
+                env_total = m
+            else:
+                nlets = len(let_vals)
+                env_total = nlets + m
+                uses = cb.uses_lets
+                assert uses is not None
+                need_mask = 0
+                bid = 0
+                while bid < inner_m:
+                    if inner_mask < 0 or (inner_mask & (1 << bid)) != 0:
+                        need_mask |= uses[inner_m - 1 - bid]
+                    bid += 1
+                env_base = store._spine_top
+                store.ensure_spine_room(env_total)
+                buf = store._spine_buf
+                k = 0
+                while k < m:
+                    buf[env_base + nlets + k] = buf[arg_base + k]
+                    k += 1
+                store._spine_top = env_base + env_total
+                self._eval_cb_let_vals(
+                    const, decl, let_vals, need_mask, env_base, nlets, m,
+                )
+            imark = store._spine_top
+            store.ensure_spine_room(inner_m)
+            buf = store._spine_buf
+            k = 0
+            while k < inner_m:
+                buf[imark + k] = _u32(self.h_prop)
+                k += 1
+            store._spine_top = imark + inner_m
+            args = cb.args
+            bid = 0
+            while bid < inner_m:
+                if inner_mask >= 0 and (inner_mask & (1 << bid)) == 0:
+                    bid += 1
+                    continue
+                arg_ast = args[inner_m - 1 - bid]
+                if isinstance(arg_ast, W_BVar):
+                    obid = arg_ast.id
+                    if 0 <= obid < env_total:
+                        ah = store.spine_arg(env_base + obid)
+                    else:
+                        ah = store.bvar(obid - env_total)
+                else:
+                    if bid < 1023:
+                        akey = ((j + 1) << 28) | bid
+                        ah = self._proj_field_cache.get(akey, 0)
+                        if ah == 0:
+                            ah = store.import_const_term(const, decl, arg_ast)
+                            self._proj_field_cache.set(akey, ah)
+                    else:
+                        ah = store.import_const_term(const, decl, arg_ast)
+                    if env_total > 0 and store.loose_bvar_range(ah) > 0:
+                        if env_total == 1:
+                            ah = store.instantiate(
+                                ah, store.spine_arg(env_base), 0,
+                            )
+                        else:
+                            ah = store.instantiate_multi_buf(
+                                ah, env_base, env_total, 0,
+                            )
+                store._spine_buf[imark + bid] = _u32(ah)
+                bid += 1
+            if inner_cb.delegate_const is not None:
+                return self._eval_delegate_ctor_proj(
+                    inner_j, inner_const, inner_decl, inner_cb,
+                    imark, inner_m, pbase_eff, ptop,
+                )
+            return self._eval_direct_ctor_proj(
+                inner_j, inner_const, inner_decl, inner_cb,
+                imark, inner_m, pbase_eff, ptop,
+            )
+        finally:
+            store.unapp_pop(save_top)
+
+    def _try_lazy_ctor_proj(self, cur, head, pbase, ptop):
+        """When ``cur`` is an application (or nullary leaf) of a `_LF_DELTA`
+        `W_Definition` ``head`` whose stripped body is a constructor application
+        (directly or via delegating `_CtorBody` wrappers), peel pending
+        projection layers on the AST and import/instantiate only the final
+        projected field and the arguments it actually depends on."""
+        store = self.store
+        fidxs = self._proj_fidxs
+        fidx = fidxs[ptop - 1]
+        j = leaf_index(head)
+        const = store.leaves[j]
+        assert isinstance(const, W_Const)
+        decl = self._leaf_decl(head, const)
+        if decl is None or len(const.levels) != len(decl.levels):
+            return 0
+        w_kind = decl.w_kind
+        if not isinstance(w_kind, W_Definition):
+            return 0
+        cb = w_kind._ctor_body
+        if cb is None:
+            cb = w_kind.init_ctor_body(self.tc.declarations)
+        m = cb.m
+        if m < 0:
+            return 0
+        if is_leaf(cur):
+            if m != 0:
+                return 0
+            if cb.delegate_const is not None:
+                return self._eval_delegate_ctor_proj(
+                    j, const, decl, cb, 0, 0, pbase, ptop,
+                )
+            return self._eval_direct_ctor_proj(
+                j, const, decl, cb, 0, 0, pbase, ptop,
+            )
+        mark = store._spine_top
+        store.unapp_push(cur)
+        try:
+            n = store._spine_top - mark
+            if n < m:
+                return 0
+            if cb.delegate_const is not None:
+                if n != m:
+                    return 0
+                return self._eval_delegate_ctor_proj(
+                    j, const, decl, cb, mark, m, pbase, ptop,
+                )
+            idx = cb.num_params + fidx
+            nargs = len(cb.args)
+            if idx >= nargs + (n - m):
+                return 0
+            if idx >= nargs:
+                self._proj_popped = 1
+                return store.spine_arg(mark + (nargs + n - m - 1 - idx))
+            return self._eval_direct_ctor_proj(
+                j, const, decl, cb, mark + n - m, m, pbase, ptop,
+            )
+        finally:
+            store.unapp_pop(mark)
+
+    def try_proj(self, h, cheap_proj=False):
+        """Projection of a constructor application, or 0."""
+        store = self.store
+        raw = store.field_a(h)
+        if cheap_proj or self.tc.tracer.recording:
+            if cheap_proj:
+                struct = self.whnf_core(raw, True)
+            else:
+                struct = self.whnf(raw)
+        else:
+            if is_leaf(raw):
+                struct = _s32(store.leaf_whnf[leaf_index(raw)])
+            else:
+                struct = store.memo(raw, M_WHNF)
+            if struct == 0:
+                return self._try_proj_fused(raw, store.proj_index(h))
+        lit = None
+        if is_leaf(struct):
+            e = store.leaf(struct)
+            if isinstance(e, W_LitStr):
+                lit = e
+        if lit is not None:
+            struct = self.whnf(store.import_term(lit.build_str_expr()))
+        if store.kind(struct) != KIND_APP:
+            return 0
+        head = store.head(struct)
+        if (self._leaf_flags(head) & _LF_CTOR) == 0:
+            return 0
+        return self._extract_ctor_field(struct, head, store.proj_index(h))
+
+    @dont_inline
+    def _try_init_simple_proj_delta(self, ch, ch_j):
+        """Populate `store.leaf_delta_body[ch_j]` on first sight inside
+        `_try_proj_fused` when ``ch`` is a simple argument-picker or
+        projection-wrapper definition, returning the packed tag word or 0."""
+        store = self.store
+        const = store.leaves[ch_j]
+        assert isinstance(const, W_Const)
+        decl = self._leaf_decl(ch, const)
+        if decl is None or len(const.levels) != len(decl.levels):
+            return 0
+        wk = decl.w_kind
+        if not isinstance(wk, W_Definition):
+            return 0
+        sp = wk.simple_proj()
+        if sp < 0:
+            return 0
+        pm = (sp >> 10) & 0x3FF
+        pb = sp & 0x3FF
+        if (sp & (1 << 30)) == 0:
+            packed = _DB_BVAR_TAG | (pm << 32) | pb
+            store.leaf_delta_body[ch_j] = packed
+            return packed
+        if pm >= 256:
+            return 0
+        sname = wk._simple_proj_name
+        assert sname is not None
+        fidx = (sp >> 20) & 0x3FF
+        name_id = store._name_index(sname)
+        proj_packed = store._proj_pack(name_id, fidx)
+        if name_id < (1 << 20) and proj_packed < (1 << 24):
+            packed = (
+                _DB_PROJ_TAG
+                | (pm << 52)
+                | (pb << 44)
+                | (name_id << 24)
+                | proj_packed
+            )
+            store.leaf_delta_body[ch_j] = packed
+            return packed
+        return 0
+
+    def _try_proj_fused(self, raw, fidx0):
+        """Evaluate a projection (or chain of nested projections / projection
+        wrappers) lazily, deferring intermediate `KIND_PROJ` materialization so
+        `_try_lazy_ctor_proj` can peel nested constructor bodies on the AST."""
+        store = self.store
+        pbase = self._proj_fidx_top
+        ptop = pbase
+        fidxs = self._proj_fidxs
+        if ptop == len(fidxs):
+            fidxs = fidxs + ([0] * len(fidxs))
+            self._proj_fidxs = fidxs
+        fidxs[ptop] = fidx0
+        ptop += 1
+        self._proj_fidx_top = ptop
+        cur = raw
+        try:
+            while True:
+                if self.tc.has_limits:
+                    self.tc.tick_wall_time()
+                # Peel uncached nested `KIND_PROJ` records onto `fidxs` instead
+                # of calling `whnf_core` on them and forcing intermediate ctors.
+                while store.kind(cur) == KIND_PROJ:
+                    c_whnf = store.memo(cur, M_WHNF)
+                    if c_whnf != 0:
+                        cur = c_whnf
+                        break
+                    c_core = store.memo(cur, M_WHNF_CORE)
+                    if c_core != 0:
+                        if c_core == cur:
+                            return 0
+                        cur = c_core
+                        continue
+                    fidxs = self._proj_fidxs
+                    if ptop == len(fidxs):
+                        fidxs = fidxs + ([0] * len(fidxs))
+                        self._proj_fidxs = fidxs
+                    fidxs[ptop] = store.proj_index(cur)
+                    ptop += 1
+                    self._proj_fidx_top = ptop
+                    cur = store.field_a(cur)
+                cached = 0
+                if cur != raw:
+                    cached = (
+                        _s32(store.leaf_whnf[leaf_index(cur)])
+                        if is_leaf(cur)
+                        else store.memo(cur, M_WHNF)
+                    )
+                    if cached != 0:
+                        cur = cached
+                k = store.kind(cur)
+                if k == KIND_LET:
+                    cur = self.whnf_core(cur)
+                    continue
+                if k == KIND_APP:
+                    ch = store.head(cur)
+                    if not is_leaf(ch):
+                        if cached == 0:
+                            next_cur = self.whnf_core(cur)
+                            if next_cur != cur:
+                                cur = next_cur
+                                continue
+                    else:
+                        flags = self._leaf_flags(ch)
+                        if cached == 0:
+                            if (flags & (_LF_RECURSOR | _LF_QUOT_LIFT)) != 0:
+                                next_cur = self.whnf_core(cur)
+                                if next_cur != cur:
+                                    cur = next_cur
+                                    continue
+                            elif (flags & _LF_NAT_BINOP) != 0:
+                                reduced = self.try_reduce_nat(cur)
+                                if reduced != 0:
+                                    cur = reduced
+                                    continue
+                        if (flags & _LF_CTOR) != 0:
+                            if ptop == pbase + 1 and cur != raw:
+                                if is_leaf(raw):
+                                    store.leaf_whnf[leaf_index(raw)] = _u32(cur)
+                                else:
+                                    store.set_memo(raw, M_WHNF, cur)
+                            fld = self._extract_ctor_field(
+                                cur, ch, self._proj_fidxs[ptop - 1],
+                            )
+                            if fld == 0:
+                                return 0
+                            ptop -= 1
+                            self._proj_fidx_top = ptop
+                            if ptop == pbase:
+                                return fld
+                            cur = fld
+                            continue
+                        if cached == 0 and (flags & _LF_DELTA) != 0:
+                            ch_j = leaf_index(ch)
+                            packed = store.leaf_delta_body[ch_j]
+                            if packed == 0:
+                                packed = self._try_init_simple_proj_delta(ch, ch_j)
+                            if packed > 0 and (packed >> _DB_TAG_SHIFT) != 0:
+                                tag = packed >> _DB_TAG_SHIFT
+                                if tag == 2:
+                                    pm = (packed >> 52) & 0xFF
+                                    pb = (packed >> 44) & 0xFF
+                                else:
+                                    pm = (packed >> 32) & 0xFFFFFFF
+                                    pb = packed & 0xFFFFFFFF
+                                fn = store.field_a(cur)
+                                parg = 0
+                                if pm == 2 and store.kind(fn) == KIND_APP and store.field_a(fn) == ch:
+                                    parg = store.field_b(cur) if pb == 0 else store.field_b(fn)
+                                elif pm == 1 and fn == ch:
+                                    parg = store.field_b(cur)
+                                else:
+                                    pmark = store._spine_top
+                                    store.unapp_push(cur)
+                                    if store._spine_top - pmark == pm:
+                                        parg = store.spine_arg(pmark + pb)
+                                    store.unapp_pop(pmark)
+                                if parg != 0:
+                                    if tag == 2:
+                                        fidxs = self._proj_fidxs
+                                        if ptop == len(fidxs):
+                                            fidxs = fidxs + ([0] * len(fidxs))
+                                            self._proj_fidxs = fidxs
+                                        fidxs[ptop] = store.proj_index_from_packed(packed & 0xFFFFFF)
+                                        ptop += 1
+                                        self._proj_fidx_top = ptop
+                                    cur = parg
+                                    continue
+                            else:
+                                fld = self._try_lazy_ctor_proj(cur, ch, pbase, ptop)
+                                if fld != 0:
+                                    ptop -= self._proj_popped
+                                    self._proj_fidx_top = ptop
+                                    if ptop == pbase:
+                                        return fld
+                                    cur = fld
+                                    continue
+                            unfolded = self.try_unfold_head(cur)
+                            if unfolded != 0:
+                                cur = unfolded
+                                continue
+                elif k == 0:
+                    if cached == 0 and (self._leaf_flags(cur) & _LF_DELTA) != 0:
+                        fld = self._try_lazy_ctor_proj(cur, cur, pbase, ptop)
+                        if fld != 0:
+                            ptop -= self._proj_popped
+                            self._proj_fidx_top = ptop
+                            if ptop == pbase:
+                                return fld
+                            cur = fld
+                            continue
+                        unfolded = self.try_unfold_head(cur)
+                        if unfolded != 0:
+                            cur = unfolded
+                            continue
+                    e = store.leaf(cur)
+                    if isinstance(e, W_LitStr):
+                        cur = self.whnf(store.import_term(e.build_str_expr()))
+                        continue
+                if ptop == pbase + 1:
+                    if is_leaf(raw):
+                        store.leaf_whnf[leaf_index(raw)] = _u32(cur)
+                    else:
+                        store.set_memo(raw, M_WHNF, cur)
+                return 0
+        finally:
+            self._proj_fidx_top = pbase
