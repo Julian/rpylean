@@ -28,6 +28,7 @@ from rpython.rlib.rbigint import rbigint
 
 from rpylean._eval import eval_closed_scalar
 from rpylean.exceptions import (
+    IncorrectLevelCount,
     InvalidProjection,
     LooseBoundVariable,
 )
@@ -71,6 +72,7 @@ from rpylean.objects import (
     _NAT_SUCC_NAME,
     _PROP_MASK_DONE,
     _PROP_MASK_PLANS,
+    _decl_visible,
     _expr_has_bvar_lt,
     _mk_w_const,
     _mk_w_const1,
@@ -7508,14 +7510,11 @@ class TermStore(object):
         avoiding intermediate `W_Expr` tree allocation."""
         params = decl.levels
         n = len(params)
-        if n == 0 or not target.has_level_param():
-            return self.import_term(target)
         clevels = const.levels
         if len(clevels) != n:
-            raise RuntimeError(
-                "W_Const.infer: expected %s levels, got %s"
-                % (n, len(clevels)),
-            )
+            raise IncorrectLevelCount(const.name, n, len(clevels))
+        if n == 0 or not target.has_level_param():
+            return self.import_term(target)
         # Identity instantiation (e.g. polymorphic decl referring to another
         # at the same universe params): reuse `_store_gen` directly.
         identity = True
@@ -7825,23 +7824,20 @@ class TermStore(object):
         records and a second `instantiate_multi_buf` traversal while
         preserving persistent `_lgen` caches on all closed polymorphic
         subtrees."""
+        params = decl.levels
+        np = len(params)
+        clevels = const.levels
+        if len(clevels) != np:
+            raise IncorrectLevelCount(const.name, np, len(clevels))
         if m == 0 or target.loose_bvar_range() == 0:
             return self.import_const_term(const, decl, target)
         if target.__class__ is W_BVar:
             assert isinstance(target, W_BVar)
             bid = target.id
             return self.spine_arg(arg_base + bid) if bid < m else self.bvar(bid - m)
-        params = decl.levels
-        np = len(params)
-        clevels = const.levels
         has_lp = False
         lgen = 0
         if np > 0 and target.has_level_param():
-            if len(clevels) != np:
-                raise RuntimeError(
-                    "W_Const.infer: expected %s levels, got %s"
-                    % (np, len(clevels)),
-                )
             identity = True
             i = 0
             while i < np:
@@ -14111,6 +14107,8 @@ class Machine(object):
                 struct_decl = self._leaf_decl(type_head, head_const)
             else:
                 struct_decl = find_decl(tc.declarations, struct_name)
+                if struct_decl is not None and not _decl_visible(tc.decl, struct_decl):
+                    struct_decl = None
             if struct_decl is None:
                 raise InvalidProjection.unknown_structure(
                     struct_name, field_index,
@@ -14137,38 +14135,41 @@ class Machine(object):
                     struct_name, field_index, len(struct_kind.ctor_names),
                     self.export(self._materialize(struct, ctx, chain)),
                 )
-            stype = struct_decl.type
-            if isinstance(stype, W_ForAll):
-                is_prop_type = False
-            elif isinstance(stype, W_Sort):
-                if not stype.has_level_param():
-                    is_prop_type = stype.level.eq(W_LEVEL_ZERO)
-                elif len(head_const.levels) == len(struct_decl.levels):
-                    lvl = _subst_level_fast(
-                        stype.level, struct_decl.levels, head_const.levels,
-                    )
-                    is_prop_type = lvl.eq(W_LEVEL_ZERO)
-                else:
-                    ind_type = self.whnf(
-                        store.import_const_term(head_const, struct_decl, stype),
-                    )
-                    ind_sort = store.sort_leaf(ind_type)
-                    is_prop_type = (
-                        ind_sort is not None and ind_sort.level.eq(W_LEVEL_ZERO)
-                    )
-            else:
-                ind_type = self.whnf(
-                    store.import_const_term(head_const, struct_decl, stype),
+            if struct_kind.num_indices != 0:
+                raise InvalidProjection.indexed_structure(
+                    struct_name, field_index, struct_kind.num_indices,
+                    self.export(self._materialize(struct, ctx, chain)),
                 )
-                ind_sort = store.sort_leaf(ind_type)
-                is_prop_type = (
-                    ind_sort is not None and ind_sort.level.eq(W_LEVEL_ZERO)
+            if nt != struct_kind.num_params:
+                raise InvalidProjection.param_count_mismatch(
+                    struct_name, field_index, struct_kind.num_params, nt,
+                    self.export(self._materialize(struct, ctx, chain)),
                 )
 
             ctor_decl = struct_kind._proj_ctor
             if ctor_decl is None:
                 ctor_decl = get_decl(tc.declarations, struct_kind.ctor_names[0])
-                struct_kind.init_proj_cache(ctor_decl)
+                struct_kind.init_proj_cache(struct_decl, ctor_decl)
+            rsort = struct_kind._proj_result_sort
+            if rsort is not None and len(head_const.levels) == len(struct_decl.levels):
+                rlvl = rsort.level
+                if rlvl.is_not_zero():
+                    is_prop_type = False
+                elif not rsort.has_level_param():
+                    is_prop_type = rlvl.eq(W_LEVEL_ZERO)
+                else:
+                    is_prop_type = _subst_level_fast(
+                        rlvl, struct_decl.levels, head_const.levels,
+                    ).eq(W_LEVEL_ZERO)
+            else:
+                st_sort_h = self.whnf(self.infer(struct_type, False))
+                ind_sort = store.sort_leaf(st_sort_h)
+                if ind_sort is None:
+                    raise W_NotASort(
+                        tc, self.export(struct_type),
+                        inferred_type=self.export(st_sort_h),
+                    )
+                is_prop_type = ind_sort.level.eq(W_LEVEL_ZERO)
             fields = struct_kind._proj_fields
             if (not is_prop_type
                     and fields is not None

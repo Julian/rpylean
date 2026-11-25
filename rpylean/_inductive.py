@@ -1080,6 +1080,11 @@ class _Block(object):
             sibling = get_decl(declarations, name)
             if not isinstance(sibling.w_kind, W_Inductive):
                 raise self.fail("%s is not an inductive type" % name.str())
+            if len(sibling.levels) != len(head.levels):
+                raise self.fail(
+                    "%s occurs at the wrong number of universe levels"
+                    % name.str(),
+                )
             index = len(self.members) - self.num_declared + 1
             rec_name = self.first.name.child("rec_%d" % index)
             self.members.append(
@@ -1502,24 +1507,11 @@ def generate(first, tc):
     return block.recursors()
 
 
-class _Cache(object):
-    """The most recently constructed block's recursors."""
-
-    _attrs_ = ['first', 'specs']
-
-    def __init__(self):
-        self.first = None
-        self.specs = None
-
-
-_CACHE = _Cache()
-
-
 def recursors_of(first, tc):
-    """`generate`, remembering the last block it was asked about."""
-    cache = _CACHE
-    if cache.first is not first:
+    """`generate`, remembering the last block checked in ``tc.env``."""
+    env = tc.env
+    if env._inductive_cache_first is not first:
         specs = generate(first, tc)
-        cache.first = first
-        cache.specs = specs
-    return cache.specs
+        env._inductive_cache_first = first
+        env._inductive_cache_specs = specs
+    return env._inductive_cache_specs

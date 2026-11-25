@@ -376,3 +376,139 @@ class TestProj(object):
         )(B.const())
         assert Sig.proj(0, s_decl.const()).infer(env) == A.const()
         assert Sig.proj(1, s_decl.const()).infer(env) == Q.app(Sig.proj(0, s_decl.const()))
+
+    def test_parameterized_prop_projection_non_prop_field_rejected(self):
+        """Issue #37: projecting witness (non-Prop field) out of Exists is rejected."""
+        u = Name.simple("u")
+        u_lvl = u.as_level_param()
+        pred = Name.simple("p")
+        b2, b3 = W_BVar(2), W_BVar(3)
+        Ex = Name.simple("Exists")
+        Ex_intro = Ex.child("intro")
+        # Exists.{u} : (α : Sort u) → (p : α → Prop) → Prop
+        Ex_type = forall(
+            a.binder(type=u_lvl.sort()),
+            pred.binder(type=forall(x.binder(type=b0))(PROP)),
+        )(PROP)
+        # Exists.intro.{u} : (α : Sort u) → (p : α → Prop) → (w : α) → p w → Exists.{u} α p
+        Ex_intro_type = forall(
+            a.binder(type=u_lvl.sort()),
+            pred.binder(type=forall(x.binder(type=b0))(PROP)),
+            x.binder(type=b1),
+            Name.simple("h").binder(type=b1.app(b0)),
+        )(Ex.const([u_lvl]).app(b3, b2))
+        Ex_intro_decl = Ex_intro.constructor(
+            levels=[u], type=Ex_intro_type, num_params=2, num_fields=2, induct=Ex,
+        )
+        Ex_decl = Ex.inductive(
+            levels=[u], type=Ex_type, constructors=[Ex_intro_decl], num_params=2,
+        )
+        True_ = Name.simple("True")
+        True_decl = True_.inductive(type=PROP)
+        nat_decl = NAT.name.inductive(type=TYPE)
+        ex_nat_true = Ex.const([W_LEVEL_ZERO.succ()]).app(
+            NAT, fun(x.binder(type=NAT))(True_.const()),
+        )
+        h_decl = Name.simple("h").axiom(type=ex_nat_true)
+        env = Environment.having([nat_decl, True_decl, Ex_decl, Ex_intro_decl, h_decl])
+
+        # Field 0 (witness : Nat) is non-Prop -> rejected
+        with pytest.raises(InvalidProjection) as e:
+            Ex.proj(0, h_decl.const()).infer(env)
+        assert "cannot project a non-propositional field" in str(e.value)
+
+        # Field 1 (proof : p h.0) depends on non-Prop field 0 -> rejected too
+        with pytest.raises(InvalidProjection) as e2:
+            Ex.proj(1, h_decl.const()).infer(env)
+        assert "cannot project a non-propositional field" in str(e2.value)
+
+    def test_parameterized_prop_projection_prop_field_allowed(self):
+        """And (parameterized Prop structure with Prop fields) still projects cleanly."""
+        b, h1, h2 = names("b", "h1", "h2")
+        b2, b3 = W_BVar(2), W_BVar(3)
+        And = Name.simple("And")
+        And_intro = And.child("intro")
+        And_type = forall(a.binder(type=PROP), b.binder(type=PROP))(PROP)
+        And_intro_type = forall(
+            a.binder(type=PROP),
+            b.binder(type=PROP),
+            h1.binder(type=b1),
+            h2.binder(type=b1),
+        )(And.app(b3, b2))
+        And_intro_decl = And_intro.constructor(
+            type=And_intro_type, num_params=2, num_fields=2, induct=And,
+        )
+        And_decl = And.inductive(
+            type=And_type, constructors=[And_intro_decl], num_params=2,
+        )
+        P_decl = Name.simple("P").axiom(type=PROP)
+        Q_decl = Name.simple("Q").axiom(type=PROP)
+        pq_decl = Name.simple("pq").axiom(type=And.app(P_decl.const(), Q_decl.const()))
+        env = Environment.having([And_decl, And_intro_decl, P_decl, Q_decl, pq_decl])
+        assert And.proj(0, pq_decl.const()).infer(env) == P_decl.const()
+        assert And.proj(1, pq_decl.const()).infer(env) == Q_decl.const()
+
+    def test_whnf_aliased_parameterized_prop_projection_rejected(self):
+        """A parameterized Prop structure whose type goes through a def alias is caught."""
+        MyPred = Name.simple("MyPred").definition(
+            type=W_LEVEL_ZERO.succ().succ().sort(),
+            value=forall(a.binder(type=TYPE))(PROP),
+        )
+        Box = Name.simple("Box")
+        Box_mk = Box.child("mk")
+        Box_mk_type = forall(a.binder(type=TYPE), x.binder(type=b0))(Box.app(b1))
+        Box_mk_decl = Box_mk.constructor(
+            type=Box_mk_type, num_params=1, num_fields=1, induct=Box,
+        )
+        Box_decl = Box.inductive(
+            type=MyPred.const(), constructors=[Box_mk_decl], num_params=1,
+        )
+        nat_decl = NAT.name.inductive(type=TYPE)
+        b_decl = Name.simple("b").axiom(type=Box.app(NAT))
+        env = Environment.having([nat_decl, MyPred, Box_decl, Box_mk_decl, b_decl])
+        with pytest.raises(InvalidProjection) as e:
+            Box.proj(0, b_decl.const()).infer(env)
+        assert "cannot project a non-propositional field" in str(e.value)
+
+    def test_indexed_inductive_projection_rejected(self):
+        """Projecting from a single-ctor indexed inductive is rejected."""
+        nat_decl = NAT.name.inductive(type=TYPE)
+        Idx = Name.simple("Idx")
+        Idx_mk = Idx.child("mk")
+        Idx_type = forall(x.binder(type=NAT))(TYPE)
+        Idx_mk_type = forall(x.binder(type=NAT))(Idx.app(b0))
+        Idx_mk_decl = Idx_mk.constructor(
+            type=Idx_mk_type, num_params=0, num_fields=1, induct=Idx,
+        )
+        Idx_decl = Idx.inductive(
+            type=Idx_type, constructors=[Idx_mk_decl], num_params=0, num_indices=1,
+        )
+        v_decl = Name.simple("v").axiom(type=Idx.app(W_LitNat.int(0)))
+        env = Environment.having([nat_decl, Idx_decl, Idx_mk_decl, v_decl])
+        with pytest.raises(InvalidProjection) as e:
+            Idx.proj(0, v_decl.const()).infer(env)
+        assert "index" in str(e.value)
+
+    def test_polymorphic_sort_structure_projection(self):
+        """Wrap.{u} (α : Sort u) : Sort u allows Type at u=1 and Prop at u=0."""
+        u = Name.simple("u")
+        u_lvl = u.as_level_param()
+        Wrap = Name.simple("Wrap")
+        Wrap_mk = Wrap.child("mk")
+        Wrap_type = forall(a.binder(type=u_lvl.sort()))(u_lvl.sort())
+        Wrap_mk_type = forall(a.binder(type=u_lvl.sort()), x.binder(type=b0))(
+            Wrap.const([u_lvl]).app(b1),
+        )
+        Wrap_mk_decl = Wrap_mk.constructor(
+            levels=[u], type=Wrap_mk_type, num_params=1, num_fields=1, induct=Wrap,
+        )
+        Wrap_decl = Wrap.inductive(
+            levels=[u], type=Wrap_type, constructors=[Wrap_mk_decl], num_params=1,
+        )
+        nat_decl = NAT.name.inductive(type=TYPE)
+        P_decl = Name.simple("P").axiom(type=PROP)
+        w_nat = Name.simple("wn").axiom(type=Wrap.const([W_LEVEL_ZERO.succ()]).app(NAT))
+        w_prop = Name.simple("wp").axiom(type=Wrap.const([W_LEVEL_ZERO]).app(P_decl.const()))
+        env = Environment.having([nat_decl, P_decl, Wrap_decl, Wrap_mk_decl, w_nat, w_prop])
+        assert Wrap.proj(0, w_nat.const()).infer(env) == NAT
+        assert Wrap.proj(0, w_prop.const()).infer(env) == P_decl.const()

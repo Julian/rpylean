@@ -1090,9 +1090,13 @@ class CodeCache(object):
             return node
         name = const.name
         if name.syntactic_eq(W_App._QUOT_LIFT):
+            if len(const.levels) != 2:
+                raise _EvalBail()
             self._consts[const] = _C_QUOT_LIFT
             return _C_QUOT_LIFT
         if name.syntactic_eq(W_App._QUOT_MK):
+            if len(const.levels) != 1:
+                raise _EvalBail()
             node = CCtor(
                 cidx=0,
                 ctor_id=self._ctor_id(name),
@@ -1108,6 +1112,8 @@ class CodeCache(object):
         if decl is None:
             # Don't cache absent declarations: streaming parse may declare them later.
             return COpaque(const)
+        if len(decl.levels) != len(const.levels):
+            raise _EvalBail()
         kind = decl.w_kind
         if isinstance(kind, W_Constructor):
             tag_kind = CTOR_NORMAL
@@ -1178,11 +1184,15 @@ class CodeCache(object):
             # Register before compiling rule RHSs because recursive recursors
             # (Nat.rec, List.rec, ...) reference themselves inside their rules.
             self._consts[const] = node
-            for i in range(nrules):
-                r = kind.rules[i]
-                rhs_node = self.compile_wexpr(r.rhs, level_subst)
-                rules_rhs[i] = rhs_node
-                rules_is_rec[i] = _code_has_rec(rhs_node)
+            try:
+                for i in range(nrules):
+                    r = kind.rules[i]
+                    rhs_node = self.compile_wexpr(r.rhs, level_subst)
+                    rules_rhs[i] = rhs_node
+                    rules_is_rec[i] = _code_has_rec(rhs_node)
+            except:
+                del self._consts[const]
+                raise
             return node
         if isinstance(kind, W_Definition):
             target = kind.get_delta_reduce_target()

@@ -44,7 +44,9 @@ def _safety_of(is_unsafe):
     return SAFETY_UNSAFE if is_unsafe else SAFETY_SAFE
 
 
-_CACHE_GEN_LIMIT = 1 << 31
+# 30-bit cap: COW caches in `machine.py` reserve bits 62..63 (`_COW_OVF_BIT`
+# and sign) and mask slot-0 generations with `_COW_GEN_MASK = 0x3FFFFFFF`.
+_CACHE_GEN_LIMIT = 1 << 30
 
 
 class _CacheGen(object):
@@ -318,8 +320,9 @@ def _error_diagnostic(declaration, name, expr, prefix, message, declarations):
         name = Name.ANONYMOUS
     result = [PLAIN.emit(prefix)]
     result += name.tokens(declarations)
-    result.append(PUNCT.emit(":\n  "))
-    result += expr.tokens(declarations)
+    if expr is not None:
+        result.append(PUNCT.emit(":\n  "))
+        result += expr.tokens(declarations)
     return Diagnostic(result, NO_SPAN, message)
 
 
@@ -2951,6 +2954,9 @@ class W_Expr(_Item):
         """The type of this expression, checking it along the way."""
         return checker.infer(self)
 
+    def subst_levels(self, substs):
+        return self
+
     def open_all_binders(self):
         """
         Open all leading forall binders, instantiating each with a fresh fvar.
@@ -3765,7 +3771,7 @@ def _is_prop_type(expr, constants):
                     if val is not None:
                         # Definition: delta-reduce by applying args to the value.
                         # Apply universe-level substitution from the const's levels.
-                        if decl.levels:
+                        if decl.levels and len(head.levels) == len(decl.levels):
                             substs = {}
                             for i in range(len(decl.levels)):
                                 substs[decl.levels[i]] = head.levels[i]
@@ -4474,7 +4480,7 @@ class W_App(W_Expr):
                 n = len(args)
                 mask = []
                 decl_type = decl.type
-                if decl.levels and current.levels:
+                if decl.levels and len(current.levels) == len(decl.levels):
                     substs = {}
                     for k in range(len(decl.levels)):
                         substs[decl.levels[k]] = current.levels[k]
@@ -5658,7 +5664,7 @@ class _CtorBody(object):
             if not isinstance(node, W_Const):
                 break
             c2_decl = find_decl(decls, node.name)
-            if c2_decl is None:
+            if c2_decl is None or len(node.levels) != len(c2_decl.levels):
                 break
             c2_kind = c2_decl.w_kind
             if isinstance(c2_kind, W_Constructor):
@@ -6231,7 +6237,7 @@ class W_Definition(W_DeclarationKind):
             self._cases_body = _NO_CASES_BODY
             return _NO_CASES_BODY
         target_decl = find_decl(declarations, node.name)
-        if target_decl is None:
+        if target_decl is None or len(node.levels) != len(target_decl.levels):
             self._cases_body = _NO_CASES_BODY
             return _NO_CASES_BODY
         target_kind = target_decl.w_kind
@@ -6378,7 +6384,7 @@ class W_Definition(W_DeclarationKind):
             self._ctor_body = _NO_CTOR_BODY
             return _NO_CTOR_BODY
         target_decl = find_decl(declarations, node.name)
-        if target_decl is None:
+        if target_decl is None or len(node.levels) != len(target_decl.levels):
             self._ctor_body = _NO_CTOR_BODY
             return _NO_CTOR_BODY
         target_kind = target_decl.w_kind
@@ -6743,6 +6749,7 @@ class W_Quotient(W_DeclarationKind):
             if (
                 not isinstance(quot_wk, W_Quotient)
                 or quot_wk.kind != W_Quotient.KIND_TYPE
+                or len(quot_decl.levels) != 1
             ):
                 return W_InvalidQuotient(
                     tc, "missing quotient type declaration `Quot`", type,
@@ -6809,6 +6816,7 @@ class W_Quotient(W_DeclarationKind):
                 if (
                     not isinstance(mk_wk, W_Quotient)
                     or mk_wk.kind != W_Quotient.KIND_CTOR
+                    or len(mk_decl.levels) != 1
                 ):
                     return W_InvalidQuotient(
                         tc, "missing quotient constructor `Quot.mk`", type,
@@ -7020,6 +7028,7 @@ class W_Inductive(W_DeclarationKind):
         'num_nested', 'num_params', 'num_indices',
         'is_reflexive', 'is_recursive', 'ctor_names',
         '_proj_ctor', '_proj_fields', '_proj_field_uses_earlier',
+        '_proj_result_sort',
     ]
 
     def group_key(self, name, safety):
@@ -7072,14 +7081,29 @@ class W_Inductive(W_DeclarationKind):
         self._proj_ctor = None
         self._proj_fields = None
         self._proj_field_uses_earlier = None
+        self._proj_result_sort = None
 
     @dont_inline
-    def init_proj_cache(self, ctor_decl):
-        """Cache the sole constructor and pre-stripped field domain types
-        for fast projection type inference."""
+    def init_proj_cache(self, struct_decl, ctor_decl):
+        """Cache the sole constructor, pre-stripped field domain types, and
+        result sort (after peeling ``num_params`` syntactic binders) for fast
+        projection type inference."""
         self._proj_ctor = ctor_decl
-        cur = ctor_decl.type
         np = self.num_params
+        rsort = None
+        if self.num_indices == 0:
+            rcur = struct_decl.type
+            k = 0
+            while k < np:
+                if not isinstance(rcur, W_ForAll):
+                    rcur = None
+                    break
+                rcur = rcur.body
+                k += 1
+            if isinstance(rcur, W_Sort):
+                rsort = rcur
+        self._proj_result_sort = rsort
+        cur = ctor_decl.type
         ok = True
         k = 0
         while k < np:

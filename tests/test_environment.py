@@ -2262,3 +2262,124 @@ class TestInductiveDagMemos(object):
         # And mismatching second partner must still return False.
         lam_bad = fun(y.binder(type=PROP))(W_BVar(0))
         assert not alpha_eq(lhs, f.app(lam_b1, lam_bad))
+
+
+class TestIssue38UniverseLevelArity(object):
+    """Issue #38: constants with too few or too many universe levels are
+    rejected cleanly with `IncorrectLevelCount` instead of accepted or crashing."""
+
+    def test_too_few_and_too_many_levels_rejected_on_applied_and_bare_const(self):
+        from rpylean.exceptions import IncorrectLevelCount
+
+        u = Name.simple("u")
+        u_lvl = u.as_level_param()
+        u1 = W_LEVEL_ZERO.succ()
+        nat_decl = NAT.name.inductive(type=TYPE)
+        # idPoly.{u} : (α : Sort u) → α → α := fun α x => x
+        idPoly = Name.simple("idPoly")
+        idPoly_decl = idPoly.definition(
+            levels=[u],
+            type=forall(a.binder(type=u_lvl.sort()), x.binder(type=b0))(b1),
+            value=fun(a.binder(type=u_lvl.sort()), x.binder(type=b0))(b0),
+        )
+        # Phantom.{u} : Prop (unused level param!)
+        phantom = Name.simple("Phantom").axiom(levels=[u], type=PROP)
+        # Too few levels on applied const (hits _infer_app_const_ast_buf)
+        bad_few_app = Name.simple("badFewApp").definition(
+            type=NAT, value=idPoly.const([]).app(NAT, W_LitNat.int(0)),
+        )
+        # Too many levels on applied const
+        bad_many_app = Name.simple("badManyApp").definition(
+            type=NAT, value=idPoly.const([u1, u1]).app(NAT, W_LitNat.int(0)),
+        )
+        # Extra level on monomorphic constant
+        bad_mono = Name.simple("badMono").axiom(type=NAT.name.const([u1]))
+        # Unused level param omitted / duplicated
+        bad_phantom_few = Name.simple("badPhantomFew").axiom(type=phantom.name.const([]))
+        bad_phantom_many = Name.simple("badPhantomMany").axiom(
+            type=phantom.name.const([u1, u1]),
+        )
+        # Partial levels (1 of 2) — also tests diagnostic formatting doesn't OOB
+        v = Name.simple("v")
+        pair2 = Name.simple("pair2").axiom(
+            levels=[u, v],
+            type=forall(
+                a.implicit_binder(u_lvl.sort()),
+                x.binder(type=v.as_level_param().sort()),
+            )(PROP),
+        )
+        bad_partial = Name.simple("badPartial").axiom(
+            type=pair2.name.const([u1]).app(NAT, NAT),
+        )
+        env = Environment.having([
+            nat_decl, idPoly_decl, phantom, pair2,
+            bad_few_app, bad_many_app, bad_mono,
+            bad_phantom_few, bad_phantom_many, bad_partial,
+        ])
+        for decl in [
+            bad_few_app, bad_many_app, bad_mono,
+            bad_phantom_few, bad_phantom_many, bad_partial,
+        ]:
+            res = env.type_check_one(decl, measure=False)
+            assert isinstance(res.error, W_InvalidDeclaration), decl.name
+            assert isinstance(res.error.inner, IncorrectLevelCount), decl.name
+            # Rendering diagnostic must not crash on mismatched level counts.
+            text = str(res.error)
+            assert "incorrect number of universe levels" in text
+
+    def test_eval_bails_on_wrong_level_arity(self):
+        from rpylean._eval import eval_closed_scalar
+        from rpylean.environment import TypeChecker
+
+        Bool = Name.simple("Bool")
+        btrue = Bool.child("true").constructor(type=Bool.const(), induct=Bool)
+        Bool_decl = Bool.inductive(type=TYPE, constructors=[btrue])
+        nat_decl = NAT.name.inductive(type=TYPE)
+        env = Environment.having([Bool_decl, btrue, nat_decl])
+        tc = TypeChecker(env, None)
+        try:
+            # `(fun _ : Nat => Bool.true.{0}) 0` must NOT evaluate to `Bool.true.{}`
+            bad_expr = fun(x.binder(type=NAT))(
+                btrue.name.const([W_LEVEL_ZERO]),
+            ).app(W_LitNat.int(0))
+            h = tc.machine.store.import_term(bad_expr)
+            assert eval_closed_scalar(tc.machine, h) == 0
+        finally:
+            tc.free()
+
+
+class TestP0CrashFixes(object):
+    def test_error_diagnostic_handles_none_expr(self):
+        err = W_InvalidRecursorRule(Environment.EMPTY, "bad rule", Name.simple("R"))
+        diag = err.as_diagnostic()
+        assert "bad rule" in diag.format_with(FORMAT_PLAIN)
+
+    def test_fvar_subst_levels_is_noop(self):
+        u = Name.simple("u")
+        u_lvl = u.as_level_param()
+        fv = x.binder(type=NAT).fvar()
+        expr = fv.app(W_Sort(u_lvl))
+        subst = expr.subst_levels({u: W_LEVEL_ZERO})
+        assert subst == fv.app(PROP)
+
+    def test_inductive_cache_isolated_per_environment(self):
+        from rpylean._inductive import recursors_of
+        from rpylean.environment import TypeChecker
+
+        T_name = Name.simple("Solo")
+        c = T_name.child("mk").constructor(type=T_name.const())
+        ind = T_name.inductive(type=PROP, constructors=[c])
+        env1 = Environment.having([ind, c])
+        env2 = Environment.having([ind, c])
+        tc1 = TypeChecker(env1, ind)
+        tc2 = TypeChecker(env2, ind)
+        try:
+            s1 = recursors_of(ind, tc1)
+            assert env1._inductive_cache_first is ind
+            assert env2._inductive_cache_first is None
+            s2 = recursors_of(ind, tc2)
+            assert env2._inductive_cache_first is ind
+            assert s1 is not s2
+        finally:
+            tc1.free()
+            tc2.free()

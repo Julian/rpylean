@@ -254,6 +254,28 @@ class UndeclaredLevelParam(W_Error):
         ]
 
 
+class IncorrectLevelCount(W_Error):
+    """
+    A constant is instantiated with the wrong number of universe levels.
+    """
+
+    _attrs_ = ['name', 'expected', 'got']
+
+    def __init__(self, name, expected, got):
+        self.name = name
+        self.expected = expected
+        self.got = got
+
+    def tokens(self):
+        return [
+            ERROR.emit("incorrect number of universe levels for "),
+            DECL_NAME.emit(self.name.str()),
+            ERROR.emit(
+                ": expected %d, got %d" % (self.expected, self.got)
+            ),
+        ]
+
+
 class InvalidProjection(W_Error):
     """
     A projection expression is invalid.
@@ -397,6 +419,38 @@ class InvalidProjection(W_Error):
                     "cannot project a non-propositional field"
                     " from a propositional structure"
                 )
+            ],
+        )
+
+    @staticmethod
+    def indexed_structure(struct_name, field_index, num_indices, expr):
+        """The inductive type has indices and does not support projections."""
+        return InvalidProjection(
+            struct_name,
+            field_index,
+            expr,
+            [
+                DECL_NAME.emit(struct_name.str()),
+                ERROR.emit(
+                    " is not a structure (it has %d %s)"
+                    % (num_indices, "index" if num_indices == 1 else "indices")
+                ),
+            ],
+        )
+
+    @staticmethod
+    def param_count_mismatch(struct_name, field_index, expected, got, expr):
+        """The projected value's type does not have the structure's parameter count."""
+        return InvalidProjection(
+            struct_name,
+            field_index,
+            expr,
+            [
+                DECL_NAME.emit(struct_name.str()),
+                ERROR.emit(
+                    " expects %d parameter%s, got %d"
+                    % (expected, "" if expected == 1 else "s", got)
+                ),
             ],
         )
 

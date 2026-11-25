@@ -14,6 +14,7 @@ from rpylean._tracer import StreamTracer, Tracer  # noqa: F401 (re-exported)
 from rpylean.exceptions import (
     AlreadyDeclared,
     DuplicateLevels,
+    IncorrectLevelCount,
     MemoryExceeded,
     UndeclaredLevelParam,
     W_Error,
@@ -184,11 +185,16 @@ class TypeChecker(object):
         ``const``, occurring in the declaration under check, names the
         declaration ``target``: verify the declaration may use it.
 
-        It may not use anything declared after it, nor itself, except
-        within its own block (and only what is already in scope at the
-        current stage of checking an inductive block); and it may not
+        It must supply the exact number of universe levels ``target``
+        declares; it may not use anything declared after it, nor itself,
+        except within its own block (and only what is already in scope at
+        the current stage of checking an inductive block); and it may not
         use anything less safe than it is.
         """
+        if len(const.levels) != len(target.levels):
+            raise IncorrectLevelCount(
+                const.name, len(target.levels), len(const.levels),
+            )
         current = self.decl
         if current is None:
             return
@@ -273,6 +279,7 @@ class Environment(object):
         'max_wall_time', 'max_memory',
         'cow_mode',
         '_code_cache', '_groups',
+        '_inductive_cache_first', '_inductive_cache_specs',
     ]
     # `declarations` is fully immutable: the reference is set in
     # `__init__` and never reassigned (the dict's *contents* are
@@ -298,6 +305,8 @@ class Environment(object):
         # Block name (see `W_Declaration.group_key`) -> group id, created
         # lazily when ordered registration encounters a block member.
         self._groups = None
+        self._inductive_cache_first = None
+        self._inductive_cache_specs = None
 
     @not_rpython
     def __getitem__(self, value):
