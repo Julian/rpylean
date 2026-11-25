@@ -4,14 +4,18 @@ Structure projection and `_CtorBody` lazy/fused projection mixin for `Machine`.
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
+from rpylean._analyses import (
+    _expr_has_bvar_lt,
+    init_ctor_body,
+    pack_proj_chain_key,
+    simple_proj,
+)
 from rpylean.objects import (
     W_BVar,
     W_Const,
     W_Constructor,
     W_Definition,
     W_LitStr,
-    _expr_has_bvar_lt,
-    pack_proj_chain_key,
 )
 
 from rpylean._machine._ll import (
@@ -253,7 +257,7 @@ class _ProjMixin(object):
                 break
             cb = wk._ctor_body
             if cb is None:
-                cb = wk.init_ctor_body(self.tc.declarations)
+                cb = init_ctor_body(wk, self.tc.declarations)
             cm = cb.m
             if cm < 0 or cb.delegate_const is not None or cb.let_vals is not None:
                 break
@@ -529,7 +533,7 @@ class _ProjMixin(object):
             return 0
         cb = w_kind._ctor_body
         if cb is None:
-            cb = w_kind.init_ctor_body(self.tc.declarations)
+            cb = init_ctor_body(w_kind, self.tc.declarations)
         m = cb.m
         if m < 0:
             return 0
@@ -612,7 +616,7 @@ class _ProjMixin(object):
         wk = decl.w_kind
         if not isinstance(wk, W_Definition):
             return 0
-        sp = wk.simple_proj()
+        sp = simple_proj(wk)
         if sp < 0:
             return 0
         pm = (sp >> 10) & 0x3FF

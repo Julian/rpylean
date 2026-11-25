@@ -6,6 +6,7 @@ and import-time factories for `Machine`.
 from rpython.rlib.objectmodel import always_inline, dont_inline
 from rpython.rlib.rbigint import rbigint
 
+from rpylean._analyses import init_cases_body, simple_minor
 from rpylean._eval import eval_closed_scalar
 from rpylean._tracer import (
     KLIKE_BAIL_CTORS,
@@ -656,7 +657,7 @@ class _WhnfMixin(object):
                 assert isinstance(dkind, W_Definition)
                 cases = dkind._cases_body
                 if cases is None:
-                    cases = dkind.init_cases_body(self.tc.declarations)
+                    cases = init_cases_body(dkind, self.tc.declarations)
                 if cases.m >= 0:
                     store.leaf_head_kind[j] = _u32(
                         _s32(store.leaf_head_kind[j]) | _LF_CASES,
@@ -977,8 +978,8 @@ class _WhnfMixin(object):
             nf = rule.num_fields
             lo = n_ctor - (ctor_kind.num_params + nf)
             hi = n_ctor - 1 - ctor_kind.num_params
-            sminor = rule.simple_minor(
-                decl, rec.num_params, rec.num_motives, rec.num_minors, rec.num_indices,
+            sminor = simple_minor(
+                rule, decl, rec.num_params, rec.num_motives, rec.num_minors, rec.num_indices,
             )
             if sminor >= 0 and lo >= 0:
                 if tc.tracer.recording:

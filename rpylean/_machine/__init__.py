@@ -5,6 +5,11 @@
 from rpython.rlib.objectmodel import dont_inline, import_from_mixin
 from rpython.rlib.rstack import stack_almost_full
 
+from rpylean._analyses import (
+    _PROP_MASK_DONE,
+    _PROP_MASK_PLANS,
+    init_prop_mask,
+)
 from rpylean.exceptions import LooseBoundVariable
 from rpylean.objects import (
     NAT,
@@ -29,8 +34,6 @@ from rpylean.objects import (
     _BOOL_FALSE,
     _BOOL_TRUE,
     _NAT_SUCC_NAME,
-    _PROP_MASK_DONE,
-    _PROP_MASK_PLANS,
     _next_cache_gen,
     find_decl,
     is_nat_binop,
@@ -290,7 +293,7 @@ class Machine(object):
                 return _PROP_MASK_DONE
             dm = decl._prop_mask
             if dm == 0:
-                dm = decl.init_prop_mask(self.tc.declarations)
+                dm = init_prop_mask(decl, self.tc.declarations)
             if dm > 0:
                 store.leaf_prop_mask[j] = dm
                 return dm

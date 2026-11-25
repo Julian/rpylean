@@ -5,6 +5,7 @@ equality mixin and factory for `Machine`.
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
+from rpylean._analyses import init_ctor_body
 from rpylean._eval import eval_closed_scalar
 from rpylean.objects import (
     HINT_ABBREV,
@@ -268,7 +269,7 @@ class _DefEqMixin(object):
             return False
         cb = wk._ctor_body
         if cb is None:
-            cb = wk.init_ctor_body(self.tc.declarations)
+            cb = init_ctor_body(wk, self.tc.declarations)
         return cb.m >= 0
 
     def _proj_lazy_eq(self, h1, h2, depth):

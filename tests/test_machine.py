@@ -660,6 +660,7 @@ class TestU32Map(object):
             store.free()
 
     def test_recursive_rec_rule_simple_minor(self):
+        from rpylean._analyses import simple_minor
         from rpylean.objects import W_RecRule, W_BVar, W_Lambda, W_LEVEL_ZERO
         u = Name.simple("u")
         v = Name.simple("v")
@@ -683,12 +684,12 @@ class TestU32Map(object):
         )
         rhs = wrap_lams(6, W_BVar(2).app(W_BVar(1)).app(W_BVar(0)).app(rec_call))
         rule = W_RecRule(Name.from_str("MyList.cons"), 2, rhs)
-        assert rule.simple_minor(rec_decl, 1, 1, 2, 0) == 1
+        assert simple_minor(rule, rec_decl, 1, 1, 2, 0) == 1
         assert rule._rec_fields == [1]
 
         # Indexed recursor rejects recursive fast path
         rule_idx = W_RecRule(Name.from_str("MyList.cons"), 2, rhs)
-        assert rule_idx.simple_minor(rec_decl, 1, 1, 2, 1) == -1
+        assert simple_minor(rule_idx, rec_decl, 1, 1, 2, 1) == -1
         assert rule_idx._rec_fields is None
 
         # Wrong universe levels on recursive call rejects fast path
@@ -699,7 +700,7 @@ class TestU32Map(object):
         )
         bad_rhs = wrap_lams(6, W_BVar(2).app(W_BVar(1)).app(W_BVar(0)).app(bad_call))
         rule_bad = W_RecRule(Name.from_str("MyList.cons"), 2, bad_rhs)
-        assert rule_bad.simple_minor(rec_decl, 1, 1, 2, 0) == -1
+        assert simple_minor(rule_bad, rec_decl, 1, 1, 2, 0) == -1
         assert rule_bad._rec_fields is None
 
 
@@ -1386,11 +1387,11 @@ class TestJointCheckAndInferExpected(object):
             tc.free()
 
     def test_static_prop_mask_soundness_and_plans(self):
+        from rpylean._analyses import _PROP_MASK_DONE
         from rpylean.environment import Environment, TypeChecker
         from rpylean.objects import (
             PROP,
             W_LEVEL_ZERO,
-            _PROP_MASK_DONE,
         )
 
         u_name = Name.simple("u")
@@ -2198,7 +2199,8 @@ class TestJointCheckAndInferExpected(object):
             assert m.try_proj(pl1, False) == store.import_term(dead_let.name.const().app(A))
 
             # 7. Self-recursive cycle terminates cleanly with _NO_CTOR_BODY (m == -1).
-            assert cyc.w_kind.init_ctor_body(tc.declarations).m == -1
+            from rpylean._analyses import init_ctor_body
+            assert init_ctor_body(cyc.w_kind, tc.declarations).m == -1
         finally:
             tc.free()
 

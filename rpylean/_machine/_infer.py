@@ -4,6 +4,7 @@ Core closed/open/application/binder/projection type inference mixin for `Machine
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
+from rpylean._analyses import init_proj_cache
 from rpylean.exceptions import InvalidProjection, LooseBoundVariable
 from rpylean.objects import (
     SAFETY_SAFE,
@@ -1344,7 +1345,7 @@ class _InferMixin(object):
             ctor_decl = struct_kind._proj_ctor
             if ctor_decl is None:
                 ctor_decl = get_decl(tc.declarations, struct_kind.ctor_names[0])
-                struct_kind.init_proj_cache(struct_decl, ctor_decl)
+                init_proj_cache(struct_kind, struct_decl, ctor_decl)
             rsort = struct_kind._proj_result_sort
             if rsort is not None and len(head_const.levels) == len(struct_decl.levels):
                 rlvl = rsort.level
