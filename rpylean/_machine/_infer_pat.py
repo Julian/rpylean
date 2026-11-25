@@ -5,7 +5,8 @@ for `Machine`.
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
-from rpylean.objects import W_BVar, W_ForAll, W_TypeError
+from rpylean.exceptions import W_TypeError
+from rpylean.objects import W_BVar, W_ForAll
 
 from rpylean._machine._ll import (
     KIND_APP,

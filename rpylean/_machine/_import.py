@@ -5,12 +5,11 @@ AST import/export mixin and COW/non-COW import factory for `TermStore`.
 from rpython.rlib.objectmodel import always_inline, dont_inline
 from rpython.rlib.rstack import stack_almost_full
 
-from rpylean.exceptions import IncorrectLevelCount
+from rpylean.exceptions import IncorrectLevelCount, W_DeepRecursion
 from rpylean.objects import (
     W_App,
     W_BVar,
     W_Const,
-    W_DeepRecursion,
     W_FVar,
     W_ForAll,
     W_Lambda,

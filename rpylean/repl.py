@@ -5,6 +5,7 @@ Interactive REPL for rpylean.
 from __future__ import print_function
 from rpython.rlib.rfile import create_stdio
 
+from rpylean._pretty import decl_tokens, name_tokens
 from rpylean._rlib import rlineedit
 from rpylean._tokens import (
     DEFAULT_THEME,
@@ -96,7 +97,7 @@ def _lookup_decl(env, name_str, stderrw):
 @command(["dump", "d"], help="Dump the current environment.")
 def dump(env, _, __, stdoutw, ___):
     for each in env.public():
-        stdoutw.writeline(each.tokens(env.declarations))
+        stdoutw.writeline(decl_tokens(each, env.declarations))
 
 
 @command(
@@ -155,7 +156,7 @@ def print_decl(env, args, _, stdoutw, stderrw):
     declaration = _lookup_decl(env, args[0], stderrw)
     if declaration is None:
         return
-    stdoutw.writeline(declaration.tokens(env.declarations))
+    stdoutw.writeline(decl_tokens(declaration, env.declarations))
 
 
 @command(
@@ -206,7 +207,7 @@ def names(env, args, stdin, stdoutw, stderrw):
             names = [name for name in names if name.str().startswith(arg)]
 
     for name in names:
-        stdoutw.writeline(name.tokens(env.declarations))
+        stdoutw.writeline(name_tokens(name, env.declarations))
 
 
 @command(["help", "commands", "?"], help="Show the available REPL commands.")

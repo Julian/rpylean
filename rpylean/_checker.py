@@ -10,6 +10,7 @@ from rpython.rlib import debug, rgc
 from rpython.rlib.objectmodel import we_are_translated
 
 from rpylean import _gcstats, _parallel, _progress
+from rpylean._pretty import name_tokens
 from rpylean._printers import Printer
 from rpylean._rlib.rcli import UsageError
 from rpylean._tokens import BufferTokenWriter
@@ -146,7 +147,7 @@ def _write_slow_row(writer, decl, env, result):
             result.peak_growth,
         ),
     )
-    writer.writeline(decl.name.tokens(env.declarations))
+    writer.writeline(name_tokens(decl.name, env.declarations))
 
 
 def _check_one_traced(env, decl, printer, measure):

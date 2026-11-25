@@ -13,6 +13,8 @@ from rpython.rlib.streamio import fdopen_as_stream, open_file_as_stream
 
 from rpylean import _format, _gcstats, _progress, parser
 from rpylean._checker import _CheckRun
+from rpylean._lookup import Resolver, set_resolver
+from rpylean._pretty import decl_tokens
 from rpylean._rlib.rcli import CLI, UsageError
 from rpylean._rlib.rterminal import terminal_width
 from rpylean._tokens import writer_from_arg
@@ -20,7 +22,7 @@ from rpylean.environment import Environment
 from rpylean.exceptions import ExportError
 from rpylean.exporter import Exporter
 from rpylean.ffi import FFI, detect_prefix, read_constant_info
-from rpylean.objects import Name, Resolver, name_dict, set_resolver
+from rpylean.objects import Name, name_dict
 from rpylean.parser import EnvironmentBuilder, from_export
 
 
@@ -328,7 +330,7 @@ def dump(self, args, stdin, stdout, stderr):
         return 0
     declarations = env.only([Name.from_str(each) for each in args.varargs])
     for each in declarations:
-        stdoutw.writeline(each.tokens(env.declarations))
+        stdoutw.writeline(decl_tokens(each, env.declarations))
     return 0
 
 

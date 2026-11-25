@@ -10,7 +10,14 @@ from rpylean._analyses import (
     _PROP_MASK_PLANS,
     init_prop_mask,
 )
-from rpylean.exceptions import LooseBoundVariable
+from rpylean._lookup import find_decl
+from rpylean.exceptions import (
+    LooseBoundVariable,
+    W_DeepRecursion,
+    W_NotAProp,
+    W_NotASort,
+    W_TypeError,
+)
 from rpylean.objects import (
     NAT,
     NAT_ZERO,
@@ -21,21 +28,16 @@ from rpylean.objects import (
     W_BVar,
     W_Const,
     W_Constructor,
-    W_DeepRecursion,
     W_Definition,
     W_FVar,
     W_ForAll,
     W_LEVEL_ZERO,
     W_Lambda,
-    W_NotAProp,
-    W_NotASort,
     W_Recursor,
-    W_TypeError,
     _BOOL_FALSE,
     _BOOL_TRUE,
     _NAT_SUCC_NAME,
     _next_cache_gen,
-    find_decl,
     is_nat_binop,
 )
 

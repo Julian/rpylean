@@ -4,6 +4,7 @@ Streaming per-declaration pretty-printers for `rpylean check`.
 
 from __future__ import print_function
 
+from rpylean._pretty import decl_tokens, name_tokens
 from rpylean._rlib.rcli import UsageError
 from rpylean._tokens import (
     ERROR, FORMAT_PLAIN, HEAT_0, HEAT_1, HEAT_2, HEAT_3, HEAT_4, PLAIN,
@@ -79,7 +80,7 @@ class _DeclPrinter(Printer):
     _attrs_ = []
 
     def before(self, env, decl):
-        self.writer.writeline(decl.tokens(env.declarations))
+        self.writer.writeline(decl_tokens(decl, env.declarations))
 
 
 class _NamePrinter(Printer):
@@ -88,7 +89,7 @@ class _NamePrinter(Printer):
     _attrs_ = []
 
     def before(self, env, decl):
-        self.writer.write(decl.name.tokens(env.declarations))
+        self.writer.write(name_tokens(decl.name, env.declarations))
         self.writer.write([PLAIN.emit(" ... ")])
         self.writer.flush()
 

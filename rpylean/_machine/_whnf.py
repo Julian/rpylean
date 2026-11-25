@@ -8,6 +8,7 @@ from rpython.rlib.rbigint import rbigint
 
 from rpylean._analyses import init_cases_body, simple_minor
 from rpylean._eval import eval_closed_scalar
+from rpylean._lookup import constructor_decls, find_decl, get_decl
 from rpylean._tracer import (
     KLIKE_BAIL_CTORS,
     KLIKE_BAIL_DEFEQ,
@@ -29,8 +30,6 @@ from rpylean.objects import (
     _NAT_REC_NAME,
     _NAT_SUCC_NAME,
     _mk_w_litnat,
-    find_decl,
-    get_decl,
     nat_binop_value,
 )
 
@@ -1200,7 +1199,7 @@ class _WhnfMixin(object):
             return 0
         if not type_const.name.syntactic_eq(induct_name):
             return 0
-        ctor_decl = ind.constructor_decls(tc.declarations)[0]
+        ctor_decl = constructor_decls(ind, tc.declarations)[0]
         ctor_kind = ctor_decl.w_kind
         assert isinstance(ctor_kind, W_Constructor)
         num_params = ctor_kind.num_params

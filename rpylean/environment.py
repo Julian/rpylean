@@ -9,33 +9,327 @@ from rpython.rlib import rgc
 from rpython.rlib.objectmodel import not_rpython, we_are_translated
 
 from rpylean import _gcstats
+from rpylean._inductive import (
+    check_constructor,
+    check_inductive,
+    check_recursor,
+)
+from rpylean._lookup import find_decl
 from rpylean._rlib import r_dict_eq
 from rpylean._tracer import StreamTracer, Tracer  # noqa: F401 (re-exported)
 from rpylean.exceptions import (
     AlreadyDeclared,
     DuplicateLevels,
     IncorrectLevelCount,
-    MemoryExceeded,
+    LooseBoundVariable,
     UndeclaredLevelParam,
+    W_CheckError,
     W_Error,
     W_InvalidDeclaration,
-    WallTimeExceeded,
+    W_InvalidQuotient,
+    W_MemoryError,
+    W_NotASort,
+    W_NotYetDeclared,
+    W_UnsafeReference,
+    W_WallTimeError,
 )
 from rpylean.machine import acquire, release
 from rpylean.objects import (
+    PROP,
     STAGE_ALL,
     STAGE_IND_ONLY,
     STAGE_PRE_BLOCK,
     Name,
-    W_CheckError,
+    W_Axiom,
     W_Constructor,
+    W_Definition,
     W_Inductive,
-    W_MemoryError,
-    W_NotYetDeclared,
-    W_UnsafeReference,
-    W_WallTimeError,
+    W_Opaque,
+    W_Quotient,
+    W_Recursor,
+    W_Sort,
+    W_Theorem,
+    _mk_app,
+    _mk_w_bvar,
+    _mk_w_forall,
     name_dict,
+    name_eq,
 )
+
+
+_QUOT_NAME = Name.simple("Quot")
+_QUOT_MK_NAME = _QUOT_NAME.child("mk")
+_QUOT_LIFT_NAME = _QUOT_NAME.child("lift")
+_QUOT_IND_NAME = _QUOT_NAME.child("ind")
+_EQ_NAME = Name.simple("Eq")
+
+
+def _pi(binders, body):
+    result = body
+    i = len(binders) - 1
+    while i >= 0:
+        result = _mk_w_forall(binders[i], result)
+        i -= 1
+    return result
+
+
+def _check_eq_for_quot(tc):
+    """Verify ``Eq`` and its single constructor match Lean's prelude ``Eq``,
+    as required by Lean's kernel before introducing ``Quot.lift``."""
+    eq_decl = find_decl(tc.declarations, _EQ_NAME)
+    if eq_decl is None:
+        return "missing inductive `Eq`"
+    eq_ind = eq_decl.w_kind
+    if not isinstance(eq_ind, W_Inductive):
+        return "missing inductive `Eq`"
+    if len(eq_decl.levels) != 1:
+        return "`Eq` must have 1 universe parameter"
+    eq_u = eq_decl.levels[0].as_level_param()
+    tc.check_reference(_EQ_NAME.const([eq_u]), eq_decl)
+    if len(eq_ind.ctor_names) != 1:
+        return "`Eq` must have 1 constructor"
+    alpha = Name.simple("α")
+    anon = Name.ANONYMOUS
+    expected_eq_type = _pi(
+        [
+            alpha.implicit_binder(eq_u.sort()),
+            anon.binder(_mk_w_bvar(0)),
+            anon.binder(_mk_w_bvar(1)),
+        ],
+        PROP,
+    )
+    if not tc.def_eq(eq_decl.type, expected_eq_type):
+        return "`Eq` does not have the expected type"
+    eq_refl = find_decl(tc.declarations, eq_ind.ctor_names[0])
+    if (
+        eq_refl is None
+        or not isinstance(eq_refl.w_kind, W_Constructor)
+        or (
+            tc.decl is not None
+            and tc.decl.index >= 0
+            and eq_refl.index >= tc.decl.index
+        )
+    ):
+        return "missing constructor for `Eq`"
+    if len(eq_refl.levels) != 1:
+        return "`Eq` constructor must have 1 universe parameter"
+    refl_u = eq_refl.levels[0].as_level_param()
+    a = Name.simple("a")
+    eq_refl_ret = _mk_app(
+        _mk_app(_mk_app(_EQ_NAME.const([refl_u]), _mk_w_bvar(1)), _mk_w_bvar(0)),
+        _mk_w_bvar(0),
+    )
+    expected_refl_type = _pi(
+        [
+            alpha.implicit_binder(refl_u.sort()),
+            a.binder(_mk_w_bvar(0)),
+        ],
+        eq_refl_ret,
+    )
+    if not tc.def_eq(eq_refl.type, expected_refl_type):
+        return "`Eq` constructor does not have the expected type"
+    return None
+
+
+def _check_quotient(w_kind, type, tc):
+    type_type = type.infer(tc)
+    if not isinstance(type_type.whnf(tc), W_Sort):
+        return W_NotASort(tc, type, inferred_type=type_type, name=None)
+    decl = tc.decl
+    if decl is None:
+        return None
+    kind = w_kind.kind
+    if kind == W_Quotient.KIND_TYPE:
+        expected_name = _QUOT_NAME
+        expected_nlevels = 1
+    elif kind == W_Quotient.KIND_CTOR:
+        expected_name = _QUOT_MK_NAME
+        expected_nlevels = 1
+    elif kind == W_Quotient.KIND_LIFT:
+        expected_name = _QUOT_LIFT_NAME
+        expected_nlevels = 2
+    elif kind == W_Quotient.KIND_IND:
+        expected_name = _QUOT_IND_NAME
+        expected_nlevels = 1
+    else:
+        return W_InvalidQuotient(tc, "unknown quotient kind", type)
+
+    if not name_eq(decl.name, expected_name):
+        return W_InvalidQuotient(
+            tc, "quotient kind does not match declaration name", type,
+        )
+    if len(decl.levels) != expected_nlevels:
+        return W_InvalidQuotient(
+            tc, "unexpected number of universe parameters", type,
+        )
+
+    u = decl.levels[0].as_level_param()
+    sort_u = u.sort()
+    alpha = Name.simple("α")
+    r = Name.simple("r")
+    a = Name.simple("a")
+    anon = Name.ANONYMOUS
+    r_type = _pi(
+        [anon.binder(_mk_w_bvar(0)), anon.binder(_mk_w_bvar(1))],
+        PROP,
+    )
+
+    if kind == W_Quotient.KIND_TYPE:
+        expected = _pi(
+            [alpha.implicit_binder(sort_u), r.binder(r_type)],
+            sort_u,
+        )
+    else:
+        quot_decl = find_decl(tc.declarations, _QUOT_NAME)
+        if quot_decl is None:
+            return W_InvalidQuotient(
+                tc, "missing quotient type declaration `Quot`", type,
+            )
+        quot_wk = quot_decl.w_kind
+        if (
+            not isinstance(quot_wk, W_Quotient)
+            or quot_wk.kind != W_Quotient.KIND_TYPE
+            or len(quot_decl.levels) != 1
+        ):
+            return W_InvalidQuotient(
+                tc, "missing quotient type declaration `Quot`", type,
+            )
+        quot_u = _QUOT_NAME.const([u])
+        tc.check_reference(quot_u, quot_decl)
+        if kind == W_Quotient.KIND_CTOR:
+            expected = _pi(
+                [
+                    alpha.implicit_binder(sort_u),
+                    r.binder(r_type),
+                    a.binder(_mk_w_bvar(1)),
+                ],
+                _mk_app(_mk_app(quot_u, _mk_w_bvar(2)), _mk_w_bvar(1)),
+            )
+        elif kind == W_Quotient.KIND_LIFT:
+            eq_err = _check_eq_for_quot(tc)
+            if eq_err is not None:
+                return W_InvalidQuotient(tc, eq_err, type)
+            v = decl.levels[1].as_level_param()
+            sort_v = v.sort()
+            beta = Name.simple("β")
+            f = Name.simple("f")
+            b = Name.simple("b")
+            f_type = _pi([anon.binder(_mk_w_bvar(2))], _mk_w_bvar(1))
+            eq_v = _EQ_NAME.const([v])
+            r_a_b = _mk_app(_mk_app(_mk_w_bvar(4), _mk_w_bvar(1)), _mk_w_bvar(0))
+            fa = _mk_app(_mk_w_bvar(3), _mk_w_bvar(2))
+            fb = _mk_app(_mk_w_bvar(3), _mk_w_bvar(1))
+            eq_fa_fb = _mk_app(_mk_app(_mk_app(eq_v, _mk_w_bvar(4)), fa), fb)
+            sanity = _pi(
+                [
+                    a.binder(_mk_w_bvar(3)),
+                    b.binder(_mk_w_bvar(4)),
+                    anon.binder(r_a_b),
+                ],
+                eq_fa_fb,
+            )
+            quot_a_r = _mk_app(_mk_app(quot_u, _mk_w_bvar(4)), _mk_w_bvar(3))
+            expected = _pi(
+                [
+                    alpha.implicit_binder(sort_u),
+                    r.implicit_binder(r_type),
+                    beta.implicit_binder(sort_v),
+                    f.binder(f_type),
+                    anon.binder(sanity),
+                    anon.binder(quot_a_r),
+                ],
+                _mk_w_bvar(3),
+            )
+        else:
+            mk_decl = find_decl(tc.declarations, _QUOT_MK_NAME)
+            if mk_decl is None:
+                return W_InvalidQuotient(
+                    tc, "missing quotient constructor `Quot.mk`", type,
+                )
+            mk_wk = mk_decl.w_kind
+            if (
+                not isinstance(mk_wk, W_Quotient)
+                or mk_wk.kind != W_Quotient.KIND_CTOR
+                or len(mk_decl.levels) != 1
+            ):
+                return W_InvalidQuotient(
+                    tc, "missing quotient constructor `Quot.mk`", type,
+                )
+            quot_mk_u = _QUOT_MK_NAME.const([u])
+            tc.check_reference(quot_mk_u, mk_decl)
+            beta = Name.simple("β")
+            q = Name.simple("q")
+            beta_type = _pi(
+                [anon.binder(_mk_app(_mk_app(quot_u, _mk_w_bvar(1)), _mk_w_bvar(0)))],
+                PROP,
+            )
+            quot_mk_a = _mk_app(
+                _mk_app(_mk_app(quot_mk_u, _mk_w_bvar(3)), _mk_w_bvar(2)),
+                _mk_w_bvar(0),
+            )
+            mk_hyp = _pi(
+                [a.binder(_mk_w_bvar(2))],
+                _mk_app(_mk_w_bvar(1), quot_mk_a),
+            )
+            quot_a_r = _mk_app(_mk_app(quot_u, _mk_w_bvar(3)), _mk_w_bvar(2))
+            expected = _pi(
+                [
+                    alpha.implicit_binder(sort_u),
+                    r.implicit_binder(r_type),
+                    beta.implicit_binder(beta_type),
+                    anon.binder(mk_hyp),
+                    q.binder(quot_a_r),
+                ],
+                _mk_app(_mk_w_bvar(2), _mk_w_bvar(0)),
+            )
+
+    if not tc.def_eq(type, expected):
+        return W_InvalidQuotient(
+            tc, "quotient type does not match Lean's specification", type,
+        )
+    return None
+
+
+def check_declaration(decl, tc):
+    """Type-check ``decl`` using ``tc``; returns a `W_CheckError` or ``None``."""
+    if decl.type.loose_bvar_range() > 0:
+        raise LooseBoundVariable(decl.type.loose_bvar_range() - 1)
+    wk = decl.w_kind
+    try:
+        if isinstance(wk, W_Definition):
+            error = tc.machine.check_value(decl.type, wk.value, False)
+        elif isinstance(wk, W_Theorem):
+            value = wk.value
+            assert value is not None
+            error = tc.machine.check_value(decl.type, value, True)
+        elif isinstance(wk, W_Opaque):
+            value = wk.value
+            assert value is not None
+            error = tc.machine.check_value(decl.type, value, False)
+        elif isinstance(wk, W_Axiom):
+            type_type = decl.type.infer(tc)
+            if not isinstance(type_type.whnf(tc), W_Sort):
+                error = W_NotASort(tc, decl.type, inferred_type=type_type, name=None)
+            else:
+                error = None
+        elif isinstance(wk, W_Quotient):
+            error = _check_quotient(wk, decl.type, tc)
+        elif isinstance(wk, W_Inductive):
+            error = check_inductive(wk, decl.type, tc)
+        elif isinstance(wk, W_Constructor):
+            error = check_constructor(wk, decl.type, tc)
+        elif isinstance(wk, W_Recursor):
+            error = check_recursor(wk, decl.type, tc)
+        else:
+            error = None
+    except W_CheckError as error:
+        error.name = decl.name
+        error.declaration = decl
+        return error
+    if error is not None:
+        error.name = decl.name
+        error.declaration = decl
+    return error
 
 
 def _check_duplicate_levels(name, levels):
@@ -159,9 +453,8 @@ class TypeChecker(object):
         if max_wall_time > 0.0:
             elapsed = clock() - self.start_time
             if elapsed > max_wall_time:
-                raise WallTimeExceeded(
-                    self.decl, elapsed, max_wall_time,
-                )
+                name = self.decl.name if self.decl is not None else Name.ANONYMOUS
+                raise W_WallTimeError(name, elapsed, max_wall_time)
         if max_memory > 0:
             # Two triggers: live heap above the cap (even a major
             # collection can't shrink below this), or this decl pushing
@@ -171,14 +464,12 @@ class TypeChecker(object):
             # the thing that actually drives the machine into swap).
             live = _gcstats.live_memory()
             if live > max_memory:
-                raise MemoryExceeded(
-                    self.decl, live, max_memory,
-                )
+                name = self.decl.name if self.decl is not None else Name.ANONYMOUS
+                raise W_MemoryError(name, live, max_memory)
             growth = _gcstats.peak_memory() - self.start_peak
             if growth > max_memory:
-                raise MemoryExceeded(
-                    self.decl, growth, max_memory,
-                )
+                name = self.decl.name if self.decl is not None else Name.ANONYMOUS
+                raise W_MemoryError(name, growth, max_memory)
 
     def check_reference(self, const, target):
         """
@@ -411,7 +702,7 @@ class Environment(object):
         """
         tc = TypeChecker(self, decl)
         try:
-            return decl.type_check(tc)
+            return check_declaration(decl, tc)
         finally:
             tc.free()
 
@@ -450,19 +741,7 @@ class Environment(object):
         tc = TypeChecker(self, decl, allow_warm=allow_warm)
         error = None
         try:
-            error = decl.type_check(tc)
-        except WallTimeExceeded as err:
-            error = W_WallTimeError(
-                decl.name,
-                err.elapsed,
-                err.max_wall_time,
-            )
-        except MemoryExceeded as err:
-            error = W_MemoryError(
-                decl.name,
-                err.used,
-                err.max_memory,
-            )
+            error = check_declaration(decl, tc)
         except W_CheckError as err:
             if err.name is None:
                 err.name = decl.name

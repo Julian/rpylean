@@ -8,35 +8,35 @@ from rpylean.exceptions import (
     AlreadyDeclared,
     DuplicateLevels,
     UnknownDeclaration,
+    W_ConstructorFieldCountMismatch,
+    W_InvalidConstructorResult,
     W_InvalidDeclaration,
+    W_InvalidInductive,
+    W_InvalidQuotient,
+    W_InvalidRecursorRule,
+    W_NonPositiveOccurrence,
+    W_NotAFunction,
+    W_NotAProp,
+    W_NotASort,
+    W_NotYetDeclared,
+    W_TypeError,
+    W_UniverseTooHigh,
+    W_UnsafeReference,
 )
-from rpylean._inductive import W_InvalidInductive
 from rpylean.objects import (
     NAT,
     PROP,
     TYPE,
     Name,
     W_BVar,
-    W_ConstructorFieldCountMismatch,
-    W_InvalidConstructorResult,
-    W_InvalidQuotient,
-    W_InvalidRecursorRule,
     W_LEVEL_ZERO,
     W_LevelParam,
     W_LitNat,
-    W_NonPositiveOccurrence,
-    W_NotAFunction,
-    W_NotAProp,
-    W_NotASort,
-    W_NotYetDeclared,
     W_Quotient,
     W_RecRule,
-    W_UnsafeReference,
     SAFETY_PARTIAL,
     SAFETY_UNSAFE,
-    W_UniverseTooHigh,
     W_Sort,
-    W_TypeError,
     forall,
     fun,
     names,
@@ -845,7 +845,8 @@ class TestRecursorRuleShape(object):
         )(W_BVar(2).app(b0))
 
     def test_rule_count_mismatch_rejected(self):
-        from rpylean.objects import W_RecRule, W_InvalidRecursorRule
+        from rpylean.exceptions import W_InvalidRecursorRule
+        from rpylean.objects import W_RecRule
         U, mk, ind = self._build_unit_ind()
         # Recursor with zero rules but inductive has one ctor.
         bad_rec = U.child("rec").recursor(
@@ -857,7 +858,8 @@ class TestRecursorRuleShape(object):
         assert isinstance(errors[0], W_InvalidRecursorRule)
 
     def test_rule_for_unknown_ctor_rejected(self):
-        from rpylean.objects import W_RecRule, W_InvalidRecursorRule
+        from rpylean.exceptions import W_InvalidRecursorRule
+        from rpylean.objects import W_RecRule
         U, mk, ind = self._build_unit_ind()
         ghost = Name.of(["U", "ghost"])
         bad_rec = U.child("rec").recursor(
@@ -872,7 +874,8 @@ class TestRecursorRuleShape(object):
         assert isinstance(errors[0], W_InvalidRecursorRule)
 
     def test_rule_nfields_mismatch_rejected(self):
-        from rpylean.objects import W_RecRule, W_InvalidRecursorRule
+        from rpylean.exceptions import W_InvalidRecursorRule
+        from rpylean.objects import W_RecRule
         U, mk, ind = self._build_unit_ind()
         # mk has 0 fields, but the rule claims 1.
         bad_rec = U.child("rec").recursor(
@@ -891,7 +894,7 @@ class TestRecursorRuleShape(object):
         count the kernel never generates) used to dodge every
         count-gated rule check, letting a recursor whose declared type
         is `False` through."""
-        from rpylean.objects import W_InvalidRecursorRule
+        from rpylean.exceptions import W_InvalidRecursorRule
         U, mk, ind = self._build_unit_ind()
         bad_rec = U.child("rec").recursor(
             type=self._rec_type(U), num_motives=0, rules=[], all=[U],
@@ -905,7 +908,8 @@ class TestRecursorRuleShape(object):
         """A recursor whose declared type is an arbitrary proposition
         (not the motive-headed Pi telescope the kernel generates) is a
         lie regardless of how plausible its counts and rules look."""
-        from rpylean.objects import W_RecRule, W_InvalidRecursorRule
+        from rpylean.exceptions import W_InvalidRecursorRule
+        from rpylean.objects import W_RecRule
         U, mk, ind = self._build_unit_ind()
         motive_binder = Name.simple("motive").binder(type=TYPE)
         minor_binder = Name.simple("minor_mk").binder(type=U.const())
@@ -945,7 +949,8 @@ class TestRecursorRuleShape(object):
         """The arena `nat-rec-rules` shape: rule has correct count/
         ctor/nfields but its body returns the wrong minor (Nat.succ's
         rule returns `zero_case` instead of `succ_case`)."""
-        from rpylean.objects import W_RecRule, W_InvalidRecursorRule
+        from rpylean.exceptions import W_InvalidRecursorRule
+        from rpylean.objects import W_RecRule
         # Two-ctor inductive, recursor with num_minors=2.
         B = Name.simple("B")
         ff = B.child("false").constructor(
@@ -1678,7 +1683,8 @@ class TestResolver(object):
     """
 
     def test_missing_decl_is_demand_loaded(self):
-        from rpylean.objects import Resolver, name_dict, set_resolver
+        from rpylean._lookup import Resolver, set_resolver
+        from rpylean.objects import name_dict
 
         A = Name.simple("A")
         env = Environment(declarations=name_dict())
@@ -1704,7 +1710,7 @@ class TestResolver(object):
         assert A in env.declarations
 
     def test_resolver_which_cannot_provide_the_decl(self):
-        from rpylean.objects import Resolver, set_resolver
+        from rpylean._lookup import Resolver, set_resolver
 
         class Empty(Resolver):
             def resolve(self, name):
@@ -2166,7 +2172,7 @@ class TestPublicDeclarations(object):
 
 class TestInvalidDeclarationBudget(object):
     def test_tokens_renders_diagnostic_once_and_resets_budget(self):
-        from rpylean.objects import _RENDER_BUDGET
+        from rpylean._format import _RENDER_BUDGET
 
         bad = Name.simple("bad").axiom(type=Name.simple("Missing").const())
         calls = []
@@ -2184,7 +2190,7 @@ class TestInvalidDeclarationBudget(object):
         assert "Missing" in FORMAT_PLAIN(tokens)
 
     def test_budget_resets_on_exception(self):
-        from rpylean.objects import _RENDER_BUDGET
+        from rpylean._format import _RENDER_BUDGET
 
         bad = Name.simple("bad").axiom(type=PROP)
 

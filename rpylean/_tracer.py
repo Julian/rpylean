@@ -2,6 +2,7 @@
 Reduction and def_eq tracing hooks for `Environment`.
 """
 
+from rpylean._pretty import expr_tokens
 from rpylean._tokens import TRACE
 from rpylean.objects import name_dict
 
@@ -173,9 +174,9 @@ class StreamTracer(Tracer):
         self._writer.write_plain(indent)
         self._writer.write([TRACE.emit("def_eq")])
         self._writer.write_plain(" ")
-        self._writer.write(expr1.tokens(declarations))
+        self._writer.write(expr_tokens(expr1, declarations))
         self._writer.write_plain(" ≟ ")
-        self._writer.write(expr2.tokens(declarations))
+        self._writer.write(expr_tokens(expr2, declarations))
         self._pending_newline = True
         self._depth += 1
 
@@ -211,7 +212,7 @@ class StreamTracer(Tracer):
         self._writer.write_plain(indent)
         self._writer.write([TRACE.emit("whnf")])
         self._writer.write_plain(" ")
-        self._writer.write(expr.tokens(declarations))
+        self._writer.write(expr_tokens(expr, declarations))
         self._writer.write_plain("\n")
 
     def iota(self, recursor_name):

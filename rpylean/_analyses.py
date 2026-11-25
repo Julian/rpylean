@@ -12,6 +12,7 @@ Static AST analyses used by `rpylean._machine`:
 
 from rpython.rlib.objectmodel import always_inline, dont_inline, r_dict
 
+from rpylean._lookup import find_decl
 from rpylean.objects import (
     W_App,
     W_Axiom,
@@ -34,7 +35,6 @@ from rpylean.objects import (
     W_Sort,
     _COW_FLAG,
     _next_cache_gen,
-    find_decl,
 )
 
 

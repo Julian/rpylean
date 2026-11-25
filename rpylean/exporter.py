@@ -38,14 +38,33 @@ from rpylean.objects import (
     SAFETY_PARTIAL,
     SAFETY_SAFE,
     SAFETY_UNSAFE,
+    _BINDER_INFO_NAMES,
     Name,
     NumName,
     StrName,
+    W_App,
+    W_BVar,
+    W_Const,
     W_Constructor,
     W_Definition,
+    W_ForAll,
+    W_FunBase,
     W_Inductive,
+    W_Lambda,
+    W_Let,
+    W_LevelIMax,
+    W_LevelMax,
+    W_LevelParam,
+    W_LevelSucc,
     W_LevelZero,
+    W_LitNat,
+    W_LitStr,
+    W_Opaque,
+    W_Proj,
+    W_Quotient,
     W_Recursor,
+    W_Sort,
+    W_Theorem,
     name_dict,
     syntactic_eq,
 )
@@ -53,12 +72,7 @@ from rpylean.parser import EXPORT_VERSION
 
 
 def _level_dict():
-    """A content-keyed `r_dict` mapping `W_Level` -> int (level id).
-
-    Matches `lean4export`'s `HashMap Level Nat`: structurally-equal
-    levels collapse to one cache entry, even when they came from
-    distinct Lean pointers.
-    """
+    """A content-keyed `r_dict` mapping `W_Level` -> int (level id)."""
     def _eq(a, b):
         return syntactic_eq(a, b)
 
@@ -69,12 +83,7 @@ def _level_dict():
 
 
 def _expr_dict():
-    """Same idea as `_level_dict`, but for `W_Expr` -> int (expr id).
-
-    Matches `lean4export`'s `HashMap Expr Nat`. Each W_Expr subclass
-    sets a content-mixing hash in its constructor; structurally-equal
-    exprs from different Lean pointers collapse here.
-    """
+    """A content-keyed `r_dict` mapping `W_Expr` -> int (expr id)."""
     def _eq(a, b):
         return syntactic_eq(a, b)
 
@@ -82,6 +91,27 @@ def _expr_dict():
         return expr.hash()
 
     return r_dict(_eq, _hash)
+
+
+def _collect_consts_into(expr, out, seen):
+    """Append every `W_Const` name reachable from ``expr`` into ``out``,
+    using ``seen`` (a name-keyed dict) to dedup."""
+    if isinstance(expr, W_Const):
+        if expr.name not in seen:
+            seen[expr.name] = True
+            out.append(expr.name)
+    elif isinstance(expr, W_App):
+        _collect_consts_into(expr.fn, out, seen)
+        _collect_consts_into(expr.arg, out, seen)
+    elif isinstance(expr, W_FunBase):
+        _collect_consts_into(expr.type, out, seen)
+        _collect_consts_into(expr.body, out, seen)
+    elif isinstance(expr, W_Let):
+        _collect_consts_into(expr.type, out, seen)
+        _collect_consts_into(expr.value, out, seen)
+        _collect_consts_into(expr.body, out, seen)
+    elif isinstance(expr, W_Proj):
+        _collect_consts_into(expr.struct_expr, out, seen)
 
 
 try:
@@ -171,19 +201,12 @@ class Exporter(object):
         self._next_name = 1
         self._next_level = 1
         self._next_expr = 0
-        # Content-keyed (`lean4export`-style): structurally-equal
-        # levels and exprs share an id even when they came from
-        # distinct Lean pointers.
         self._level_ids = _level_dict()    # W_Level -> level_id
         self._expr_ids = _expr_dict()      # W_Expr -> expr_id
-        # Filled in by `_index_inductive_members` before the first
-        # `dump_constant` call.
         self._induct_for_ctor = name_dict()     # ctor_name -> induct_name
         self._ctors_of = name_dict()            # induct_name -> [ctor_name]
         self._recs_of = name_dict()             # induct_name -> [rec_name]
         self._indexed = False
-        # Set by the CLI via `set_lean_meta` before `emit_meta` so we
-        # can include the Lean toolchain's own version + git hash.
         self._lean_version = ""
         self._lean_githash = ""
 
@@ -204,56 +227,16 @@ class Exporter(object):
     def emit_meta(self):
         self.stream.write(_meta_line(self._lean_version, self._lean_githash))
 
-    def quote(self, s):
-        """JSON-quote `s` for embedding inside an export record. Used
-        by `W_LitStr.emit_to` / `W_LitNat.emit_to`."""
-        return json_string(s)
-
-    # ---- visitor-facing API -------------------------------------------
-    # The following methods form the contract that `W_*.dump_to` /
-    # `W_*.emit_to` rely on. Public on purpose: the visitor classes
-    # live in `rpylean.objects` and must be able to call into here
-    # without poking underscored internals.
-
-    def begin_decl(self, decl):
-        """Mark `decl` visited and dump its type's transitive deps.
-
-        Common preamble for every value-bearing declaration (axiom,
-        def, thm, opaque) and the constructor-without-parent fallback.
-        `W_Inductive` bypasses this — its block emit marks every
-        mutual member at once."""
+    def _begin_decl(self, decl):
         self._visited[decl.name] = True
         self.dump_deps(decl.type)
 
-    def mark_emitted(self, name):
-        """Record `name` as already emitted, so subsequent
-        `dump_constant` calls for it short-circuit. Used by
-        `W_Inductive.dump_to` to mark every member of a mutual block
-        (the inductives themselves plus their ctors and recursors)
-        before recurring into dep walks that may cycle back."""
-        self._visited[name] = True
-
-    def ctors_of(self, ind_name):
-        """The constructor names registered as belonging to `ind_name`."""
-        return self._ctors_of.get(ind_name, [])
-
-    def recs_of(self, ind_name):
-        """The recursor names registered as targeting `ind_name`."""
-        return self._recs_of.get(ind_name, [])
-
-    def parent_inductive(self, ctor_name):
-        """The inductive name a registered constructor belongs to, or
-        `None` if the parent wasn't part of the export pool."""
-        return self._induct_for_ctor.get(ctor_name, None)
-
-    def next_expr_id(self):
-        """Allocate the next sequential expression id."""
+    def _next_expr_id(self):
         eid = self._next_expr
         self._next_expr += 1
         return eid
 
-    def next_level_id(self):
-        """Allocate the next sequential level id."""
+    def _next_level_id(self):
         lid = self._next_level
         self._next_level += 1
         return lid
@@ -279,11 +262,7 @@ class Exporter(object):
             self.dump_constant(decl)
 
     def dump_named(self, names):
-        """Emit only the named declarations (and their transitive deps).
-
-        The topological dep walk in `dump_constant` pulls in every
-        referenced constant, so the output stays self-contained as long
-        as those deps were registered."""
+        """Emit only the named declarations (and their transitive deps)."""
         self._index_inductive_members()
         for name in names:
             d = self.decls.get(name, None)
@@ -294,40 +273,98 @@ class Exporter(object):
         if self._indexed:
             return
         self._indexed = True
-        # Each declaration kind contributes its own indexing via
-        # `register_exporter_index`. Inductives populate ctors_of /
-        # parent_inductive; recursors populate recs_of; others no-op.
         for name in self.decls:
-            decl = self.decls[name]
-            decl.w_kind.register_exporter_index(self, name)
-
-    def register_inductive_ctors(self, induct_name, ctor_names):
-        """Hook for `W_Inductive.register_exporter_index`."""
-        self._ctors_of[induct_name] = list(ctor_names)
-        for cname in ctor_names:
-            self._induct_for_ctor[cname] = induct_name
-
-    def register_inductive_recursor(self, induct_name, rec_name):
-        """Hook for `W_Recursor.register_exporter_index`."""
-        if induct_name not in self.decls:
-            return
-        bucket = self._recs_of.get(induct_name, None)
-        if bucket is None:
-            bucket = []
-            self._recs_of[induct_name] = bucket
-        bucket.append(rec_name)
+            kind = self.decls[name].w_kind
+            if isinstance(kind, W_Inductive):
+                self._ctors_of[name] = list(kind.ctor_names)
+                for cname in kind.ctor_names:
+                    self._induct_for_ctor[cname] = name
+            elif isinstance(kind, W_Recursor):
+                for induct_name in kind.all:
+                    if induct_name not in self.decls:
+                        continue
+                    bucket = self._recs_of.get(induct_name, None)
+                    if bucket is None:
+                        bucket = []
+                        self._recs_of[induct_name] = bucket
+                    bucket.append(name)
 
     # ---- dump_constant: dispatch + dep walk ----------------------------
 
     def dump_constant(self, decl):
         if decl.name in self._visited:
             return
-        decl.w_kind.dump_to(self, decl)
+        kind = decl.w_kind
+        if isinstance(kind, W_Definition):
+            self._begin_decl(decl)
+            self.dump_deps(kind.value)
+            self._emit_def(decl, kind.value, kind.hint)
+        elif isinstance(kind, W_Theorem):
+            value = kind.value
+            assert value is not None
+            self._begin_decl(decl)
+            self.dump_deps(value)
+            self._emit_thm(decl, value)
+        elif isinstance(kind, W_Opaque):
+            value = kind.value
+            assert value is not None
+            self._begin_decl(decl)
+            self.dump_deps(value)
+            self._emit_opaque(decl, value)
+        elif isinstance(kind, W_Quotient):
+            self._begin_decl(decl)
+            self._emit_quot(decl, kind.kind_str())
+        elif isinstance(kind, W_Inductive):
+            self._dump_inductive(decl, kind)
+        elif isinstance(kind, W_Constructor):
+            induct_name = self._induct_for_ctor.get(decl.name, None)
+            if induct_name is not None and induct_name in self.decls:
+                self.dump_constant(self.decls[induct_name])
+                return
+            self._begin_decl(decl)
+            self._emit_axiom(decl)
+        elif isinstance(kind, W_Recursor):
+            for ind in kind.all:
+                if ind in self.decls:
+                    self.dump_constant(self.decls[ind])
+        else:
+            self._begin_decl(decl)
+            self._emit_axiom(decl)
+
+    def _dump_inductive(self, decl, kind):
+        for n in kind.all:
+            self._visited[n] = True
+        ctor_pairs = []   # [(induct_name, ctor_decl)]
+        rec_decls = []
+        for n in kind.all:
+            for cname in self._ctors_of.get(n, []):
+                cd = self.decls.get(cname, None)
+                if cd is not None:
+                    self._visited[cname] = True
+                    ctor_pairs.append((n, cd))
+            for rname in self._recs_of.get(n, []):
+                rd = self.decls.get(rname, None)
+                if rd is not None:
+                    self._visited[rname] = True
+                    rec_decls.append(rd)
+        for n in kind.all:
+            d = self.decls.get(n, None)
+            if d is not None:
+                self.dump_deps(d.type)
+        for (_n, cd) in ctor_pairs:
+            self.dump_deps(cd.type)
+        for rd in rec_decls:
+            self.dump_deps(rd.type)
+            rkind = rd.w_kind
+            assert isinstance(rkind, W_Recursor)
+            for rule in rkind.rules:
+                self.dump_deps(rule.rhs)
+        self._emit_inductive_block(decl, ctor_pairs, rec_decls)
 
     def dump_deps(self, expr):
         names = []
         seen = name_dict()
-        expr.collect_consts_into(names, seen)
+        _collect_consts_into(expr, names, seen)
         for n in names:
             d = self.decls.get(n, None)
             if d is not None:
@@ -339,8 +376,6 @@ class Exporter(object):
         assert isinstance(name, Name)
         if name in self._names:
             return self._names[name]
-        # Anonymous is pre-seeded at id 0 in __init__; getting here means
-        # `name` is a StrName or NumName with a parent we need to emit first.
         parent_id = self.name_id(name.parent)
         nid = self._next_name
         self._next_name += 1
@@ -362,7 +397,26 @@ class Exporter(object):
         cached = self._level_ids.get(level, -1)
         if cached != -1:
             return cached
-        lid = level.emit_to(self)
+        if isinstance(level, W_LevelSucc):
+            parent = self.level_id(level.parent)
+            lid = self._next_level_id()
+            self.stream.write('{"il":%d,"succ":%d}\n' % (lid, parent))
+        elif isinstance(level, W_LevelMax):
+            l = self.level_id(level.lhs)
+            r = self.level_id(level.rhs)
+            lid = self._next_level_id()
+            self.stream.write('{"il":%d,"max":[%d,%d]}\n' % (lid, l, r))
+        elif isinstance(level, W_LevelIMax):
+            l = self.level_id(level.lhs)
+            r = self.level_id(level.rhs)
+            lid = self._next_level_id()
+            self.stream.write('{"il":%d,"imax":[%d,%d]}\n' % (lid, l, r))
+        elif isinstance(level, W_LevelParam):
+            nid = self.name_id(level.name)
+            lid = self._next_level_id()
+            self.stream.write('{"il":%d,"param":%d}\n' % (lid, nid))
+        else:
+            raise RuntimeError("emit_level: unsupported level")
         self._level_ids[level] = lid
         return lid
 
@@ -370,18 +424,82 @@ class Exporter(object):
         cached = self._expr_ids.get(expr, -1)
         if cached != -1:
             return cached
-        eid = expr.emit_to(self)
+        if isinstance(expr, W_App):
+            fn = self.expr_id(expr.fn)
+            arg = self.expr_id(expr.arg)
+            eid = self._next_expr_id()
+            self.stream.write(
+                '{"app":{"arg":%d,"fn":%d},"ie":%d}\n' % (arg, fn, eid),
+            )
+        elif isinstance(expr, W_Const):
+            nid = self.name_id(expr.name)
+            level_ids = [self.level_id(l) for l in expr.levels]
+            eid = self._next_expr_id()
+            us = "[" + ",".join([str(l) for l in level_ids]) + "]"
+            self.stream.write(
+                '{"const":{"name":%d,"us":%s},"ie":%d}\n' % (nid, us, eid),
+            )
+        elif isinstance(expr, W_BVar):
+            eid = self._next_expr_id()
+            self.stream.write('{"bvar":%d,"ie":%d}\n' % (expr.id, eid))
+        elif isinstance(expr, W_FunBase):
+            bnid = self.name_id(expr.name)
+            tid = self.expr_id(expr.type)
+            bid = self.expr_id(expr.body)
+            eid = self._next_expr_id()
+            bi = _BINDER_INFO_NAMES[expr.binder_style()]
+            if isinstance(expr, W_Lambda):
+                self.stream.write(
+                    '{"ie":%d,"lam":{"binderInfo":"%s","body":%d,"name":%d,"type":%d}}\n'
+                    % (eid, bi, bid, bnid, tid),
+                )
+            else:
+                assert isinstance(expr, W_ForAll)
+                self.stream.write(
+                    '{"forallE":{"binderInfo":"%s","body":%d,"name":%d,"type":%d},"ie":%d}\n'
+                    % (bi, bid, bnid, tid, eid),
+                )
+        elif isinstance(expr, W_Sort):
+            lid = self.level_id(expr.level)
+            eid = self._next_expr_id()
+            self.stream.write('{"ie":%d,"sort":%d}\n' % (eid, lid))
+        elif isinstance(expr, W_Let):
+            nid = self.name_id(expr.name)
+            tid = self.expr_id(expr.type)
+            vid = self.expr_id(expr.value)
+            bid = self.expr_id(expr.body)
+            eid = self._next_expr_id()
+            self.stream.write(
+                '{"ie":%d,"letE":{"body":%d,"name":%d,"nondep":false,'
+                '"type":%d,"value":%d}}\n' % (eid, bid, nid, tid, vid),
+            )
+        elif isinstance(expr, W_Proj):
+            sid = self.expr_id(expr.struct_expr)
+            tid = self.name_id(expr.struct_name)
+            eid = self._next_expr_id()
+            self.stream.write(
+                '{"ie":%d,"proj":{"idx":%d,"struct":%d,"typeName":%d}}\n'
+                % (eid, expr.field_index, sid, tid),
+            )
+        elif isinstance(expr, W_LitNat):
+            eid = self._next_expr_id()
+            self.stream.write(
+                '{"ie":%d,"natVal":%s}\n'
+                % (eid, json_string(expr.val.str())),
+            )
+        elif isinstance(expr, W_LitStr):
+            eid = self._next_expr_id()
+            self.stream.write(
+                '{"ie":%d,"strVal":%s}\n' % (eid, json_string(expr.val)),
+            )
+        else:
+            raise RuntimeError("emit_expr: unsupported expression")
         self._expr_ids[expr] = eid
         return eid
 
     # ---- declaration emit ---------------------------------------------
 
     def _level_param_ids(self, names):
-        # Match `lean4export`'s `dumpUparams`: register each name, then
-        # also emit each as a `Level.param` record up front, so the
-        # output reads "name, param, name, param, ..." before any expr
-        # starts referencing them. Content-keyed dedup in `_level_ids`
-        # then handles any later references automatically.
         out = [self.name_id(n) for n in names]
         for n in names:
             self.level_id(n.as_level_param())
@@ -396,7 +514,7 @@ class Exporter(object):
         tid = self.expr_id(decl.type)
         return nid, levels_json, tid
 
-    def emit_axiom(self, decl):
+    def _emit_axiom(self, decl):
         nid, levels_json, tid = self._decl_header(decl)
         self.stream.write(
             '{"axiom":{"isUnsafe":%s,"levelParams":%s,'
@@ -404,14 +522,14 @@ class Exporter(object):
             % (_json_bool(decl.is_unsafe()), levels_json, nid, tid),
         )
 
-    def emit_quot(self, decl, kind):
+    def _emit_quot(self, decl, kind):
         nid, levels_json, tid = self._decl_header(decl)
         self.stream.write(
             '{"quot":{"kind":"%s","levelParams":%s,"name":%d,"type":%d}}\n'
             % (kind, levels_json, nid, tid),
         )
 
-    def emit_def(self, decl, value, hint):
+    def _emit_def(self, decl, value, hint):
         nid, levels_json, tid = self._decl_header(decl)
         vid = self.expr_id(value)
         kind = decl.w_kind
@@ -427,7 +545,7 @@ class Exporter(object):
                levels_json, nid, _SAFETY_JSON[decl.safety], tid, vid),
         )
 
-    def emit_thm(self, decl, value):
+    def _emit_thm(self, decl, value):
         nid, levels_json, tid = self._decl_header(decl)
         vid = self.expr_id(value)
         self.stream.write(
@@ -436,7 +554,7 @@ class Exporter(object):
             % (nid, levels_json, nid, tid, vid),
         )
 
-    def emit_opaque(self, decl, value):
+    def _emit_opaque(self, decl, value):
         nid, levels_json, tid = self._decl_header(decl)
         vid = self.expr_id(value)
         self.stream.write(
@@ -454,13 +572,7 @@ class Exporter(object):
 
     # ---- inductive blocks ---------------------------------------------
 
-    def emit_inductive_block(self, ind_decl, ctor_pairs, rec_decls):
-        """Format a single `{"inductive": {types, ctors, recs}}` record.
-
-        Coordination — gathering ctor_pairs and rec_decls, marking
-        mutual members visited, dumping deps — lives in
-        `W_Inductive.dump_to`. This method only handles the JSON
-        formatting."""
+    def _emit_inductive_block(self, ind_decl, ctor_pairs, rec_decls):
         kind = ind_decl.w_kind
         assert isinstance(kind, W_Inductive)
 

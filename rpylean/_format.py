@@ -66,6 +66,34 @@ def set_render_width(width):
     RENDER_WIDTH.width = width
 
 
+class _RenderBudget(object):
+    """
+    A walk bound for diagnostic rendering.
+
+    Pretty-printing un-shares the expression DAG: every occurrence of a
+    shared subterm is walked again, so rendering a failing declaration
+    whose value is a heavily-shared reduction product can take effectively
+    forever — and none of it ticks the wall-time guard. Diagnostic entry
+    points arm the budget; `_sub` spends one unit per subexpression visit
+    and cuts the walk off with an ellipsis when it runs out.
+    `remaining == -1` means unlimited (the REPL / `dump` paths, where the
+    caller asked for the full term).
+    """
+
+    _attrs_ = ['remaining']
+
+    def __init__(self):
+        self.remaining = -1
+
+
+_RENDER_BUDGET = _RenderBudget()
+
+#: Subexpression visits allowed per rendered diagnostic — generous
+#: enough for the megabyte-scale statements BVDecide lemmas print,
+#: while bounding the un-shared walk.
+_DIAGNOSTIC_RENDER_LIMIT = 200000
+
+
 class Format(object):
     _attrs_ = []
 

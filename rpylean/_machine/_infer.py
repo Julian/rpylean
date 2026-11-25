@@ -5,7 +5,14 @@ Core closed/open/application/binder/projection type inference mixin for `Machine
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
 from rpylean._analyses import init_proj_cache
-from rpylean.exceptions import InvalidProjection, LooseBoundVariable
+from rpylean._lookup import _decl_visible, find_decl, get_decl
+from rpylean.exceptions import (
+    InvalidProjection,
+    LooseBoundVariable,
+    W_NotAFunction,
+    W_NotASort,
+    W_TypeError,
+)
 from rpylean.objects import (
     SAFETY_SAFE,
     W_BVar,
@@ -16,13 +23,7 @@ from rpylean.objects import (
     W_LEVEL_ZERO,
     W_LitNat,
     W_LitStr,
-    W_NotAFunction,
-    W_NotASort,
     W_Sort,
-    W_TypeError,
-    _decl_visible,
-    find_decl,
-    get_decl,
 )
 
 from rpylean._machine._ll import (

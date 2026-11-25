@@ -18,6 +18,17 @@ constructors. Members found this way get the recursors `T.rec_1`,
 
 from rpython.rlib.objectmodel import r_dict
 
+from rpylean._lookup import _decl_visible, find_decl, get_decl
+from rpylean.exceptions import (
+    UnknownDeclaration,
+    W_ConstructorFieldCountMismatch,
+    W_InvalidConstructorResult,
+    W_InvalidInductive,
+    W_InvalidRecursorRule,
+    W_NonPositiveOccurrence,
+    W_NotASort,
+    W_UniverseTooHigh,
+)
 from rpylean.objects import (
     Binder,
     Name,
@@ -26,58 +37,26 @@ from rpylean.objects import (
     STAGE_PRE_BLOCK,
     W_App,
     W_BVar,
-    W_CheckError,
     W_Const,
     W_Constructor,
-    W_ConstructorFieldCountMismatch,
     W_ForAll,
     W_FVar,
     W_FunBase,
     W_Inductive,
-    W_InvalidConstructorResult,
     W_Lambda,
     W_Let,
-    W_NonPositiveOccurrence,
-    W_NotASort,
     W_Proj,
     W_RecRule,
     W_Sort,
-    W_UniverseTooHigh,
     W_LEVEL_ZERO,
-    MESSAGE,
     _COW_FLAG,
-    _error_diagnostic,
     _mk_w_bvar,
     _mk_w_forall,
     _mk_w_lambda,
     _next_cache_gen,
-    _decl_visible,
-    get_decl,
-    find_decl,
     name_dict,
     syntactic_eq,
 )
-
-
-class W_InvalidInductive(W_CheckError):
-    """
-    An inductive block is one no recursor can be constructed for.
-    """
-
-    _attrs_ = ['environment', 'summary']
-
-    def __init__(self, environment, summary, name=None):
-        self.environment = environment
-        self.summary = summary
-        self.name = name
-
-    def as_diagnostic(self):
-        declarations = self.environment.declarations
-        message = [MESSAGE.emit("\n" + self.summary)]
-        return _error_diagnostic(
-            self.declaration, self.name, None,
-            "Invalid inductive ", message, declarations,
-        )
 
 
 _OPT_PARAM = Name.simple("optParam")
@@ -1515,3 +1494,196 @@ def recursors_of(first, tc):
         env._inductive_cache_first = first
         env._inductive_cache_specs = specs
     return env._inductive_cache_specs
+
+
+def check_inductive(w_kind, type, tc):
+    """Type-check a `W_Inductive` declaration kind."""
+    if not w_kind.all:
+        return W_InvalidInductive(tc.env, "inductive block is empty")
+    in_block = False
+    for name in w_kind.all:
+        if name.syntactic_eq(w_kind.name):
+            in_block = True
+            break
+    if not in_block:
+        return W_InvalidInductive(
+            tc.env,
+            "%s is not listed in its own block" % w_kind.name.str(),
+        )
+    first = find_decl(tc.declarations, w_kind.all[0])
+    if first is None or not _decl_visible(tc.decl, first):
+        return W_InvalidInductive(
+            tc.env,
+            "%s is not declared" % w_kind.all[0].str(),
+        )
+    recursors_of(first, tc)
+    return None
+
+
+def check_constructor(w_kind, type, tc):
+    """Type-check a `W_Constructor` declaration kind."""
+    ind_decl = find_decl(tc.declarations, w_kind.induct)
+    if ind_decl is None or not _decl_visible(tc.decl, ind_decl):
+        return W_InvalidConstructorResult(tc.env, type)
+    ind_kind = ind_decl.w_kind
+    if not isinstance(ind_kind, W_Inductive):
+        return W_InvalidConstructorResult(tc.env, type)
+    for name in ind_kind.ctor_names:
+        if name.syntactic_eq(tc.decl.name):
+            return None
+    return W_InvalidConstructorResult(tc.env, type)
+
+
+def check_recursor(w_kind, type, tc):
+    """Type-check a `W_Recursor` declaration kind."""
+    env = tc.env
+    if not w_kind.all:
+        return W_InvalidRecursorRule(
+            env, "recursor targets no inductive types",
+        )
+    try:
+        first = get_decl(env.declarations, w_kind.all[0])
+    except UnknownDeclaration:
+        return W_InvalidRecursorRule(
+            env,
+            "recursor refers to %s which is not declared"
+            % w_kind.all[0].str(),
+        )
+    if not _decl_visible(tc.decl, first):
+        return W_InvalidRecursorRule(
+            env,
+            "recursor refers to %s which is not declared"
+            % w_kind.all[0].str(),
+        )
+    first_kind = first.w_kind
+    if not isinstance(first_kind, W_Inductive):
+        return W_InvalidRecursorRule(
+            env,
+            "recursor refers to %s which is not an inductive"
+            % w_kind.all[0].str(),
+        )
+    if tc.decl.safety != first.safety:
+        return W_InvalidRecursorRule(
+            env, "recursor and inductive differ in safety",
+        )
+    if len(first_kind.all) != len(w_kind.all):
+        return W_InvalidRecursorRule(
+            env, "recursor and inductive disagree on their block",
+        )
+    for i in range(len(w_kind.all)):
+        if not w_kind.all[i].syntactic_eq(first_kind.all[i]):
+            return W_InvalidRecursorRule(
+                env, "recursor and inductive disagree on their block",
+            )
+
+    spec = None
+    for each in recursors_of(first, tc):
+        if each.name.syntactic_eq(tc.decl.name):
+            spec = each
+            break
+    if spec is None:
+        return W_InvalidRecursorRule(
+            env,
+            "recursor %s is not a name the kernel generates for %s"
+            % (tc.decl.name.str(), w_kind.all[0].str()),
+        )
+
+    levels = tc.decl.levels
+    expected_type = spec.type
+    substs = None
+    offset = 0
+    if spec.elim_name is not None:
+        offset = 1
+        if len(levels) != len(first.levels) + 1:
+            return W_InvalidRecursorRule(
+                env,
+                "recursor does not take a universe to eliminate into",
+            )
+        elim = levels[0]
+        for each in first.levels:
+            if each.syntactic_eq(elim):
+                return W_InvalidRecursorRule(
+                    env, "recursor repeats a universe parameter",
+                )
+        if not elim.syntactic_eq(spec.elim_name):
+            substs = {spec.elim_name: elim.as_level_param()}
+            expected_type = expected_type.subst_levels(substs)
+    elif len(levels) != len(first.levels):
+        return W_InvalidRecursorRule(
+            env, "recursor may only eliminate into Prop",
+        )
+    for i in range(len(first.levels)):
+        if not levels[i + offset].syntactic_eq(first.levels[i]):
+            return W_InvalidRecursorRule(
+                env,
+                "recursor and inductive differ in universe parameters",
+            )
+
+    if (
+        w_kind.num_params != spec.num_params
+        or w_kind.num_indices != spec.num_indices
+        or w_kind.num_motives != spec.num_motives
+        or w_kind.num_minors != spec.num_minors
+    ):
+        return W_InvalidRecursorRule(
+            env,
+            "recursor should have %d param(s), %d index(es), "
+            "%d motive(s) and %d minor(s)" % (
+                spec.num_params, spec.num_indices,
+                spec.num_motives, spec.num_minors,
+            ),
+        )
+    if w_kind.k != spec.k:
+        return W_InvalidRecursorRule(
+            env, "recursor is wrong about supporting K-like reduction",
+        )
+    if not alpha_eq(type, expected_type):
+        sort = type.infer(tc).whnf(tc)
+        if not isinstance(sort, W_Sort) or not tc.def_eq(
+            type, expected_type,
+        ):
+            return W_InvalidRecursorRule(
+                env,
+                "recursor type is not the one its inductive gives rise to",
+            )
+    if len(w_kind.rules) != len(spec.rules):
+        return W_InvalidRecursorRule(
+            env,
+            "recursor has %d rule(s) but should have %d"
+            % (len(w_kind.rules), len(spec.rules)),
+        )
+    for i in range(len(w_kind.rules)):
+        rule = w_kind.rules[i]
+        expected = spec.rules[i]
+        if not rule.ctor_name.syntactic_eq(expected.ctor_name):
+            return W_InvalidRecursorRule(
+                env,
+                "rule #%d is for %s but should be for %s" % (
+                    i + 1,
+                    rule.ctor_name.str(),
+                    expected.ctor_name.str(),
+                ),
+            )
+        if rule.num_fields != expected.num_fields:
+            return W_InvalidRecursorRule(
+                env,
+                "rule for %s claims %d fields but the ctor has %d" % (
+                    rule.ctor_name.str(),
+                    rule.num_fields,
+                    expected.num_fields,
+                ),
+            )
+        rhs = expected.rhs
+        if substs is not None:
+            rhs = rhs.subst_levels(substs)
+        if not alpha_eq(rule.rhs, rhs):
+            rhs_type = rule.rhs.infer(tc)
+            if not tc.def_eq(rhs_type, rhs.infer(tc)) or not tc.def_eq(
+                rule.rhs, rhs,
+            ):
+                return W_InvalidRecursorRule(
+                    env,
+                    "rule for %s is not the one its inductive gives "
+                    "rise to" % rule.ctor_name.str(),
+                )
+    return None

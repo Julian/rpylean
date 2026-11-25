@@ -22,6 +22,7 @@ from rpython.rlib.objectmodel import always_inline, r_dict
 from rpython.rlib.rarithmetic import LONG_BIT, ovfcheck
 from rpython.rlib.rbigint import rbigint
 
+from rpylean._lookup import find_decl
 from rpylean.objects import (
     NAT_OP_ADD as OP_ADD,
     NAT_OP_BEQ as OP_BEQ,
@@ -56,7 +57,6 @@ from rpylean.objects import (
     _NAT_REC_NAME,
     _NAT_SUCC_NAME,
     _mk_w_litnat,
-    find_decl,
     nat_op_bigint,
     nat_op_id,
     syntactic_eq,

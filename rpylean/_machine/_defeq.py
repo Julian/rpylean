@@ -7,6 +7,7 @@ from rpython.rlib.objectmodel import always_inline, dont_inline
 
 from rpylean._analyses import init_ctor_body
 from rpylean._eval import eval_closed_scalar
+from rpylean._lookup import constructor_decls, find_decl
 from rpylean.objects import (
     HINT_ABBREV,
     W_Const,
@@ -17,7 +18,6 @@ from rpylean.objects import (
     W_LitNat,
     W_LitStr,
     W_Sort,
-    find_decl,
 )
 
 from rpylean._machine._ll import (
@@ -1031,7 +1031,7 @@ class _DefEqMixin(object):
             return False
         if ind.num_indices != 0:
             return False
-        first_ctor = ind.constructor_decls(tc.declarations)[0].w_kind
+        first_ctor = constructor_decls(ind, tc.declarations)[0].w_kind
         assert isinstance(first_ctor, W_Constructor)
         if first_ctor.num_fields != 0:
             return False

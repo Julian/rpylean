@@ -16,6 +16,7 @@ from rpylean._tokens import (
     PUNCT,
     SORT,
 )
+from rpylean._pretty import name_with_levels, tokens as render_tokens
 from rpylean.objects import (
     W_LEVEL_ZERO,
     NAT,
@@ -29,7 +30,6 @@ from rpylean.objects import (
     W_LitStr,
     forall,
     fun,
-    name_with_levels,
     names,
 )
 
@@ -73,21 +73,21 @@ class TestName(object):
     )
     def test_str(self, parts, expected):
         name = Name.of(parts)
-        assert FORMAT_PLAIN(name.tokens({})) == expected
+        assert FORMAT_PLAIN(render_tokens(name, {})) == expected
 
     def test_tokens(self):
-        assert Name.simple("foo").tokens({}) == [DECL_NAME.emit("foo")]
+        assert render_tokens(Name.simple("foo"), {}) == [DECL_NAME.emit("foo")]
 
     def test_tokens_erases_simple_macro_scope(self):
         # Hygienic encoding: trailing scope index is a `Name.num`.
         name = Name.of(["a", "_@", "_internal", "_hyg", 0])
-        assert FORMAT_PLAIN(name.tokens({})) == "a"
+        assert FORMAT_PLAIN(render_tokens(name, {})) == "a"
 
     def test_tokens_erases_complex_macro_scope(self):
         name = Name.of(
             ["inst", "_@", "Init", "Prelude", 3805852345, "_hygCtx", "_hyg", 9],
         )
-        assert FORMAT_PLAIN(name.tokens({})) == "inst"
+        assert FORMAT_PLAIN(render_tokens(name, {})) == "inst"
 
 
 class TestNameWithLevels(object):
@@ -145,18 +145,18 @@ class TestNameWithLevels(object):
     ],
 )
 def test_sort(level, expected):
-    assert FORMAT_PLAIN(level.sort().tokens({})) == expected
+    assert FORMAT_PLAIN(render_tokens(level.sort(), {})) == expected
 
 
 def test_sort_tokens():
-    assert TYPE.tokens({}) == [SORT.emit("Type")]
+    assert render_tokens(TYPE, {}) == [SORT.emit("Type")]
 
 
 class TestLet(object):
     def test_basic(self):
         # The binder type is hidden (Lean's `pp.letVarTypes=false` default).
         let = a.let(type=NAT, value=NAT_ZERO, body=NAT_ZERO)
-        assert FORMAT_PLAIN(let.tokens({})) == "let a := Nat.zero\nNat.zero"
+        assert FORMAT_PLAIN(render_tokens(let, {})) == "let a := Nat.zero\nNat.zero"
 
 
 Nat = Name.simple("Nat").axiom(type=TYPE)
@@ -279,7 +279,7 @@ constants = {
     ],
 )
 def test_forall(binder, body, expected):
-    assert FORMAT_PLAIN(forall(binder)(body).tokens(constants=constants)) == expected
+    assert FORMAT_PLAIN(render_tokens(forall(binder)(body), constants=constants)) == expected
 
 
 def test_forall_binder_type_reduces_to_prop():
@@ -297,7 +297,7 @@ def test_forall_binder_type_reduces_to_prop():
     local_constants = {id_prop_name: id_prop_decl}
     # ∀ (p : id_prop Prop), p
     expr = forall(p.binder(type=id_prop_name.app(PROP)))(b0)
-    assert FORMAT_PLAIN(expr.tokens(local_constants)) == "∀ (p : id_prop Prop), p"
+    assert FORMAT_PLAIN(render_tokens(expr, local_constants)) == "∀ (p : id_prop Prop), p"
 
 
 def test_forall_binder_type_multi_arg_reduces_to_prop():
@@ -317,7 +317,7 @@ def test_forall_binder_type_multi_arg_reduces_to_prop():
     # ∀ (p : id2 Type Prop), p  -- binder type = id2 applied to two args
     binder_type = id2_name.app(TYPE, PROP)
     expr = forall(p.binder(type=binder_type))(b0)
-    assert FORMAT_PLAIN(expr.tokens(local_constants)) == "∀ (p : id2 Type Prop), p"
+    assert FORMAT_PLAIN(render_tokens(expr, local_constants)) == "∀ (p : id2 Type Prop), p"
 
 
 def test_forall_fvar_binder_type_prop():
@@ -330,14 +330,14 @@ def test_forall_fvar_binder_type_prop():
     # ∀ (p : Prop), p → p
     # inner: forall(h : BVar(0))(BVar(1)) -- h : p, body is outer p
     expr = forall(p.binder(type=PROP))(forall(h.binder(type=b0))(b1))
-    assert FORMAT_PLAIN(expr.tokens({})) == "∀ (p : Prop), p → p"
+    assert FORMAT_PLAIN(render_tokens(expr, {})) == "∀ (p : Prop), p → p"
 
 
 def test_forall_arrow_uses_operator_token():
     """Arrow in a function type is tagged as an operator, not punctuation."""
     # Type → Type
     expr = forall(x.binder(type=TYPE))(TYPE)
-    tokens = expr.tokens({})
+    tokens = render_tokens(expr, {})
     arrows = [(tag, text) for tag, text in tokens if "→" in text]
     assert arrows == [OPERATOR.emit(" →")]
 
@@ -359,7 +359,31 @@ def test_forall_prop_body_is_prop():
     # inner forall: (h : p) → p, i.e. forall(h : BVar(0))(BVar(1))
     inner = forall(h.binder(type=b0))(b1)
     expr = forall(p.binder(type=id_prop_name.app(PROP)))(inner)
-    assert FORMAT_PLAIN(expr.tokens(local_constants)) == "∀ (p : id_prop Prop), p → p"
+    assert FORMAT_PLAIN(render_tokens(expr, local_constants)) == "∀ (p : id_prop Prop), p → p"
+
+
+def test_forall_binder_type_with_nested_lambda_preserves_scope():
+    """A lambda inside a forall binder's type must not clobber outer bvar scope."""
+    R = Name.simple("R")
+    Acc = Name.simple("Acc")
+    Rel = Name.simple("Rel")
+    x1, x2 = names("x1", "x2")
+    local_constants = {
+        Name.simple("Nat"): Nat,
+        R: R.axiom(type=forall(a.binder(type=NAT), x.binder(type=NAT))(PROP)),
+        Acc: Acc.axiom(
+            type=forall(
+                a.binder(type=forall(x1.binder(type=NAT), x2.binder(type=NAT))(PROP)),
+            )(TYPE),
+        ),
+        Rel: Rel.axiom(type=forall(a.binder(type=Acc.app(fun(x1.binder(type=NAT), x2.binder(type=NAT))(R.app(b1, b0)))))(PROP)),
+    }
+    dom = Acc.app(fun(x1.binder(type=NAT), x2.binder(type=NAT))(R.app(b1, b0)))
+    expr = forall(a.binder(type=dom))(Rel.app(b0))
+    assert (
+        FORMAT_PLAIN(render_tokens(expr, local_constants))
+        == "∀ (a : Acc fun x1 x2 ↦ R x1 x2), Rel a"
+    )
 
 
 def test_forall_prop_body_with_universe_polymorphic_id():
@@ -383,7 +407,7 @@ def test_forall_prop_body_with_universe_polymorphic_id():
     binder_type = id_name.const(levels=[u_succ]).app(sort_u, PROP)
     inner = forall(h.binder(type=b0))(b1)
     expr = forall(p.binder(type=binder_type))(inner)
-    assert FORMAT_PLAIN(expr.tokens(local_constants)) == "∀ (p : id Prop), p → p"
+    assert FORMAT_PLAIN(render_tokens(expr, local_constants)) == "∀ (p : id Prop), p → p"
 
 
 class TestAppImplicitSuppression(object):
@@ -405,7 +429,7 @@ class TestAppImplicitSuppression(object):
         )
         level_2 = W_LevelSucc(W_LevelSucc(W_LEVEL_ZERO))
         expr = id_name.const(levels=[level_2]).app(TYPE, PROP)
-        assert FORMAT_PLAIN(expr.tokens({id_name: id_decl})) == "id Prop"
+        assert FORMAT_PLAIN(render_tokens(expr, {id_name: id_decl})) == "id Prop"
 
 
 class TestConst(object):
@@ -414,30 +438,30 @@ class TestConst(object):
     # level params; see `TestNameWithLevels` for `name_with_levels`.)
     def test_multiple_levels(self):
         foo = Name.simple("foo").const(levels=[u, v])
-        assert FORMAT_PLAIN(foo.tokens({})) == "foo"
+        assert FORMAT_PLAIN(render_tokens(foo, {})) == "foo"
 
     def test_one_level(self):
         List = Name.simple("List").const(levels=[u])
-        assert FORMAT_PLAIN(List.tokens({})) == "List"
+        assert FORMAT_PLAIN(render_tokens(List, {})) == "List"
 
     def test_no_levels(self):
         foo = Name.simple("foo").const()
-        assert FORMAT_PLAIN(foo.tokens({})) == "foo"
+        assert FORMAT_PLAIN(render_tokens(foo, {})) == "foo"
 
     def test_level_zero(self):
         ofNat = Name.simple("ofNat").const(levels=[W_LEVEL_ZERO])
-        assert FORMAT_PLAIN(ofNat.tokens({})) == "ofNat"
+        assert FORMAT_PLAIN(render_tokens(ofNat, {})) == "ofNat"
 
     def test_tokens(self):
-        assert Name.simple("foo").const().tokens({}) == [DECL_NAME.emit("foo")]
+        assert render_tokens(Name.simple("foo").const(), {}) == [DECL_NAME.emit("foo")]
 
     def test_tokens_with_levels(self):
         foo = Name.simple("foo").const(levels=[u, v])
-        assert foo.tokens({}) == [DECL_NAME.emit("foo")]
+        assert render_tokens(foo, {}) == [DECL_NAME.emit("foo")]
 
     def test_tokens_with_level_zero(self):
         ofNat = Name.simple("ofNat").const(levels=[W_LEVEL_ZERO])
-        assert ofNat.tokens({}) == [DECL_NAME.emit("ofNat")]
+        assert render_tokens(ofNat, {}) == [DECL_NAME.emit("ofNat")]
 
 
 class TestInductive(object):
@@ -451,7 +475,7 @@ class TestInductive(object):
                 # TODO: test constructors with params
             ],
         )
-        assert FORMAT_PLAIN(Foo.tokens({})) == dedent(
+        assert FORMAT_PLAIN(render_tokens(Foo, {})) == dedent(
             """
             inductive Foo : Prop
             | bar
@@ -465,7 +489,7 @@ class TestInductive(object):
             type=PROP,
             constructors=[name.child("bar").constructor(type=name.const())],
         )
-        assert FORMAT_PLAIN(Foo.tokens({})) == dedent(
+        assert FORMAT_PLAIN(render_tokens(Foo, {})) == dedent(
             """
             inductive Foo : Prop
             | bar
@@ -474,14 +498,14 @@ class TestInductive(object):
 
     def test_no_constructors(self):
         Empty = Name.simple("Empty").inductive(type=TYPE)
-        assert FORMAT_PLAIN(Empty.tokens({})) == "inductive Empty : Type"
+        assert FORMAT_PLAIN(render_tokens(Empty, {})) == "inductive Empty : Type"
 
 
 class TestConstructor(object):
     def test_no_params(self):
         True_ = Name.simple("True")
         intro = True_.child("intro").constructor(type=True_.const())
-        assert FORMAT_PLAIN(intro.tokens({})) == "constructor True.intro : True"
+        assert FORMAT_PLAIN(render_tokens(intro, {})) == "constructor True.intro : True"
 
 
 class TestRecursor(object):
@@ -500,7 +524,7 @@ class TestRecursor(object):
         )
 
         assert FORMAT_PLAIN(
-            rec.tokens({Name.simple("Empty"): Name.simple("Empty").axiom(type=TYPE)})
+            render_tokens(rec, {Name.simple("Empty"): Name.simple("Empty").axiom(type=TYPE)})
         ) == (
             "recursor Empty.rec.{u} : "
             "(motive : Empty → Sort u) → (t : Empty) → motive t"
@@ -512,7 +536,7 @@ class TestTheorem(object):
         # FIXME: this theorem is not a Prop, but that's too annoying now
         # Like `def`, Lean breaks after `:=` onto an indented line.
         theorem = Name.simple("foo").theorem(type=NAT, value=NAT_ZERO)
-        assert FORMAT_PLAIN(theorem.tokens({})) == dedent(
+        assert FORMAT_PLAIN(render_tokens(theorem, {})) == dedent(
             """\
             theorem foo : Nat :=
               Nat.zero
@@ -521,7 +545,7 @@ class TestTheorem(object):
 
     def test_assign_uses_operator_token(self):
         theorem = Name.simple("foo").theorem(type=NAT, value=NAT_ZERO)
-        tokens = theorem.tokens({})
+        tokens = render_tokens(theorem, {})
         assigns = [(tag, text) for tag, text in tokens if ":=" in text]
         assert assigns == [OPERATOR.emit(" :=")]
 
@@ -529,11 +553,11 @@ class TestTheorem(object):
 class TestAxiom(object):
     def test_delaborate(self):
         axiom = Name.simple("sorryAx").axiom(type=NAT)
-        assert FORMAT_PLAIN(axiom.tokens({})) == "axiom sorryAx : Nat"
+        assert FORMAT_PLAIN(render_tokens(axiom, {})) == "axiom sorryAx : Nat"
 
     def test_tokens(self):
         axiom = Name.simple("sorryAx").axiom(type=PROP)
-        assert axiom.tokens({}) == [
+        assert render_tokens(axiom, {}) == [
             KEYWORD.emit("axiom"),
             PLAIN.emit(" "),
             DECL_NAME.emit("sorryAx"),
@@ -559,13 +583,13 @@ class TestProj(object):
     def test_fst(self):
         proj = self.Foo.proj(0, self.mk.app(NAT_ZERO, NAT_ZERO))
         assert (
-            FORMAT_PLAIN(proj.tokens(self.constants)) == "(Foo.mk Nat.zero Nat.zero).a"
+            FORMAT_PLAIN(render_tokens(proj, self.constants)) == "(Foo.mk Nat.zero Nat.zero).a"
         )
 
     def test_third(self):
         proj = self.Foo.proj(2, self.mk.app(NAT_ZERO, NAT_ZERO, NAT_ZERO))
         assert (
-            FORMAT_PLAIN(proj.tokens(self.constants))
+            FORMAT_PLAIN(render_tokens(proj, self.constants))
             == "(Foo.mk Nat.zero Nat.zero Nat.zero).y"
         )
 
@@ -577,7 +601,7 @@ class TestProj(object):
             value=self.mk.app(NAT_ZERO, NAT_ZERO, NAT_ZERO),
         )
         proj = self.Foo.proj(0, origin)
-        assert FORMAT_PLAIN(proj.tokens(constants)) == "origin.a"
+        assert FORMAT_PLAIN(render_tokens(proj, constants)) == "origin.a"
 
     def test_parameterized_structure_skips_params(self):
         """
@@ -605,17 +629,17 @@ class TestProj(object):
         constants = {Box: Box_decl, Box_mk: mk_decl}
 
         proj = Box.proj(0, Box_mk.app(NAT, NAT_ZERO))
-        assert FORMAT_PLAIN(proj.tokens(constants)) == "(Box.mk Nat Nat.zero).unbox"
+        assert FORMAT_PLAIN(render_tokens(proj, constants)) == "(Box.mk Nat Nat.zero).unbox"
 
 
 def test_litnat():
     nat = W_LitNat.long(1000000000000000)
-    assert nat.tokens({}) == [LITERAL.emit("1000000000000000")]
+    assert render_tokens(nat, {}) == [LITERAL.emit("1000000000000000")]
 
 
 def test_litstr():
     hi = W_LitStr("hi")
-    assert hi.tokens({}) == [LITERAL.emit('"hi"')]
+    assert render_tokens(hi, {}) == [LITERAL.emit('"hi"')]
 
 
 @pytest.mark.parametrize(
@@ -632,7 +656,7 @@ def test_litstr():
     ],
 )
 def test_litstr_escapes(input_str, expected):
-    assert FORMAT_PLAIN(W_LitStr(input_str).tokens({})) == expected
+    assert FORMAT_PLAIN(render_tokens(W_LitStr(input_str), {})) == expected
 
 
 class TestLambda(object):
@@ -646,15 +670,15 @@ class TestLambda(object):
         ],
     )
     def test_simple(self, binder, expected):
-        assert FORMAT_PLAIN(fun(binder(type=NAT))(NAT_ZERO).tokens({})) == expected
+        assert FORMAT_PLAIN(render_tokens(fun(binder(type=NAT))(NAT_ZERO), {})) == expected
 
     def test_hygienic_binder_name_erased(self):
         lam = fun(Name.of(["a", "_@", "_internal", "_hyg", 1]).binder(type=NAT))(b0)
-        assert FORMAT_PLAIN(lam.tokens({})) == "fun a ↦ a"
+        assert FORMAT_PLAIN(render_tokens(lam, {})) == "fun a ↦ a"
 
     def test_mapsto_uses_operator_token(self):
         lam = fun(x.binder(type=NAT))(NAT_ZERO)
-        tokens = lam.tokens({})
+        tokens = render_tokens(lam, {})
         arrows = [(tag, text) for tag, text in tokens if "↦" in text]
         assert arrows == [OPERATOR.emit(" ↦")]
 
@@ -663,35 +687,35 @@ class TestLambda(object):
             x.binder(type=NAT),
             y.binder(type=NAT),
         )(f.app(b1, b0))
-        assert FORMAT_PLAIN(nested.tokens({})) == "fun x y ↦ f x y"
+        assert FORMAT_PLAIN(render_tokens(nested, {})) == "fun x y ↦ f x y"
 
     def test_nested_implicit(self):
         nested = fun(
             x.implicit_binder(type=NAT),
             y.implicit_binder(type=NAT),
         )(f.app(b1, b0))
-        assert FORMAT_PLAIN(nested.tokens({})) == "fun {x y} ↦ f x y"
+        assert FORMAT_PLAIN(render_tokens(nested, {})) == "fun {x y} ↦ f x y"
 
     def test_nested_instance(self):
         nested = fun(
             x.instance_binder(type=NAT),
             y.instance_binder(type=NAT),
         )(f.app(b1, b0))
-        assert FORMAT_PLAIN(nested.tokens({})) == "fun [x : Nat] [y : Nat] ↦ f x y"
+        assert FORMAT_PLAIN(render_tokens(nested, {})) == "fun [x : Nat] [y : Nat] ↦ f x y"
 
     def test_mixed_default_implicit(self):
         nested = fun(
             x.binder(type=NAT),
             y.implicit_binder(type=NAT),
         )(f.app(b1, b0))
-        assert FORMAT_PLAIN(nested.tokens({})) == "fun x {y} ↦ f x y"
+        assert FORMAT_PLAIN(render_tokens(nested, {})) == "fun x {y} ↦ f x y"
 
     def test_mixed_implicit_default(self):
         nested = fun(
             x.implicit_binder(type=NAT),
             y.binder(type=NAT),
         )(f.app(b1, b0))
-        assert FORMAT_PLAIN(nested.tokens({})) == "fun {x} y ↦ f x y"
+        assert FORMAT_PLAIN(render_tokens(nested, {})) == "fun {x} y ↦ f x y"
 
     def test_more_nested(self):
         nested = fun(
@@ -699,7 +723,7 @@ class TestLambda(object):
             y.binder(type=NAT),
             a.binder(type=NAT),
         )(f.app(f.app(b2, b1), b0))
-        assert FORMAT_PLAIN(nested.tokens({})) == "fun x y a ↦ f (f x y) a"
+        assert FORMAT_PLAIN(render_tokens(nested, {})) == "fun x y a ↦ f (f x y) a"
 
     def test_more_nested_mixed(self):
         nested = fun(
@@ -708,13 +732,13 @@ class TestLambda(object):
             a.instance_binder(type=NAT),
             f.binder(type=NAT),
         )(b0)
-        assert FORMAT_PLAIN(nested.tokens({}, [])) == "fun x {y} [Nat] f ↦ f"
+        assert FORMAT_PLAIN(render_tokens(nested, {}, [])) == "fun x {y} [Nat] f ↦ f"
 
     def test_nested_non_lambda_body(self):
         # The `let`'s mandatory newline forces the enclosing `fun` group open.
         let = y.let(type=NAT, value=NAT_ZERO, body=b0)
         nested = fun(x.binder(type=NAT))(let)
-        assert FORMAT_PLAIN(nested.tokens({})) == dedent(
+        assert FORMAT_PLAIN(render_tokens(nested, {})) == dedent(
             """\
             fun x ↦
               let y := Nat.zero
@@ -729,7 +753,7 @@ class TestLambda(object):
             type=forall(a.binder(type=NAT))(NAT),
             value=fun(a.binder(type=NAT))(b0),
         )
-        assert FORMAT_PLAIN(f.tokens({Name.simple("Nat"): Nat})) == dedent(
+        assert FORMAT_PLAIN(render_tokens(f, {Name.simple("Nat"): Nat})) == dedent(
             """\
             def f : Nat → Nat :=
               fun a ↦ a
@@ -741,7 +765,7 @@ class TestLambda(object):
             type=NAT,
             value=a.let(type=NAT, value=NAT_ZERO, body=NAT_ZERO),
         )
-        assert FORMAT_PLAIN(f.tokens({})) == dedent(
+        assert FORMAT_PLAIN(render_tokens(f, {})) == dedent(
             """\
             def f : Nat :=
               let a := Nat.zero
@@ -754,7 +778,7 @@ class TestLambda(object):
             type=forall(a.binder(type=NAT))(NAT),
             value=fun(a.binder(type=NAT))(x.let(type=NAT, value=NAT_ZERO, body=b1)),
         )
-        assert FORMAT_PLAIN(f.tokens({Name.simple("Nat"): Nat})) == dedent(
+        assert FORMAT_PLAIN(render_tokens(f, {Name.simple("Nat"): Nat})) == dedent(
             """\
             def f : Nat → Nat :=
               fun a ↦
@@ -775,10 +799,10 @@ class TestRenderWidth(object):
 
         _format.set_render_width(20)
         try:
-            narrow = FORMAT_PLAIN(expr.tokens({}))
+            narrow = FORMAT_PLAIN(render_tokens(expr, {}))
         finally:
             _format.set_render_width(_format.DEFAULT_WIDTH)
-        wide = FORMAT_PLAIN(expr.tokens({}))
+        wide = FORMAT_PLAIN(render_tokens(expr, {}))
 
         assert "\n" in narrow
         assert "\n" not in wide
@@ -796,7 +820,7 @@ class TestLeanLayoutFidelity(object):
 
         _format.set_render_width(width)
         try:
-            return FORMAT_PLAIN(expr.tokens(constants))
+            return FORMAT_PLAIN(render_tokens(expr, constants))
         finally:
             _format.set_render_width(_format.DEFAULT_WIDTH)
 
@@ -949,44 +973,44 @@ class TestLeanLayoutFidelity(object):
 class TestApp(object):
     def test_simple(self):
         app = f.app(a.const())
-        assert FORMAT_PLAIN(app.tokens({})) == "f a"
+        assert FORMAT_PLAIN(render_tokens(app, {})) == "f a"
 
     def test_nested_application_left_associative(self):
         app = f.app(a.const()).app(x.const())
-        assert FORMAT_PLAIN(app.tokens({})) == "f a x"
+        assert FORMAT_PLAIN(render_tokens(app, {})) == "f a x"
 
     def test_application_with_parentheses_needed(self):
         g = Name.simple("g").const()
         outer = f.app(g.app(a.const()))
-        assert FORMAT_PLAIN(outer.tokens({})) == "f (g a)"
+        assert FORMAT_PLAIN(render_tokens(outer, {})) == "f (g a)"
 
     def test_lambda_app(self):
         id = fun(x.binder(type=NAT))(b0)
         app = id.app(a.const())
-        assert FORMAT_PLAIN(app.tokens({})) == "(fun x ↦ x) a"
+        assert FORMAT_PLAIN(render_tokens(app, {})) == "(fun x ↦ x) a"
 
     def test_app_lambda(self):
         id = fun(x.binder(type=NAT))(b0)
         app = f.app(id)
-        assert FORMAT_PLAIN(app.tokens({})) == "f fun x ↦ x"
+        assert FORMAT_PLAIN(render_tokens(app, {})) == "f fun x ↦ x"
 
     def test_lambda_lambda_app(self):
         fun_fn = fun(f.binder(type=NAT), x.binder(type=NAT))(b0)
         fun_arg = fun(y.binder(type=NAT))(b0)
         app = fun_fn.app(fun_arg, NAT_ZERO)
-        assert FORMAT_PLAIN(app.tokens({})) == "(fun f x ↦ x) (fun y ↦ y) Nat.zero"
+        assert FORMAT_PLAIN(render_tokens(app, {})) == "(fun f x ↦ x) (fun y ↦ y) Nat.zero"
 
     def test_app_multiple_lambda(self):
         fun1 = fun(x.binder(type=NAT))(b0)
         fun2 = fun(y.binder(type=NAT))(b0)
         fun3 = fun(a.binder(type=NAT))(b0)
         app = f.app(fun1, fun2, fun3)
-        assert FORMAT_PLAIN(app.tokens({})) == "f (fun x ↦ x) (fun y ↦ y) fun a ↦ a"
+        assert FORMAT_PLAIN(render_tokens(app, {})) == "f (fun x ↦ x) (fun y ↦ y) fun a ↦ a"
 
     def test_app_forall(self):
         arrow = forall(x.binder(type=NAT))(NAT)  # Nat → Nat
         app = f.app(arrow)
-        assert FORMAT_PLAIN(app.tokens({Name.simple("Nat"): Nat})) == "f (Nat → Nat)"
+        assert FORMAT_PLAIN(render_tokens(app, {Name.simple("Nat"): Nat})) == "f (Nat → Nat)"
 
 
 class TestBVar(object):
@@ -997,7 +1021,7 @@ class TestBVar(object):
         assert W_BVar(42).str() == "#42"
 
     def test_tokens_match_str(self):
-        assert FORMAT_PLAIN(W_BVar(3).tokens({})) == "#3"
+        assert FORMAT_PLAIN(render_tokens(W_BVar(3), {})) == "#3"
 
 
 class TestDiagnosticRenderBudget(object):
@@ -1008,7 +1032,7 @@ class TestDiagnosticRenderBudget(object):
         doubling tree of depth 50 would walk 2^50 nodes.
         """
         from rpylean.environment import Environment
-        from rpylean.objects import W_TypeError
+        from rpylean.exceptions import W_TypeError
 
         axiom = a.axiom(type=NAT)
         expr = axiom.const()
@@ -1022,7 +1046,7 @@ class TestDiagnosticRenderBudget(object):
 
     def test_small_diagnostics_render_in_full(self):
         from rpylean.environment import Environment
-        from rpylean.objects import W_TypeError
+        from rpylean.exceptions import W_TypeError
 
         axiom = a.axiom(type=NAT)
         expr = axiom.const().app(axiom.const())

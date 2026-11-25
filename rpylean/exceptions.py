@@ -1,5 +1,7 @@
 from __future__ import print_function
 
+from rpylean._format import _DIAGNOSTIC_RENDER_LIMIT, _RENDER_BUDGET
+from rpylean._pretty import decl_tokens, expr_tokens, name_tokens
 from rpylean._tokens import (
     DECL_NAME,
     Diagnostic,
@@ -11,6 +13,7 @@ from rpylean._tokens import (
     PLAIN,
     PUNCT,
 )
+from rpylean.objects import Name, SAFETY_UNSAFE
 
 
 class ExportError(Exception):
@@ -57,7 +60,7 @@ class AlreadyDeclared(ExportError):
     def __init__(self, name, constants):
         self.name = name
         reason = [ERROR.emit("already declared as ")] + (
-            constants[name].tokens(constants)
+            decl_tokens(constants[name], constants)
         )
         self.reason = reason
 
@@ -140,6 +143,38 @@ class UnknownQuotient(ExportError):
         ]
 
 
+def _render_budgeted(err):
+    _RENDER_BUDGET.remaining = _DIAGNOSTIC_RENDER_LIMIT
+    try:
+        return err.as_diagnostic()
+    finally:
+        _RENDER_BUDGET.remaining = -1
+
+
+def _error_diagnostic(declaration, name, expr, prefix, message, declarations):
+    """
+    Build a ``Diagnostic`` for a type-checking error.
+
+    When ``declaration`` is available, the full declaration is rendered
+    with the offending ``expr`` span-marked.  Otherwise, a fallback
+    showing ``prefix``, ``name``, and ``expr`` inline is used.
+    """
+    if declaration is not None:
+        span_holder = [NO_SPAN]
+        result = decl_tokens(
+            declaration, declarations, mark=expr, span_holder=span_holder,
+        )
+        return Diagnostic(result, span_holder[0], message)
+    if name is None:
+        name = Name.ANONYMOUS
+    result = [PLAIN.emit(prefix)]
+    result += name_tokens(name, declarations)
+    if expr is not None:
+        result.append(PUNCT.emit(":\n  "))
+        result += expr_tokens(expr, declarations)
+    return Diagnostic(result, NO_SPAN, message)
+
+
 class W_Error(Exception):
     """
     An exception which might happen at (rpylean) runtime.
@@ -166,7 +201,7 @@ class W_Error(Exception):
     def diagnostic_in(self, declaration, declarations):
         """A ``Diagnostic`` for this error within the given declaration."""
         tokens = [DECL_NAME.emit(declaration.name.str()), PLAIN.emit(" : ")]
-        tokens += declaration.type.tokens(declarations)
+        tokens += expr_tokens(declaration.type, declarations)
         message = [PLAIN.emit("\n")] + self.tokens()
         return Diagnostic(tokens, NO_SPAN, message)
 
@@ -187,21 +222,13 @@ class W_InvalidDeclaration(W_Error):
         """Return this error as a ``Diagnostic`` with declaration context."""
         return self.inner.diagnostic_in(self.declaration, self.declarations)
 
-    def _render_diagnostic(self):
-        from rpylean.objects import _RENDER_BUDGET, _DIAGNOSTIC_RENDER_LIMIT
-        _RENDER_BUDGET.remaining = _DIAGNOSTIC_RENDER_LIMIT
-        try:
-            return self.as_diagnostic()
-        finally:
-            _RENDER_BUDGET.remaining = -1
-
     def tokens(self):
-        d = self._render_diagnostic()
+        d = _render_budgeted(self)
         return d.tokens + d.message
 
     def write_to(self, writer):
         """Write this error as a diagnostic with declaration context."""
-        writer.writeline_diagnostic(self._render_diagnostic())
+        writer.writeline_diagnostic(_render_budgeted(self))
 
 
 class UnknownDeclaration(W_Error):
@@ -301,8 +328,9 @@ class InvalidProjection(W_Error):
     def diagnostic_in(self, declaration, declarations):
         if self.expr is not None:
             span_holder = [NO_SPAN]
-            tokens = declaration.tokens(
-                declarations, mark=self.expr, span_holder=span_holder,
+            tokens = decl_tokens(
+                declaration, declarations, mark=self.expr,
+                span_holder=span_holder,
             )
             if span_holder[0] != NO_SPAN:
                 message = [MESSAGE.emit("\n")] + self._suffix
@@ -312,8 +340,9 @@ class InvalidProjection(W_Error):
             value = declaration.w_kind.get_delta_reduce_target()
             if value is not None:
                 span_holder = [NO_SPAN]
-                tokens = declaration.tokens(
-                    declarations, mark=value, span_holder=span_holder,
+                tokens = decl_tokens(
+                    declaration, declarations, mark=value,
+                    span_holder=span_holder,
                 )
                 if span_holder[0] != NO_SPAN:
                     message = [MESSAGE.emit("\n")] + self.tokens()
@@ -455,54 +484,437 @@ class InvalidProjection(W_Error):
         )
 
 
-class WallTimeExceeded(W_Error):
+# ---- Type-checking errors (returned/raised by declaration checking) --------
+
+class W_CheckError(W_Error):
     """
-    The maximum wall-clock time was exceeded for a declaration. Sampled
-    from `def_eq` every 1024 calls, so the actual elapsed time at raise
-    may overshoot the limit by however long a single sub-WHNF takes.
+    Base class for type-checking errors returned by declaration checking.
     """
 
-    _attrs_ = ['declaration', 'elapsed', 'max_wall_time']
+    _attrs_ = ['name', 'declaration']
 
-    def __init__(self, declaration, elapsed, max_wall_time):
-        self.declaration = declaration
+    name = None
+    declaration = None
+
+    def as_diagnostic(self):
+        """Return this error as a ``Diagnostic``."""
+        raise NotImplementedError
+
+    def tokens(self):
+        """Return a flat token list (without caret spans)."""
+        d = _render_budgeted(self)
+        return d.tokens + d.message
+
+    def write_to(self, writer):
+        """Write this error as a diagnostic with caret underlines."""
+        writer.writeline_diagnostic(_render_budgeted(self))
+
+
+class W_TypeError(W_CheckError):
+    """
+    A term does not type check.
+    """
+
+    _attrs_ = ['declarations', 'term', 'expected_type', 'inferred_type']
+
+    def __init__(self, environment, term, expected_type, inferred_type, name=None):
+        self.declarations = environment.declarations
+        self.term = term
+        self.expected_type = expected_type
+        self.inferred_type = inferred_type
+        self.name = name
+
+    def as_diagnostic(self):
+        declarations = self.declarations
+        message = [MESSAGE.emit("\nhas type\n  ")]
+        message += expr_tokens(self.inferred_type, declarations)
+        message += [MESSAGE.emit("\nbut is expected to have type\n  ")]
+        message += expr_tokens(self.expected_type, declarations)
+        return _error_diagnostic(
+            self.declaration, self.name, self.term,
+            "Type mismatch in ", message, declarations,
+        )
+
+
+class W_InvalidConstructorResult(W_CheckError):
+    """
+    A constructor's result type is not a valid application of its inductive.
+    """
+
+    _attrs_ = ['declarations', 'ctor_type']
+
+    def __init__(self, environment, ctor_type, name=None):
+        self.declarations = environment.declarations
+        self.ctor_type = ctor_type
+        self.name = name
+
+    def as_diagnostic(self):
+        message = [MESSAGE.emit("\ninvalid return type")]
+        return _error_diagnostic(
+            self.declaration, self.name, self.ctor_type,
+            "Invalid constructor ", message, self.declarations,
+        )
+
+
+class W_InvalidQuotient(W_CheckError):
+    """
+    A quotient declaration does not match Lean's fixed quotient signatures
+    or prerequisites.
+    """
+
+    _attrs_ = ['declarations', 'reason', 'quot_type']
+
+    def __init__(self, environment, reason, quot_type, name=None):
+        self.declarations = environment.declarations
+        self.reason = reason
+        self.quot_type = quot_type
+        self.name = name
+
+    def as_diagnostic(self):
+        message = [MESSAGE.emit("\n" + self.reason)]
+        return _error_diagnostic(
+            self.declaration, self.name, self.quot_type,
+            "Invalid quotient ", message, self.declarations,
+        )
+
+
+class W_ConstructorFieldCountMismatch(W_CheckError):
+    """
+    A constructor's declared num_fields does not match its type's binders.
+    """
+
+    _attrs_ = ['declarations', 'ctor_type', 'declared', 'actual']
+
+    def __init__(self, environment, ctor_type, declared, actual, name=None):
+        self.declarations = environment.declarations
+        self.ctor_type = ctor_type
+        self.declared = declared
+        self.actual = actual
+        self.name = name
+
+    def as_diagnostic(self):
+        message = [MESSAGE.emit(
+            "\nconstructor declares %d field%s"
+            " but type has %d" % (
+                self.declared,
+                "s" if self.declared != 1 else "",
+                self.actual,
+            ),
+        )]
+        return _error_diagnostic(
+            self.declaration, self.name, self.ctor_type,
+            "Invalid constructor ", message, self.declarations,
+        )
+
+
+class W_InvalidRecursorRule(W_CheckError):
+    """
+    A recursor's rule doesn't match its inductive's structure: missing
+    or extra rules, a rule whose `ctor` isn't a constructor of the
+    inductive, or a mismatched `nfields`.
+    """
+
+    _attrs_ = ['declarations', 'summary']
+
+    def __init__(self, environment, summary, name=None):
+        self.declarations = environment.declarations
+        self.summary = summary
+        self.name = name
+
+    def as_diagnostic(self):
+        message = [MESSAGE.emit("\n" + self.summary)]
+        return _error_diagnostic(
+            self.declaration, self.name, None,
+            "Invalid recursor ", message, self.declarations,
+        )
+
+
+class W_InvalidInductive(W_CheckError):
+    """
+    An inductive block is one no recursor can be constructed for.
+    """
+
+    _attrs_ = ['declarations', 'summary']
+
+    def __init__(self, environment, summary, name=None):
+        self.declarations = environment.declarations
+        self.summary = summary
+        self.name = name
+
+    def as_diagnostic(self):
+        message = [MESSAGE.emit("\n" + self.summary)]
+        return _error_diagnostic(
+            self.declaration, self.name, None,
+            "Invalid inductive ", message, self.declarations,
+        )
+
+
+class W_NotYetDeclared(W_CheckError):
+    """
+    A declaration uses a constant not declared before it: a later
+    declaration, or itself.
+    """
+
+    _attrs_ = ['declarations', 'const']
+
+    def __init__(self, environment, const, name=None):
+        self.declarations = environment.declarations
+        self.const = const
+        self.name = name
+
+    def as_diagnostic(self):
+        message = [MESSAGE.emit(
+            "\n`%s` is not yet declared" % (self.const.name.str(),),
+        )]
+        return _error_diagnostic(
+            self.declaration, self.name, self.const,
+            "Invalid declaration ", message, self.declarations,
+        )
+
+
+class W_UnsafeReference(W_CheckError):
+    """
+    A declaration uses a constant less safe than itself: a safe one
+    uses something partial or unsafe, or a partial one uses something
+    unsafe.
+    """
+
+    _attrs_ = ['declarations', 'const', 'target_safety']
+
+    def __init__(self, environment, const, target_safety, name=None):
+        self.declarations = environment.declarations
+        self.const = const
+        self.target_safety = target_safety
+        self.name = name
+
+    def as_diagnostic(self):
+        target = self.const.name.str()
+        if self.target_safety == SAFETY_UNSAFE:
+            summary = (
+                "\n`%s` is unsafe; only an unsafe declaration may use it"
+                % (target,)
+            )
+        else:
+            summary = (
+                "\n`%s` is partial; a safe declaration may not use it"
+                % (target,)
+            )
+        message = [MESSAGE.emit(summary)]
+        return _error_diagnostic(
+            self.declaration, self.name, self.const,
+            "Invalid declaration ", message, self.declarations,
+        )
+
+
+class W_NonPositiveOccurrence(W_CheckError):
+    """
+    A constructor field type has the inductive in a non-positive position.
+    """
+
+    _attrs_ = ['declarations', 'field_type', 'field_number']
+
+    def __init__(self, environment, field_type, field_number, name=None):
+        self.declarations = environment.declarations
+        self.field_type = field_type
+        self.field_number = field_number
+        self.name = name
+
+    def as_diagnostic(self):
+        message = [
+            MESSAGE.emit(
+                "\narg #%d has a non-positive occurrence of the datatype"
+                " being declared" % self.field_number,
+            ),
+        ]
+        return _error_diagnostic(
+            self.declaration, self.name, self.field_type,
+            "Invalid constructor ", message, self.declarations,
+        )
+
+
+class W_NotASort(W_CheckError):
+    """
+    An expression does not have a Sort (Type or Prop) as its type.
+    """
+
+    _attrs_ = ['declarations', 'expr', 'inferred_type']
+
+    def __init__(self, environment, expr, inferred_type, name=None):
+        self.declarations = environment.declarations
+        self.expr = expr
+        self.inferred_type = inferred_type
+        self.name = name
+
+    def as_diagnostic(self):
+        declarations = self.declarations
+        message = [MESSAGE.emit("\nhas type\n  ")]
+        message += expr_tokens(self.inferred_type, declarations)
+        message += [MESSAGE.emit("\nbut is expected to be a Sort (Type or Prop)")]
+        return _error_diagnostic(
+            self.declaration, self.name, self.expr,
+            "in ", message, declarations,
+        )
+
+
+class W_NotAProp(W_CheckError):
+    """
+    The type of a theorem is not a proposition (Sort 0).
+    """
+
+    _attrs_ = ['declarations', 'expr', 'inferred_sort']
+
+    def __init__(self, environment, expr, inferred_sort, name=None):
+        self.declarations = environment.declarations
+        self.expr = expr
+        self.inferred_sort = inferred_sort
+        self.name = name
+
+    def as_diagnostic(self):
+        declarations = self.declarations
+        message = [MESSAGE.emit("\nhas sort\n  ")]
+        message += expr_tokens(self.inferred_sort, declarations)
+        message += [MESSAGE.emit(
+            "\nbut the type of a theorem must be a proposition (Prop)",
+        )]
+        return _error_diagnostic(
+            self.declaration, self.name, self.expr,
+            "in ", message, declarations,
+        )
+
+
+class W_NotAFunction(W_CheckError):
+    """
+    A non-function expression is being applied to an argument.
+    """
+
+    _attrs_ = ['declarations', 'expr', 'inferred_type']
+
+    def __init__(self, environment, expr, inferred_type, name=None):
+        self.declarations = environment.declarations
+        self.expr = expr
+        self.inferred_type = inferred_type
+        self.name = name
+
+    def as_diagnostic(self):
+        declarations = self.declarations
+        message = [MESSAGE.emit("\nfunction expected, term has type\n  ")]
+        message += expr_tokens(self.inferred_type, declarations)
+        return _error_diagnostic(
+            self.declaration, self.name, self.expr,
+            "in ", message, declarations,
+        )
+
+
+class W_DeepRecursion(W_CheckError):
+    """
+    Checking the declaration nested deeper than the stack allows.
+    """
+
+    _attrs_ = ['operation']
+
+    def __init__(self, operation, name=None):
+        #: What was recursing: the machine operation that ran out of stack.
+        self.operation = operation
+        self.name = name
+
+    def as_diagnostic(self):
+        tokens = []
+        if self.name is not None:
+            tokens = [PLAIN.emit("in "), DECL_NAME.emit(self.name.str())]
+        message = [MESSAGE.emit(
+            ":\ndeep recursion detected (in %s)" % self.operation,
+        )]
+        return Diagnostic(tokens, NO_SPAN, message)
+
+
+class W_WallTimeError(W_CheckError):
+    """
+    The per-declaration wall-time limit was exceeded. Sampled from `def_eq`
+    every 1024 calls, so the actual elapsed time at raise may overshoot the
+    limit by however long a single sub-WHNF takes.
+    """
+
+    _attrs_ = ['elapsed', 'max_wall_time']
+
+    def __init__(self, name, elapsed, max_wall_time):
+        self.name = name
         self.elapsed = elapsed
         self.max_wall_time = max_wall_time
 
-    def tokens(self):
-        return [
+    def as_diagnostic(self):
+        tokens = [
             PLAIN.emit("in "),
-            DECL_NAME.emit(self.declaration.name.str()),
-            ERROR.emit(
-                "\nwall-time limit exceeded (%fs elapsed, limit %fs)"
-                % (self.elapsed, self.max_wall_time)
-            ),
+            DECL_NAME.emit(self.name.str()),
         ]
+        message = [MESSAGE.emit(
+            ":\nwall-time limit exceeded (%fs elapsed, limit %fs)"
+            % (self.elapsed, self.max_wall_time),
+        )]
+        return Diagnostic(tokens, NO_SPAN, message)
 
 
-class MemoryExceeded(W_Error):
+class W_MemoryError(W_CheckError):
     """
-    The memory limit was exceeded while checking a declaration —
-    either the live heap or the declaration's growth of the process
-    footprint high-water mark crossed it. Sampled together with the
-    wall-time check, so the value at raise may overshoot the limit by
-    whatever a single sampling window allocates.
+    The per-declaration memory limit was exceeded — either the live heap or
+    the declaration's growth of the process footprint high-water mark crossed
+    it. Sampled together with the wall-time check.
     """
 
-    _attrs_ = ['declaration', 'used', 'max_memory']
+    _attrs_ = ['used', 'max_memory']
 
-    def __init__(self, declaration, used, max_memory):
-        self.declaration = declaration
+    def __init__(self, name, used, max_memory):
+        self.name = name
         self.used = used
         self.max_memory = max_memory
 
-    def tokens(self):
-        return [
+    def as_diagnostic(self):
+        tokens = [
             PLAIN.emit("in "),
-            DECL_NAME.emit(self.declaration.name.str()),
-            ERROR.emit(
-                "\nmemory limit exceeded (%d MB, limit %d MB)"
-                % (self.used // (1024 * 1024),
-                   self.max_memory // (1024 * 1024))
+            DECL_NAME.emit(self.name.str()),
+        ]
+        message = [MESSAGE.emit(
+            ":\nmemory limit exceeded (%d MB, limit %d MB)"
+            % (self.used // (1024 * 1024),
+               self.max_memory // (1024 * 1024)),
+        )]
+        return Diagnostic(tokens, NO_SPAN, message)
+
+
+class W_UniverseTooHigh(W_CheckError):
+    """
+    A constructor field's type lives in a universe too high for the inductive.
+    """
+
+    _attrs_ = [
+        'declarations', 'ctor_type', 'field_type',
+        'field_level', 'inductive_level',
+    ]
+
+    def __init__(
+        self, environment, ctor_type, field_type,
+        field_level, inductive_level, name=None,
+    ):
+        self.declarations = environment.declarations
+        self.ctor_type = ctor_type
+        self.field_type = field_type
+        self.field_level = field_level
+        self.inductive_level = inductive_level
+        self.name = name
+
+    def as_diagnostic(self):
+        declarations = self.declarations
+        message = [MESSAGE.emit("\nhas field of type\n  ")]
+        message += expr_tokens(self.field_type, declarations)
+        message += [
+            MESSAGE.emit(
+                "\nat universe level %s, but the inductive is at"
+                " universe level %s" % (
+                    self.field_level.str(),
+                    self.inductive_level.str(),
+                ),
             ),
         ]
+        return _error_diagnostic(
+            self.declaration, self.name, self.ctor_type,
+            "Invalid constructor ", message, declarations,
+        )

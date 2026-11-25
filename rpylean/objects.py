@@ -1,34 +1,11 @@
-from rpython.rlib.jit import (
-    dont_look_inside, elidable, promote, unroll_safe,
-)
+from rpython.rlib.jit import elidable, unroll_safe
 from rpython.rlib.objectmodel import (
     always_inline, compute_hash, dont_inline, instantiate, newlist_hint,
     not_rpython, specialize, we_are_translated,
 )
 from rpython.rlib.rbigint import rbigint
 
-from rpylean._rlib import count, warn
-from rpylean._tokens import (
-    BINDER_NAME,
-    DECL_NAME,
-    Diagnostic,
-    FORMAT_PLAIN,
-    KEYWORD,
-    LEVEL,
-    LITERAL,
-    MESSAGE,
-    NO_SPAN,
-    OPERATOR,
-    PLAIN,
-    PUNCT,
-    SORT,
-)
-from rpylean import _format
-from rpylean.exceptions import (
-    InvalidProjection,
-    UnknownDeclaration,
-    W_Error,
-)
+from rpylean._rlib import count
 
 
 #: A declaration's `DefinitionSafety`. Ordered by how much a declaration
@@ -66,657 +43,6 @@ def _next_cache_gen():
         _CACHE_GEN.count = g
         return g
     return -1
-
-
-def get_decl(declarations, name):
-    """
-    Look up a declaration by name.
-
-    This is a hot path during type checking — called for every constant.
-    The name-side inline cache (`Name._decl_dict` / `_decl_cached`)
-    answers repeat lookups with two field reads instead of the r_dict
-    probe (whose custom hash/eq run through indirect calls).
-    """
-    if name._decl_dict is declarations:
-        return name._decl_cached
-    try:
-        decl = _get_decl(declarations, name)
-    except KeyError:
-        decl = _demand_decl(declarations, name)
-    name._decl_dict = declarations
-    name._decl_cached = decl
-    return decl
-
-
-@elidable
-def _get_decl(declarations, name):
-    return declarations[name]
-
-
-@dont_look_inside
-def _demand_decl(declarations, name):
-    """
-    Miss path for `get_decl`: ask the installed `Resolver` (if any) to
-    demand-load `name`, then re-read the dict.
-
-    Kept outside the `@elidable` inner so the fast path stays foldable:
-    a name misses at most once — after the resolver registers it the
-    binding is immutable, the same effective-purity argument the
-    streaming parser's append-only dict already relies on. The fresh
-    dict read (rather than trusting `_get_decl`'s raise) also keeps
-    this correct if the JIT baked a miss into a trace.
-    """
-    if name not in declarations:
-        resolver = _RESOLVER.current
-        if resolver is not None:
-            resolver.resolve(name)
-    if name not in declarations:
-        raise UnknownDeclaration(name)
-    return declarations[name]
-
-
-def find_decl(declarations, name):
-    """
-    `get_decl`, but with a `None` miss instead of an `UnknownDeclaration`.
-
-    For "classify this constant" probes (is it a recursor? is it
-    delta-reducible?) which bail out of a reduction strategy when the
-    name is absent — routing them through `get_decl` keeps them
-    demand-loading under `ffi check`, where a raw `.get` would
-    misclassify a merely not-yet-walked constant.
-    """
-    try:
-        return get_decl(declarations, name)
-    except UnknownDeclaration:
-        return None
-
-
-class Resolver(object):
-    """
-    Demand-loads declarations that a `get_decl` lookup missed.
-
-    Installed via `set_resolver` when a backing store can produce
-    declarations the environment hasn't registered yet — `ffi check`'s
-    hash-ordered bucket walk being the motivating case. `resolve`
-    registers the named declaration when the store has it and returns
-    nothing either way; the caller re-reads the dict afterwards and
-    raises `KeyError` if the name is still absent.
-    """
-
-    _attrs_ = []
-
-    def resolve(self, name):
-        raise NotImplementedError
-
-
-class _ResolverHolder(object):
-    def __init__(self):
-        self.current = None
-
-
-_RESOLVER = _ResolverHolder()
-
-
-def set_resolver(resolver):
-    """
-    Install the `Resolver` consulted on declaration-lookup misses, or
-    uninstall it by passing `None`.
-    """
-    _RESOLVER.current = resolver
-
-
-class W_CheckError(W_Error):
-    """
-    Base class for type-checking errors returned by type_check.
-    """
-
-    _attrs_ = ['name', 'declaration']
-
-    name = None
-    declaration = None
-
-    def as_diagnostic(self):
-        """Return this error as a ``Diagnostic``."""
-        raise NotImplementedError
-
-    def tokens(self):
-        """Return a flat token list (without caret spans)."""
-        _RENDER_BUDGET.remaining = _DIAGNOSTIC_RENDER_LIMIT
-        d = self.as_diagnostic()
-        _RENDER_BUDGET.remaining = -1
-        return d.tokens + d.message
-
-    def __str__(self):
-        return FORMAT_PLAIN(self.tokens())
-
-    def write_to(self, writer):
-        """Write this error as a diagnostic with caret underlines."""
-        _RENDER_BUDGET.remaining = _DIAGNOSTIC_RENDER_LIMIT
-        d = self.as_diagnostic()
-        _RENDER_BUDGET.remaining = -1
-        writer.writeline_diagnostic(d)
-
-
-class _RenderBudget(object):
-    """
-    A walk bound for diagnostic rendering.
-
-    `to_format()` un-shares the expression DAG: every occurrence of a
-    shared subterm is walked again, so rendering a failing
-    declaration whose value is a heavily-shared reduction product can
-    take effectively forever (a Mathlib `CategoryTheory.Quotient`
-    def_eq error spent an hour of GC-bound walking before being
-    killed) — and none of it ticks the wall-time guard. Diagnostic
-    entry points arm the budget; `_sub` spends one
-    unit per subexpression visit and cuts the walk off with an
-    ellipsis when it runs out. `remaining == -1` means unlimited (the
-    REPL / `dump` paths, where the caller asked for the full term).
-    """
-
-    _attrs_ = ['remaining']
-
-    def __init__(self):
-        self.remaining = -1
-
-
-_RENDER_BUDGET = _RenderBudget()
-
-#: Subexpression visits allowed per rendered diagnostic — generous
-#: enough for the megabyte-scale statements BVDecide lemmas print,
-#: while bounding the un-shared walk.
-_DIAGNOSTIC_RENDER_LIMIT = 200000
-
-
-class _Marker(object):
-    """
-    Tracks the sub-expression whose rendered span should be reported.
-
-    ``mark`` is the expression (by identity, or for a free variable by
-    binding position) to locate when building a ``Format``; ``found``
-    records whether the (first) occurrence has been wrapped already.
-    Hash-consing means the same interned sub-expression can appear at
-    many syntactic positions, so we wrap only the first one seen in
-    source order -- the caret then lands where a reader would look for
-    it.  A ``mark`` of ``None`` matches nothing.
-    """
-
-    _attrs_ = ['mark', 'found']
-
-    def __init__(self, mark):
-        self.mark = mark
-        self.found = False
-
-    def matches(self, expr):
-        mark = self.mark
-        if mark is expr:
-            return True
-        if isinstance(mark, W_FVar) and isinstance(expr, W_FVar):
-            return mark.id == expr.id
-        return False
-
-
-#: Shared marker for the common no-mark case (its ``found`` is never set,
-#: since a ``None`` mark matches nothing).
-_NO_MARK = _Marker(None)
-
-
-def _marker_for(mark):
-    if mark is None:
-        return _NO_MARK
-    return _Marker(mark)
-
-
-def _tokens_from_format(fmt, span_holder):
-    """
-    Render ``fmt`` to a flat token list, recording any marked span.
-
-    ``span_holder``, when given, is a one-element list whose slot is set to
-    the ``(start, end)`` token-index range covered by the marked
-    sub-expression (see :class:`_Marker`).
-    """
-    tokens, span = _format.render(fmt, _format.RENDER_WIDTH.width)
-    if span_holder is not None and span != NO_SPAN and span_holder[0] == NO_SPAN:
-        span_holder[0] = span
-    return tokens
-
-
-def _sub(marker, expr, constants):
-    """
-    Build the ``Format`` for the child ``expr``, threading diagnostics.
-
-    Spends one unit of the diagnostic render budget per visit, cutting the
-    walk off with an ellipsis when it runs out, and wraps the first
-    occurrence of ``marker.mark`` in a span tag.  ``expr`` is anything with
-    a ``to_format(constants, marker)`` method -- a ``W_Expr`` or ``Binder``.
-    """
-    budget = _RENDER_BUDGET
-    if budget.remaining == 0:
-        return _format.NIL
-    if budget.remaining > 0:
-        budget.remaining -= 1
-        if budget.remaining == 0:
-            return _format.text(MESSAGE, " …⟨diagnostic truncated⟩")
-    if marker.mark is not None and not marker.found and marker.matches(expr):
-        marker.found = True
-        return _format.tag(_format.MARK_TAG, expr.to_format(constants, marker))
-    return expr.to_format(constants, marker)
-
-
-def _error_diagnostic(declaration, name, expr, prefix, message, declarations):
-    """
-    Build a ``Diagnostic`` for a type-checking error.
-
-    When ``declaration`` is available, the full declaration is rendered
-    with the offending ``expr`` span-marked.  Otherwise, a fallback
-    showing ``prefix``, ``name``, and ``expr`` inline is used.
-    """
-    if declaration is not None:
-        span_holder = [NO_SPAN]
-        result = declaration.tokens(
-            declarations, mark=expr, span_holder=span_holder,
-        )
-        return Diagnostic(result, span_holder[0], message)
-    if name is None:
-        name = Name.ANONYMOUS
-    result = [PLAIN.emit(prefix)]
-    result += name.tokens(declarations)
-    if expr is not None:
-        result.append(PUNCT.emit(":\n  "))
-        result += expr.tokens(declarations)
-    return Diagnostic(result, NO_SPAN, message)
-
-
-class W_TypeError(W_CheckError):
-    """
-    A term does not type check.
-    """
-
-    _attrs_ = ['environment', 'term', 'expected_type', 'inferred_type']
-
-    def __init__(self, environment, term, expected_type, inferred_type, name=None):
-        self.environment = environment
-        self.term = term
-        self.expected_type = expected_type
-        self.inferred_type = inferred_type
-        self.name = name
-
-    def as_diagnostic(self):
-        declarations = self.environment.declarations
-        message = [MESSAGE.emit("\nhas type\n  ")]
-        message += self.inferred_type.tokens(declarations)
-        message += [MESSAGE.emit("\nbut is expected to have type\n  ")]
-        message += self.expected_type.tokens(declarations)
-        return _error_diagnostic(
-            self.declaration, self.name, self.term,
-            "Type mismatch in ", message, declarations,
-        )
-
-
-class W_InvalidConstructorResult(W_CheckError):
-    """
-    A constructor's result type is not a valid application of its inductive.
-    """
-
-    _attrs_ = ['environment', 'ctor_type']
-
-    def __init__(self, environment, ctor_type, name=None):
-        self.environment = environment
-        self.ctor_type = ctor_type
-        self.name = name
-
-    def as_diagnostic(self):
-        declarations = self.environment.declarations
-        message = [MESSAGE.emit("\ninvalid return type")]
-        return _error_diagnostic(
-            self.declaration, self.name, self.ctor_type,
-            "Invalid constructor ", message, declarations,
-        )
-
-
-class W_InvalidQuotient(W_CheckError):
-    """
-    A quotient declaration does not match Lean's fixed quotient signatures
-    or prerequisites.
-    """
-
-    _attrs_ = ['environment', 'reason', 'quot_type']
-
-    def __init__(self, environment, reason, quot_type, name=None):
-        self.environment = environment
-        self.reason = reason
-        self.quot_type = quot_type
-        self.name = name
-
-    def as_diagnostic(self):
-        declarations = self.environment.declarations
-        message = [MESSAGE.emit("\n" + self.reason)]
-        return _error_diagnostic(
-            self.declaration, self.name, self.quot_type,
-            "Invalid quotient ", message, declarations,
-        )
-
-
-class W_ConstructorFieldCountMismatch(W_CheckError):
-    """
-    A constructor's declared num_fields does not match its type's binders.
-    """
-
-    _attrs_ = ['environment', 'ctor_type', 'declared', 'actual']
-
-    def __init__(self, environment, ctor_type, declared, actual, name=None):
-        self.environment = environment
-        self.ctor_type = ctor_type
-        self.declared = declared
-        self.actual = actual
-        self.name = name
-
-    def as_diagnostic(self):
-        declarations = self.environment.declarations
-        message = [MESSAGE.emit(
-            "\nconstructor declares %d field%s"
-            " but type has %d" % (
-                self.declared,
-                "s" if self.declared != 1 else "",
-                self.actual,
-            ),
-        )]
-        return _error_diagnostic(
-            self.declaration, self.name, self.ctor_type,
-            "Invalid constructor ", message, declarations,
-        )
-
-
-class W_InvalidRecursorRule(W_CheckError):
-    """
-    A recursor's rule doesn't match its inductive's structure: missing
-    or extra rules, a rule whose `ctor` isn't a constructor of the
-    inductive, or a mismatched `nfields`.
-    """
-
-    _attrs_ = ['environment', 'summary']
-
-    def __init__(self, environment, summary, name=None):
-        self.environment = environment
-        self.summary = summary
-        self.name = name
-
-    def as_diagnostic(self):
-        declarations = self.environment.declarations
-        message = [MESSAGE.emit("\n" + self.summary)]
-        return _error_diagnostic(
-            self.declaration, self.name, None,
-            "Invalid recursor ", message, declarations,
-        )
-
-
-class W_NotYetDeclared(W_CheckError):
-    """
-    A declaration uses a constant not declared before it: a later
-    declaration, or itself.
-    """
-
-    _attrs_ = ['environment', 'const']
-
-    def __init__(self, environment, const, name=None):
-        self.environment = environment
-        self.const = const
-        self.name = name
-
-    def as_diagnostic(self):
-        declarations = self.environment.declarations
-        message = [MESSAGE.emit(
-            "\n`%s` is not yet declared" % (self.const.name.str(),),
-        )]
-        return _error_diagnostic(
-            self.declaration, self.name, self.const,
-            "Invalid declaration ", message, declarations,
-        )
-
-
-class W_UnsafeReference(W_CheckError):
-    """
-    A declaration uses a constant less safe than itself: a safe one
-    uses something partial or unsafe, or a partial one uses something
-    unsafe.
-    """
-
-    _attrs_ = ['environment', 'const', 'target_safety']
-
-    def __init__(self, environment, const, target_safety, name=None):
-        self.environment = environment
-        self.const = const
-        self.target_safety = target_safety
-        self.name = name
-
-    def as_diagnostic(self):
-        declarations = self.environment.declarations
-        target = self.const.name.str()
-        if self.target_safety == SAFETY_UNSAFE:
-            summary = (
-                "\n`%s` is unsafe; only an unsafe declaration may use it"
-                % (target,)
-            )
-        else:
-            summary = (
-                "\n`%s` is partial; a safe declaration may not use it"
-                % (target,)
-            )
-        message = [MESSAGE.emit(summary)]
-        return _error_diagnostic(
-            self.declaration, self.name, self.const,
-            "Invalid declaration ", message, declarations,
-        )
-
-
-class W_NonPositiveOccurrence(W_CheckError):
-    """
-    A constructor field type has the inductive in a non-positive position.
-    """
-
-    _attrs_ = ['environment', 'field_type', 'field_number']
-
-    def __init__(self, environment, field_type, field_number, name=None):
-        self.environment = environment
-        self.field_type = field_type
-        self.field_number = field_number
-        self.name = name
-
-    def as_diagnostic(self):
-        declarations = self.environment.declarations
-        message = [
-            MESSAGE.emit(
-                "\narg #%d has a non-positive occurrence of the datatype"
-                " being declared" % self.field_number,
-            ),
-        ]
-        return _error_diagnostic(
-            self.declaration, self.name, self.field_type,
-            "Invalid constructor ", message, declarations,
-        )
-
-
-class W_NotASort(W_CheckError):
-    """
-    An expression does not have a Sort (Type or Prop) as its type.
-    """
-
-    _attrs_ = ['environment', 'expr', 'inferred_type']
-
-    def __init__(self, environment, expr, inferred_type, name=None):
-        self.environment = environment
-        self.expr = expr
-        self.inferred_type = inferred_type
-        self.name = name
-
-    def as_diagnostic(self):
-        declarations = self.environment.declarations
-        message = [MESSAGE.emit("\nhas type\n  ")]
-        message += self.inferred_type.tokens(declarations)
-        message += [MESSAGE.emit("\nbut is expected to be a Sort (Type or Prop)")]
-        return _error_diagnostic(
-            self.declaration, self.name, self.expr,
-            "in ", message, declarations,
-        )
-
-
-class W_NotAProp(W_CheckError):
-    """
-    The type of a theorem is not a proposition (Sort 0).
-    """
-
-    _attrs_ = ['environment', 'expr', 'inferred_sort']
-
-    def __init__(self, environment, expr, inferred_sort, name=None):
-        self.environment = environment
-        self.expr = expr
-        self.inferred_sort = inferred_sort
-        self.name = name
-
-    def as_diagnostic(self):
-        declarations = self.environment.declarations
-        message = [MESSAGE.emit("\nhas sort\n  ")]
-        message += self.inferred_sort.tokens(declarations)
-        message += [MESSAGE.emit(
-            "\nbut the type of a theorem must be a proposition (Prop)",
-        )]
-        return _error_diagnostic(
-            self.declaration, self.name, self.expr,
-            "in ", message, declarations,
-        )
-
-
-class W_NotAFunction(W_CheckError):
-    """
-    A non-function expression is being applied to an argument.
-    """
-
-    _attrs_ = ['environment', 'expr', 'inferred_type']
-
-    def __init__(self, environment, expr, inferred_type, name=None):
-        self.environment = environment
-        self.expr = expr
-        self.inferred_type = inferred_type
-        self.name = name
-
-    def as_diagnostic(self):
-        declarations = self.environment.declarations
-        message = [MESSAGE.emit("\nfunction expected, term has type\n  ")]
-        message += self.inferred_type.tokens(declarations)
-        return _error_diagnostic(
-            self.declaration, self.name, self.expr,
-            "in ", message, declarations,
-        )
-
-
-class W_DeepRecursion(W_CheckError):
-    """
-    Checking the declaration nested deeper than the stack allows.
-    """
-
-    _attrs_ = ['operation']
-
-    def __init__(self, operation, name=None):
-        #: What was recursing: the machine operation that ran out of stack.
-        self.operation = operation
-        self.name = name
-
-    def as_diagnostic(self):
-        tokens = []
-        if self.name is not None:
-            tokens = [PLAIN.emit("in "), DECL_NAME.emit(self.name.str())]
-        message = [MESSAGE.emit(
-            ":\ndeep recursion detected (in %s)" % self.operation,
-        )]
-        return Diagnostic(tokens, NO_SPAN, message)
-
-
-class W_WallTimeError(W_CheckError):
-    """
-    The per-declaration wall-time limit was exceeded.
-    """
-
-    _attrs_ = ['elapsed', 'max_wall_time']
-
-    def __init__(self, name, elapsed, max_wall_time):
-        self.name = name
-        self.elapsed = elapsed
-        self.max_wall_time = max_wall_time
-
-    def as_diagnostic(self):
-        tokens = [
-            PLAIN.emit("in "),
-            DECL_NAME.emit(self.name.str()),
-        ]
-        message = [MESSAGE.emit(
-            ":\nwall-time limit exceeded (%fs elapsed, limit %fs)"
-            % (self.elapsed, self.max_wall_time),
-        )]
-        return Diagnostic(tokens, NO_SPAN, message)
-
-
-class W_MemoryError(W_CheckError):
-    """
-    The per-declaration memory limit was exceeded.
-    """
-
-    _attrs_ = ['used', 'max_memory']
-
-    def __init__(self, name, used, max_memory):
-        self.name = name
-        self.used = used
-        self.max_memory = max_memory
-
-    def as_diagnostic(self):
-        tokens = [
-            PLAIN.emit("in "),
-            DECL_NAME.emit(self.name.str()),
-        ]
-        message = [MESSAGE.emit(
-            ":\nmemory limit exceeded (%d MB, limit %d MB)"
-            % (self.used // (1024 * 1024),
-               self.max_memory // (1024 * 1024)),
-        )]
-        return Diagnostic(tokens, NO_SPAN, message)
-
-
-class W_UniverseTooHigh(W_CheckError):
-    """
-    A constructor field's type lives in a universe too high for the inductive.
-    """
-
-    _attrs_ = [
-        'environment', 'ctor_type', 'field_type',
-        'field_level', 'inductive_level',
-    ]
-
-    def __init__(
-        self, environment, ctor_type, field_type,
-        field_level, inductive_level, name=None,
-    ):
-        self.environment = environment
-        self.ctor_type = ctor_type
-        self.field_type = field_type
-        self.field_level = field_level
-        self.inductive_level = inductive_level
-        self.name = name
-
-    def as_diagnostic(self):
-        declarations = self.environment.declarations
-        message = [MESSAGE.emit("\nhas field of type\n  ")]
-        message += self.field_type.tokens(declarations)
-        message += [
-            MESSAGE.emit(
-                "\nat universe level %s, but the inductive is at"
-                " universe level %s" % (
-                    self.field_level.str(),
-                    self.inductive_level.str(),
-                ),
-            ),
-        ]
-        return _error_diagnostic(
-            self.declaration, self.name, self.ctor_type,
-            "Invalid constructor ", message, declarations,
-        )
 
 
 @not_rpython
@@ -780,71 +106,6 @@ class _Item(object):
     def is_named(self, name):
         """Whether this item is a leaf (constant, level parameter) with the given name."""
         return False
-
-
-def name_with_levels(name, levels):
-    pretty = name.str()
-    if not levels:
-        return pretty
-    # FIXME: somehow LEVEL_ZERO needs to do this
-    strs = []
-    for level in levels:
-        each = level.str()
-        strs.append(each if each else "0")
-    return "%s.{%s}" % (pretty, ", ".join(strs))
-
-
-def name_with_levels_format(name, levels, constants):
-    """A ``Format`` for a declaration name with optional universe levels."""
-    result = _format.text(DECL_NAME, name.user_name().str())
-    if levels:
-        result = _format.append(result, _format.text(PUNCT, ".{"))
-        for i, level in enumerate(levels):
-            if i > 0:
-                result = _format.append(result, _format.text(PUNCT, ", "))
-            each = level.str()
-            result = _format.append(
-                result, _format.text(LEVEL, each if each else "0"),
-            )
-        result = _format.append(result, _format.text(PUNCT, "}"))
-    return result
-
-
-def _decl_signature_format(keyword, name, levels, type, constants, marker):
-    """A ``Format`` for ``<keyword> <name> : <type>`` (no value)."""
-    return _format.concat([
-        _format.text(KEYWORD, keyword),
-        _format.text(PLAIN, " "),
-        name_with_levels_format(name, levels, constants),
-        _format.text(PUNCT, " : "),
-        _sub(marker, type, constants),
-    ])
-
-
-def _decl_with_value_format(keyword, name, levels, type, value,
-                            constants, marker):
-    """
-    A ``Format`` for ``<keyword> <name> : <type> := <value>``.
-
-    The value always begins on its own line, indented by 2, matching Lean's
-    ``declValSimple`` (``" :=" >> ppHardLineUnlessUngrouped >> declBody``),
-    whose ``ppHardLineUnlessUngrouped`` is a mandatory newline in the
-    (grouped) declaration context.
-    """
-    head = _format.concat([
-        _format.text(KEYWORD, keyword),
-        _format.text(PLAIN, " "),
-        name_with_levels_format(name, levels, constants),
-        _format.text(PUNCT, " : "),
-        _sub(marker, type, constants),
-        _format.text(OPERATOR, " :="),
-    ])
-    return _format.concat([
-        head,
-        _format.nest(2, _format.append(
-            _format.text(PLAIN, "\n"), _sub(marker, value, constants),
-        )),
-    ])
 
 
 @always_inline
@@ -913,17 +174,6 @@ def _mix2(a, b):
     return ((a * 1000003) ^ b) & _HASH_MASK
 
 
-def _mix3(a, b, c):
-    h = (a * 1000003) ^ b
-    return ((h * 1000003) ^ c) & _HASH_MASK
-
-
-def _mix4(a, b, c, d):
-    h = (a * 1000003) ^ b
-    h = (h * 1000003) ^ c
-    return ((h * 1000003) ^ d) & _HASH_MASK
-
-
 # ---- Primitive-keyed tables ---------------------------------------------
 
 _W_BVAR_PREALLOC = 1024
@@ -986,19 +236,18 @@ def _mk_w_litnat(val):
 
 # ---- Globally-interned content-keyed tables -----------------------------
 
-class _StrNameTable(object):
-    """Compact open-addressed hash table for globally interned `StrName`s.
+class _OpenNameTable(object):
+    """Shared open-addressed index array for globally interned `Name` tables.
 
     Stores `(hash:31 << 32) | (entry_idx + 1)` in a pointer-free `list[int]`
-    and appends objects densely to `entries`, avoiding GC card-marking storms
-    on random inserts and pointer chasing on misses/resizes.
+    while each subclass holds its typed dense `entries` list, avoiding GC
+    card-marking storms on random inserts and pointer chasing on misses/resizes.
     """
 
-    _attrs_ = ['indexes', 'entries', 'mask']
+    _attrs_ = ['indexes', 'mask']
 
     def __init__(self, initial_cap):
         self.indexes = [0] * initial_cap
-        self.entries = []
         self.mask = initial_cap - 1
 
     @dont_inline
@@ -1018,31 +267,24 @@ class _StrNameTable(object):
         self.mask = new_mask
 
 
-class _NumNameTable(object):
+class _StrNameTable(_OpenNameTable):
+    """Compact open-addressed hash table for globally interned `StrName`s."""
+
+    _attrs_ = ['entries']
+
+    def __init__(self, initial_cap):
+        _OpenNameTable.__init__(self, initial_cap)
+        self.entries = []
+
+
+class _NumNameTable(_OpenNameTable):
     """Compact open-addressed hash table for globally interned `NumName`s."""
 
-    _attrs_ = ['indexes', 'entries', 'mask']
+    _attrs_ = ['entries']
 
     def __init__(self, initial_cap):
-        self.indexes = [0] * initial_cap
+        _OpenNameTable.__init__(self, initial_cap)
         self.entries = []
-        self.mask = initial_cap - 1
-
-    @dont_inline
-    def _grow(self):
-        old = self.indexes
-        new_cap = (self.mask + 1) * 2
-        new_mask = new_cap - 1
-        ni = [0] * new_cap
-        for v in old:
-            if v != 0:
-                h = v >> 32
-                slot = (h ^ (h >> 15)) & new_mask
-                while ni[slot] != 0:
-                    slot = (slot + 1) & new_mask
-                ni[slot] = v
-        self.indexes = ni
-        self.mask = new_mask
 
 
 _STR_NAME_TABLE = _StrNameTable(1 << 12)
@@ -1088,13 +330,6 @@ def _next_uid():
     uid = _EXPR_UID.count + 1
     _EXPR_UID.count = uid
     return uid
-
-
-def intern_stats():
-    """
-    Entry counts of the persistent intern tables, for leak hunting.
-    """
-    return 0, 0, _CONST_CACHE_SIZE
 
 
 def _mk_str_name(parent, suffix):
@@ -1568,20 +803,6 @@ class Name(_Item):
     def is_anonymous(self):
         # Default for `StrName` / `NumName`; `_AnonymousName` overrides.
         return False
-
-    def to_format(self, constants, marker):
-        """
-        A ``Format`` for this name. We display the user-facing name
-        (the ``MacroScopesView.name`` recovered from any hygienic
-        encoding), not the raw Lean-canonical string — so a hygienic
-        ``a._@.M._hyg.1`` shows as just ``a``.
-        """
-        return _format.text(DECL_NAME, self.user_name().str())
-
-    def tokens(self, constants, mark=None, span_holder=None):
-        return _tokens_from_format(
-            self.to_format(constants, _marker_for(mark)), span_holder,
-        )
 
     @always_inline
     def syntactic_eq(self, other):
@@ -2093,28 +1314,8 @@ class Binder(_Item):
     def __repr__(self):
         return "<Binder %s>" % (self.name.str())
 
-    def export_info_name(self):
-        """The `binderInfo` discriminator string used in `lean4export`'s
-        NDJSON encoding of lambda/forall binders."""
-        return _BINDER_INFO_NAMES[self._pos_style & 3]
-
     def to_implicit(self):
         return Binder.implicit(name=self.name, type=self.type)
-
-    def to_format(self, constants, marker):
-        s = self._pos_style & 3
-        return _format.concat([
-            _format.text(PUNCT, _BINDER_LEFT[s]),
-            _format.text(BINDER_NAME, self.name.user_name().str()),
-            _format.text(PUNCT, " : "),
-            _sub(marker, self.type, constants),
-            _format.text(PUNCT, _BINDER_RIGHT[s]),
-        ])
-
-    def tokens(self, constants, mark=None, span_holder=None):
-        return _tokens_from_format(
-            self.to_format(constants, _marker_for(mark)), span_holder,
-        )
 
     def is_default(self):
         """
@@ -2218,15 +1419,6 @@ class W_Level(_Item):
         is O(1) and JIT-foldable.
         """
         return self._hash
-
-    def emit_to(self, exporter):
-        """
-        Emit this level as a `lean4export`-format record, returning the
-        assigned id. Each non-zero subclass implements; `W_LevelZero`
-        is handled directly by `Exporter.level_id` (reserved id 0) and
-        never reaches this hook.
-        """
-        raise NotImplementedError
 
     def str(self):
         parts = []
@@ -2451,12 +1643,6 @@ class W_LevelSucc(W_Level):
         joined = " + ".join(str(part) for part in self.pretty_parts() if part)
         return "<Level {}>".format(joined)
 
-    def emit_to(self, exporter):
-        parent = exporter.level_id(self.parent)
-        lid = exporter.next_level_id()
-        exporter.stream.write('{"il":%d,"succ":%d}\n' % (lid, parent))
-        return lid
-
     @leq
     def leq(self, other, balance):
         return self.parent.leq(other, balance - 1)
@@ -2537,13 +1723,6 @@ class W_LevelMax(W_Level):
 
     def __repr__(self):
         return "<Level max({!r} {!r})>".format(self.lhs, self.rhs)
-
-    def emit_to(self, exporter):
-        l = exporter.level_id(self.lhs)
-        r = exporter.level_id(self.rhs)
-        lid = exporter.next_level_id()
-        exporter.stream.write('{"il":%d,"max":[%d,%d]}\n' % (lid, l, r))
-        return lid
 
     @leq
     def leq(self, other, balance):
@@ -2677,13 +1856,6 @@ class W_LevelIMax(W_Level):
     def __repr__(self):
         return "<Level imax({!r} {!r})>".format(self.lhs, self.rhs)
 
-    def emit_to(self, exporter):
-        l = exporter.level_id(self.lhs)
-        r = exporter.level_id(self.rhs)
-        lid = exporter.next_level_id()
-        exporter.stream.write('{"il":%d,"imax":[%d,%d]}\n' % (lid, l, r))
-        return lid
-
     @leq
     def leq(self, other, balance):
         # A max on the right may contain this imax outright; look
@@ -2760,12 +1932,6 @@ class W_LevelParam(W_Level):
 
     def __repr__(self):
         return "<Level {}>".format(self.name.str())
-
-    def emit_to(self, exporter):
-        nid = exporter.name_id(self.name)
-        lid = exporter.next_level_id()
-        exporter.stream.write('{"il":%d,"param":%d}\n' % (lid, nid))
-        return lid
 
     @leq
     def leq(self, other, balance):
@@ -2900,22 +2066,14 @@ class W_Expr(_Item):
         return (self._packed & _LP_BIT) != 0
 
 
-    def collect_consts_into(self, out, seen):
-        """
-        Append every `W_Const` name reachable from this expression
-        into ``out``, using ``seen`` (a name-keyed dict) to dedup.
-        Base case: nothing to collect. Subclasses that hold sub-exprs
-        override this to recurse; `W_Const` is the only leaf that adds.
-        """
+    def bind_fvar(self, fvar, depth):
+        return self
 
-    def emit_to(self, exporter):
-        """
-        Emit this expression as a `lean4export`-format record, returning
-        the assigned id. Each concrete W_Expr subclass implements its
-        own record shape; the default raises so that an unimplemented
-        variant fails loudly rather than silently producing nothing.
-        """
-        raise RuntimeError("emit_to: unsupported expression")
+    def instantiate(self, expr, depth=0):
+        return self
+
+    def incr_free_bvars(self, count, depth):
+        return self
 
     def head(self):
         """
@@ -2957,26 +2115,6 @@ class W_Expr(_Item):
     def subst_levels(self, substs):
         return self
 
-    def open_all_binders(self):
-        """
-        Open all leading forall binders, instantiating each with a fresh fvar.
-
-        Returns ``(fvars, body)``.
-        """
-        fvars = []
-        expr = self
-        while isinstance(expr, W_ForAll):
-            fvar = expr.get_binder().fvar()
-            fvars.append(fvar)
-            expr = expr.body.instantiate(fvar, 0)
-        return fvars, expr
-
-    def contains_const(self, name):
-        """
-        Whether this expression contains a constant with the given name.
-        """
-        return False
-
     @unroll_safe
     def app(self, arg, *more):
         """
@@ -2988,9 +2126,6 @@ class W_Expr(_Item):
         return expr.app(*more)
 
 
-    def expect_sort(self, env):
-        raise W_NotASort(env, self, inferred_type=self, name=None)
-
     def binder_name(self, index):
         """The name of the ``index``-th binder, or None."""
         expr = self
@@ -3001,16 +2136,6 @@ class W_Expr(_Item):
             i += 1
             expr = expr.body
         return None
-
-    def to_format(self, constants, marker):
-        """A ``Format`` for this expression, defaulting to plain text."""
-        return _format.text(PLAIN, self.str())
-
-    def tokens(self, constants, mark=None, span_holder=None):
-        """Render this expression to a flat token list."""
-        return _tokens_from_format(
-            self.to_format(constants, _marker_for(mark)), span_holder,
-        )
 
 
 class W_BVar(W_Expr):
@@ -3028,41 +2153,20 @@ class W_BVar(W_Expr):
     def str(self):
         return "#%s" % (self.id,)
 
-    def to_format(self, constants, marker):
-        return _format.text(BINDER_NAME, self.str())
-
-    def emit_to(self, exporter):
-        eid = exporter.next_expr_id()
-        exporter.stream.write('{"bvar":%d,"ie":%d}\n' % (self.id, eid))
-        return eid
-
     def syntactic_eq(self, other):
         assert isinstance(other, W_BVar)
         return self.id == other.id
 
-    def bind_fvar(self, fvar, depth):
-        return self
-
     def instantiate(self, expr, depth=0):
         if self.id == depth:
-            incr = expr.incr_free_bvars(depth, 0)
-            return incr
+            return expr.incr_free_bvars(depth, 0)
         elif self.id > depth:
-            # This variable is not bound here (e.g. 'fun x => BVar(1)')
-            # Instantiation has removed the outermost binder, so we need to decrement this
-            # TODO - should we take in a context instead of relying on 'bvar.id'?
             return _mk_w_bvar(self.id - 1)
         return self
 
     def incr_free_bvars(self, count, depth):
         if self.id >= depth:
             return _mk_w_bvar(self.id + count)
-        return self
-
-    def subst_levels(self, substs):
-        return self
-
-    def subst_levels_lists(self, params, levels):
         return self
 
 
@@ -3092,14 +2196,7 @@ class W_FVar(W_Expr):
     def str(self):
         return self.binder.name.user_name().str()
 
-    def to_format(self, constants, marker):
-        return _format.text(BINDER_NAME, self.str())
 
-    def incr_free_bvars(self, count, depth):
-        return self
-
-    def instantiate(self, expr, depth=0):
-        return self
 
     def syntactic_eq(self, other):
         assert isinstance(other, W_FVar)
@@ -3176,14 +2273,6 @@ class W_LitStr(W_Expr):
     def __repr__(self):
         return repr(self.val)
 
-    def emit_to(self, exporter):
-        eid = exporter.next_expr_id()
-        exporter.stream.write(
-            '{"ie":%d,"strVal":%s}\n' % (eid, exporter.quote(self.val)),
-        )
-        return eid
-
-
     def str(self):
         result = ['"']
         for c in self.val:
@@ -3202,10 +2291,6 @@ class W_LitStr(W_Expr):
         result.append('"')
         return "".join(result)
 
-    def to_format(self, constants, marker):
-        """A ``Format`` tagging this string literal."""
-        return _format.text(LITERAL, self.str())
-
     def build_str_expr(self):
         Char = Name.simple("Char").const()
         cons = Name.from_str("List.cons").const([W_LEVEL_ZERO]).app(Char)
@@ -3217,21 +2302,6 @@ class W_LitStr(W_Expr):
             expr = cons.app(char_expr).app(expr)
         return Name.from_str("String.ofList").app(expr)
 
-
-    def instantiate(self, expr, depth=0):
-        return self
-
-    def subst_levels(self, substs):
-        return self
-
-    def subst_levels_lists(self, params, levels):
-        return self
-
-    def bind_fvar(self, fvar, depth):
-        return self
-
-    def incr_free_bvars(self, count, depth):
-        return self
 
     def syntactic_eq(self, other):
         assert isinstance(other, W_LitStr)
@@ -3255,16 +2325,6 @@ class W_Sort(W_Expr):
         return "<%s>" % (self.str(),)
 
 
-    def emit_to(self, exporter):
-        lid = exporter.level_id(self.level)
-        eid = exporter.next_expr_id()
-        exporter.stream.write('{"ie":%d,"sort":%d}\n' % (eid, lid))
-        return eid
-
-    def to_format(self, constants, marker):
-        """A ``Format`` for this Sort, tagged as a sort."""
-        return _format.text(SORT, self.str())
-
     def str(self):
         """Pretty format this Sort."""
         text, balance = self.level.pretty_parts()
@@ -3285,19 +2345,6 @@ class W_Sort(W_Expr):
             return "%s %s" % (prefix, text)
         return "%s (%s + %s)" % (prefix, text, balance)
 
-    def incr_free_bvars(self, count, depth):
-        return self
-
-    def bind_fvar(self, fvar, depth):
-        return self
-
-    def instantiate(self, expr, depth=0):
-        return self
-
-
-    def expect_sort(self, env):
-        return self.level
-
     def subst_levels(self, substs):
         new_level = self.level.subst_levels(substs)
         if new_level is self.level:
@@ -3311,22 +2358,6 @@ class W_Sort(W_Expr):
 
 PROP = W_LEVEL_ZERO.sort()
 TYPE = W_LEVEL_ZERO.succ().sort()
-
-
-# Takes the level params from 'const', and substitutes them into 'target'
-@unroll_safe
-def apply_const_level_params(const, target, env):
-    decl = get_decl(env.declarations, const.name)
-    if len(decl.levels) != len(const.levels):
-        raise RuntimeError(
-            "W_Const.infer: expected %s levels, got %s"
-            % (len(decl.levels), len(const.levels))
-        )
-    params = decl.levels
-    substs = {}
-    for i in range(len(params)):
-        substs[params[i]] = const.levels[i]
-    return target.subst_levels(substs)
 
 
 class W_Const(W_Expr):
@@ -3351,29 +2382,11 @@ class W_Const(W_Expr):
     def __repr__(self):
         return "`%s" % self.str()
 
-    def collect_consts_into(self, out, seen):
-        if self.name not in seen:
-            seen[self.name] = True
-            out.append(self.name)
-
-    def emit_to(self, exporter):
-        nid = exporter.name_id(self.name)
-        level_ids = [exporter.level_id(l) for l in self.levels]
-        eid = exporter.next_expr_id()
-        us = "[" + ",".join([str(l) for l in level_ids]) + "]"
-        exporter.stream.write(
-            '{"const":{"name":%d,"us":%s},"ie":%d}\n' % (nid, us, eid),
-        )
-        return eid
-
     def child(self, part):
         """
         A child constant of this one.
         """
         return self.name.child(part).const()
-
-    def contains_const(self, name):
-        return self.is_named(name)
 
     def is_named(self, name):
         return self.name.syntactic_eq(name)
@@ -3394,18 +2407,15 @@ class W_Const(W_Expr):
         return True
 
 
-    def to_format(self, constants, marker):
-        """
-        A ``Format`` for this constant reference.
-
-        Universe levels are omitted, matching Lean's ``pp.universes=false``
-        default; declaration *headers* still show their level params (they
-        render via ``name_with_levels_format`` directly).
-        """
-        return name_with_levels_format(self.name, [], constants)
-
     def str(self):
-        return name_with_levels(self.name, self.levels)
+        pretty = self.name.str()
+        if not self.levels:
+            return pretty
+        strs = []
+        for level in self.levels:
+            each = level.str()
+            strs.append(each if each else "0")
+        return "%s.{%s}" % (pretty, ", ".join(strs))
 
     def syntactic_eq(self, other):
         assert isinstance(other, W_Const)
@@ -3417,19 +2427,6 @@ class W_Const(W_Expr):
             if not syntactic_eq(level, other.levels[i]):
                 return False
         return True
-
-    def bind_fvar(self, fvar, depth):
-        return self
-
-    def instantiate(self, expr, depth=0):
-        return self
-
-    def incr_free_bvars(self, count, depth):
-        return self
-
-
-    def expect_sort(self, env):
-        return self.infer(env).whnf(env).expect_sort(env)
 
     @unroll_safe
     def subst_levels(self, substs):
@@ -3451,7 +2448,6 @@ class W_Const(W_Expr):
 NAT = Name.simple("Nat").const()
 NAT_ZERO = NAT.child("zero")
 NAT_SUCC = NAT.child("succ")
-CHAR = Name.simple("Char").const()
 STRING = Name.simple("String").const()
 
 # Names for native nat kernel operations (matching Lean's kernel)
@@ -3506,29 +2502,8 @@ class W_LitNat(W_Expr):
         return _mk_w_litnat(rbigint.fromlong(i))
 
 
-    def emit_to(self, exporter):
-        eid = exporter.next_expr_id()
-        exporter.stream.write(
-            '{"ie":%d,"natVal":%s}\n'
-            % (eid, exporter.quote(self.val.str())),
-        )
-        return eid
-
     def str(self):
         return self.val.str()
-
-    def to_format(self, constants, marker):
-        """A ``Format`` tagging this nat literal."""
-        return _format.text(LITERAL, self.str())
-
-    def instantiate(self, expr, depth=0):
-        return self
-
-    def subst_levels(self, substs):
-        return self
-
-    def subst_levels_lists(self, params, levels):
-        return self
 
     def syntactic_eq(self, other):
         assert isinstance(other, W_LitNat)
@@ -3546,11 +2521,7 @@ class W_LitNat(W_Expr):
             return NAT_ZERO
         return NAT_SUCC.app(_mk_w_litnat(self.val.sub(rbigint.fromint(1))))
 
-    def bind_fvar(self, fvar, depth):
-        return self
 
-    def incr_free_bvars(self, count, depth):
-        return self
 
 
 NAT_OP_NONE = 0
@@ -3693,61 +2664,6 @@ class W_Proj(W_Expr):
         )
 
 
-    def contains_const(self, name):
-        return self.struct_expr.contains_const(name)
-
-    def collect_consts_into(self, out, seen):
-        self.struct_expr.collect_consts_into(out, seen)
-
-    def emit_to(self, exporter):
-        sid = exporter.expr_id(self.struct_expr)
-        tid = exporter.name_id(self.struct_name)
-        eid = exporter.next_expr_id()
-        exporter.stream.write(
-            '{"ie":%d,"proj":{"idx":%d,"struct":%d,"typeName":%d}}\n'
-            % (eid, self.field_index, sid, tid),
-        )
-        return eid
-
-    def _field_name(self, constants):
-        """The name of the projected field, or its numeric index as a string."""
-        decl = constants.get(self.struct_name, None)
-        if decl is not None:
-            name = decl.w_kind.field_name(self.field_index)
-            if name is not None:
-                return name
-        return "%d" % self.field_index
-
-    def to_format(self, constants, marker):
-        # When the struct_expr is the marked expression, widen the span
-        # to cover the whole projection (struct_expr + "." + field_name)
-        # rather than just the struct_expr alone.
-        mark_whole = (
-            marker.mark is not None
-            and not marker.found
-            and marker.mark is self.struct_expr
-        )
-        field_name = self._field_name(constants)
-        needs_parens = isinstance(self.struct_expr, W_App)
-        if mark_whole:
-            marker.found = True
-            inner = _sub(_NO_MARK, self.struct_expr, constants)
-        else:
-            inner = _sub(marker, self.struct_expr, constants)
-        parts = []
-        if needs_parens:
-            parts.append(_format.text(PUNCT, "("))
-        parts.append(inner)
-        if needs_parens:
-            parts.append(_format.text(PUNCT, ")"))
-        parts.append(_format.text(PUNCT, "."))
-        parts.append(_format.text(DECL_NAME, field_name))
-        result = _format.concat(parts)
-        if mark_whole:
-            result = _format.tag(_format.MARK_TAG, result)
-        return result
-
-
     def incr_free_bvars(self, count, depth):
         if self.loose_bvar_range() <= depth:
             return self
@@ -3785,56 +2701,6 @@ class W_Proj(W_Expr):
             and self.field_index == other.field_index
             and syntactic_eq(self.struct_expr, other.struct_expr)
         )
-
-
-def _is_prop_type(expr, constants):
-    stack = [expr]
-    while stack:
-        current = stack.pop()
-        if isinstance(current, W_Sort):
-            if current.level.eq(W_LEVEL_ZERO):
-                return True
-        elif isinstance(current, W_FVar):
-            stack.append(current.binder.type)
-        elif isinstance(current, W_ForAll):
-            # imax(sort_of(A), sort_of(B)) = 0 whenever sort_of(B) = 0,
-            # so \u2200 (x : A), B is Prop iff B is Prop.
-            stack.append(current.body.instantiate(current.get_binder().fvar()))
-        elif isinstance(current, W_Const) and current.name in constants:
-            stack.append(constants[current.name].type)
-        elif isinstance(current, W_App):
-            head, args = current.unapp()
-            args.reverse()
-            if isinstance(head, W_Const):
-                decl = constants.get(head.name, None)
-                if decl is not None:
-                    val = decl.w_kind.get_delta_reduce_target()
-                    if val is not None:
-                        # Definition: delta-reduce by applying args to the value.
-                        # Apply universe-level substitution from the const's levels.
-                        if decl.levels and len(head.levels) == len(decl.levels):
-                            substs = {}
-                            for i in range(len(decl.levels)):
-                                substs[decl.levels[i]] = head.levels[i]
-                            val = val.subst_levels(substs)
-                        # Beta-reduce by applying each arg to the lambda body.
-                        for arg in args:
-                            if isinstance(val, W_Lambda):
-                                val = val.body.instantiate(arg)
-                            else:
-                                break
-                        stack.append(val)
-                    else:
-                        # Axiom or other non-definition: use type-level reasoning.
-                        # The return type after applying all args tells us the sort.
-                        decl_type = decl.type
-                        for arg in args:
-                            if isinstance(decl_type, W_ForAll):
-                                decl_type = decl_type.body.instantiate(arg)
-                            else:
-                                break
-                        stack.append(decl_type)
-    return False
 
 
 # Used to abstract over W_ForAll and W_Lambda (which are often handled the same way)
@@ -3908,400 +2774,11 @@ class W_FunBase(W_Expr):
             and self.body == other.body
         )
 
-    def contains_const(self, name):
-        return (self.type.contains_const(name)
-                or self.body.contains_const(name))
-
-    def collect_consts_into(self, out, seen):
-        self.type.collect_consts_into(out, seen)
-        self.body.collect_consts_into(out, seen)
-
-    # Subclasses (W_Lambda, W_ForAll) set this to their lean4export tag
-    # and `_ie_first_tag` to whether `"ie"` precedes the discriminator
-    # alphabetically (true for `"lam"` since `'i' < 'l'`, false for
-    # `"forallE"` since `'f' < 'i'`).
-    _export_tag = ""
-    _ie_first_tag = False
-
-    def emit_to(self, exporter):
-        bnid = exporter.name_id(self.name)
-        tid = exporter.expr_id(self.type)
-        bid = exporter.expr_id(self.body)
-        eid = exporter.next_expr_id()
-        bi = _BINDER_INFO_NAMES[self.binder_style()]
-        if self._ie_first_tag:
-            exporter.stream.write(
-                '{"ie":%d,"%s":{"binderInfo":"%s","body":%d,"name":%d,"type":%d}}\n'
-                % (eid, self._export_tag, bi, bid, bnid, tid),
-            )
-        else:
-            exporter.stream.write(
-                '{"%s":{"binderInfo":"%s","body":%d,"name":%d,"type":%d},"ie":%d}\n'
-                % (self._export_tag, bi, bid, bnid, tid, eid),
-            )
-        return eid
-
-
-class W_ForAll(W_FunBase):
-    _attrs_ = []
-
-    _export_tag = "forallE"
-    _ie_first_tag = False  # `'f' < 'i'`
-    _hash_tag = 0xF0A1
-
     def _rebuild(self, new_type, new_body):
-        b = self._binder
-        if b is not None:
-            new_b = b if new_type is self.type else b.with_type(new_type)
-            return _mk_w_forall(new_b, new_body)
-        return _mk_w_forall_flat(self.name, self.binder_style(), new_type, new_body)
-
-    def expect_sort(self, env):
-        return self.infer(env).whnf(env).expect_sort(env)
-
-    def instantiate(self, expr, depth=0):
-        if self.loose_bvar_range() <= depth:
-            return self
-        new_type = self.type.instantiate(expr, depth)
-        new_body = self.body.instantiate(expr, depth + 1)
-        if new_type is self.type and new_body is self.body:
-            return self
-        return self._rebuild(new_type, new_body)
+        raise NotImplementedError
 
     def syntactic_eq(self, other):
-        assert isinstance(other, W_ForAll)
-        return (
-            self.binder_style() == other.binder_style()
-            and syntactic_eq(self.name, other.name)
-            and syntactic_eq(self.type, other.type)
-            and syntactic_eq(self.body, other.body)
-        )
-
-    def bind_fvar(self, fvar, depth):
-        if not self.has_fvar():
-            return self
-        new_type = self.type.bind_fvar(fvar, depth)
-        new_body = self.body.bind_fvar(fvar, depth + 1)
-        if new_type is self.type and new_body is self.body:
-            return self
-        return self._rebuild(new_type, new_body)
-
-    def incr_free_bvars(self, count, depth):
-        if self.loose_bvar_range() <= depth:
-            return self
-        return self._rebuild(
-            self.type.incr_free_bvars(count, depth),
-            self.body.incr_free_bvars(count, depth + 1),
-        )
-
-    def subst_levels(self, levels):
-        if not self.has_level_param():
-            return self
-        new_type = self.type.subst_levels(levels)
-        new_body = self.body.subst_levels(levels)
-        if new_type is self.type and new_body is self.body:
-            return self
-        return self._rebuild(new_type, new_body)
-
-    def to_format(self, constants, marker):
-        """
-        Render either as an arrow (``x → y``) or else really using ``∀ _, _``.
-
-        ForAll represents two concepts which implementation-wise are
-        "the "same", but which are differentiated when pretty printing.
-        Those are:
-
-            * universally quantified propositions, i.e. "true" foralls
-            * dependent function types
-
-        We try to follow Lean's real pretty printer for deciding when to
-        render which.  Consecutive ``∀`` binders merge under a single ``∀``
-        (with same-kind, same-type runs grouped, e.g. ``∀ (a b : Nat)``),
-        matching Lean.  Either form breaks after the ``,``/``→`` and indents
-        its right-hand side when it does not fit on a line.
-        """
-        is_forall, rhs = _forall_quantifier_step(self, constants)
-        if is_forall:
-            # Collect the maximal run of binders that each render as ∀.
-            binders = [self.get_binder()]
-            current = rhs
-            while isinstance(current, W_ForAll):
-                next_is_forall, next_rhs = _forall_quantifier_step(
-                    current, constants,
-                )
-                if not next_is_forall:
-                    break
-                binders.append(current.get_binder())
-                current = next_rhs
-            body = current
-            # One `fill` over `∀ ppSpace binder ... , ppSpace term`, mirroring
-            # Lean's `forall` parser under the category `fill <| nest 2`. Each
-            # binder group is itself a `fill` (its names/type wrap minimally —
-            # see `_forall_binder_group_docs`) but is measured flattened by the
-            # outer fill, so binders pack as many per line as fit, a binder too
-            # wide for the line pushes `∀` onto its own line, and the body
-            # joins the last binder line unless it too must wrap. Everything
-            # nests by 2.
-            parts = [_format.text(KEYWORD, "∀")]
-            for group_doc in _forall_binder_group_docs(
-                binders, constants, marker,
-            ):
-                parts.append(_format.LINE)
-                parts.append(group_doc)
-            parts.append(_format.text(PUNCT, ","))
-            parts.append(_format.LINE)
-            parts.append(_sub(marker, body, constants))
-            return _format.fill(_format.nest(2, _format.concat(parts)))
-        else:
-            if self.is_default_binder() and not self.body.loose_bvar_range() > 0:
-                wrap = isinstance(self.type, W_ForAll)
-                inner = _sub(marker, self.type, constants)
-                if wrap:
-                    lhs = _format.concat([
-                        _format.text(PUNCT, "("),
-                        inner,
-                        _format.text(PUNCT, ")"),
-                    ])
-                else:
-                    lhs = inner
-            elif (
-                self.is_instance_binder()
-                and not self.body.loose_bvar_range() > 0
-                and self.name.has_macro_scopes()
-            ):
-                lhs = _format.concat([
-                    _format.text(PUNCT, "["),
-                    _sub(marker, self.type, constants),
-                    _format.text(PUNCT, "]"),
-                ])
-            else:
-                lhs = _sub(marker, self.get_binder(), constants)
-            head = _format.concat([lhs, _format.text(OPERATOR, " →")])
-            body = rhs
-
-        return _format.group(_format.concat([
-            head,
-            _format.nest(2, _format.append(
-                _format.LINE, _sub(marker, body, constants),
-            )),
-        ]))
-
-
-def group_to_str(group):
-    assert not group[-1].is_instance()
-
-    names = " ".join([each.name.user_name().str() for each in group])
-    if group[-1].is_default():
-        return names
-
-    return "%s%s%s" % (group[-1].left_bracket(), names, group[-1].right_bracket())
-
-
-def _binder_group_format(group, constants):
-    if group[-1].is_default():
-        # Default binders carry no brackets; soft-break between names so a
-        # long binder list fill-wraps (as Lean does).
-        parts = []
-        for i, binder in enumerate(group):
-            if i > 0:
-                parts.append(_format.LINE)
-            parts.append(
-                _format.text(BINDER_NAME, binder.name.user_name().str()),
-            )
-        return _format.concat(parts)
-    parts = [_format.text(PUNCT, group[-1].left_bracket())]
-    for i, binder in enumerate(group):
-        if i > 0:
-            parts.append(_format.text(PLAIN, " "))
-        parts.append(_format.text(BINDER_NAME, binder.name.user_name().str()))
-    parts.append(_format.text(PUNCT, group[-1].right_bracket()))
-    return _format.concat(parts)
-
-
-def _forall_quantifier_step(fa, constants):
-    """
-    Decide whether ``fa`` (a ``W_ForAll``) renders as a ``∀`` quantifier
-    rather than an arrow, returning ``(is_forall, rhs)`` where ``rhs`` is the
-    body with the binder instantiated to its free variable.
-
-    Mirrors Lean: a ``∀`` is used when the result is a proposition and the
-    binding is a genuine quantification (its variable is used, or its domain
-    is not itself a proposition).
-    """
-    lhs_type = fa.type
-    if isinstance(lhs_type, W_Const):
-        # Tolerate names `constants` doesn't have (a partially registered
-        # environment, e.g. mid-`ffi check`): rendering must never raise,
-        # it just loses the ∀-vs-→ refinement.
-        decl = constants.get(lhs_type.name, None)
-        if decl is not None:
-            lhs_type = decl.type
-    elif isinstance(lhs_type, W_FVar):
-        lhs_type = lhs_type.binder.type
-    rhs = fa.body.instantiate(fa.get_binder().fvar())
-    is_forall = (
-        (not _is_prop_type(lhs_type, constants)
-         and _is_prop_type(rhs, constants))
-        or (fa.body.loose_bvar_range() > 0 and _is_prop_type(rhs, constants))
-    )
-    return is_forall, rhs
-
-
-def _forall_binder_group_docs(binders, constants, marker):
-    """
-    A list of ``Format``s, one per ``∀`` binder group, grouped as Lean
-    groups them: runs of adjacent binders with the same binder kind
-    (brackets) and a syntactically equal type collapse into one
-    ``(a b c : T)``.  The caller joins them with soft breaks.
-    """
-    docs = []
-    i = 0
-    n = len(binders)
-    while i < n:
-        b = binders[i]
-        bstyle = b.style()
-        j = i + 1
-        while (j < n
-               and binders[j].style() == bstyle
-               and syntactic_eq(binders[j].type, b.type)):
-            j += 1
-        # Inside the brackets the names soft-break between each other and the
-        # type breaks onto its own line after the `:`, all in a `fill` nested
-        # by 2 — so a binder wider than the line wraps minimally, exactly as
-        # Lean's does:
-        #   (aaa bbb ccc
-        #       ddd :
-        #       Nat)
-        inner = []
-        for k in range(i, j):
-            if inner:
-                inner.append(_format.LINE)
-            inner.append(
-                _format.text(BINDER_NAME, binders[k].name.user_name().str()),
-            )
-        inner.append(_format.text(PUNCT, " :"))
-        inner.append(_format.LINE)
-        inner.append(_sub(marker, b.type, constants))
-        docs.append(_format.concat([
-            _format.text(PUNCT, b.left_bracket()),
-            _format.fill(_format.nest(2, _format.concat(inner))),
-            _format.text(PUNCT, b.right_bracket()),
-        ]))
-        i = j
-    return docs
-
-
-class W_Lambda(W_FunBase):
-    _attrs_ = []
-
-    _export_tag = "lam"
-    _ie_first_tag = True  # `'i' < 'l'`
-    _hash_tag = 0x1A3B
-
-    def _binders_and_body(self, constants, marker):
-        """
-        Collect this lambda's flattened binder groups and its (instantiated)
-        body, shared by the standalone and spliced renderings.
-
-        Returns ``(binder_doc, body)`` where ``binder_doc`` is the soft-break
-        joined binder list (a ``Format``) and ``body`` is the body expression.
-        """
-        binders = []
-        binder_used = []
-        current = self
-        while isinstance(current, W_Lambda):
-            binders.append(current.get_binder())
-            binder_used.append(current.body.loose_bvar_range() > 0)
-            current = current.body
-
-        # One Format per emitted binder group / instance binder; joined with
-        # soft breaks below so a long binder list fill-wraps (as Lean does).
-        binder_docs = []
-        current_group, last_style = [], binders[0].style()
-
-        for i, binder in enumerate(binders):
-            bstyle = binder.style()
-            if binder.is_instance():
-                if current_group:
-                    binder_docs.append(
-                        _binder_group_format(current_group, constants),
-                    )
-                    current_group = []
-                if binder_used[i]:
-                    binder_docs.append(binder.to_format(constants, marker))
-                else:
-                    binder_docs.append(_format.concat([
-                        _format.text(PUNCT, "["),
-                        _sub(marker, binder.type, constants),
-                        _format.text(PUNCT, "]"),
-                    ]))
-                last_style = -1
-            elif bstyle != last_style and current_group:
-                binder_docs.append(
-                    _binder_group_format(current_group, constants),
-                )
-                current_group, last_style = [binder], bstyle
-            else:
-                current_group.append(binder)
-                last_style = bstyle
-        if current_group:
-            binder_docs.append(_binder_group_format(current_group, constants))
-
-        binder_doc = _format.NIL
-        for i, doc in enumerate(binder_docs):
-            if i > 0:
-                binder_doc = _format.append(binder_doc, _format.LINE)
-            binder_doc = _format.append(binder_doc, doc)
-
-        body = current
-        for binder in reversed(binders):
-            body = body.instantiate(binder.fvar())
-
-        return binder_doc, body
-
-    def to_format(self, constants, marker):
-        binder_doc, body = self._binders_and_body(constants, marker)
-        # The binder list and the body break independently (matching Lean):
-        # the binders fill-wrap (continuation indented past `fun `), and the
-        # body breaks after `↦` onto an indented line of its own.
-        return _format.concat([
-            _format.text(KEYWORD, "fun"),
-            _format.text(PLAIN, " "),
-            _format.fill(_format.nest(4, binder_doc)),
-            _format.text(OPERATOR, " ↦"),
-            _format.group(_format.nest(2, _format.append(
-                _format.LINE, _sub(marker, body, constants),
-            ))),
-        ])
-
-    def splice_format(self, constants, marker):
-        """
-        Render this lambda for *splicing* into an enclosing ``fill`` (e.g. as
-        the final argument of an application), matching Lean's
-        ``ppAllowUngrouped`` on ``fun``: no surrounding group, so the body's
-        line break belongs to the enclosing fill rather than a group of its
-        own.  The caller supplies the base indentation (a ``nest 2``), so the
-        binders nest a further 2 and the body sits at the caller's level.
-        """
-        binder_doc, body = self._binders_and_body(constants, marker)
-        return _format.concat([
-            _format.text(KEYWORD, "fun"),
-            _format.text(PLAIN, " "),
-            _format.fill(_format.nest(2, binder_doc)),
-            _format.text(OPERATOR, " ↦"),
-            _format.LINE,
-            _sub(marker, body, constants),
-        ])
-
-    def _rebuild(self, new_type, new_body):
-        b = self._binder
-        if b is not None:
-            new_b = b if new_type is self.type else b.with_type(new_type)
-            return _mk_w_lambda(new_b, new_body)
-        return _mk_w_lambda_flat(self.name, self.binder_style(), new_type, new_body)
-
-    def syntactic_eq(self, other):
-        assert isinstance(other, W_Lambda)
+        assert isinstance(other, W_FunBase)
         return (
             self.binder_style() == other.binder_style()
             and syntactic_eq(self.name, other.name)
@@ -4345,6 +2822,30 @@ class W_Lambda(W_FunBase):
         return self._rebuild(new_type, new_body)
 
 
+class W_ForAll(W_FunBase):
+    _attrs_ = []
+
+    _hash_tag = 0xF0A1
+
+    def _rebuild(self, new_type, new_body):
+        b = self._binder
+        if b is not None:
+            new_b = b if new_type is self.type else b.with_type(new_type)
+            return _mk_w_forall(new_b, new_body)
+        return _mk_w_forall_flat(self.name, self.binder_style(), new_type, new_body)
+
+class W_Lambda(W_FunBase):
+    _attrs_ = []
+
+    _hash_tag = 0x1A3B
+
+    def _rebuild(self, new_type, new_body):
+        b = self._binder
+        if b is not None:
+            new_b = b if new_type is self.type else b.with_type(new_type)
+            return _mk_w_lambda(new_b, new_body)
+        return _mk_w_lambda_flat(self.name, self.binder_style(), new_type, new_body)
+
 class W_Let(W_Expr):
     _attrs_ = ['name', 'type', 'value', 'body']
     _immutable_fields_ = ['name', 'type', 'value', 'body']
@@ -4370,48 +2871,6 @@ class W_Let(W_Expr):
         h = (h * 1000003) ^ value.hash()
         h = (h * 1000003) ^ body.hash()
         self._packed = (((h * 1000003) ^ 0x1ED7) & 0xFFFFFFFF) | (bf << 32) | lp
-
-    def contains_const(self, name):
-        return (self.type.contains_const(name)
-                or self.value.contains_const(name)
-                or self.body.contains_const(name))
-
-    def collect_consts_into(self, out, seen):
-        self.type.collect_consts_into(out, seen)
-        self.value.collect_consts_into(out, seen)
-        self.body.collect_consts_into(out, seen)
-
-    def emit_to(self, exporter):
-        nid = exporter.name_id(self.name)
-        tid = exporter.expr_id(self.type)
-        vid = exporter.expr_id(self.value)
-        bid = exporter.expr_id(self.body)
-        eid = exporter.next_expr_id()
-        exporter.stream.write(
-            '{"ie":%d,"letE":{"body":%d,"name":%d,"nondep":false,'
-            '"type":%d,"value":%d}}\n' % (eid, bid, nid, tid, vid),
-        )
-        return eid
-
-    def to_format(self, constants, marker):
-        fvar = self.name.binder(type=self.type).fvar()
-        body = self.body.instantiate(fvar)
-        # The binder type is omitted, matching Lean's `pp.letVarTypes=false`
-        # default (`let x := v`). The value breaks onto its own indented line
-        # when it does not fit; the newline before the body is always
-        # mandatory, since the body would otherwise run into the binding.
-        return _format.concat([
-            _format.text(KEYWORD, "let"),
-            _format.text(PLAIN, " "),
-            _format.text(BINDER_NAME, self.name.str()),
-            _format.text(OPERATOR, " :="),
-            _format.group(_format.nest(2, _format.append(
-                _format.LINE, _sub(marker, self.value, constants),
-            ))),
-            _format.text(PLAIN, "\n"),
-            _sub(marker, body, constants),
-        ])
-
 
     def instantiate(self, expr, depth=0):
         if self.loose_bvar_range() <= depth:
@@ -4488,109 +2947,11 @@ class W_App(W_Expr):
         self._packed = (((h * 1000003) ^ 0xAB30) & 0xFFFFFFFF) | (loose << 33) | flags
 
 
-    def contains_const(self, name):
-        return self.fn.contains_const(name) or self.arg.contains_const(name)
-
-    def collect_consts_into(self, out, seen):
-        self.fn.collect_consts_into(out, seen)
-        self.arg.collect_consts_into(out, seen)
-
-    def emit_to(self, exporter):
-        fn = exporter.expr_id(self.fn)
-        arg = exporter.expr_id(self.arg)
-        eid = exporter.next_expr_id()
-        exporter.stream.write(
-            '{"app":{"arg":%d,"fn":%d},"ie":%d}\n' % (arg, fn, eid),
-        )
-        return eid
-
     def __repr__(self):
         current, args = self.unapp()
         args.reverse()
         return "<W_App fn={!r} args={!r}>".format(current, args)
 
-
-    def to_format(self, constants, marker):
-        current, args = self.unapp()
-
-        explicit_mask = None
-        head_fmt = None
-        if isinstance(current, W_Const):
-            decl = constants.get(current.name, None)
-            if decl is not None:
-                n = len(args)
-                mask = []
-                decl_type = decl.type
-                if decl.levels and len(current.levels) == len(decl.levels):
-                    substs = {}
-                    for k in range(len(decl.levels)):
-                        substs[decl.levels[k]] = current.levels[k]
-                    decl_type = decl_type.subst_levels(substs)
-                for j in range(n - 1, -1, -1):
-                    if isinstance(decl_type, W_ForAll):
-                        mask.append(decl_type.is_default_binder())
-                        decl_type = decl_type.body.instantiate(args[j])
-                    else:
-                        mask.append(True)
-                has_implicit = False
-                for m in mask:
-                    if not m:
-                        has_implicit = True
-                        break
-                if has_implicit:
-                    explicit_mask = mask
-                    head_fmt = _format.text(DECL_NAME, current.name.str())
-
-        if head_fmt is None:
-            wrap_fn = isinstance(current, W_Lambda)
-            inner = _sub(marker, current, constants)
-            if wrap_fn:
-                head_fmt = _format.concat([
-                    _format.text(PUNCT, "("),
-                    inner,
-                    _format.text(PUNCT, ")"),
-                ])
-            else:
-                head_fmt = inner
-
-        parts = [head_fmt]
-        n = len(args)
-        for idx in range(n - 1, -1, -1):
-            arg = args[idx]
-            if explicit_mask is not None:
-                mask_idx = n - 1 - idx
-                if not explicit_mask[mask_idx]:
-                    continue
-            # A trailing lambda is spliced unparenthesized into this fill,
-            # matching Lean's `ppAllowUngrouped` on `fun`: `f fun x ↦ y` keeps
-            # `f fun x ↦` together and breaks only the lambda body.
-            if idx == 0 and isinstance(arg, W_Lambda):
-                parts.append(_format.append(
-                    _format.LINE, arg.splice_format(constants, marker),
-                ))
-                continue
-            needs_parens = (
-                (idx == 0 and (isinstance(arg, W_App) or isinstance(arg, W_ForAll)))
-                or (idx > 0 and (isinstance(arg, W_FunBase) or isinstance(arg, W_App)))
-            )
-            arg_fmt = _sub(marker, arg, constants)
-            if needs_parens:
-                arg_fmt = _format.concat([
-                    _format.text(PUNCT, "("),
-                    arg_fmt,
-                    _format.text(PUNCT, ")"),
-                ])
-            # A soft break before each argument: arguments wrap and indent
-            # under the function when the whole application does not fit.
-            parts.append(_format.append(_format.LINE, arg_fmt))
-
-        # `fill`, matching Lean's category formatter (`fill <| indent <| …`):
-        # as many arguments as fit go on each line, the rest wrap, indented.
-        return _format.fill(_format.nest(2, _format.concat(parts)))
-
-
-    def expect_sort(self, env):
-        return self.whnf(env).expect_sort(env)
 
     def syntactic_eq(self, other):
         # Iterative spine walk to avoid stack overflow on deep W_App trees
@@ -4744,39 +3105,6 @@ class W_Declaration(_Item):
             levels.append(param.as_level_param())
         return self.name.const(levels=levels)
 
-    def to_format(self, constants, marker):
-        return self.w_kind.decl_format(
-            self.name, self.levels, self.type, constants, marker,
-        )
-
-    def tokens(self, constants, mark=None, span_holder=None):
-        """
-        Produce a token stream for syntax-highlighted output.
-
-        When ``mark`` is provided, it identifies an expression whose token
-        span should be recorded into ``span_holder[0]`` as a
-        ``(start_idx, end_idx)`` tuple.
-        """
-        return _tokens_from_format(
-            self.to_format(constants, _marker_for(mark)), span_holder,
-        )
-
-    def type_check(self, tc):
-        from rpylean.exceptions import LooseBoundVariable
-
-        if self.type.loose_bvar_range() > 0:
-            raise LooseBoundVariable(self.type.loose_bvar_range() - 1)
-        try:
-            error = self.w_kind.type_check(self.type, tc)
-        except W_CheckError as error:
-            error.name = self.name
-            error.declaration = self
-            return error
-        if error is not None:
-            error.name = self.name
-            error.declaration = self
-        return error
-
 
 class W_DeclarationKind(_Item):
     _attrs_ = []
@@ -4818,24 +3146,6 @@ class W_DeclarationKind(_Item):
         """The name of the field at ``index``, or None."""
         return None
 
-    def register_exporter_index(self, exporter, name):
-        """Hook called once per registered decl before `dump_all`.
-
-        Inductives populate ``ctors_of`` / ``parent_inductive`` lookups
-        here; recursors populate ``recs_of``. Other kinds don't need
-        anything indexed.
-        """
-
-    def dump_to(self, exporter, decl):
-        """Emit ``decl`` as a `lean4export`-format record.
-
-        Default behaviour: emit as an axiom (covers `W_Axiom` and the
-        walker's `quotInfo`-as-axiom collapse). Subclasses that need a
-        different record shape override.
-        """
-        exporter.begin_decl(decl)
-        exporter.emit_axiom(decl)
-
 
 #: Reducibility hints. For regular we use positive ints.
 HINT_OPAQUE = -2
@@ -4870,19 +3180,6 @@ class W_Definition(W_DeclarationKind):
             return self.all[0]
         return None
 
-    def dump_to(self, exporter, decl):
-        exporter.begin_decl(decl)
-        exporter.dump_deps(self.value)
-        exporter.emit_def(decl, self.value, self.hint)
-
-    def type_check(self, type, tc):
-        return tc.machine.check_value(type, self.value, False)
-
-    def decl_format(self, name, levels, type, constants, marker):
-        return _decl_with_value_format(
-            "def", name, levels, type, self.value, constants, marker,
-        )
-
     def get_delta_reduce_target(self):
         return self.value
 
@@ -4908,27 +3205,8 @@ class W_Opaque(W_DeclarationKind):
     def drop_checked_value(self):
         self.value = None
 
-    def dump_to(self, exporter, decl):
-        value = self.value
-        assert value is not None
-        exporter.begin_decl(decl)
-        exporter.dump_deps(value)
-        exporter.emit_opaque(decl, value)
-
-    def type_check(self, type, tc):
-        value = self.value
-        assert value is not None
-        return tc.machine.check_value(type, value, False)
-
     def allows_warm_cache(self):
         return True
-
-    def decl_format(self, name, levels, type, constants, marker):
-        value = self.value
-        assert value is not None
-        return _decl_with_value_format(
-            "def", name, levels, type, value, constants, marker,
-        )
 
 
 class W_Theorem(W_DeclarationKind):
@@ -4952,125 +3230,12 @@ class W_Theorem(W_DeclarationKind):
         # (or the assertions below), never a silently-wrong expression.
         self.value = None
 
-    def dump_to(self, exporter, decl):
-        value = self.value
-        assert value is not None
-        exporter.begin_decl(decl)
-        exporter.dump_deps(value)
-        exporter.emit_thm(decl, value)
-
-    def type_check(self, type, tc):
-        value = self.value
-        assert value is not None
-        return tc.machine.check_value(type, value, True)
-
     def allows_warm_cache(self):
         return True
-
-    def decl_format(self, name, levels, type, constants, marker):
-        value = self.value
-        assert value is not None
-        return _decl_with_value_format(
-            "theorem", name, levels, type, value, constants, marker,
-        )
 
 
 class W_Axiom(W_DeclarationKind):
     _attrs_ = []
-
-    def decl_format(self, name, levels, type, constants, marker):
-        return _decl_signature_format(
-            "axiom", name, levels, type, constants, marker,
-        )
-
-    def type_check(self, type, tc):
-        type_type = type.infer(tc)
-        if not isinstance(type_type.whnf(tc), W_Sort):
-            return W_NotASort(tc, type, inferred_type=type_type, name=None)
-
-
-_QUOT_NAME = Name.simple("Quot")
-_QUOT_MK_NAME = _QUOT_NAME.child("mk")
-_QUOT_LIFT_NAME = _QUOT_NAME.child("lift")
-_QUOT_IND_NAME = _QUOT_NAME.child("ind")
-_EQ_NAME = Name.simple("Eq")
-
-
-def _pi(binders, body):
-    result = body
-    i = len(binders) - 1
-    while i >= 0:
-        result = _mk_w_forall(binders[i], result)
-        i -= 1
-    return result
-
-
-def _decl_visible(current, target):
-    """Whether ``target`` is in scope when checking ``current`` (same block
-    or declared at or before ``current`` in an ordered stream)."""
-    if current is None or current.index < 0:
-        return True
-    if current.group >= 0 and target.group == current.group:
-        return True
-    return target.index <= current.index
-
-
-def _check_eq_for_quot(tc):
-    """Verify ``Eq`` and its single constructor match Lean's prelude ``Eq``,
-    as required by Lean's kernel before introducing ``Quot.lift``."""
-    eq_decl = find_decl(tc.declarations, _EQ_NAME)
-    if eq_decl is None:
-        return "missing inductive `Eq`"
-    eq_ind = eq_decl.w_kind
-    if not isinstance(eq_ind, W_Inductive):
-        return "missing inductive `Eq`"
-    if len(eq_decl.levels) != 1:
-        return "`Eq` must have 1 universe parameter"
-    eq_u = eq_decl.levels[0].as_level_param()
-    tc.check_reference(_EQ_NAME.const([eq_u]), eq_decl)
-    if len(eq_ind.ctor_names) != 1:
-        return "`Eq` must have 1 constructor"
-    alpha = Name.simple("α")
-    anon = Name.ANONYMOUS
-    expected_eq_type = _pi(
-        [
-            alpha.implicit_binder(eq_u.sort()),
-            anon.binder(_mk_w_bvar(0)),
-            anon.binder(_mk_w_bvar(1)),
-        ],
-        PROP,
-    )
-    if not tc.def_eq(eq_decl.type, expected_eq_type):
-        return "`Eq` does not have the expected type"
-    eq_refl = find_decl(tc.declarations, eq_ind.ctor_names[0])
-    if (
-        eq_refl is None
-        or not isinstance(eq_refl.w_kind, W_Constructor)
-        or (
-            tc.decl is not None
-            and tc.decl.index >= 0
-            and eq_refl.index >= tc.decl.index
-        )
-    ):
-        return "missing constructor for `Eq`"
-    if len(eq_refl.levels) != 1:
-        return "`Eq` constructor must have 1 universe parameter"
-    refl_u = eq_refl.levels[0].as_level_param()
-    a = Name.simple("a")
-    eq_refl_ret = _mk_app(
-        _mk_app(_mk_app(_EQ_NAME.const([refl_u]), _mk_w_bvar(1)), _mk_w_bvar(0)),
-        _mk_w_bvar(0),
-    )
-    expected_refl_type = _pi(
-        [
-            alpha.implicit_binder(refl_u.sort()),
-            a.binder(_mk_w_bvar(0)),
-        ],
-        eq_refl_ret,
-    )
-    if not tc.def_eq(eq_refl.type, expected_refl_type):
-        return "`Eq` constructor does not have the expected type"
-    return None
 
 
 class W_Quotient(W_DeclarationKind):
@@ -5116,185 +3281,6 @@ class W_Quotient(W_DeclarationKind):
         if s == "ind":
             return W_Quotient.KIND_IND
         raise ValueError("unknown quot kind: %s" % s)
-
-    def dump_to(self, exporter, decl):
-        exporter.begin_decl(decl)
-        exporter.emit_quot(decl, self.kind_str())
-
-    def type_check(self, type, tc):
-        type_type = type.infer(tc)
-        if not isinstance(type_type.whnf(tc), W_Sort):
-            return W_NotASort(tc, type, inferred_type=type_type, name=None)
-        decl = tc.decl
-        if decl is None:
-            return None
-        kind = self.kind
-        if kind == W_Quotient.KIND_TYPE:
-            expected_name = _QUOT_NAME
-            expected_nlevels = 1
-        elif kind == W_Quotient.KIND_CTOR:
-            expected_name = _QUOT_MK_NAME
-            expected_nlevels = 1
-        elif kind == W_Quotient.KIND_LIFT:
-            expected_name = _QUOT_LIFT_NAME
-            expected_nlevels = 2
-        elif kind == W_Quotient.KIND_IND:
-            expected_name = _QUOT_IND_NAME
-            expected_nlevels = 1
-        else:
-            return W_InvalidQuotient(tc, "unknown quotient kind", type)
-
-        if not name_eq(decl.name, expected_name):
-            return W_InvalidQuotient(
-                tc, "quotient kind does not match declaration name", type,
-            )
-        if len(decl.levels) != expected_nlevels:
-            return W_InvalidQuotient(
-                tc, "unexpected number of universe parameters", type,
-            )
-
-        u = decl.levels[0].as_level_param()
-        sort_u = u.sort()
-        alpha = Name.simple("α")
-        r = Name.simple("r")
-        a = Name.simple("a")
-        anon = Name.ANONYMOUS
-        # r : α → α → Prop (under binder α)
-        r_type = _pi(
-            [anon.binder(_mk_w_bvar(0)), anon.binder(_mk_w_bvar(1))],
-            PROP,
-        )
-
-        if kind == W_Quotient.KIND_TYPE:
-            # Quot.{u} : ∀ {α : Sort u} (r : α → α → Prop), Sort u
-            expected = _pi(
-                [alpha.implicit_binder(sort_u), r.binder(r_type)],
-                sort_u,
-            )
-        else:
-            quot_decl = find_decl(tc.declarations, _QUOT_NAME)
-            if quot_decl is None:
-                return W_InvalidQuotient(
-                    tc, "missing quotient type declaration `Quot`", type,
-                )
-            quot_wk = quot_decl.w_kind
-            if (
-                not isinstance(quot_wk, W_Quotient)
-                or quot_wk.kind != W_Quotient.KIND_TYPE
-                or len(quot_decl.levels) != 1
-            ):
-                return W_InvalidQuotient(
-                    tc, "missing quotient type declaration `Quot`", type,
-                )
-            quot_u = _QUOT_NAME.const([u])
-            tc.check_reference(quot_u, quot_decl)
-            if kind == W_Quotient.KIND_CTOR:
-                # Quot.mk.{u} : ∀ {α : Sort u} (r : α → α → Prop) (a : α), @Quot.{u} α r
-                expected = _pi(
-                    [
-                        alpha.implicit_binder(sort_u),
-                        r.binder(r_type),
-                        a.binder(_mk_w_bvar(1)),
-                    ],
-                    _mk_app(_mk_app(quot_u, _mk_w_bvar(2)), _mk_w_bvar(1)),
-                )
-            elif kind == W_Quotient.KIND_LIFT:
-                eq_err = _check_eq_for_quot(tc)
-                if eq_err is not None:
-                    return W_InvalidQuotient(tc, eq_err, type)
-                v = decl.levels[1].as_level_param()
-                sort_v = v.sort()
-                beta = Name.simple("β")
-                f = Name.simple("f")
-                b = Name.simple("b")
-                # f : α → β (under α, r, β)
-                f_type = _pi([anon.binder(_mk_w_bvar(2))], _mk_w_bvar(1))
-                # ∀ (a b : α), r a b → @Eq.{v} β (f a) (f b) (under α, r, β, f)
-                eq_v = _EQ_NAME.const([v])
-                r_a_b = _mk_app(_mk_app(_mk_w_bvar(4), _mk_w_bvar(1)), _mk_w_bvar(0))
-                fa = _mk_app(_mk_w_bvar(3), _mk_w_bvar(2))
-                fb = _mk_app(_mk_w_bvar(3), _mk_w_bvar(1))
-                eq_fa_fb = _mk_app(_mk_app(_mk_app(eq_v, _mk_w_bvar(4)), fa), fb)
-                sanity = _pi(
-                    [
-                        a.binder(_mk_w_bvar(3)),
-                        b.binder(_mk_w_bvar(4)),
-                        anon.binder(r_a_b),
-                    ],
-                    eq_fa_fb,
-                )
-                quot_a_r = _mk_app(_mk_app(quot_u, _mk_w_bvar(4)), _mk_w_bvar(3))
-                # Quot.lift.{u, v} : ∀ {α : Sort u} {r : α → α → Prop} {β : Sort v}
-                #   (f : α → β), (∀ a b, r a b → f a = f b) → @Quot.{u} α r → β
-                expected = _pi(
-                    [
-                        alpha.implicit_binder(sort_u),
-                        r.implicit_binder(r_type),
-                        beta.implicit_binder(sort_v),
-                        f.binder(f_type),
-                        anon.binder(sanity),
-                        anon.binder(quot_a_r),
-                    ],
-                    _mk_w_bvar(3),
-                )
-            else:
-                # KIND_IND
-                mk_decl = find_decl(tc.declarations, _QUOT_MK_NAME)
-                if mk_decl is None:
-                    return W_InvalidQuotient(
-                        tc, "missing quotient constructor `Quot.mk`", type,
-                    )
-                mk_wk = mk_decl.w_kind
-                if (
-                    not isinstance(mk_wk, W_Quotient)
-                    or mk_wk.kind != W_Quotient.KIND_CTOR
-                    or len(mk_decl.levels) != 1
-                ):
-                    return W_InvalidQuotient(
-                        tc, "missing quotient constructor `Quot.mk`", type,
-                    )
-                quot_mk_u = _QUOT_MK_NAME.const([u])
-                tc.check_reference(quot_mk_u, mk_decl)
-                beta = Name.simple("β")
-                q = Name.simple("q")
-                # β : @Quot.{u} α r → Prop (under α, r)
-                beta_type = _pi(
-                    [anon.binder(_mk_app(_mk_app(quot_u, _mk_w_bvar(1)), _mk_w_bvar(0)))],
-                    PROP,
-                )
-                # ∀ (a : α), β (@Quot.mk.{u} α r a) (under α, r, β)
-                quot_mk_a = _mk_app(
-                    _mk_app(_mk_app(quot_mk_u, _mk_w_bvar(3)), _mk_w_bvar(2)),
-                    _mk_w_bvar(0),
-                )
-                mk_hyp = _pi(
-                    [a.binder(_mk_w_bvar(2))],
-                    _mk_app(_mk_w_bvar(1), quot_mk_a),
-                )
-                quot_a_r = _mk_app(_mk_app(quot_u, _mk_w_bvar(3)), _mk_w_bvar(2))
-                # Quot.ind.{u} : ∀ {α : Sort u} {r : α → α → Prop} {β : @Quot.{u} α r → Prop},
-                #   (∀ a, β (@Quot.mk.{u} α r a)) → ∀ (q : @Quot.{u} α r), β q
-                expected = _pi(
-                    [
-                        alpha.implicit_binder(sort_u),
-                        r.implicit_binder(r_type),
-                        beta.implicit_binder(beta_type),
-                        anon.binder(mk_hyp),
-                        q.binder(quot_a_r),
-                    ],
-                    _mk_app(_mk_w_bvar(2), _mk_w_bvar(0)),
-                )
-
-        if not tc.def_eq(type, expected):
-            return W_InvalidQuotient(
-                tc, "quotient type does not match Lean's specification", type,
-            )
-
-    def decl_format(self, name, levels, type, constants, marker):
-        # rpylean displays quot decls as ordinary axioms.
-        return _decl_signature_format(
-            "axiom", name, levels, type, constants, marker,
-        )
 
 
 class _CowFlag(object):
@@ -5383,106 +3369,10 @@ class W_Inductive(W_DeclarationKind):
             and not self.is_recursive
         )
 
-    def constructor_decls(self, declarations):
-        """
-        The constructor `W_Declaration`s, in `ctor_names` order.
-
-        `self.constructors` is complete whenever the parser registered
-        this inductive (blocks register types and ctors together), but
-        the FFI walk hands constructors out as separate constants in
-        hash order — so when the walked list is short, derive it from
-        the authoritative `ctor_names` via `get_decl`, which
-        demand-loads under `ffi check`.
-        """
-        constructors = self.constructors
-        if len(constructors) == len(self.ctor_names):
-            return constructors
-        constructors = [
-            get_decl(declarations, each) for each in self.ctor_names
-        ]
-        self.constructors = constructors
-        return constructors
-
-    def register_exporter_index(self, exporter, name):
-        exporter.register_inductive_ctors(name, self.ctor_names)
-
-    def dump_to(self, exporter, decl):
-        # Mark every mutual-block member visited up front so dep walks
-        # cycling back through any of them short-circuit before the
-        # block emit completes.
-        for n in self.all:
-            exporter.mark_emitted(n)
-        ctor_pairs = []   # [(induct_name, ctor_decl)]
-        rec_decls = []
-        for n in self.all:
-            for cname in exporter.ctors_of(n):
-                cd = exporter.decls.get(cname, None)
-                if cd is not None:
-                    exporter.mark_emitted(cname)
-                    ctor_pairs.append((n, cd))
-            for rname in exporter.recs_of(n):
-                rd = exporter.decls.get(rname, None)
-                if rd is not None:
-                    exporter.mark_emitted(rname)
-                    rec_decls.append(rd)
-        # Dep walks in the order lean4export uses: every member's type,
-        # then every ctor's type, then every recursor's type plus the
-        # rhs of each of its rules.
-        for n in self.all:
-            d = exporter.decls.get(n, None)
-            if d is not None:
-                exporter.dump_deps(d.type)
-        for (_n, cd) in ctor_pairs:
-            exporter.dump_deps(cd.type)
-        for rd in rec_decls:
-            exporter.dump_deps(rd.type)
-            rkind = rd.w_kind
-            assert isinstance(rkind, W_Recursor)
-            for rule in rkind.rules:
-                exporter.dump_deps(rule.rhs)
-        exporter.emit_inductive_block(decl, ctor_pairs, rec_decls)
-
     def field_name(self, index):
         if len(self.constructors) != 1:
             return None
         return self.constructors[0].type.binder_name(self.num_params + index)
-
-    def type_check(self, type, tc):
-        from rpylean._inductive import W_InvalidInductive, recursors_of
-
-        if not self.all:
-            return W_InvalidInductive(tc.env, "inductive block is empty")
-        in_block = False
-        for name in self.all:
-            if name.syntactic_eq(self.name):
-                in_block = True
-                break
-        if not in_block:
-            return W_InvalidInductive(
-                tc.env,
-                "%s is not listed in its own block" % self.name.str(),
-            )
-        first = find_decl(tc.declarations, self.all[0])
-        if first is None or not _decl_visible(tc.decl, first):
-            return W_InvalidInductive(
-                tc.env,
-                "%s is not declared" % self.all[0].str(),
-            )
-        recursors_of(first, tc)
-
-    def decl_format(self, name, levels, type, constants, marker):
-        parts = [_decl_signature_format(
-            "inductive", name, levels, type, constants, marker,
-        )]
-        for each in self.constructors:
-            each_kind = each.w_kind
-            assert isinstance(each_kind, W_Constructor)
-            # Each constructor goes on its own line.
-            parts.append(_format.text(PLAIN, "\n"))
-            parts.append(each_kind.constructor_format(
-                each.name, each.type, self, constants, marker,
-            ))
-        return _format.concat(parts)
 
 
 class W_Constructor(W_DeclarationKind):
@@ -5499,54 +3389,6 @@ class W_Constructor(W_DeclarationKind):
 
     def is_constructor(self):
         return True
-
-    def dump_to(self, exporter, decl):
-        induct_name = exporter.parent_inductive(decl.name)
-        if induct_name is not None and induct_name in exporter.decls:
-            exporter.dump_constant(exporter.decls[induct_name])
-            return
-        # Unattached ctor (parent inductive wasn't registered) — emit
-        # as an axiom so the output stays self-contained.
-        exporter.begin_decl(decl)
-        exporter.emit_axiom(decl)
-
-    def type_check(self, type, tc):
-        # A constructor's type, arity, universe levels and positivity
-        # are checked as part of its inductive's block; here verify it
-        # really belongs to one, so an unattached constructor cannot
-        # slip through unchecked.
-        ind_decl = find_decl(tc.declarations, self.induct)
-        if ind_decl is None or not _decl_visible(tc.decl, ind_decl):
-            return W_InvalidConstructorResult(tc.env, type)
-        ind_kind = ind_decl.w_kind
-        if not isinstance(ind_kind, W_Inductive):
-            return W_InvalidConstructorResult(tc.env, type)
-        for name in ind_kind.ctor_names:
-            if name.syntactic_eq(tc.decl.name):
-                return None
-        return W_InvalidConstructorResult(tc.env, type)
-
-    def decl_format(self, name, levels, type, constants, marker):
-        return _decl_signature_format(
-            "constructor", name, levels, type, constants, marker,
-        )
-
-    def constructor_format(
-        self, constructor_name, type, inductive, constants, marker,
-    ):
-        # Constructor names are always a single-part child of their
-        # inductive's name in Lean (e.g., `List.cons` inside `List`),
-        # so display just the leaf part. Fall back to the full name
-        # if the invariant doesn't hold.
-        if constructor_name.parent.syntactic_eq(inductive.name):
-            short = constructor_name._part_str()
-        else:
-            short = constructor_name.str()
-        parts = [_format.text(PUNCT, "| "), _format.text(DECL_NAME, short)]
-        if type not in [each.const() for each in inductive.all]:
-            parts.append(_format.text(PUNCT, " : "))
-            parts.append(_sub(marker, type, constants))
-        return _format.concat(parts)
 
 
 class W_Recursor(W_DeclarationKind):
@@ -5630,177 +3472,6 @@ class W_Recursor(W_DeclarationKind):
                 index[r.ctor_name] = r
             self._rules_by_ctor = index
         return self._rules_by_ctor.get(ctor_name, None)
-
-    def register_exporter_index(self, exporter, name):
-        for induct in self.all:
-            exporter.register_inductive_recursor(induct, name)
-
-    def dump_to(self, exporter, decl):
-        # Each mutual-block inductive's `dump_to` emits the whole
-        # group (types + ctors + recs). Recursors come back via that
-        # path; the standalone recursor visit just routes there.
-        for ind in self.all:
-            if ind in exporter.decls:
-                exporter.dump_constant(exporter.decls[ind])
-
-    def type_check(self, type, tc):
-        from rpylean._inductive import alpha_eq, recursors_of
-
-        env = tc.env
-        if not self.all:
-            return W_InvalidRecursorRule(
-                env, "recursor targets no inductive types",
-            )
-        try:
-            first = get_decl(env.declarations, self.all[0])
-        except UnknownDeclaration:
-            return W_InvalidRecursorRule(
-                env,
-                "recursor refers to %s which is not declared"
-                % self.all[0].str(),
-            )
-        if not _decl_visible(tc.decl, first):
-            return W_InvalidRecursorRule(
-                env,
-                "recursor refers to %s which is not declared"
-                % self.all[0].str(),
-            )
-        first_kind = first.w_kind
-        if not isinstance(first_kind, W_Inductive):
-            return W_InvalidRecursorRule(
-                env,
-                "recursor refers to %s which is not an inductive"
-                % self.all[0].str(),
-            )
-        if tc.decl.safety != first.safety:
-            return W_InvalidRecursorRule(
-                env, "recursor and inductive differ in safety",
-            )
-        if len(first_kind.all) != len(self.all):
-            return W_InvalidRecursorRule(
-                env, "recursor and inductive disagree on their block",
-            )
-        for i in range(len(self.all)):
-            if not self.all[i].syntactic_eq(first_kind.all[i]):
-                return W_InvalidRecursorRule(
-                    env, "recursor and inductive disagree on their block",
-                )
-
-        spec = None
-        for each in recursors_of(first, tc):
-            if each.name.syntactic_eq(tc.decl.name):
-                spec = each
-                break
-        if spec is None:
-            return W_InvalidRecursorRule(
-                env,
-                "recursor %s is not a name the kernel generates for %s"
-                % (tc.decl.name.str(), self.all[0].str()),
-            )
-
-        levels = tc.decl.levels
-        expected_type = spec.type
-        substs = None
-        offset = 0
-        if spec.elim_name is not None:
-            offset = 1
-            if len(levels) != len(first.levels) + 1:
-                return W_InvalidRecursorRule(
-                    env,
-                    "recursor does not take a universe to eliminate into",
-                )
-            elim = levels[0]
-            for each in first.levels:
-                if each.syntactic_eq(elim):
-                    return W_InvalidRecursorRule(
-                        env, "recursor repeats a universe parameter",
-                    )
-            if not elim.syntactic_eq(spec.elim_name):
-                substs = {spec.elim_name: elim.as_level_param()}
-                expected_type = expected_type.subst_levels(substs)
-        elif len(levels) != len(first.levels):
-            return W_InvalidRecursorRule(
-                env, "recursor may only eliminate into Prop",
-            )
-        for i in range(len(first.levels)):
-            if not levels[i + offset].syntactic_eq(first.levels[i]):
-                return W_InvalidRecursorRule(
-                    env,
-                    "recursor and inductive differ in universe parameters",
-                )
-
-        if (
-            self.num_params != spec.num_params
-            or self.num_indices != spec.num_indices
-            or self.num_motives != spec.num_motives
-            or self.num_minors != spec.num_minors
-        ):
-            return W_InvalidRecursorRule(
-                env,
-                "recursor should have %d param(s), %d index(es), "
-                "%d motive(s) and %d minor(s)" % (
-                    spec.num_params, spec.num_indices,
-                    spec.num_motives, spec.num_minors,
-                ),
-            )
-        if self.k != spec.k:
-            return W_InvalidRecursorRule(
-                env, "recursor is wrong about supporting K-like reduction",
-            )
-        if not alpha_eq(type, expected_type):
-            sort = type.infer(tc).whnf(tc)
-            if not isinstance(sort, W_Sort) or not tc.def_eq(
-                type, expected_type,
-            ):
-                return W_InvalidRecursorRule(
-                    env,
-                    "recursor type is not the one its inductive gives rise to",
-                )
-        if len(self.rules) != len(spec.rules):
-            return W_InvalidRecursorRule(
-                env,
-                "recursor has %d rule(s) but should have %d"
-                % (len(self.rules), len(spec.rules)),
-            )
-        for i in range(len(self.rules)):
-            rule = self.rules[i]
-            expected = spec.rules[i]
-            if not rule.ctor_name.syntactic_eq(expected.ctor_name):
-                return W_InvalidRecursorRule(
-                    env,
-                    "rule #%d is for %s but should be for %s" % (
-                        i + 1,
-                        rule.ctor_name.str(),
-                        expected.ctor_name.str(),
-                    ),
-                )
-            if rule.num_fields != expected.num_fields:
-                return W_InvalidRecursorRule(
-                    env,
-                    "rule for %s claims %d fields but the ctor has %d" % (
-                        rule.ctor_name.str(),
-                        rule.num_fields,
-                        expected.num_fields,
-                    ),
-                )
-            rhs = expected.rhs
-            if substs is not None:
-                rhs = rhs.subst_levels(substs)
-            if not alpha_eq(rule.rhs, rhs):
-                rhs_type = rule.rhs.infer(tc)
-                if not tc.def_eq(rhs_type, rhs.infer(tc)) or not tc.def_eq(
-                    rule.rhs, rhs,
-                ):
-                    return W_InvalidRecursorRule(
-                        env,
-                        "rule for %s is not the one its inductive gives "
-                        "rise to" % rule.ctor_name.str(),
-                    )
-
-    def decl_format(self, name, levels, type, constants, marker):
-        return _decl_signature_format(
-            "recursor", name, levels, type, constants, marker,
-        )
 
 
 def syntactic_eq(expr1, expr2):

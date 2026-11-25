@@ -764,7 +764,7 @@ class TestJointCheckAndInferExpected(object):
 
     def test_check_value_joint_accepts_and_fallbacks(self):
         from rpylean.environment import Environment, TypeChecker
-        from rpylean.objects import W_NotAProp, W_NotASort, W_TypeError
+        from rpylean.exceptions import W_NotAProp, W_NotASort, W_TypeError
 
         nat_decl = Name.simple("Nat").inductive(type=TYPE)
         mynat_name = Name.simple("MyNat")
@@ -822,7 +822,7 @@ class TestJointCheckAndInferExpected(object):
     def test_inst_eq_inst_buf_and_nested_expected_pat(self):
         from rpylean.environment import Environment, TypeChecker
         from rpylean.machine import TermStore
-        from rpylean.objects import W_TypeError
+        from rpylean.exceptions import W_TypeError
 
         # 1. Unit test TermStore.inst_eq_inst_buf across apps, binders, proj, let
         store = TermStore(None, capacity=32)
@@ -942,13 +942,16 @@ class TestJointCheckAndInferExpected(object):
 
     def test_warm_check_gen_reuse_and_soundness_boundaries(self):
         from rpylean.environment import Environment
-        from rpylean.exceptions import UndeclaredLevelParam, W_InvalidDeclaration
+        from rpylean.exceptions import (
+            UndeclaredLevelParam,
+            W_InvalidDeclaration,
+            W_NotYetDeclared,
+            W_UnsafeReference,
+        )
         from rpylean.machine import M_CHECKED_GEN, MEMO_SLOTS, _CHECKED_PERM, rec_index, _s32
         from rpylean.objects import (
             SAFETY_SAFE,
             SAFETY_UNSAFE,
-            W_NotYetDeclared,
-            W_UnsafeReference,
         )
 
         u_n = Name.simple("u")
@@ -1118,7 +1121,7 @@ class TestJointCheckAndInferExpected(object):
 
     def test_infer_expected_let_and_lambda_closed_and_open(self):
         from rpylean.environment import Environment, TypeChecker
-        from rpylean.objects import W_TypeError
+        from rpylean.exceptions import W_TypeError
 
         nat_decl = Name.simple("Nat").inductive(type=TYPE)
         a_decl = Name.simple("a").axiom(type=NAT)
@@ -1708,7 +1711,8 @@ class TestJointCheckAndInferExpected(object):
     def test_infer_app_unchecked_strips_forall_domains(self):
         from rpylean.environment import Environment, TypeChecker
         from rpylean.machine import _s32, leaf_index
-        from rpylean.objects import W_Const, W_NotAFunction, W_TypeError
+        from rpylean.exceptions import W_NotAFunction, W_TypeError
+        from rpylean.objects import W_Const
 
         u_n = Name.simple("u")
         u_l = u_n.as_level_param()
@@ -1850,12 +1854,11 @@ class TestJointCheckAndInferExpected(object):
     def test_check_value_joint_ast_skips_bvar_records_and_reuses_top_fvars(self):
         from rpylean.environment import Environment, TypeChecker
         from rpylean.machine import KIND_FORALL, KIND_LAMBDA
+        from rpylean.exceptions import W_TypeError, W_UnsafeReference
         from rpylean.objects import (
             SAFETY_SAFE,
             SAFETY_UNSAFE,
             W_BVar,
-            W_TypeError,
-            W_UnsafeReference,
         )
 
         nat_decl = Name.simple("Nat").inductive(type=TYPE)
@@ -2206,7 +2209,13 @@ class TestJointCheckAndInferExpected(object):
 
     def test_infer_app_const_ast_skips_domain_imports_and_checks_soundly(self):
         from rpylean.environment import Environment, TypeChecker
-        from rpylean.exceptions import UndeclaredLevelParam, W_InvalidDeclaration
+        from rpylean.exceptions import (
+            UndeclaredLevelParam,
+            W_InvalidDeclaration,
+            W_NotYetDeclared,
+            W_TypeError,
+            W_UnsafeReference,
+        )
         from rpylean.machine import (
             KIND_FORALL, _LEAF_INFER_PROMOTE, _LEAF_INFER_SEEN, _s32, leaf_index,
         )
@@ -2214,9 +2223,6 @@ class TestJointCheckAndInferExpected(object):
             SAFETY_SAFE,
             SAFETY_UNSAFE,
             W_LEVEL_ZERO,
-            W_NotYetDeclared,
-            W_TypeError,
-            W_UnsafeReference,
         )
 
         u_n = Name.simple("u")
@@ -2685,7 +2691,8 @@ class TestJointCheckAndInferExpected(object):
 
     def test_ast_lambda_expected_and_lgen_cache(self):
         from rpylean.environment import Environment, TypeChecker
-        from rpylean.objects import W_LEVEL_ZERO, W_TypeError
+        from rpylean.exceptions import W_TypeError
+        from rpylean.objects import W_LEVEL_ZERO
 
         a, b, c, d, e, z = names("a", "b", "c", "d", "e", "z")
         u = Name.simple("u")

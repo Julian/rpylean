@@ -13,11 +13,11 @@ from rpython.rlib.rarithmetic import intmask, r_uint
 from rpython.rlib.rstack import stack_almost_full
 from rpython.rtyper.lltypesystem import lltype, rffi
 
+from rpylean.exceptions import W_DeepRecursion
 from rpylean.objects import (
     Binder,
     Name,
     PROP,
-    W_DeepRecursion,
     W_FVar,
     W_LevelParam,
     W_LevelSucc,
