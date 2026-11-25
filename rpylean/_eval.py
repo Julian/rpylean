@@ -18,11 +18,26 @@ checking pays negligible JIT bookkeeping overhead.
 """
 
 from rpython.rlib import jit
-from rpython.rlib.objectmodel import r_dict
+from rpython.rlib.objectmodel import always_inline, r_dict
 from rpython.rlib.rarithmetic import LONG_BIT, ovfcheck
 from rpython.rlib.rbigint import rbigint
 
 from rpylean.objects import (
+    NAT_OP_ADD as OP_ADD,
+    NAT_OP_BEQ as OP_BEQ,
+    NAT_OP_BLE as OP_BLE,
+    NAT_OP_DIV as OP_DIV,
+    NAT_OP_GCD as OP_GCD,
+    NAT_OP_LAND as OP_LAND,
+    NAT_OP_LOR as OP_LOR,
+    NAT_OP_MOD as OP_MOD,
+    NAT_OP_MUL as OP_MUL,
+    NAT_OP_NONE as OP_NONE,
+    NAT_OP_POW as OP_POW,
+    NAT_OP_SHL as OP_SHL,
+    NAT_OP_SHR as OP_SHR,
+    NAT_OP_SUB as OP_SUB,
+    NAT_OP_XOR as OP_XOR,
     NAT_ZERO,
     W_App,
     W_BVar,
@@ -38,25 +53,12 @@ from rpylean.objects import (
     _BOOL_FALSE,
     _BOOL_TRUE,
     _CANON_BIT,
-    _NAT_ADD,
-    _NAT_BEQ,
-    _NAT_BLE,
-    _NAT_DIV,
-    _NAT_GCD,
-    _NAT_LAND,
-    _NAT_LOR,
-    _NAT_MOD,
-    _NAT_MUL,
-    _NAT_POW,
     _NAT_REC_NAME,
-    _NAT_SHIFT_LEFT,
-    _NAT_SHIFT_RIGHT,
-    _NAT_SUB,
     _NAT_SUCC_NAME,
-    _NAT_XOR,
-    _REDUCE_POW_MAX_EXP,
     _mk_w_litnat,
     find_decl,
+    nat_op_bigint,
+    nat_op_id,
     syntactic_eq,
 )
 
@@ -75,57 +77,6 @@ class _EvalBail(Exception):
     """Raised when evaluation encounters a stuck neutral, K-like recursor on
     a non-constructor, or unsupported construct; the caller falls back to
     `Machine`'s general reduction/def_eq."""
-
-
-# ---- Native Nat op tags --------------------------------------------------
-
-OP_NONE = 0
-OP_ADD = 1
-OP_SUB = 2
-OP_MUL = 3
-OP_POW = 4
-OP_GCD = 5
-OP_MOD = 6
-OP_DIV = 7
-OP_BEQ = 8
-OP_BLE = 9
-OP_LAND = 10
-OP_LOR = 11
-OP_XOR = 12
-OP_SHL = 13
-OP_SHR = 14
-
-
-def _nat_op_id(name):
-    if name.syntactic_eq(_NAT_ADD):
-        return OP_ADD
-    if name.syntactic_eq(_NAT_SUB):
-        return OP_SUB
-    if name.syntactic_eq(_NAT_MUL):
-        return OP_MUL
-    if name.syntactic_eq(_NAT_POW):
-        return OP_POW
-    if name.syntactic_eq(_NAT_GCD):
-        return OP_GCD
-    if name.syntactic_eq(_NAT_MOD):
-        return OP_MOD
-    if name.syntactic_eq(_NAT_DIV):
-        return OP_DIV
-    if name.syntactic_eq(_NAT_BEQ):
-        return OP_BEQ
-    if name.syntactic_eq(_NAT_BLE):
-        return OP_BLE
-    if name.syntactic_eq(_NAT_LAND):
-        return OP_LAND
-    if name.syntactic_eq(_NAT_LOR):
-        return OP_LOR
-    if name.syntactic_eq(_NAT_XOR):
-        return OP_XOR
-    if name.syntactic_eq(_NAT_SHIFT_LEFT):
-        return OP_SHL
-    if name.syntactic_eq(_NAT_SHIFT_RIGHT):
-        return OP_SHR
-    return OP_NONE
 
 
 # ---- Constructor tags ----------------------------------------------------
@@ -296,11 +247,10 @@ class VClosure(Val):
 class VAtom(Val):
     """An inert non-reducible value (Sort, ForAll, opaque const, etc.)."""
 
-    _attrs_ = ['node']
-    _immutable_fields_ = ['node']
+    _attrs_ = []
 
-    def __init__(self, node):
-        self.node = node
+
+_V_ATOM = VAtom()
 
 
 class VLitStr(Val):
@@ -330,16 +280,13 @@ class Thunk(Slot):
 class RecNatThunk(Thunk):
     """Suspended `Nat.rec motive zero_case succ_case pred`."""
 
-    _attrs_ = ['rec_node', 'motive', 'zero_case', 'succ_case', 'pred_slot']
-    _immutable_fields_ = [
-        'rec_node', 'motive', 'zero_case', 'succ_case', 'pred_slot',
-    ]
+    _attrs_ = ['motive', 'zero_case', 'succ_case', 'pred_slot']
+    _immutable_fields_ = ['motive', 'zero_case', 'succ_case', 'pred_slot']
 
     def __init__(self, rec_node, motive, zero_case, succ_case, pred_slot):
         self.val = None
         self.code = rec_node
         self.env = None
-        self.rec_node = rec_node
         self.motive = motive
         self.zero_case = zero_case
         self.succ_case = succ_case
@@ -531,14 +478,14 @@ class CLam(CodeNode):
     _attrs_ = ['body', 'closed_val', 'uses_arg']
     _immutable_fields_ = ['body', 'closed_val', 'uses_arg']
 
-    def __init__(self, body, is_closed=False):
+    def __init__(self, body):
         self.tag = TAG_LAM
         self.body = body
         bm = body._bvar_mask
         self.uses_arg = (bm & 1) != 0 or (bm & _BVAR_OVERFLOW_BIT) != 0
         out_mask = (bm >> 1) | (bm & _BVAR_OVERFLOW_BIT)
         self._bvar_mask = out_mask
-        self.closed_val = VClosure(self, None) if (is_closed or out_mask == 0) else None
+        self.closed_val = VClosure(self, None) if out_mask == 0 else None
 
 
 class CApp(CodeNode):
@@ -584,15 +531,15 @@ class CProj(CodeNode):
 class CCtor(CodeNode):
     _attrs_ = [
         'cidx', 'ctor_id', 'induct_id', 'num_params', 'num_fields',
-        'total_arity', 'tag_kind', 'zero_field_val', 'singleton_val', 'const',
+        'total_arity', 'tag_kind', 'zero_field_val', 'singleton_val',
     ]
     _immutable_fields_ = [
         'cidx', 'ctor_id', 'induct_id', 'num_params', 'num_fields',
-        'total_arity', 'tag_kind', 'zero_field_val', 'singleton_val', 'const',
+        'total_arity', 'tag_kind', 'zero_field_val', 'singleton_val',
     ]
 
     def __init__(self, cidx, ctor_id, induct_id, num_params, num_fields,
-                 tag_kind, const):
+                 tag_kind):
         self.tag = TAG_CTOR
         self._bvar_mask = 0
         self.cidx = cidx
@@ -602,7 +549,6 @@ class CCtor(CodeNode):
         self.num_fields = num_fields
         self.total_arity = num_params + num_fields
         self.tag_kind = tag_kind
-        self.const = const
         if tag_kind == CTOR_NAT_ZERO:
             self.zero_field_val = _NAT_ZERO_VAL
             self.singleton_val = _NAT_ZERO_VAL
@@ -643,7 +589,7 @@ class CNatOp(CodeNode):
         self._bvar_mask = 3
 
 
-_NAT_OP_BODIES = [CLam(CLam(CNatOp(op_id)), True) for op_id in range(15)]
+_NAT_OP_BODIES = [CLam(CLam(CNatOp(op_id))) for op_id in range(15)]
 
 
 class CDef(CodeNode):
@@ -674,39 +620,31 @@ class CDef(CodeNode):
 
 class CRec(CodeNode):
     _attrs_ = [
-        'const', 'induct_id', 'num_params', 'num_motives', 'num_minors',
-        'num_indices', 'skip', 'keep', 'is_nat_rec', 'is_k', 'is_simple_cidx',
+        'induct_id', 'skip', 'keep', 'is_nat_rec', 'is_simple_cidx',
         'rules_rhs', 'rules_nfields', 'rules_ctor_ids', 'rules_is_rec',
         'name_str',
     ]
     _immutable_fields_ = [
-        'const', 'induct_id', 'num_params', 'num_motives', 'num_minors',
-        'num_indices', 'skip', 'keep', 'is_nat_rec', 'is_k', 'is_simple_cidx',
+        'induct_id', 'skip', 'keep', 'is_nat_rec', 'is_simple_cidx',
         'rules_rhs[*]', 'rules_nfields[*]', 'rules_ctor_ids[*]',
         'rules_is_rec[*]', 'name_str',
     ]
 
-    def __init__(self, const, induct_id, num_params, num_motives, num_minors,
-                 num_indices, is_nat_rec, is_k, is_simple_cidx,
-                 rules_rhs, rules_nfields, rules_ctor_ids, rules_is_rec):
+    def __init__(self, name_str, induct_id, skip, keep, is_nat_rec,
+                 is_simple_cidx, rules_rhs, rules_nfields, rules_ctor_ids,
+                 rules_is_rec):
         self.tag = TAG_REC
         self._bvar_mask = 0
-        self.const = const
         self.induct_id = induct_id
-        self.num_params = num_params
-        self.num_motives = num_motives
-        self.num_minors = num_minors
-        self.num_indices = num_indices
-        self.skip = num_params + num_motives + num_minors + num_indices
-        self.keep = num_params + num_motives + num_minors
+        self.skip = skip
+        self.keep = keep
         self.is_nat_rec = is_nat_rec
-        self.is_k = is_k
         self.is_simple_cidx = is_simple_cidx
         self.rules_rhs = rules_rhs
         self.rules_nfields = rules_nfields
         self.rules_ctor_ids = rules_ctor_ids
         self.rules_is_rec = rules_is_rec
-        self.name_str = const.name.str()
+        self.name_str = name_str
 
     @jit.elidable
     def rule_index(self, ctor_node):
@@ -736,12 +674,14 @@ _C_QUOT_LIFT = CQuotLift()
 
 
 class COpaque(CodeNode):
-    _attrs_ = ['const']
-    _immutable_fields_ = ['const']
+    _attrs_ = []
 
-    def __init__(self, const):
+    def __init__(self):
         self.tag = TAG_OPAQUE
-        self.const = const
+
+
+_C_OPAQUE = COpaque()
+_C_ATOM = CVal(_V_ATOM)
 
 
 _BVAR_CACHE_SIZE = 128
@@ -799,55 +739,16 @@ def _small_pow(base, exp):
 def _eval_nat_op_big(op_id, v1, v2, cache):
     b1 = _to_bigint(v1)
     b2 = _to_bigint(v2)
-    if op_id == OP_ADD:
-        return mk_nat_from_bigint(b1.add(b2))
-    if op_id == OP_SUB:
-        if b1.lt(b2):
-            return _NAT_ZERO_VAL
-        return mk_nat_from_bigint(b1.sub(b2))
-    if op_id == OP_MUL:
-        return mk_nat_from_bigint(b1.mul(b2))
-    if op_id == OP_POW:
-        if b2.gt(_REDUCE_POW_MAX_EXP):
-            raise _EvalBail()
-        return mk_nat_from_bigint(b1.pow(b2))
-    if op_id == OP_GCD:
-        return mk_nat_from_bigint(b1.gcd(b2))
-    if op_id == OP_MOD:
-        if b2.eq(_BIG_ZERO):
-            return mk_nat_from_bigint(b1)
-        return mk_nat_from_bigint(b1.mod(b2))
-    if op_id == OP_DIV:
-        if b2.eq(_BIG_ZERO):
-            return _NAT_ZERO_VAL
-        return mk_nat_from_bigint(b1.div(b2))
-    if op_id == OP_BEQ:
-        res = cache.v_true if b1.eq(b2) else cache.v_false
+    if op_id == OP_BEQ or op_id == OP_BLE:
+        cond = b1.eq(b2) if op_id == OP_BEQ else b1.le(b2)
+        res = cache.v_true if cond else cache.v_false
         if res is None:
             raise _EvalBail()
         return res
-    if op_id == OP_BLE:
-        res = cache.v_true if b1.le(b2) else cache.v_false
-        if res is None:
-            raise _EvalBail()
-        return res
-    if op_id == OP_LAND:
-        return mk_nat_from_bigint(b1.and_(b2))
-    if op_id == OP_LOR:
-        return mk_nat_from_bigint(b1.or_(b2))
-    if op_id == OP_XOR:
-        return mk_nat_from_bigint(b1.xor(b2))
-    if op_id == OP_SHL:
-        if b1.eq(_BIG_ZERO):
-            return _NAT_ZERO_VAL
-        if b2.gt(_REDUCE_POW_MAX_EXP):
-            raise _EvalBail()
-        return mk_nat_from_bigint(b1.lshift(b2.toint()))
-    if op_id == OP_SHR:
-        if b2.gt(_MAX_SMALL_NAT):
-            return _NAT_ZERO_VAL
-        return mk_nat_from_bigint(b1.rshift(b2.toint()))
-    raise _EvalBail()
+    res = nat_op_bigint(op_id, b1, b2)
+    if res is None:
+        raise _EvalBail()
+    return mk_nat_from_bigint(res)
 
 
 def _eval_nat_op(op_id, v1, v2, cache):
@@ -920,14 +821,6 @@ def _const_eq(a, b):
 
 
 def _const_hash(a):
-    return a.hash()
-
-
-def _name_eq(a, b):
-    return a.syntactic_eq(b)
-
-
-def _name_hash(a):
     return a.hash()
 
 
@@ -1026,6 +919,12 @@ def _compile_full_ctor(fn_node, cargs, fields_closed):
     return CFullCtor(fn_node, field_codes)
 
 
+def _wrap_closed(node, is_closed):
+    if is_closed:
+        return CThunk(Thunk(node, None))
+    return node
+
+
 class CodeCache(object):
     """Persistent immutable `CodeNode` compiler attached to an `Environment`."""
 
@@ -1066,20 +965,12 @@ class CodeCache(object):
             if isinstance(node, CCtor) and node.singleton_val is not None:
                 self.v_false = node.singleton_val
 
-    def _induct_id(self, name):
-        idx = self._induct_ids.get(name, -1)
+    def _intern_id(self, table, name):
+        idx = table.get(name, -1)
         if idx >= 0:
             return idx
-        idx = len(self._induct_ids)
-        self._induct_ids[name] = idx
-        return idx
-
-    def _ctor_id(self, name):
-        idx = self._ctor_ids.get(name, -1)
-        if idx >= 0:
-            return idx
-        idx = len(self._ctor_ids)
-        self._ctor_ids[name] = idx
+        idx = len(table)
+        table[name] = idx
         return idx
 
     @jit.dont_look_inside
@@ -1099,19 +990,18 @@ class CodeCache(object):
                 raise _EvalBail()
             node = CCtor(
                 cidx=0,
-                ctor_id=self._ctor_id(name),
-                induct_id=self._induct_id(name),
+                ctor_id=self._intern_id(self._ctor_ids, name),
+                induct_id=self._intern_id(self._induct_ids, name),
                 num_params=2,
                 num_fields=1,
                 tag_kind=CTOR_QUOT_MK,
-                const=const,
             )
             self._consts[const] = node
             return node
         decl = find_decl(self.declarations, name)
         if decl is None:
             # Don't cache absent declarations: streaming parse may declare them later.
-            return COpaque(const)
+            return _C_OPAQUE
         if len(decl.levels) != len(const.levels):
             raise _EvalBail()
         kind = decl.w_kind
@@ -1127,20 +1017,17 @@ class CodeCache(object):
                 tag_kind = CTOR_NAT_SUCC
             node = CCtor(
                 cidx=kind.cidx,
-                ctor_id=self._ctor_id(name),
-                induct_id=self._induct_id(kind.induct),
+                ctor_id=self._intern_id(self._ctor_ids, name),
+                induct_id=self._intern_id(self._induct_ids, kind.induct),
                 num_params=kind.num_params,
                 num_fields=kind.num_fields,
                 tag_kind=tag_kind,
-                const=const,
             )
             self._consts[const] = node
             return node
         if isinstance(kind, W_Recursor):
             level_subst = None
             if decl.levels:
-                if len(decl.levels) != len(const.levels):
-                    raise _EvalBail()
                 level_subst = {}
                 for i in range(len(decl.levels)):
                     level_subst[decl.levels[i]] = const.levels[i]
@@ -1149,7 +1036,7 @@ class CodeCache(object):
             rules_nfields = [0] * nrules
             rules_ctor_ids = [0] * nrules
             rules_is_rec = [False] * nrules
-            ind_id = self._induct_id(kind.all[0]) if kind.all else -1
+            ind_id = self._intern_id(self._induct_ids, kind.all[0]) if kind.all else -1
             is_simple = len(kind.all) == 1
             for i in range(nrules):
                 r = kind.rules[i]
@@ -1161,20 +1048,17 @@ class CodeCache(object):
                     if not isinstance(ckind, W_Constructor):
                         is_simple = False
                     elif (ckind.cidx != i
-                            or self._induct_id(ckind.induct) != ind_id):
+                            or self._intern_id(self._induct_ids, ckind.induct) != ind_id):
                         is_simple = False
-                rules_ctor_ids[i] = self._ctor_id(r.ctor_name)
+                rules_ctor_ids[i] = self._intern_id(self._ctor_ids, r.ctor_name)
                 rules_nfields[i] = r.num_fields
-            is_nat_rec = name.syntactic_eq(_NAT_REC_NAME)
+            keep = kind.num_params + kind.num_motives + kind.num_minors
             node = CRec(
-                const=const,
+                name_str=name.str(),
                 induct_id=ind_id,
-                num_params=kind.num_params,
-                num_motives=kind.num_motives,
-                num_minors=kind.num_minors,
-                num_indices=kind.num_indices,
-                is_nat_rec=is_nat_rec,
-                is_k=(kind.k == 1),
+                skip=keep + kind.num_indices,
+                keep=keep,
+                is_nat_rec=name.syntactic_eq(_NAT_REC_NAME),
                 is_simple_cidx=is_simple,
                 rules_rhs=rules_rhs,
                 rules_nfields=rules_nfields,
@@ -1197,13 +1081,32 @@ class CodeCache(object):
         if isinstance(kind, W_Definition):
             target = kind.get_delta_reduce_target()
             if target is not None:
-                op_id = _nat_op_id(name)
+                op_id = nat_op_id(name)
                 node = CDef(const, decl, op_id)
                 self._consts[const] = node
                 return node
-        node = COpaque(const)
-        self._consts[const] = node
-        return node
+        self._consts[const] = _C_OPAQUE
+        return _C_OPAQUE
+
+    def _compile_leaf(self, e, level_subst):
+        cls = e.__class__
+        if cls is W_BVar:
+            assert isinstance(e, W_BVar)
+            return _mk_bvar(e.id)
+        if cls is W_LitNat:
+            assert isinstance(e, W_LitNat)
+            return CVal(mk_const_nat_from_bigint(e.val))
+        if cls is W_LitStr:
+            assert isinstance(e, W_LitStr)
+            return CVal(self.litstr_val(e))
+        if cls is W_Const:
+            assert isinstance(e, W_Const)
+            c = _subst_const_levels(e, level_subst)
+            node = self.const_node(c)
+            if isinstance(node, CCtor) and node.singleton_val is not None:
+                return CVal(node.singleton_val)
+            return node
+        return _C_ATOM
 
     @jit.dont_look_inside
     def ensure_def_body(self, def_node):
@@ -1246,24 +1149,7 @@ class CodeCache(object):
                 continue
             if st == 0:
                 cls = e.__class__
-                if cls is W_BVar:
-                    assert isinstance(e, W_BVar)
-                    memo[e] = _mk_bvar(e.id)
-                elif cls is W_LitNat:
-                    assert isinstance(e, W_LitNat)
-                    memo[e] = CVal(mk_const_nat_from_bigint(e.val))
-                elif cls is W_LitStr:
-                    assert isinstance(e, W_LitStr)
-                    memo[e] = CVal(self.litstr_val(e))
-                elif cls is W_Const:
-                    assert isinstance(e, W_Const)
-                    c = _subst_const_levels(e, level_subst)
-                    node = self.const_node(c)
-                    if isinstance(node, CCtor) and node.singleton_val is not None:
-                        memo[e] = CVal(node.singleton_val)
-                    else:
-                        memo[e] = node
-                elif cls is W_App:
+                if cls is W_App:
                     # Flatten the entire spine iteratively.
                     cur = e
                     rev_args = []
@@ -1304,8 +1190,7 @@ class CodeCache(object):
                         stack_expr.append(e.struct_expr)
                         stack_state.append(0)
                 else:
-                    # W_Sort, W_ForAll, W_LitStr, W_FVar -> inert atom
-                    memo[e] = CVal(VAtom(COpaque(None)))
+                    memo[e] = self._compile_leaf(e, level_subst)
             else:
                 cls = e.__class__
                 if cls is W_App:
@@ -1332,36 +1217,30 @@ class CodeCache(object):
                         )
                     else:
                         node = CApp(fn_node, cargs)
-                        if e.loose_bvar_range() == 0 and not e.has_fvar():
-                            memo[e] = CThunk(Thunk(node, None))
-                        else:
-                            memo[e] = node
+                        memo[e] = _wrap_closed(
+                            node, e.loose_bvar_range() == 0 and not e.has_fvar(),
+                        )
                 elif cls is W_Lambda:
                     assert isinstance(e, W_Lambda)
-                    is_closed = (
-                        e.loose_bvar_range() == 0 and not e.has_fvar()
-                    )
-                    memo[e] = CLam(memo[e.body], is_closed)
+                    memo[e] = CLam(memo[e.body])
                 elif cls is W_Let:
                     assert isinstance(e, W_Let)
                     node = CLet(memo[e.value], memo[e.body])
-                    if e.loose_bvar_range() == 0 and not e.has_fvar():
-                        memo[e] = CThunk(Thunk(node, None))
-                    else:
-                        memo[e] = node
+                    memo[e] = _wrap_closed(
+                        node, e.loose_bvar_range() == 0 and not e.has_fvar(),
+                    )
                 elif cls is W_Proj:
                     assert isinstance(e, W_Proj)
                     node = CProj(memo[e.struct_expr], e.field_index)
-                    if e.loose_bvar_range() == 0 and not e.has_fvar():
-                        memo[e] = CThunk(Thunk(node, None))
-                    else:
-                        memo[e] = node
+                    memo[e] = _wrap_closed(
+                        node, e.loose_bvar_range() == 0 and not e.has_fvar(),
+                    )
         return memo[root]
 
     @jit.dont_look_inside
     def compile_handle(self, store, root_h):
         """Iteratively compile a `TermStore` handle DAG into `CodeNode`s."""
-        from rpylean.machine import (
+        from rpylean._machine._ll import (
             KIND_APP, KIND_LAMBDA, KIND_LET, KIND_PROJ, is_leaf,
         )
         memo = self._ch_memo
@@ -1378,27 +1257,7 @@ class CodeCache(object):
                     continue
                 if st == 0:
                     if is_leaf(h):
-                        e = store.leaf(h)
-                        cls = e.__class__
-                        if cls is W_BVar:
-                            assert isinstance(e, W_BVar)
-                            memo[h] = _mk_bvar(e.id)
-                        elif cls is W_LitNat:
-                            assert isinstance(e, W_LitNat)
-                            memo[h] = CVal(mk_const_nat_from_bigint(e.val))
-                        elif cls is W_LitStr:
-                            assert isinstance(e, W_LitStr)
-                            memo[h] = CVal(self.litstr_val(e))
-                        elif cls is W_Const:
-                            assert isinstance(e, W_Const)
-                            node = self.const_node(e)
-                            if (isinstance(node, CCtor)
-                                    and node.singleton_val is not None):
-                                memo[h] = CVal(node.singleton_val)
-                            else:
-                                memo[h] = node
-                        else:
-                            memo[h] = CVal(VAtom(COpaque(None)))
+                        memo[h] = self._compile_leaf(store.leaf(h), None)
                         continue
                     kind = store.kind(h)
                     if kind == KIND_APP:
@@ -1443,9 +1302,14 @@ class CodeCache(object):
                             stack_h.append(s_h)
                             stack_st.append(0)
                     else:
-                        memo[h] = CVal(VAtom(COpaque(None)))
+                        memo[h] = _C_ATOM
                 else:
                     kind = store.kind(h)
+                    closed = (
+                        h != root_h
+                        and store.loose_bvar_range(h) == 0
+                        and not store.has_fvar(h)
+                    )
                     if kind == KIND_APP:
                         cur = h
                         del rev_args[:]
@@ -1470,38 +1334,18 @@ class CodeCache(object):
                                 fn_node, cargs, fields_closed,
                             )
                         else:
-                            node = CApp(fn_node, cargs)
-                            if (h != root_h
-                                    and store.loose_bvar_range(h) == 0
-                                    and not store.has_fvar(h)):
-                                memo[h] = CThunk(Thunk(node, None))
-                            else:
-                                memo[h] = node
+                            memo[h] = _wrap_closed(CApp(fn_node, cargs), closed)
                     elif kind == KIND_LAMBDA:
-                        is_closed = (
-                            store.loose_bvar_range(h) == 0
-                            and not store.has_fvar(h)
-                        )
-                        memo[h] = CLam(memo[store.field_b(h)], is_closed)
+                        memo[h] = CLam(memo[store.field_b(h)])
                     elif kind == KIND_LET:
                         pair = store.field_b(h)
                         node = CLet(
                             memo[store.field_a(pair)], memo[store.field_b(pair)],
                         )
-                        if (h != root_h
-                                and store.loose_bvar_range(h) == 0
-                                and not store.has_fvar(h)):
-                            memo[h] = CThunk(Thunk(node, None))
-                        else:
-                            memo[h] = node
+                        memo[h] = _wrap_closed(node, closed)
                     elif kind == KIND_PROJ:
                         node = CProj(memo[store.field_a(h)], store.proj_index(h))
-                        if (h != root_h
-                                and store.loose_bvar_range(h) == 0
-                                and not store.has_fvar(h)):
-                            memo[h] = CThunk(Thunk(node, None))
-                        else:
-                            memo[h] = node
+                        memo[h] = _wrap_closed(node, closed)
             return memo[root_h]
         finally:
             if len(memo) > 2048:
@@ -1648,7 +1492,22 @@ def _eval_prefix(cargs, skip, env):
     return prefix
 
 
-_UNUSED_SLOT = VAtom(COpaque(None))
+_UNUSED_SLOT = _V_ATOM
+
+
+@always_inline
+def _bind_unused(base, body):
+    if base is not None or body._bvar_mask != 0:
+        return extend_env(base, _UNUSED_SLOT)
+    return None
+
+
+@always_inline
+def _bind_lam_slot(lam, env, slot):
+    base = None if lam.closed_val is not None else env
+    if lam.uses_arg:
+        return extend_env(base, slot)
+    return _bind_unused(base, lam.body)
 
 
 @jit.unroll_safe
@@ -1663,10 +1522,8 @@ def _apply_cargs_to_lam(cur, cargs, call_env, target_env, args):
         base = None if cur.closed_val is not None else target_env
         if cur.uses_arg:
             target_env = extend_env(base, _arg_to_slot(cargs[i], call_env))
-        elif base is not None or cur.body._bvar_mask != 0:
-            target_env = extend_env(base, _UNUSED_SLOT)
         else:
-            target_env = None
+            target_env = _bind_unused(base, cur.body)
         cur = cur.body
         i += 1
     if i < n:
@@ -1682,13 +1539,7 @@ def _bind_rec_rule(rhs, prefix, keep, val, nfields, trailing):
     i = 0
     while i < keep and rhs.tag == TAG_LAM:
         assert isinstance(rhs, CLam)
-        base = None if rhs.closed_val is not None else new_env
-        if rhs.uses_arg:
-            new_env = extend_env(base, prefix[i])
-        elif base is not None or rhs.body._bvar_mask != 0:
-            new_env = extend_env(base, _UNUSED_SLOT)
-        else:
-            new_env = None
+        new_env = _bind_lam_slot(rhs, new_env, prefix[i])
         rhs = rhs.body
         i += 1
     if i < keep:
@@ -1709,35 +1560,17 @@ def _bind_rec_rule(rhs, prefix, keep, val, nfields, trailing):
     if isinstance(val, VCtor1):
         if rhs.tag == TAG_LAM:
             assert isinstance(rhs, CLam)
-            base = None if rhs.closed_val is not None else new_env
-            if rhs.uses_arg:
-                new_env = extend_env(base, val.f0)
-            elif base is not None or rhs.body._bvar_mask != 0:
-                new_env = extend_env(base, _UNUSED_SLOT)
-            else:
-                new_env = None
+            new_env = _bind_lam_slot(rhs, new_env, val.f0)
             return rhs.body, new_env, trailing
         return rhs, new_env, ArgNode(val.f0, trailing)
     if isinstance(val, VCtor2):
         if rhs.tag == TAG_LAM:
             assert isinstance(rhs, CLam)
-            base = None if rhs.closed_val is not None else new_env
-            if rhs.uses_arg:
-                new_env = extend_env(base, val.f0)
-            elif base is not None or rhs.body._bvar_mask != 0:
-                new_env = extend_env(base, _UNUSED_SLOT)
-            else:
-                new_env = None
+            new_env = _bind_lam_slot(rhs, new_env, val.f0)
             rhs = rhs.body
             if rhs.tag == TAG_LAM:
                 assert isinstance(rhs, CLam)
-                base = None if rhs.closed_val is not None else new_env
-                if rhs.uses_arg:
-                    new_env = extend_env(base, val.f1)
-                elif base is not None or rhs.body._bvar_mask != 0:
-                    new_env = extend_env(base, _UNUSED_SLOT)
-                else:
-                    new_env = None
+                new_env = _bind_lam_slot(rhs, new_env, val.f1)
                 return rhs.body, new_env, trailing
             return rhs, new_env, ArgNode(val.f1, trailing)
         return rhs, new_env, ArgNode(val.f0, ArgNode(val.f1, trailing))
@@ -1746,13 +1579,7 @@ def _bind_rec_rule(rhs, prefix, keep, val, nfields, trailing):
     fi = 0
     while fi < nfields and rhs.tag == TAG_LAM:
         assert isinstance(rhs, CLam)
-        base = None if rhs.closed_val is not None else new_env
-        if rhs.uses_arg:
-            new_env = extend_env(base, fields[fi])
-        elif base is not None or rhs.body._bvar_mask != 0:
-            new_env = extend_env(base, _UNUSED_SLOT)
-        else:
-            new_env = None
+        new_env = _bind_lam_slot(rhs, new_env, fields[fi])
         rhs = rhs.body
         fi += 1
     new_args = trailing
@@ -1963,13 +1790,7 @@ def eval_whnf(root_code, cache, tc):
         elif tag == TAG_LAM:
             assert isinstance(code, CLam)
             if args is not None:
-                base_env = None if code.closed_val is not None else env
-                if code.uses_arg:
-                    env = extend_env(base_env, args.slot)
-                elif base_env is not None or code.body._bvar_mask != 0:
-                    env = extend_env(base_env, _UNUSED_SLOT)
-                else:
-                    env = None
+                env = _bind_lam_slot(code, env, args.slot)
                 args = args.tail
                 code = code.body
                 continue
@@ -2088,10 +1909,8 @@ def eval_whnf(root_code, cache, tc):
             if code.uses_val:
                 val_slot = _arg_to_slot(code.val_code, env)
                 env = extend_env(env, val_slot)
-            elif env is not None or code.body._bvar_mask != 0:
-                env = extend_env(env, _UNUSED_SLOT)
             else:
-                env = None
+                env = _bind_unused(env, code.body)
             code = code.body
             continue
 
@@ -2139,7 +1958,7 @@ def eval_whnf(root_code, cache, tc):
                                 ),
                             ),
                         )
-                        code = jit.promote(slot.rec_node)
+                        code = jit.promote(slot.code)
                         env = None
                         rec_edge = False
                         break
@@ -2156,13 +1975,7 @@ def eval_whnf(root_code, cache, tc):
                 if args is not None:
                     if isinstance(val, VClosure):
                         lam = jit.promote(val.lam_node)
-                        base = None if lam.closed_val is not None else val.env
-                        if lam.uses_arg:
-                            env = extend_env(base, args.slot)
-                        elif base is not None or lam.body._bvar_mask != 0:
-                            env = extend_env(base, _UNUSED_SLOT)
-                        else:
-                            env = None
+                        env = _bind_lam_slot(lam, val.env, args.slot)
                         args = args.tail
                         code = lam.body
                         if rec_edge:
@@ -2236,13 +2049,7 @@ def eval_whnf(root_code, cache, tc):
                         cont = next_cont
                         if isinstance(target, VClosure):
                             lam = jit.promote(target.lam_node)
-                            base = None if lam.closed_val is not None else target.env
-                            if lam.uses_arg:
-                                env = extend_env(base, pred)
-                            elif base is not None or lam.body._bvar_mask != 0:
-                                env = extend_env(base, _UNUSED_SLOT)
-                            else:
-                                env = None
+                            env = _bind_lam_slot(lam, target.env, pred)
                             body = lam.body
                             if body.tag == TAG_LAM:
                                 assert isinstance(body, CLam)
@@ -2252,10 +2059,8 @@ def eval_whnf(root_code, cache, tc):
                                         rec_node, prefix[0], prefix[1], target, pred,
                                     )
                                     env = extend_env(base2, ih)
-                                elif base2 is not None or body.body._bvar_mask != 0:
-                                    env = extend_env(base2, _UNUSED_SLOT)
                                 else:
-                                    env = None
+                                    env = _bind_unused(base2, body.body)
                                 code = body.body
                                 args = trailing
                             else:

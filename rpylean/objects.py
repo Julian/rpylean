@@ -3553,24 +3553,109 @@ class W_LitNat(W_Expr):
         return self
 
 
+NAT_OP_NONE = 0
+NAT_OP_ADD = 1
+NAT_OP_SUB = 2
+NAT_OP_MUL = 3
+NAT_OP_POW = 4
+NAT_OP_GCD = 5
+NAT_OP_MOD = 6
+NAT_OP_DIV = 7
+NAT_OP_BEQ = 8
+NAT_OP_BLE = 9
+NAT_OP_LAND = 10
+NAT_OP_LOR = 11
+NAT_OP_XOR = 12
+NAT_OP_SHL = 13
+NAT_OP_SHR = 14
+
+
+def nat_op_id(name):
+    """Tag identifying a kernel native binary Nat op, or `NAT_OP_NONE`."""
+    # Use `name_eq` (`@elidable`) so a promoted name folds in the JIT.
+    if name_eq(name, _NAT_ADD):
+        return NAT_OP_ADD
+    if name_eq(name, _NAT_SUB):
+        return NAT_OP_SUB
+    if name_eq(name, _NAT_MUL):
+        return NAT_OP_MUL
+    if name_eq(name, _NAT_POW):
+        return NAT_OP_POW
+    if name_eq(name, _NAT_GCD):
+        return NAT_OP_GCD
+    if name_eq(name, _NAT_MOD):
+        return NAT_OP_MOD
+    if name_eq(name, _NAT_DIV):
+        return NAT_OP_DIV
+    if name_eq(name, _NAT_BEQ):
+        return NAT_OP_BEQ
+    if name_eq(name, _NAT_BLE):
+        return NAT_OP_BLE
+    if name_eq(name, _NAT_LAND):
+        return NAT_OP_LAND
+    if name_eq(name, _NAT_LOR):
+        return NAT_OP_LOR
+    if name_eq(name, _NAT_XOR):
+        return NAT_OP_XOR
+    if name_eq(name, _NAT_SHIFT_LEFT):
+        return NAT_OP_SHL
+    if name_eq(name, _NAT_SHIFT_RIGHT):
+        return NAT_OP_SHR
+    return NAT_OP_NONE
+
+
 def is_nat_binop(name):
     """Whether ``name`` is one of the kernel's native binary Nat ops."""
-    return (
-        name_eq(name, _NAT_ADD)
-        or name_eq(name, _NAT_SUB)
-        or name_eq(name, _NAT_MUL)
-        or name_eq(name, _NAT_POW)
-        or name_eq(name, _NAT_GCD)
-        or name_eq(name, _NAT_MOD)
-        or name_eq(name, _NAT_DIV)
-        or name_eq(name, _NAT_BEQ)
-        or name_eq(name, _NAT_BLE)
-        or name_eq(name, _NAT_LAND)
-        or name_eq(name, _NAT_LOR)
-        or name_eq(name, _NAT_XOR)
-        or name_eq(name, _NAT_SHIFT_LEFT)
-        or name_eq(name, _NAT_SHIFT_RIGHT)
-    )
+    return nat_op_id(name) != NAT_OP_NONE
+
+
+def nat_op_bigint(op_id, v1, v2):
+    """Evaluate one of the 12 arithmetic `NAT_OP_*` ops on `rbigint`s, or
+    return ``None`` if `op_id` declines (exponent/shift past cap) or is not
+    an arithmetic op."""
+    if op_id == NAT_OP_ADD:
+        return v1.add(v2)
+    if op_id == NAT_OP_SUB:
+        if v1.lt(v2):
+            return _BIG_ZERO
+        return v1.sub(v2)
+    if op_id == NAT_OP_MUL:
+        return v1.mul(v2)
+    if op_id == NAT_OP_POW:
+        if v2.gt(_REDUCE_POW_MAX_EXP):
+            return None
+        return v1.pow(v2)
+    if op_id == NAT_OP_GCD:
+        return v1.gcd(v2)
+    if op_id == NAT_OP_MOD:
+        if v2.eq(_BIG_ZERO):
+            return v1
+        return v1.mod(v2)
+    if op_id == NAT_OP_DIV:
+        if v2.eq(_BIG_ZERO):
+            return _BIG_ZERO
+        return v1.div(v2)
+    if op_id == NAT_OP_LAND:
+        return v1.and_(v2)
+    if op_id == NAT_OP_LOR:
+        return v1.or_(v2)
+    if op_id == NAT_OP_XOR:
+        return v1.xor(v2)
+    if op_id == NAT_OP_SHL:
+        if v1.eq(_BIG_ZERO):
+            return _BIG_ZERO
+        if v2.gt(_REDUCE_POW_MAX_EXP):
+            return None
+        return v1.lshift(v2.toint())
+    if op_id == NAT_OP_SHR:
+        if v1.eq(_BIG_ZERO):
+            return _BIG_ZERO
+        try:
+            shift = v2.toint()
+        except OverflowError:
+            return _BIG_ZERO
+        return v1.rshift(shift)
+    return None
 
 
 def nat_binop_value(name, v1, v2):
@@ -3580,59 +3665,15 @@ def nat_binop_value(name, v1, v2):
     the predicates, or ``None`` when the op declines (a power with an
     exponent past the cap).
     """
-    # Use name_eq (which is @elidable) so that with a promoted name the JIT
-    # folds every comparison to a compile-time constant.
-    if name_eq(name, _NAT_ADD):
-        return _mk_w_litnat(v1.add(v2))
-    if name_eq(name, _NAT_SUB):
-        if v1.lt(v2):
-            return _mk_w_litnat(rbigint.fromint(0))
-        return _mk_w_litnat(v1.sub(v2))
-    if name_eq(name, _NAT_MUL):
-        return _mk_w_litnat(v1.mul(v2))
-    if name_eq(name, _NAT_POW):
-        if v2.gt(_REDUCE_POW_MAX_EXP):
-            return None
-        return _mk_w_litnat(v1.pow(v2))
-    if name_eq(name, _NAT_GCD):
-        return _mk_w_litnat(v1.gcd(v2))
-    if name_eq(name, _NAT_MOD):
-        if v2.eq(rbigint.fromint(0)):
-            return _mk_w_litnat(v1)
-        return _mk_w_litnat(v1.mod(v2))
-    if name_eq(name, _NAT_DIV):
-        if v2.eq(rbigint.fromint(0)):
-            return _mk_w_litnat(rbigint.fromint(0))
-        return _mk_w_litnat(v1.div(v2))
-    if name_eq(name, _NAT_BEQ):
-        if v1.eq(v2):
-            return _BOOL_TRUE
-        return _BOOL_FALSE
-    if name_eq(name, _NAT_BLE):
-        if v1.le(v2):
-            return _BOOL_TRUE
-        return _BOOL_FALSE
-    if name_eq(name, _NAT_LAND):
-        return _mk_w_litnat(v1.and_(v2))
-    if name_eq(name, _NAT_LOR):
-        return _mk_w_litnat(v1.or_(v2))
-    if name_eq(name, _NAT_XOR):
-        return _mk_w_litnat(v1.xor(v2))
-    if name_eq(name, _NAT_SHIFT_LEFT):
-        if v1.eq(_BIG_ZERO):
-            return _mk_w_litnat(_BIG_ZERO)
-        if v2.gt(_REDUCE_POW_MAX_EXP):
-            return None
-        return _mk_w_litnat(v1.lshift(v2.toint()))
-    if name_eq(name, _NAT_SHIFT_RIGHT):
-        if v1.eq(_BIG_ZERO):
-            return _mk_w_litnat(_BIG_ZERO)
-        try:
-            shift = v2.toint()
-        except OverflowError:
-            return _mk_w_litnat(_BIG_ZERO)
-        return _mk_w_litnat(v1.rshift(shift))
-    return None
+    op_id = nat_op_id(name)
+    if op_id == NAT_OP_BEQ:
+        return _BOOL_TRUE if v1.eq(v2) else _BOOL_FALSE
+    if op_id == NAT_OP_BLE:
+        return _BOOL_TRUE if v1.le(v2) else _BOOL_FALSE
+    res = nat_op_bigint(op_id, v1, v2)
+    if res is None:
+        return None
+    return _mk_w_litnat(res)
 
 
 class W_Proj(W_Expr):
