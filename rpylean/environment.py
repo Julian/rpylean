@@ -36,6 +36,7 @@ from rpylean.exceptions import (
 from rpylean.machine import acquire, release
 from rpylean.objects import (
     PROP,
+    SAFETY_SAFE,
     STAGE_ALL,
     STAGE_IND_ONLY,
     STAGE_PRE_BLOCK,
@@ -105,8 +106,10 @@ def _check_eq_for_quot(tc):
         or not isinstance(eq_refl.kind, Constructor)
         or (
             tc.decl is not None
-            and tc.decl.index >= 0
-            and eq_refl.index >= tc.decl.index
+            and (
+                (tc.decl.index >= 0 and eq_refl.index >= tc.decl.index)
+                or eq_refl.safety > tc.decl.safety
+            )
         )
     ):
         return "missing constructor for `Eq`"
@@ -137,6 +140,8 @@ def _check_quotient(quot, type, tc):
     decl = tc.decl
     if decl is None:
         return None
+    if decl.safety != SAFETY_SAFE:
+        return InvalidQuotient(tc, "quotient declaration must be safe", type)
     kind = quot.kind
     if kind == Quotient.KIND_TYPE:
         expected_name = _QUOT_NAME

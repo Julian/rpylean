@@ -12,6 +12,7 @@ from rpylean.objects import (
     BVar,
     LitNat,
     LitStr,
+    Quotient,
     RecRule,
     forall,
     fun,
@@ -1116,8 +1117,12 @@ def test_quot_lift_reduction():
         f.axiom(type=forall(x.binder(type=NAT))(NAT)),
         Name.simple("r").axiom(type=TYPE),
         Name.simple("h").axiom(type=TYPE),
-        Quot.child("mk").axiom(type=TYPE, levels=[u.name]),
-        Quot.child("lift").axiom(type=TYPE, levels=[u.name, v.name]),
+        Quot.child("mk").quotient(
+            type=TYPE, kind=Quotient.KIND_CTOR, levels=[u.name],
+        ),
+        Quot.child("lift").quotient(
+            type=TYPE, kind=Quotient.KIND_LIFT, levels=[u.name, v.name],
+        ),
     ])
 
     # Quot.lift {α} {r} {β} f h (Quot.mk {α} r a)
@@ -1602,8 +1607,12 @@ def test_quot_lift_inside_recursor_major():
         Name.simple("Nat").inductive(type=TYPE),
         e_decl, ok_decl, err_decl, e_rec_decl,
         a_decl, r_decl, h_decl,
-        Quot.child("mk").axiom(type=TYPE, levels=[u_name]),
-        Quot.child("lift").axiom(type=TYPE, levels=[u_name, Name.simple("v")]),
+        Quot.child("mk").quotient(
+            type=TYPE, kind=Quotient.KIND_CTOR, levels=[u_name],
+        ),
+        Quot.child("lift").quotient(
+            type=TYPE, kind=Quotient.KIND_LIFT, levels=[u_name, Name.simple("v")],
+        ),
     ])
 
     # Quot.lift {Nat} {r} {E} (fun n ↦ E.ok n) h (Quot.mk {Nat} r a)
@@ -1626,3 +1635,108 @@ def test_quot_lift_inside_recursor_major():
     )
 
     assert syntactic_eq(outer.whnf(env), a_decl.const())
+
+
+def test_spoofed_quot_lift_does_not_reduce():
+    """Ordinary definitions named `Quot.lift`/`Quot.mk` must NOT fire quotient reduction."""
+    one = LitNat.int(1)
+    two = LitNat.int(2)
+    qmk = Quot.child("mk").opaque(
+        type=forall(
+            a.binder(type=NAT), x.binder(type=NAT), y.binder(type=NAT),
+        )(NAT),
+        value=fun(
+            a.binder(type=NAT), x.binder(type=NAT), y.binder(type=NAT),
+        )(LitNat.int(0)),
+    )
+    qlift = Quot.child("lift").definition(
+        type=forall(
+            a.binder(type=NAT), x.binder(type=NAT), y.binder(type=NAT),
+            f.binder(type=forall(a.binder(type=NAT))(NAT)),
+            Name.simple("h").binder(type=NAT),
+            Name.simple("q").binder(type=NAT),
+        )(NAT),
+        value=fun(
+            a.binder(type=NAT), x.binder(type=NAT), y.binder(type=NAT),
+            f.binder(type=forall(a.binder(type=NAT))(NAT)),
+            Name.simple("h").binder(type=NAT),
+            Name.simple("q").binder(type=NAT),
+        )(one),
+    )
+    env = Environment.having([Name.simple("Nat").inductive(type=TYPE), qmk, qlift])
+    mk_app = qmk.const().app(LitNat.int(0), LitNat.int(0), LitNat.int(0))
+    lift_app = qlift.const().app(
+        LitNat.int(0), LitNat.int(0), LitNat.int(0),
+        fun(a.binder(type=NAT))(two),
+        LitNat.int(0),
+        mk_app,
+    )
+    # Must delta-unfold to 1, NEVER quotient-reduce to 2!
+    assert syntactic_eq(lift_app.whnf(env), one)
+    assert env.def_eq(lift_app, one)
+    assert not env.def_eq(lift_app, two)
+
+
+def test_struct_eta_does_not_expand_prop_structure():
+    """`_to_cnstr_when_structure` must not synthesize illegal `Proj` on a Prop structure."""
+    Ex = Name.simple("Exists")
+    Ex_intro = Ex.child("intro")
+    Ex_rec = Ex.child("rec")
+    P = Name.simple("P")
+    w = Name.simple("w")
+    h = Name.simple("h")
+    ex_decl = Ex.inductive(
+        type=forall(P.binder(type=forall(x.binder(type=NAT))(PROP)))(PROP),
+        constructors=[
+            Ex_intro.constructor(
+                type=forall(
+                    P.binder(type=forall(x.binder(type=NAT))(PROP)),
+                    w.binder(type=NAT),
+                    h.binder(type=BVar(1).app(BVar(0))),
+                )(Ex.const().app(BVar(2))),
+                num_params=1, num_fields=2,
+            ),
+        ],
+        num_params=1,
+    )
+    ex_intro_decl = ex_decl.kind.constructors[0]
+    motive = Name.simple("motive")
+    minor = Name.simple("minor")
+    t = Name.simple("t")
+    ex_rec_decl = Ex_rec.recursor(
+        type=forall(
+            P.binder(type=forall(x.binder(type=NAT))(PROP)),
+            motive.binder(type=forall(t.binder(type=Ex.const().app(BVar(0))))(PROP)),
+            minor.binder(type=forall(
+                w.binder(type=NAT), h.binder(type=BVar(2).app(BVar(0))),
+            )(BVar(2).app(Ex_intro.const().app(BVar(3), BVar(1), BVar(0))))),
+            t.binder(type=Ex.const().app(BVar(2))),
+        )(BVar(2).app(BVar(0))),
+        rules=[RecRule(
+            ctor_name=Ex_intro, num_fields=2,
+            rhs=fun(
+                P.binder(type=forall(x.binder(type=NAT))(PROP)),
+                motive.binder(type=forall(t.binder(type=Ex.const().app(BVar(0))))(PROP)),
+                minor.binder(type=PROP),
+                w.binder(type=NAT),
+                h.binder(type=PROP),
+            )(BVar(2).app(BVar(1), BVar(0))),
+        )],
+        num_params=1, num_motives=1, num_minors=1,
+    )
+    pred = Name.simple("pred").axiom(type=forall(x.binder(type=NAT))(PROP))
+    stuck = Name.simple("e").axiom(type=Ex.const().app(pred.const()))
+    Q = Name.simple("Q").axiom(type=PROP)
+    env = Environment.having([
+        Name.simple("Nat").inductive(type=TYPE),
+        ex_decl, ex_intro_decl, ex_rec_decl, pred, stuck, Q,
+    ])
+    redex = Ex_rec.const().app(
+        pred.const(),
+        fun(t.binder(type=Ex.const().app(pred.const())))(Q.const()),
+        fun(w.binder(type=NAT), h.binder(type=pred.const().app(BVar(0))))(Q.const()),
+        stuck.const(),
+    )
+    # Must stay stuck (no illegal projection `e.0 : Nat` out of Prop `Exists`).
+    res = redex.whnf(env)
+    assert syntactic_eq(res, redex)

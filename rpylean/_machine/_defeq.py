@@ -171,7 +171,8 @@ class _DefEqMixin(object):
         store = self.store
         ev = store.memo(h, M_WHNF)
         if ev == 0:
-            ev = self.try_reduce_nat_cheap(h)
+            if store.kind(h) == KIND_APP:
+                ev = self.try_reduce_nat_cheap(h)
             if ev == 0:
                 ev = eval_closed_scalar(self, h)
             if ev != 0:

@@ -33,6 +33,7 @@ from rpylean.objects import (
     ForAll,
     LEVEL_ZERO,
     Lambda,
+    Quotient,
     Recursor,
     _BOOL_FALSE,
     _BOOL_TRUE,
@@ -70,6 +71,7 @@ from rpylean._machine._ll import (
     _LF_NAT_SUCC,
     _LF_NAT_ZERO,
     _LF_QUOT_LIFT,
+    _LF_QUOT_MK,
     _LF_RECURSOR,
     _LF_SHORT_BOOL,
     _MEMO_LIMIT,
@@ -353,9 +355,7 @@ class Machine(object):
         assert isinstance(const, Const)
         name = const.name
         flags = 0
-        if name.syntactic_eq(App._QUOT_LIFT):
-            flags |= _LF_QUOT_LIFT
-        elif name.syntactic_eq(_NAT_SUCC_NAME):
+        if name.syntactic_eq(_NAT_SUCC_NAME):
             flags |= _LF_NAT_SUCC
         elif name.syntactic_eq(NAT_ZERO.name):
             flags |= _LF_NAT_ZERO
@@ -378,8 +378,14 @@ class Machine(object):
                 flags |= _LF_RECURSOR
             elif isinstance(dk, Constructor):
                 flags |= _LF_CTOR
+            elif isinstance(dk, Quotient):
+                if dk.kind == Quotient.KIND_LIFT and name.syntactic_eq(App._QUOT_LIFT):
+                    flags |= _LF_QUOT_LIFT
+                elif dk.kind == Quotient.KIND_CTOR and name.syntactic_eq(App._QUOT_MK):
+                    flags |= _LF_QUOT_MK
             elif isinstance(dk, Definition):
-                if dk.get_delta_reduce_target() is not None:
+                if (dk.get_delta_reduce_target() is not None
+                        and len(const.levels) == len(decl.levels)):
                     flags |= _LF_DELTA
                     henc = dk.hint + 2
                     if henc < 0 or henc >= _LF_HINT_OVF:

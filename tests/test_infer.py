@@ -149,7 +149,7 @@ class TestProj(object):
         with pytest.raises(InvalidProjection) as e:
             proj.infer(env)
 
-        assert str(e.value) == "invalid projection Foo.3: Foo has only 2 fields"
+        assert str(e.value) == "invalid projection Foo.3: Foo has only 1 field"
 
     def test_with_dependent_body(self):
         """

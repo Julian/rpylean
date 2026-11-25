@@ -38,13 +38,16 @@ from rpylean.objects import (
     BVar,
     Const,
     Constructor,
+    Definition,
     ForAll,
     FVar,
     FunBase,
     Inductive,
+    Lambda,
     Let,
     Proj,
     RecRule,
+    Recursor,
     Sort,
     LEVEL_ZERO,
     _COW_FLAG,
@@ -63,35 +66,74 @@ _OUT_PARAM = Name.simple("outParam")
 _SEMI_OUT_PARAM = Name.simple("semiOutParam")
 
 
-def _consume_type_annotations(type):
-    """``type`` without any `optParam`, `autoParam` or `outParam` at its head."""
+def _is_verified_type_annotation(head, arity, declarations, current):
+    """True only when ``head`` names a visible, safe-enough transparent
+    definition whose body is literally ``λ α, α`` (arity 1) or ``λ α _, α``
+    (arity 2) at matching universe arity."""
+    decl = find_decl(declarations, head.name)
+    if decl is None or not _decl_visible(current, decl):
+        return False
+    if current is not None and decl.safety > current.safety:
+        return False
+    if len(head.levels) != len(decl.levels):
+        return False
+    dk = decl.kind
+    if not isinstance(dk, Definition) or dk.get_delta_reduce_target() is None:
+        return False
+    v = dk.value
+    if isinstance(v, Lambda):
+        b1 = v.body
+        if arity == 1:
+            return isinstance(b1, BVar) and b1.id == 0
+        if isinstance(b1, Lambda):
+            b2 = b1.body
+            return isinstance(b2, BVar) and b2.id == 1
+    return False
+
+
+def _consume_type_annotations(type, declarations, current):
+    """``type`` without any verified `optParam`, `autoParam`, `outParam`,
+    or `semiOutParam` identity wrapper at its head."""
     while isinstance(type, App):
         fn = type.fn
         if isinstance(fn, App):
             head = fn.fn
-            if isinstance(head, Const) and (
-                head.name.syntactic_eq(_OPT_PARAM)
-                or head.name.syntactic_eq(_AUTO_PARAM)
-            ):
+            if (isinstance(head, Const)
+                    and (head.name.syntactic_eq(_OPT_PARAM)
+                         or head.name.syntactic_eq(_AUTO_PARAM))
+                    and _is_verified_type_annotation(
+                        head, 2, declarations, current,
+                    )):
                 type = fn.arg
                 continue
             return type
-        if isinstance(fn, Const) and (
-            fn.name.syntactic_eq(_OUT_PARAM)
-            or fn.name.syntactic_eq(_SEMI_OUT_PARAM)
-        ):
+        if (isinstance(fn, Const)
+                and (fn.name.syntactic_eq(_OUT_PARAM)
+                     or fn.name.syntactic_eq(_SEMI_OUT_PARAM))
+                and _is_verified_type_annotation(
+                    fn, 1, declarations, current,
+                )):
             type = type.arg
             continue
         return type
     return type
 
 
-def _local_for(binder):
+def _local_for(binder, declarations, current):
     """A free variable standing for what ``binder`` binds."""
-    type = _consume_type_annotations(binder.type)
+    type = _consume_type_annotations(binder.type, declarations, current)
     if type is not binder.type:
         binder = binder.with_type(type)
     return binder.fvar()
+
+
+def _names_eq(xs, ys):
+    if len(xs) != len(ys):
+        return False
+    for i in range(len(xs)):
+        if not xs[i].syntactic_eq(ys[i]):
+            return False
+    return True
 
 
 def _local(name, type):
@@ -721,21 +763,12 @@ class _Block(object):
                     "the types of the block differ in their number of "
                     "parameters",
                 )
-            if len(kind.all) != len(all):
+            if not _names_eq(kind.all, all):
                 raise self.fail("the types of the block disagree on it")
-            for i in range(len(all)):
-                if not kind.all[i].syntactic_eq(all[i]):
-                    raise self.fail("the types of the block disagree on it")
-            if len(decl.levels) != len(self.level_names):
+            if not _names_eq(decl.levels, self.level_names):
                 raise self.fail(
                     "the types of the block differ in universe parameters",
                 )
-            for i in range(len(decl.levels)):
-                if not decl.levels[i].syntactic_eq(self.level_names[i]):
-                    raise self.fail(
-                        "the types of the block differ in universe "
-                        "parameters",
-                    )
             self.members.append(
                 _Member(decl, self.levels, [], name.child("rec")),
             )
@@ -775,7 +808,7 @@ class _Block(object):
                 btype = _instantiate_multi_dag(binder.type, pending)
                 if btype is not binder.type:
                     binder = binder.with_type(btype)
-            param = _local_for(binder)
+            param = _local_for(binder, declarations, self.first)
             self.params.append(param)
             pending.append(param)
             cur = cur.body
@@ -791,6 +824,7 @@ class _Block(object):
                 else _level_substs(member.decl.levels, member.levels)
             )
             seen_ctors = name_dict()
+            ctor_idx = 0
             for ctor_name in member.kind.ctor_names:
                 if declared:
                     if ctor_name in seen_ctors:
@@ -823,17 +857,16 @@ class _Block(object):
                         raise InvalidConstructorResult(
                             self.env, ctor_decl.type,
                         )
-                    if len(ctor_decl.levels) != len(self.level_names):
+                    if ctor_kind.cidx != ctor_idx:
+                        raise self.fail(
+                            "%s has constructor index %d, expected %d"
+                            % (ctor_name.str(), ctor_kind.cidx, ctor_idx),
+                        )
+                    if not _names_eq(ctor_decl.levels, self.level_names):
                         raise InvalidConstructorResult(
                             self.env, ctor_decl.type,
                         )
-                    for i in range(len(ctor_decl.levels)):
-                        if not ctor_decl.levels[i].syntactic_eq(
-                            self.level_names[i]
-                        ):
-                            raise InvalidConstructorResult(
-                                self.env, ctor_decl.type,
-                            )
+                ctor_idx += 1
                 type = ctor_decl.type
                 if substs is not None:
                     type = type.subst_levels(substs)
@@ -1076,7 +1109,9 @@ class _Block(object):
                         if pending else cur.type
                     )
                     if not self.tc.def_eq(
-                        _consume_type_annotations(dom),
+                        _consume_type_annotations(
+                            dom, self.tc.declarations, self.first,
+                        ),
                         arg.binder.type,
                     ):
                         raise self.fail(
@@ -1087,7 +1122,9 @@ class _Block(object):
             type = _instantiate_multi_dag(cur, pending) if pending else cur
             type = type.whnf(self.tc)
             while isinstance(type, ForAll):
-                index = _local_for(type.get_binder())
+                index = _local_for(
+                    type.get_binder(), self.tc.declarations, self.first,
+                )
                 member.indices.append(index)
                 type = _instantiate_dag(type.body, index).whnf(self.tc)
             if not isinstance(type, Sort):
@@ -1108,13 +1145,15 @@ class _Block(object):
                 raise self.fail(
                     "the types of the block live in different universes",
                 )
-        if len(self.members) - self.num_declared != self.first_kind.num_nested:
-            raise self.fail(
-                "the block has %d nested occurrences, not %d" % (
-                    len(self.members) - self.num_declared,
-                    self.first_kind.num_nested,
-                ),
-            )
+        actual_nested = len(self.members) - self.num_declared
+        for i in range(self.num_declared):
+            if self.members[i].kind.num_nested != actual_nested:
+                raise self.fail(
+                    "the block has %d nested occurrences, not %d" % (
+                        actual_nested,
+                        self.members[i].kind.num_nested,
+                    ),
+                )
 
     # -- the constructors ---------------------------------------------
 
@@ -1148,7 +1187,9 @@ class _Block(object):
                     binder = cur.get_binder()
                     if field_type is not binder.type:
                         binder = binder.with_type(field_type)
-                    field = _local_for(binder)
+                    field = _local_for(
+                        binder, self.tc.declarations, self.first,
+                    )
                     fields.append(field)
                     if self.has_occurrence(field_type):
                         recursive = True
@@ -1228,7 +1269,9 @@ class _Block(object):
                         "field #%d of %s has a non-positive occurrence of "
                         "the types being declared" % (number, ctor.name.str()),
                     )
-                x = _local_for(type.get_binder())
+                x = _local_for(
+                    type.get_binder(), self.tc.declarations, self.first,
+                )
                 xs.append(x)
                 type = _instantiate_dag(type.body, x).whnf(tc)
                 continue
@@ -1389,6 +1432,17 @@ class _Block(object):
                 rules.append(RecRule(ctor.name, len(ctor.fields), rhs))
                 minor_index += 1
 
+            existing = find_decl(self.tc.declarations, member.rec_name)
+            if existing is not None:
+                ek = existing.kind
+                if (not isinstance(ek, Recursor)
+                        or not _names_eq(ek.all, self.first_kind.all)
+                        or (self.first.group >= 0
+                            and existing.group != self.first.group)):
+                    raise self.fail(
+                        "recursor name %s is already used by another "
+                        "declaration" % member.rec_name.str(),
+                    )
             specs.append(RecursorSpec(
                 name=member.rec_name,
                 elim_name=self.elim_name,
@@ -1427,7 +1481,12 @@ def recursors_of(first, tc):
 
 
 def check_inductive(kind, type, tc):
-    """Type-check a `Inductive` declaration kind."""
+    """Type-check an `Inductive` declaration kind."""
+    if tc.decl is not None and not kind.name.syntactic_eq(tc.decl.name):
+        return InvalidInductive(
+            tc.env,
+            "%s does not match its declaration name" % kind.name.str(),
+        )
     if not kind.all:
         return InvalidInductive(tc.env, "inductive block is empty")
     in_block = False
@@ -1446,6 +1505,22 @@ def check_inductive(kind, type, tc):
             tc.env,
             "%s is not declared" % kind.all[0].str(),
         )
+    first_kind = first.kind
+    if not isinstance(first_kind, Inductive):
+        return InvalidInductive(
+            tc.env,
+            "%s is not an inductive type" % kind.all[0].str(),
+        )
+    if not _names_eq(first_kind.all, kind.all):
+        return InvalidInductive(
+            tc.env,
+            "%s disagrees with its block" % kind.name.str(),
+        )
+    if tc.decl is not None and tc.decl.safety != first.safety:
+        return InvalidInductive(
+            tc.env,
+            "%s differs in safety from its block" % kind.name.str(),
+        )
     recursors_of(first, tc)
     return None
 
@@ -1458,8 +1533,22 @@ def check_constructor(kind, type, tc):
     ind_kind = ind_decl.kind
     if not isinstance(ind_kind, Inductive):
         return InvalidConstructorResult(tc.env, type)
-    for name in ind_kind.ctor_names:
-        if name.syntactic_eq(tc.decl.name):
+    if not ind_kind.all:
+        return InvalidInductive(tc.env, "inductive block is empty")
+    first = find_decl(tc.declarations, ind_kind.all[0])
+    if first is None or not _decl_visible(tc.decl, first):
+        return InvalidConstructorResult(tc.env, type)
+    first_kind = first.kind
+    if not isinstance(first_kind, Inductive) or not _names_eq(first_kind.all, ind_kind.all):
+        return InvalidConstructorResult(tc.env, type)
+    for i in range(len(ind_kind.ctor_names)):
+        if ind_kind.ctor_names[i].syntactic_eq(tc.decl.name):
+            if kind.cidx != i:
+                return InvalidInductive(
+                    tc.env,
+                    "%s has constructor index %d, expected %d"
+                    % (tc.decl.name.str(), kind.cidx, i),
+                )
             return None
     return InvalidConstructorResult(tc.env, type)
 
@@ -1496,18 +1585,14 @@ def check_recursor(kind, type, tc):
         return InvalidRecursorRule(
             env, "recursor and inductive differ in safety",
         )
-    if len(first_kind.all) != len(kind.all):
+    if not _names_eq(first_kind.all, kind.all):
         return InvalidRecursorRule(
             env, "recursor and inductive disagree on their block",
         )
-    for i in range(len(kind.all)):
-        if not kind.all[i].syntactic_eq(first_kind.all[i]):
-            return InvalidRecursorRule(
-                env, "recursor and inductive disagree on their block",
-            )
 
+    specs = recursors_of(first, tc)
     spec = None
-    for each in recursors_of(first, tc):
+    for each in specs:
         if each.name.syntactic_eq(tc.decl.name):
             spec = each
             break
@@ -1517,6 +1602,31 @@ def check_recursor(kind, type, tc):
             "recursor %s is not a name the kernel generates for %s"
             % (tc.decl.name.str(), kind.all[0].str()),
         )
+    # Nested inductives generate auxiliary recursors (`T.rec_1`, ...) that
+    # `T.rec`'s rules reference directly. Require every generated nested
+    # recursor to be declared as a matching Recursor in the same block so a
+    # later declaration cannot hijack `T.rec_1`.
+    num_declared = len(first_kind.all)
+    if len(specs) > num_declared:
+        for i in range(num_declared, len(specs)):
+            aux_name = specs[i].name
+            aux = find_decl(env.declarations, aux_name)
+            if aux is None or not _decl_visible(tc.decl, aux):
+                return InvalidRecursorRule(
+                    env,
+                    "nested recursor %s is missing or invalid for %s"
+                    % (aux_name.str(), kind.all[0].str()),
+                )
+            aux_kind = aux.kind
+            if (not isinstance(aux_kind, Recursor)
+                    or aux.safety != first.safety
+                    or not _names_eq(aux_kind.all, first_kind.all)
+                    or (first.group >= 0 and aux.group != first.group)):
+                return InvalidRecursorRule(
+                    env,
+                    "nested recursor %s is missing or invalid for %s"
+                    % (aux_name.str(), kind.all[0].str()),
+                )
 
     levels = tc.decl.levels
     expected_type = spec.type

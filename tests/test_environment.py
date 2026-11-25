@@ -787,6 +787,7 @@ class TestTypeError(object):
         c1 = A.child("b").constructor(
             type=forall(x.binder(type=c0.name.const()))(A.const()),
             num_fields=1,
+            cidx=1,
         )
         ind = A.inductive(type=TYPE, constructors=[c0, c1])
         env = Environment.having([ind, c0, c1])
@@ -957,7 +958,7 @@ class TestRecursorRuleShape(object):
             type=B.const(), num_params=0, num_fields=0,
         )
         tt = B.child("true").constructor(
-            type=B.const(), num_params=0, num_fields=0,
+            type=B.const(), num_params=0, num_fields=0, cidx=1,
         )
         ind = B.inductive(type=PROP, constructors=[ff, tt])
         motive_binder = Name.simple("motive").binder(type=PROP)
@@ -1198,6 +1199,7 @@ class TestInvalidDeclaration(object):
         succ_decl = succ.constructor(
             type=forall(a.binder(type=N.const()))(N.const()),
             num_fields=1,
+            cidx=1,
         )
         N_decl = N.inductive(
             type=TYPE,
@@ -1238,7 +1240,7 @@ class TestInvalidDeclaration(object):
             def bad : Prop :=
               (Foo.mk p).3
               ^^^^^^^^^^^^
-              Foo has only 2 fields""",
+              Foo has only 1 field""",
         )
 
     def test_nested_lambda_projection_is_marked(self):
@@ -1501,7 +1503,7 @@ class TestRecursorRuleValidation(object):
 
         # -- Bool (inductive, needed for Bool.rec iota reduction) --
         bool_false_ctor = Bool_false.constructor(type=Bool.const())
-        bool_true_ctor = Bool_true.constructor(type=Bool.const())
+        bool_true_ctor = Bool_true.constructor(type=Bool.const(), cidx=1)
         bool_decl = Bool.inductive(
             type=TYPE,
             constructors=[bool_false_ctor, bool_true_ctor],
@@ -1543,6 +1545,7 @@ class TestRecursorRuleValidation(object):
         nat_succ_ctor = Nat_succ.constructor(
             type=forall(n.binder(type=Nat.const()))(Nat.const()),
             num_fields=1,
+            cidx=1,
         )
         nat_decl = Nat.inductive(
             type=TYPE,
@@ -2389,3 +2392,203 @@ class TestP0CrashFixes(object):
         finally:
             tc1.free()
             tc2.free()
+
+
+class TestWaveA1SoundnessHardening(object):
+    def test_fake_inductive_piggybacking_on_nat_all_rejected(self):
+        """An inductive claiming `all = [Nat, Fake]` when `Nat.all == [Nat]` must be rejected."""
+        False_ = Name.simple("False")
+        false_decl = False_.inductive(type=PROP)
+        nat_decl = Name.simple("Nat").inductive(type=TYPE)
+        Fake = Name.simple("Fake")
+        fake_mk = Fake.child("mk").constructor(
+            type=False_.const(), induct=Fake,
+        )
+        fake_decl = Fake.inductive(
+            type=TYPE, constructors=[fake_mk], all=[nat_decl.name, Fake],
+        )
+        env = Environment.having([false_decl, nat_decl, fake_decl, fake_mk])
+        errors = type_check(env=env)
+        assert len(errors) >= 1
+        assert any(isinstance(e, InvalidInductive) for e in errors)
+
+    def test_inductive_all0_non_inductive_rejected_cleanly(self):
+        """An inductive whose `all[0]` names an Axiom must return InvalidInductive, not crash."""
+        ax = Name.simple("NotAnInd").axiom(type=TYPE)
+        Fake = Name.simple("Fake")
+        fake_decl = Fake.inductive(type=TYPE, all=[ax.name, Fake])
+        env = Environment.having([ax, fake_decl])
+        errors = type_check(env=env)
+        assert len(errors) == 1
+        assert isinstance(errors[0], InvalidInductive)
+
+    def test_spoofed_outparam_not_stripped_in_inductive(self):
+        """A custom `def outParam (α : Prop) : Prop := True` must NOT be stripped as an annotation."""
+        True_ = Name.simple("True")
+        true_intro = True_.child("intro").constructor(type=True_.const())
+        true_decl = True_.inductive(type=PROP, constructors=[true_intro])
+        False_ = Name.simple("False")
+        false_decl = False_.inductive(type=PROP)
+
+        outParam = Name.simple("outParam").definition(
+            type=forall(a.binder(type=PROP))(PROP),
+            value=fun(a.binder(type=PROP))(True_.const()),
+        )
+        Bad = Name.simple("Bad")
+        bad_mk = Bad.child("mk").constructor(
+            type=forall(x.binder(type=outParam.const().app(False_.const())))(Bad.const()),
+            num_fields=1,
+        )
+        bad_decl = Bad.inductive(type=PROP, constructors=[bad_mk])
+        # Build a recursor that assumes outParam was stripped to `False`.
+        motive = Name.simple("motive")
+        minor = Name.simple("minor")
+        t = Name.simple("t")
+        bad_rec = Bad.child("rec").recursor(
+            type=forall(
+                motive.binder(type=forall(t.binder(type=Bad.const()))(PROP)),
+                minor.binder(type=forall(x.binder(type=False_.const()))(
+                    BVar(1).app(bad_mk.const().app(BVar(0))),
+                )),
+                t.binder(type=Bad.const()),
+            )(BVar(2).app(BVar(0))),
+            rules=[RecRule(
+                ctor_name=bad_mk.name, num_fields=1,
+                rhs=fun(
+                    motive.binder(type=forall(t.binder(type=Bad.const()))(PROP)),
+                    minor.binder(type=forall(x.binder(type=False_.const()))(
+                        BVar(1).app(bad_mk.const().app(BVar(0))),
+                    )),
+                    x.binder(type=False_.const()),
+                )(BVar(1).app(BVar(0))),
+            )],
+            num_motives=1, num_minors=1,
+        )
+        env = Environment.having([
+            true_decl, true_intro, false_decl, outParam,
+            bad_decl, bad_mk, bad_rec,
+        ])
+        errors = list(env.type_check([bad_decl, bad_mk, bad_rec]))
+        assert len(errors) >= 1
+        assert any(isinstance(e, InvalidRecursorRule) for e in errors)
+
+    def test_nested_inductive_foreign_rec1_rejected(self):
+        """A pre-existing foreign `Tree.rec_1` must be rejected by nested inductive `Tree`."""
+        u = Name.simple("u")
+        u_lvl = u.level()
+        List = Name.simple("List")
+        list_nil = List.child("nil").constructor(
+            type=forall(a.binder(type=u_lvl.sort()))(List.const([u_lvl]).app(BVar(0))),
+            num_params=1, num_fields=0, cidx=0, levels=[u],
+        )
+        list_decl = List.inductive(
+            type=forall(a.binder(type=u_lvl.sort()))(u_lvl.sort()),
+            constructors=[list_nil], num_params=1, levels=[u],
+        )
+        Tree = Name.simple("Tree")
+        fake_rec1 = Tree.child("rec_1").definition(
+            type=PROP, value=PROP,
+        )
+        tree_node = Tree.child("node").constructor(
+            type=forall(x.binder(type=List.const([LEVEL_ZERO.succ()]).app(Tree.const())))(
+                Tree.const(),
+            ),
+            num_fields=1,
+        )
+        tree_decl = Tree.inductive(
+            type=TYPE, constructors=[tree_node], num_nested=1, is_recursive=True,
+        )
+        env = Environment.having([list_decl, list_nil, fake_rec1, tree_decl, tree_node])
+        errors = list(env.type_check([tree_decl]))
+        assert len(errors) == 1
+        assert isinstance(errors[0], InvalidInductive)
+
+    def test_negative_proj_field_index_rejected(self):
+        """Negative `Proj.field_index` must be rejected in type inference and not reduce."""
+        Box = Name.simple("Box")
+        box_mk = Box.child("mk").constructor(
+            type=forall(a.binder(type=TYPE), x.binder(type=BVar(0)))(
+                Box.const().app(BVar(1)),
+            ),
+            num_params=1, num_fields=1,
+        )
+        box_decl = Box.inductive(
+            type=forall(a.binder(type=TYPE))(TYPE),
+            constructors=[box_mk], num_params=1,
+        )
+        nat_decl = Name.simple("Nat").inductive(type=TYPE)
+        bad = Name.simple("bad").definition(
+            type=NAT,
+            value=Box.proj(-1, box_mk.const().app(NAT, LitNat.int(0))),
+        )
+        env = Environment.having([nat_decl, box_decl, box_mk, bad])
+        errors = list(env.type_check([bad]))
+        assert len(errors) == 1
+        assert isinstance(errors[0], InvalidDeclaration)
+
+    def test_proj_in_own_constructor_type_rejected(self):
+        """`Proj(S, 0, x)` inside `S`'s own constructor type (`STAGE_IND_ONLY`) must fail."""
+        S = Name.simple("S")
+        s_mk = S.child("mk").constructor(
+            type=forall(
+                x.binder(type=S.const()),
+                y.binder(type=S.proj(0, BVar(0))),
+            )(S.const()),
+            num_fields=2,
+        )
+        s_decl = S.inductive(type=TYPE, constructors=[s_mk], is_recursive=True)
+        env = Environment.having([s_decl, s_mk])
+        errors = list(env.type_check([s_decl]))
+        assert len(errors) == 1
+
+    def test_huge_proj_field_index_does_not_oom_in_ctor_body(self):
+        """Out-of-bounds huge `Proj.field_index` must not allocate huge lists in `_CtorBody`."""
+        from rpylean._analyses import init_ctor_body
+        Box = Name.simple("Box")
+        box_mk = Box.child("mk").constructor(
+            type=forall(x.binder(type=NAT))(Box.const()), num_fields=1,
+        )
+        box_decl = Box.inductive(type=TYPE, constructors=[box_mk])
+        mk_def = Name.simple("wrap").definition(
+            type=forall(x.binder(type=NAT))(Box.const()),
+            value=fun(x.binder(type=NAT))(box_mk.const().app(BVar(0))),
+        )
+        env = Environment.having([Name.simple("Nat").inductive(type=TYPE), box_decl, box_mk, mk_def])
+        cb = init_ctor_body(mk_def.kind, env.declarations)
+        assert cb.proj_field_rule(100000000, env.declarations) is None
+        assert cb.proj_rules is None
+        assert cb.field_mask(100000000) == -2
+        assert cb.field_masks is None
+
+    def test_constructor_wrong_cidx_rejected(self):
+        """A constructor with mismatched `cidx` must be rejected."""
+        B = Name.simple("B")
+        c0 = B.child("a").constructor(type=B.const(), cidx=0)
+        c1 = B.child("b").constructor(type=B.const(), cidx=0)  # wrong: should be 1
+        ind = B.inductive(type=TYPE, constructors=[c0, c1])
+        env = Environment.having([ind, c0, c1])
+        errors = list(env.type_check([ind]))
+        assert len(errors) == 1
+        assert isinstance(errors[0], InvalidInductive)
+
+    def test_try_reduce_nat_cheap_ignores_proj_and_lambda(self):
+        """`try_reduce_nat_cheap` on a `KIND_PROJ` / `KIND_LAMBDA` must not OOB-read or misreduce."""
+        Nat = Name.simple("Nat")
+        nat_zero = Nat.child("zero").constructor(type=NAT, cidx=0)
+        nat_succ = Nat.child("succ").constructor(
+            type=forall(x.binder(type=NAT))(NAT), num_fields=1, cidx=1,
+        )
+        nat_decl = Nat.inductive(type=TYPE, constructors=[nat_zero, nat_succ])
+        Box = Name.simple("Box")
+        box_mk = Box.child("mk").constructor(
+            type=forall(x.binder(type=NAT))(Box.const()), num_fields=1,
+        )
+        box_decl = Box.inductive(type=TYPE, constructors=[box_mk])
+        nat_add_ty = Nat.child("add").axiom(type=forall(x.binder(type=NAT))(TYPE))
+        env1 = Environment.having([nat_decl, nat_zero, nat_succ, nat_add_ty])
+        lam = fun(x.binder(type=nat_add_ty.const().app(LitNat.int(1))))(LitNat.int(2))
+        assert not env1.def_eq(lam, LitNat.int(3))
+        nat_add_box = Nat.child("add").axiom(type=forall(x.binder(type=NAT))(Box.const()))
+        env2 = Environment.having([nat_decl, nat_zero, nat_succ, box_decl, box_mk, nat_add_box])
+        proj = Box.proj(0, nat_add_box.const().app(LitNat.int(1)))
+        assert not env2.def_eq(proj, LitNat.int(0))

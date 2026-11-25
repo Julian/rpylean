@@ -56,6 +56,7 @@ from rpylean._machine._ll import (
     _LF_NAT_SUCC,
     _LF_NAT_ZERO,
     _LF_QUOT_LIFT,
+    _LF_QUOT_MK,
     _LF_RECURSOR,
     _UNFOLD_MASK,
     _UNFOLD_TAG,
@@ -830,10 +831,11 @@ class _WhnfMixin(object):
                 cached = store.memo(arg, M_WHNF)
                 if cached != 0:
                     return cached
-                cheap = self.try_reduce_nat_cheap(arg)
-                if cheap != 0:
-                    store.set_memo(arg, M_WHNF, cheap)
-                    return cheap
+                if store.kind(arg) == KIND_APP:
+                    cheap = self.try_reduce_nat_cheap(arg)
+                    if cheap != 0:
+                        store.set_memo(arg, M_WHNF, cheap)
+                        return cheap
                 ev = eval_closed_scalar(self, arg)
                 if ev != 0:
                     store.set_memo(arg, M_WHNF, ev)
@@ -875,10 +877,8 @@ class _WhnfMixin(object):
         mk_mark = store._spine_top
         mk_head = store.unapp_push(mk)
         try:
-            mk_const = store.const_leaf(mk_head)
-            if mk_const is None or (store._spine_top - mk_mark) != 3:
-                return 0
-            if not mk_const.name.syntactic_eq(App._QUOT_MK):
+            if ((store._spine_top - mk_mark) != 3
+                    or (self._leaf_flags(mk_head) & _LF_QUOT_MK) == 0):
                 return 0
             a = store.spine_arg(mk_mark)
         finally:
@@ -950,7 +950,7 @@ class _WhnfMixin(object):
         lit = store.litnat_leaf(major)
         if lit is not None:
             major = store.import_term(lit.one_step_constructor())
-        else:
+        elif rec.k == 0:
             expanded = self._to_cnstr_when_structure(decl, rec, major)
             if expanded != 0:
                 major = expanded
@@ -1084,7 +1084,7 @@ class _WhnfMixin(object):
                 store.spine_push(store.spine_arg(mark + i))
                 i += 1
             if lo < 0:
-                lo = 0
+                return 0
             i = lo
             while i <= hi:
                 store.spine_push(store.spine_arg(cmark + i))
@@ -1144,6 +1144,10 @@ class _WhnfMixin(object):
             if tracer.recording:
                 tracer.klike(KLIKE_BAIL_MUTUAL)
             return 0
+        if not old_const.name.syntactic_eq(rec.all[0]):
+            if tracer.recording:
+                tracer.klike(KLIKE_BAIL_HEAD)
+            return 0
         ind_kind = get_decl(tc.declarations, rec.all[0]).kind
         assert isinstance(ind_kind, Inductive)
         if len(ind_kind.ctor_names) != 1:
@@ -1151,6 +1155,10 @@ class _WhnfMixin(object):
                 tracer.klike(KLIKE_BAIL_CTORS)
             return 0
         ctor_decl = get_decl(tc.declarations, ind_kind.ctor_names[0])
+        if len(old_const.levels) != len(ctor_decl.levels):
+            if tracer.recording:
+                tracer.klike(KLIKE_BAIL_HEAD)
+            return 0
         ctor_kind = ctor_decl.kind
         assert isinstance(ctor_kind, Constructor)
         ctor = store.leaf_for(ctor_decl.name.const(old_const.levels))
@@ -1193,6 +1201,8 @@ class _WhnfMixin(object):
             if head_decl is not None and head_decl.kind.is_constructor():
                 return 0
         e_type = self.whnf(self.infer(major, False))
+        if len(rec_decl.levels) <= len(ind_decl.levels) and self._is_prop(e_type, False):
+            return 0
         type_head, type_args = store.unapp(e_type)
         type_const = store.const_leaf(type_head)
         if type_const is None:
@@ -1204,7 +1214,7 @@ class _WhnfMixin(object):
         assert isinstance(ctor_kind, Constructor)
         num_params = ctor_kind.num_params
         n = len(type_args)
-        if n < num_params:
+        if n != num_params:
             return 0
         result = store.leaf_for(ctor_decl.name.const(type_const.levels))
         i = n - 1

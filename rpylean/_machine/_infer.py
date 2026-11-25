@@ -15,6 +15,7 @@ from rpylean.exceptions import (
 )
 from rpylean.objects import (
     SAFETY_SAFE,
+    STAGE_ALL,
     BVar,
     Const,
     FVar,
@@ -1304,8 +1305,8 @@ class _InferMixin(object):
                 struct_decl = self._leaf_decl(type_head, head_const)
             else:
                 struct_decl = find_decl(tc.declarations, struct_name)
-                if struct_decl is not None and not _decl_visible(tc.decl, struct_decl):
-                    struct_decl = None
+            if struct_decl is not None and not _decl_visible(tc.decl, struct_decl):
+                struct_decl = None
             if struct_decl is None:
                 raise InvalidProjection.unknown_structure(
                     struct_name, field_index,
@@ -1342,10 +1343,29 @@ class _InferMixin(object):
                     struct_name, field_index, struct_kind.num_params, nt,
                     self.export(self._materialize(struct, ctx, chain)),
                 )
+            if field_index < 0:
+                raise InvalidProjection.out_of_bounds(
+                    struct_name, field_index, 0,
+                    self.export(self._materialize(struct, ctx, chain)),
+                )
 
             ctor_decl = struct_kind._proj_ctor
             if ctor_decl is None:
-                ctor_decl = get_decl(tc.declarations, struct_kind.ctor_names[0])
+                ctor_decl = find_decl(tc.declarations, struct_kind.ctor_names[0])
+                if ctor_decl is None:
+                    raise InvalidProjection.unknown_structure(
+                        struct_name, field_index,
+                        self.export(self._materialize(struct, ctx, chain)),
+                    )
+            if (not _decl_visible(tc.decl, ctor_decl)
+                    or (tc.decl is not None and tc.decl.group >= 0
+                        and ctor_decl.group == tc.decl.group
+                        and tc.stage != STAGE_ALL)):
+                raise InvalidProjection.unknown_structure(
+                    struct_name, field_index,
+                    self.export(self._materialize(struct, ctx, chain)),
+                )
+            if struct_kind._proj_ctor is None:
                 init_proj_cache(struct_kind, struct_decl, ctor_decl)
             rsort = struct_kind._proj_result_sort
             if rsort is not None and len(head_const.levels) == len(struct_decl.levels):
@@ -1444,13 +1464,12 @@ class _InferMixin(object):
         finally:
             store.unapp_pop(tmark)
         mat_struct = 0
-        i = -1
         for i in range(field_index):
             if store.kind(ctor_type) != KIND_FORALL:
                 ctor_type = self.whnf(ctor_type)
                 if store.kind(ctor_type) != KIND_FORALL:
                     raise InvalidProjection.out_of_bounds(
-                        struct_name, field_index, i + 1,
+                        struct_name, field_index, i,
                         self.export(self._materialize(struct, ctx, chain)),
                     )
             body = store.field_b(ctor_type)
@@ -1472,7 +1491,7 @@ class _InferMixin(object):
             ctor_type = self.whnf(ctor_type)
             if store.kind(ctor_type) != KIND_FORALL:
                 raise InvalidProjection.out_of_bounds(
-                    struct_name, field_index, i + 1,
+                    struct_name, field_index, field_index,
                     self.export(self._materialize(struct, ctx, chain)),
                 )
         field_type = store.field_a(ctor_type)

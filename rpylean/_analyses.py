@@ -919,7 +919,9 @@ class _CtorBody(object):
     def proj_field_rule(self, fidx, declarations, max_depth=4):
         """Return a `_ProjFieldRule` if this direct `_CtorBody`'s field
         ``fidx`` statically collapses to a pure projection chain, else None."""
-        if fidx < 0 or self.delegate_const is not None or self.let_vals is not None:
+        if (fidx < 0 or self.delegate_const is not None
+                or self.let_vals is not None
+                or self.num_params + fidx >= len(self.args)):
             return None
         pr = self.proj_rules
         if pr is not None and fidx < len(pr):
@@ -1007,6 +1009,8 @@ class _CtorBody(object):
             if v != -3:
                 return v
         res = self._compute_field_mask(fidx)
+        if res == -2:
+            return -2
         if fm is None:
             fm = [-3] * (fidx + 1)
             self.field_masks = fm
@@ -1088,7 +1092,10 @@ class _CtorBody(object):
                 break
             c2_kind = c2_decl.kind
             if isinstance(c2_kind, Constructor):
-                idx2 = c2_kind.num_params + fidxs[rem - 1]
+                fidx2 = fidxs[rem - 1]
+                if fidx2 < 0:
+                    break
+                idx2 = c2_kind.num_params + fidx2
                 if idx2 >= n_app:
                     break
                 expr = _app_nth_from_right(expr, n_app - 1 - idx2)
@@ -1119,7 +1126,10 @@ class _CtorBody(object):
                         popped_extra += pop2
                         continue
                 if cb2.delegate_const is None and cb2.let_vals is None and n_app > m2:
-                    idx2 = cb2.num_params + fidxs[rem - 1]
+                    fidx2 = fidxs[rem - 1]
+                    if fidx2 < 0:
+                        break
+                    idx2 = cb2.num_params + fidx2
                     nargs2 = len(cb2.args)
                     if nargs2 <= idx2 < nargs2 + (n_app - m2):
                         arg_idx = m2 + (idx2 - nargs2)

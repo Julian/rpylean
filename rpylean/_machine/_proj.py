@@ -134,6 +134,8 @@ class _ProjMixin(object):
         mark = store._spine_top
         store.unapp_push(struct)
         try:
+            if fidx < 0:
+                return 0
             n = store._spine_top - mark
             idx = kind.num_params + fidx
             if idx < n:
@@ -311,6 +313,8 @@ class _ProjMixin(object):
         its ``m`` lambda arguments sitting at `_spine_buf[arg_base:arg_base+m]`."""
         fidxs = self._proj_fidxs
         fidx = fidxs[ptop - 1]
+        if fidx < 0:
+            return 0
         idx = cb.num_params + fidx
         if idx >= len(cb.args):
             return 0
@@ -559,6 +563,8 @@ class _ProjMixin(object):
                 return self._eval_delegate_ctor_proj(
                     j, const, decl, cb, mark, m, pbase, ptop,
                 )
+            if fidx < 0:
+                return 0
             idx = cb.num_params + fidx
             nargs = len(cb.args)
             if idx >= nargs + (n - m):

@@ -50,6 +50,7 @@ from rpylean.objects import (
     LitNat,
     LitStr,
     Proj,
+    Quotient,
     Recursor,
     _BOOL_FALSE,
     _BOOL_TRUE,
@@ -980,24 +981,6 @@ class CodeCache(object):
         if node is not None:
             return node
         name = const.name
-        if name.syntactic_eq(App._QUOT_LIFT):
-            if len(const.levels) != 2:
-                raise _EvalBail()
-            self._consts[const] = _C_QUOT_LIFT
-            return _C_QUOT_LIFT
-        if name.syntactic_eq(App._QUOT_MK):
-            if len(const.levels) != 1:
-                raise _EvalBail()
-            node = CCtor(
-                cidx=0,
-                ctor_id=self._intern_id(self._ctor_ids, name),
-                induct_id=self._intern_id(self._induct_ids, name),
-                num_params=2,
-                num_fields=1,
-                tag_kind=CTOR_QUOT_MK,
-            )
-            self._consts[const] = node
-            return node
         decl = find_decl(self.declarations, name)
         if decl is None:
             # Don't cache absent declarations: streaming parse may declare them later.
@@ -1005,6 +988,27 @@ class CodeCache(object):
         if len(decl.levels) != len(const.levels):
             raise _EvalBail()
         kind = decl.kind
+        if isinstance(kind, Quotient):
+            if kind.kind == Quotient.KIND_LIFT and name.syntactic_eq(App._QUOT_LIFT):
+                if len(const.levels) != 2:
+                    raise _EvalBail()
+                self._consts[const] = _C_QUOT_LIFT
+                return _C_QUOT_LIFT
+            if kind.kind == Quotient.KIND_CTOR and name.syntactic_eq(App._QUOT_MK):
+                if len(const.levels) != 1:
+                    raise _EvalBail()
+                node = CCtor(
+                    cidx=0,
+                    ctor_id=self._intern_id(self._ctor_ids, name),
+                    induct_id=self._intern_id(self._induct_ids, name),
+                    num_params=2,
+                    num_fields=1,
+                    tag_kind=CTOR_QUOT_MK,
+                )
+                self._consts[const] = node
+                return node
+            self._consts[const] = _C_OPAQUE
+            return _C_OPAQUE
         if isinstance(kind, Constructor):
             tag_kind = CTOR_NORMAL
             if name.syntactic_eq(_BOOL_TRUE.name):

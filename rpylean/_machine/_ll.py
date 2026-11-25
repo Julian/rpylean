@@ -328,6 +328,7 @@ _LF_BOOL_ARG0 = 256
 _LF_NAT_SUCC = 512
 _LF_NAT_ZERO = 1024
 _LF_CASES = 2048
+_LF_QUOT_MK = 4096
 _LF_HINT_SHIFT = 16
 _LF_HINT_OVF = 65535
 #: Tag bits (60..61) of `TermStore.leaf_delta_body[j]` for fast unfolds that

@@ -2385,6 +2385,12 @@ def _parse_inductive(cursor, builder):
         name = builder.names[type_data.nidx]
         builder.check_name(name)
         builder.check_name(name.child("rec"))
+    if types:
+        first_name = builder.names[types[0].nidx]
+        num_nested = types[0].num_nested
+        if num_nested > 0:
+            for k in range(1, num_nested + 1):
+                builder.check_name(first_name.child("rec_%d" % k))
 
     # Every member of the record shares one block: constructors and
     # recursors refer to the types, recursors to the constructors, and
