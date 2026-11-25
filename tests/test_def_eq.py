@@ -9,17 +9,17 @@ from io import BytesIO
 
 from rpylean.environment import Environment, StreamTracer
 from rpylean.objects import (
-    W_LEVEL_ZERO,
+    LEVEL_ZERO,
     NAT,
     STRING,
     TYPE,
     Name,
-    W_BVar,
-    W_FVar,
-    W_LevelIMax,
-    W_LitNat,
-    W_LitStr,
-    W_Proj,
+    BVar,
+    FVar,
+    LevelIMax,
+    LitNat,
+    LitStr,
+    Proj,
     forall,
     fun,
     names,
@@ -31,33 +31,33 @@ env = Environment.having([
     Name.simple("String").axiom(type=TYPE),
 ])
 a, f, g, x, y = names("a", "f", "g", "x", "y")
-b0, b1, b2 = W_BVar(0), W_BVar(1), W_BVar(2)
+b0, b1, b2 = BVar(0), BVar(1), BVar(2)
 u, v = Name.simple("u").level(), Name.simple("v").level()
 
 
 class TestFVar(object):
     def test_eq(self):
-        fvar = W_FVar(x.binder(type=NAT))
+        fvar = FVar(x.binder(type=NAT))
         assert env.def_eq(fvar, fvar)
 
     def test_not_eq(self):
         binder = x.binder(type=NAT)
-        assert not env.def_eq(W_FVar(binder), W_FVar(binder))
+        assert not env.def_eq(FVar(binder), FVar(binder))
 
 
 class TestLitNat(object):
     def test_eq(self):
-        assert env.def_eq(W_LitNat.int(37), W_LitNat.int(37))
+        assert env.def_eq(LitNat.int(37), LitNat.int(37))
 
     def test_not_eq(self):
-        assert not env.def_eq(W_LitNat.int(37), W_LitNat.int(73))
+        assert not env.def_eq(LitNat.int(37), LitNat.int(73))
 
     def test_large_eq(self):
         """Large nat literals (> machine word) compare equal via rbigint.eq."""
-        assert env.def_eq(W_LitNat.long(4294967296), W_LitNat.long(4294967296))
+        assert env.def_eq(LitNat.long(4294967296), LitNat.long(4294967296))
 
     def test_large_not_eq(self):
-        assert not env.def_eq(W_LitNat.long(4294967296), W_LitNat.long(4294967297))
+        assert not env.def_eq(LitNat.long(4294967296), LitNat.long(4294967297))
 
     def test_nonzero_lit_not_eq_nat_zero(self):
         """Comparing a nonzero Nat literal against Nat.zero must terminate
@@ -77,35 +77,35 @@ class TestLitNat(object):
             is_recursive=True,
         )
         nat_env = Environment.having(
-            [nat_ind] + nat_ind.w_kind.constructors,
+            [nat_ind] + nat_ind.kind.constructors,
         )
         zero = zero_name.const()
         succ = succ_name.const()
-        assert nat_env.def_eq(W_LitNat.int(0), zero)
-        assert nat_env.def_eq(zero, W_LitNat.int(0))
-        assert not nat_env.def_eq(W_LitNat.int(1), zero)
-        assert not nat_env.def_eq(zero, W_LitNat.int(1))
-        assert not nat_env.def_eq(W_LitNat.int(5), zero)
-        assert not nat_env.def_eq(zero, W_LitNat.int(5))
+        assert nat_env.def_eq(LitNat.int(0), zero)
+        assert nat_env.def_eq(zero, LitNat.int(0))
+        assert not nat_env.def_eq(LitNat.int(1), zero)
+        assert not nat_env.def_eq(zero, LitNat.int(1))
+        assert not nat_env.def_eq(LitNat.int(5), zero)
+        assert not nat_env.def_eq(zero, LitNat.int(5))
         assert not nat_env.def_eq(succ.app(zero), zero)
         assert not nat_env.def_eq(zero, succ.app(zero))
-        assert nat_env.def_eq(W_LitNat.int(1), succ.app(zero))
-        assert not nat_env.def_eq(W_LitNat.int(2), succ.app(zero))
+        assert nat_env.def_eq(LitNat.int(1), succ.app(zero))
+        assert not nat_env.def_eq(LitNat.int(2), succ.app(zero))
 
 
 class TestLitStr(object):
     def test_eq(self):
-        assert env.def_eq(W_LitStr("foo"), W_LitStr("foo"))
+        assert env.def_eq(LitStr("foo"), LitStr("foo"))
 
     def test_not_eq(self):
-        assert not env.def_eq(W_LitStr("foo"), W_LitStr("bar"))
+        assert not env.def_eq(LitStr("foo"), LitStr("bar"))
 
     def test_eq_expanded(self):
         """
         "ok" = String.ofList (List.nil.cons (Char.ofNat 107) |>.cons <| Char.ofNat 111)
         """
         alpha = Name.simple("α").binder(type=u.succ().sort())
-        b0, b1, b2 = [W_BVar(i) for i in range(3)]
+        b0, b1, b2 = [BVar(i) for i in range(3)]
 
         head, tail = names("head", "tail")
 
@@ -136,7 +136,7 @@ class TestLitStr(object):
         Char, ofNat, String_mk = names("Char", "Char.ofNat", "String.ofList")
 
         # List.{0} Char = List Char
-        List_Char = Name.simple("List").const([W_LEVEL_ZERO]).app(Char.const())
+        List_Char = Name.simple("List").const([LEVEL_ZERO]).app(Char.const())
 
         String = Name.simple("String").inductive(
             type=TYPE,
@@ -152,27 +152,27 @@ class TestLitStr(object):
             nil_ctor,
             cons_ctor,
             String,
-            String.w_kind.constructors[0],
+            String.kind.constructors[0],
             Char.axiom(type=TYPE),
             NAT.name.axiom(type=TYPE),
             ofNat.axiom(type=forall(x.binder(type=NAT))(Char.const())),
         ]
         env = Environment.having(decls)
 
-        o = ofNat.app(W_LitNat.char("o"))
-        k = ofNat.app(W_LitNat.char("k"))
-        nil = Name.of(["List", "nil"]).const([W_LEVEL_ZERO]).app(Char.const())
-        cons = Name.of(["List", "cons"]).const([W_LEVEL_ZERO]).app(Char.const())
+        o = ofNat.app(LitNat.char("o"))
+        k = ofNat.app(LitNat.char("k"))
+        nil = Name.of(["List", "nil"]).const([LEVEL_ZERO]).app(Char.const())
+        cons = Name.of(["List", "cons"]).const([LEVEL_ZERO]).app(Char.const())
         o_k = cons.app(o, cons.app(k, nil))
-        assert env.def_eq(W_LitStr("ok"), String_mk.app(o_k))
+        assert env.def_eq(LitStr("ok"), String_mk.app(o_k))
 
 
 class TestSort(object):
     @pytest.mark.parametrize(
         "level1, level2",
         [
-            (W_LEVEL_ZERO, W_LEVEL_ZERO),
-            (W_LEVEL_ZERO.succ(), W_LEVEL_ZERO.succ()),
+            (LEVEL_ZERO, LEVEL_ZERO),
+            (LEVEL_ZERO.succ(), LEVEL_ZERO.succ()),
             (u, u),
             (u.succ(), u.succ()),
             (u.max(v), u.max(v)),
@@ -196,13 +196,13 @@ class TestSort(object):
     @pytest.mark.parametrize(
         "level1, level2",
         [
-            (W_LEVEL_ZERO, W_LEVEL_ZERO.succ()),
-            (W_LEVEL_ZERO, u),
+            (LEVEL_ZERO, LEVEL_ZERO.succ()),
+            (LEVEL_ZERO, u),
             (u, v),
             (u.succ(), v.succ()),
-            (u.max(v), u.max(W_LEVEL_ZERO)),
+            (u.max(v), u.max(LEVEL_ZERO)),
             (u.imax(v), v.imax(u)),
-            (u.imax(v), u.imax(W_LEVEL_ZERO)),
+            (u.imax(v), u.imax(LEVEL_ZERO)),
         ],
         ids=[
             "zero_succ",
@@ -515,10 +515,10 @@ class TestStructEta(object):
         Nat_decl = Name.simple("Nat").axiom(type=TYPE)
 
         b_binder = Name.simple("b").binder(type=Wrap.const())
-        b_fvar = W_FVar(b_binder)
+        b_fvar = FVar(b_binder)
 
         # Wrap.mk (Wrap.proj 0 b)
-        ctor_app = mk.app(W_Proj(Wrap, 0, b_fvar))
+        ctor_app = mk.app(Proj(Wrap, 0, b_fvar))
 
         env = Environment.having([wrap_type, mk_decl, Nat_decl])
         assert env.def_eq(b_fvar, ctor_app)
@@ -540,12 +540,12 @@ class TestStructEta(object):
         Nat_decl = Name.simple("Nat").axiom(type=TYPE)
 
         p_binder = Name.simple("p").binder(type=Pair.const())
-        p_fvar = W_FVar(p_binder)
+        p_fvar = FVar(p_binder)
 
         # Pair.mk (Pair.proj 0 p) (Pair.proj 1 p)
         ctor_app = Pair_mk.app(
-            W_Proj(Pair, 0, p_fvar),
-            W_Proj(Pair, 1, p_fvar),
+            Proj(Pair, 0, p_fvar),
+            Proj(Pair, 1, p_fvar),
         )
 
         env = Environment.having([pair_type, mk_decl, Nat_decl])
@@ -560,8 +560,8 @@ class TestStructEta(object):
         mk_decl = Box_mk.constructor(
             type=forall(
                 alpha.binder(type=TYPE).to_implicit(),  # (α : Type)
-                x.binder(type=W_BVar(0)),  # (val : α)
-            )(Box.const().app(W_BVar(1))),  # Box α
+                x.binder(type=BVar(0)),  # (val : α)
+            )(Box.const().app(BVar(1))),  # Box α
             num_params=1,
             num_fields=1,
         )
@@ -573,10 +573,10 @@ class TestStructEta(object):
         Nat_decl = Name.simple("Nat").axiom(type=TYPE)
 
         b_binder = Name.simple("b").binder(type=Box.const().app(NAT))
-        b_fvar = W_FVar(b_binder)
+        b_fvar = FVar(b_binder)
 
         # Box.mk Nat (Box.proj 0 b)
-        ctor_app = Box_mk.const().app(NAT, W_Proj(Box, 0, b_fvar))
+        ctor_app = Box_mk.const().app(NAT, Proj(Box, 0, b_fvar))
 
         env = Environment.having([box_type, mk_decl, Nat_decl])
         assert env.def_eq(b_fvar, ctor_app)
@@ -599,9 +599,9 @@ class TestStructEta(object):
         )
 
         b_binder = Name.simple("b").binder(type=MyNat.const())
-        b_fvar = W_FVar(b_binder)
+        b_fvar = FVar(b_binder)
 
-        ctor_app = mk.app(W_Proj(MyNat, 0, b_fvar))
+        ctor_app = mk.app(Proj(MyNat, 0, b_fvar))
 
         env = Environment.having([mynat_type, mk_decl])
         assert not env.def_eq(b_fvar, ctor_app)
@@ -621,7 +621,7 @@ class TestStructEta(object):
         c_decl = c.axiom(type=NAT)
 
         b_binder = Name.simple("b").binder(type=Wrap.const())
-        b_fvar = W_FVar(b_binder)
+        b_fvar = FVar(b_binder)
 
         # Wrap.mk c -- c is not Wrap.proj 0 b
         ctor_app = mk.app(c_decl.const())
@@ -636,8 +636,8 @@ class TestStructEta(object):
         mk_decl = mk.constructor(type=MyUnit.const(), num_fields=0)
         unit_type = MyUnit.structure(type=TYPE, constructor=mk_decl)
         env = Environment.having([unit_type, mk_decl])
-        fvar1 = W_FVar(x.binder(type=MyUnit.const()))
-        fvar2 = W_FVar(y.binder(type=MyUnit.const()))
+        fvar1 = FVar(x.binder(type=MyUnit.const()))
+        fvar2 = FVar(y.binder(type=MyUnit.const()))
         assert env.def_eq(fvar1, fvar2)
 
 
@@ -703,7 +703,7 @@ def test_zeta_reduction():
 
 
 def test_succ_max_eq_imax_succ():
-    assert (W_LEVEL_ZERO.succ().max(u)).eq(u.imax(W_LEVEL_ZERO.succ()))
+    assert (LEVEL_ZERO.succ().max(u)).eq(u.imax(LEVEL_ZERO.succ()))
 
 
 def test_trace_def_eq():
@@ -729,7 +729,7 @@ def test_trace_def_eq_records_whnf_of_each_side():
     # actually WHNF rather than short-circuit on either pointer- or
     # syntactic-equality. Binder type is `Type` (= `Nat`'s sort) so
     # the redex itself type-checks: `(fun x : Type => x) Nat`.
-    beta = fun(Name.simple("x").binder(type=TYPE))(W_BVar(0)).app(NAT)
+    beta = fun(Name.simple("x").binder(type=TYPE))(BVar(0)).app(NAT)
     traced_env = Environment.having(
         [Name.simple("Nat").axiom(type=TYPE)],
     )
@@ -776,7 +776,7 @@ def test_trace_nested_result_on_own_line():
     # syntactically equal to its reduct on the other side. Forces
     # def_eq to recurse into the binder so the parent's ✓ lands on
     # its own line below the children.
-    redex_nat = fun(Name.simple("x").binder(type=TYPE))(W_BVar(0)).app(NAT)
+    redex_nat = fun(Name.simple("x").binder(type=TYPE))(BVar(0)).app(NAT)
     pi_lhs = forall(Name.simple("x").binder(type=redex_nat))(NAT)
     pi_rhs = forall(Name.simple("x").binder(type=NAT))(NAT)
     traced_env = Environment.having([
@@ -805,8 +805,8 @@ class TestProofArgSkipping(object):
         eq_refl_ctor = Eq_refl.constructor(
             type=forall(
                 Name.simple("α").binder(type=u.sort()).to_implicit(),
-                a.binder(type=W_BVar(0)).to_implicit(),
-            )(eq_const.app(W_BVar(1), W_BVar(0), W_BVar(0))),
+                a.binder(type=BVar(0)).to_implicit(),
+            )(eq_const.app(BVar(1), BVar(0), BVar(0))),
             levels=[u.name],
             num_params=2,
             num_fields=0,
@@ -814,8 +814,8 @@ class TestProofArgSkipping(object):
         eq_ind = Eq.inductive(
             type=forall(
                 Name.simple("α").binder(type=u.sort()).to_implicit(),
-                a.binder(type=W_BVar(0)),
-                Name.simple("b").binder(type=W_BVar(1)),
+                a.binder(type=BVar(0)),
+                Name.simple("b").binder(type=BVar(1)),
             )(PROP),
             constructors=[eq_refl_ctor],
             levels=[u.name],
@@ -839,22 +839,22 @@ class TestProofArgSkipping(object):
             Name.simple("fn").axiom(
                 type=forall(
                     n.binder(type=NAT),
-                    h.binder(type=P.const().app(W_BVar(0))),
+                    h.binder(type=P.const().app(BVar(0))),
                 )(NAT),
             ),
             # takes_prop : (A : Prop) → A → Nat
             Name.simple("takes_prop").axiom(
                 type=forall(
                     Name.simple("A").binder(type=PROP),
-                    h.binder(type=W_BVar(0)),
+                    h.binder(type=BVar(0)),
                 )(NAT),
             ),
             # poly_id.{u} : (α : Sort u) → α → α
             Name.simple("poly_id").axiom(
                 type=forall(
                     Name.simple("α").binder(type=u.sort()),
-                    x.binder(type=W_BVar(0)),
-                )(W_BVar(1)),
+                    x.binder(type=BVar(0)),
+                )(BVar(1)),
                 levels=[u.name],
             ),
             # ho : (n : Nat) → (∀ m : Nat, P m) → Nat
@@ -862,23 +862,23 @@ class TestProofArgSkipping(object):
                 type=forall(
                     n.binder(type=NAT),
                     h.binder(type=forall(Name.simple("m").binder(type=NAT))(
-                        P.const().app(W_BVar(0)),
+                        P.const().app(BVar(0)),
                     )),
                 )(NAT),
             ),
             Name.simple("hp1").axiom(
-                type=forall(Name.simple("m").binder(type=NAT))(P.const().app(W_BVar(0))),
+                type=forall(Name.simple("m").binder(type=NAT))(P.const().app(BVar(0))),
             ),
             Name.simple("hp2").axiom(
-                type=forall(Name.simple("m").binder(type=NAT))(P.const().app(W_BVar(0))),
+                type=forall(Name.simple("m").binder(type=NAT))(P.const().app(BVar(0))),
             ),
         ]
 
     def test_skips_proof_arg_and_avoids_pi_fallback(self):
         """Comparing `fn z p1` vs `fn z p2` skips the proof arg via
         `leaf_prop_mask` without needing proof-irrelevance fallback."""
-        Eq = Name.simple("Eq").const(levels=[W_LEVEL_ZERO.succ()])
-        refl = Name.of(["Eq", "refl"]).const(levels=[W_LEVEL_ZERO.succ()])
+        Eq = Name.simple("Eq").const(levels=[LEVEL_ZERO.succ()])
+        refl = Name.of(["Eq", "refl"]).const(levels=[LEVEL_ZERO.succ()])
         fn = Name.simple("fn").const()
         z = Name.simple("z").const()
         p1 = Name.simple("p1").const()
@@ -896,8 +896,8 @@ class TestProofArgSkipping(object):
     def test_never_skips_prop_type_arg(self):
         """`(A : Prop) → A → Nat` must still compare `A`, only skipping the
         proof of `A` once `A` agrees."""
-        Eq = Name.simple("Eq").const(levels=[W_LEVEL_ZERO.succ()])
-        refl = Name.of(["Eq", "refl"]).const(levels=[W_LEVEL_ZERO.succ()])
+        Eq = Name.simple("Eq").const(levels=[LEVEL_ZERO.succ()])
+        refl = Name.of(["Eq", "refl"]).const(levels=[LEVEL_ZERO.succ()])
         tp = Name.simple("takes_prop").const()
         P = Name.simple("P").const()
         Q = Name.simple("Q").const()
@@ -924,12 +924,12 @@ class TestProofArgSkipping(object):
     def test_universe_polymorphic_mask_is_per_instantiation(self):
         """`poly_id.{0}` skips its value arg (a proof), whereas `poly_id.{1}`
         and `poly_id.{u}` never do."""
-        Eq0 = Name.simple("Eq").const(levels=[W_LEVEL_ZERO])
-        refl0 = Name.of(["Eq", "refl"]).const(levels=[W_LEVEL_ZERO])
-        Eq1 = Name.simple("Eq").const(levels=[W_LEVEL_ZERO.succ()])
-        refl1 = Name.of(["Eq", "refl"]).const(levels=[W_LEVEL_ZERO.succ()])
-        pid0 = Name.simple("poly_id").const(levels=[W_LEVEL_ZERO])
-        pid1 = Name.simple("poly_id").const(levels=[W_LEVEL_ZERO.succ()])
+        Eq0 = Name.simple("Eq").const(levels=[LEVEL_ZERO])
+        refl0 = Name.of(["Eq", "refl"]).const(levels=[LEVEL_ZERO])
+        Eq1 = Name.simple("Eq").const(levels=[LEVEL_ZERO.succ()])
+        refl1 = Name.of(["Eq", "refl"]).const(levels=[LEVEL_ZERO.succ()])
+        pid0 = Name.simple("poly_id").const(levels=[LEVEL_ZERO])
+        pid1 = Name.simple("poly_id").const(levels=[LEVEL_ZERO.succ()])
         Q = Name.simple("Q").const()
         z = Name.simple("z").const()
         o = Name.simple("o").const()
@@ -950,8 +950,8 @@ class TestProofArgSkipping(object):
     def test_higher_order_proof_arg_and_ill_typed_rejection(self):
         """Higher-order proof args `(∀ m, P m)` are skipped once earlier args
         agree, while an ill-typed proof arg is still rejected by `_infer_app`."""
-        Eq = Name.simple("Eq").const(levels=[W_LEVEL_ZERO.succ()])
-        refl = Name.of(["Eq", "refl"]).const(levels=[W_LEVEL_ZERO.succ()])
+        Eq = Name.simple("Eq").const(levels=[LEVEL_ZERO.succ()])
+        refl = Name.of(["Eq", "refl"]).const(levels=[LEVEL_ZERO.succ()])
         ho = Name.simple("ho").const()
         fn = Name.simple("fn").const()
         z = Name.simple("z").const()
@@ -981,8 +981,8 @@ class TestProofArgSkipping(object):
     def test_structure_proj_lazy_skips_proof_field(self):
         """Comparing projections of two structure constructors differing only
         in a proof field succeeds via `_proj_lazy_eq` + `leaf_prop_mask`."""
-        Eq = Name.simple("Eq").const(levels=[W_LEVEL_ZERO.succ()])
-        refl = Name.of(["Eq", "refl"]).const(levels=[W_LEVEL_ZERO.succ()])
+        Eq = Name.simple("Eq").const(levels=[LEVEL_ZERO.succ()])
+        refl = Name.of(["Eq", "refl"]).const(levels=[LEVEL_ZERO.succ()])
         Box = Name.simple("Box")
         Box_mk = Name.of(["Box", "mk"])
         P = Name.simple("P").const()
@@ -990,7 +990,7 @@ class TestProofArgSkipping(object):
         mk_ctor = Box_mk.constructor(
             type=forall(
                 n.binder(type=NAT),
-                h.binder(type=P.app(W_BVar(0))),
+                h.binder(type=P.app(BVar(0))),
             )(Box.const()),
             num_params=0,
             num_fields=2,
@@ -1005,8 +1005,8 @@ class TestProofArgSkipping(object):
         z = Name.simple("z").const()
         p1 = Name.simple("p1").const()
         p2 = Name.simple("p2").const()
-        proj1 = W_Proj(Box, 0, Box_mk.const().app(z, p1))
-        proj2 = W_Proj(Box, 0, Box_mk.const().app(z, p2))
+        proj1 = Proj(Box, 0, Box_mk.const().app(z, p1))
+        proj2 = Proj(Box, 0, Box_mk.const().app(z, p2))
         thm = Name.simple("box_proj_ok").theorem(
             type=Eq.app(NAT, proj1, proj2),
             value=refl.app(NAT, proj1),

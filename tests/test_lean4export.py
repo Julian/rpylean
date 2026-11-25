@@ -9,12 +9,12 @@ from rpylean.environment import Environment
 from rpylean.exceptions import ReflexiveKError, UnknownQuotient
 from rpylean.parser import EnvironmentBuilder, from_str
 from rpylean.objects import (
-    W_LEVEL_ZERO,
+    LEVEL_ZERO,
     TYPE,
     Name,
-    W_BVar,
-    W_LitNat,
-    W_LitStr,
+    BVar,
+    LitNat,
+    LitStr,
     forall,
     fun,
     names,
@@ -57,20 +57,20 @@ def test_dump_level():
         """,
     ) == EnvironmentBuilder(
         levels=[
-            W_LEVEL_ZERO,
-            W_LEVEL_ZERO.succ(),
-            W_LEVEL_ZERO.succ().succ(),
+            LEVEL_ZERO,
+            LEVEL_ZERO.succ(),
+            LEVEL_ZERO.succ().succ(),
             l1.level(),
-            W_LEVEL_ZERO.succ().succ().max(l1.level()),
+            LEVEL_ZERO.succ().succ().max(l1.level()),
             Name.simple("l2").level(),
-            W_LEVEL_ZERO.succ().succ().max(l1.level()).imax(l2.level()),
+            LEVEL_ZERO.succ().succ().max(l1.level()).imax(l2.level()),
         ],
         names=[l1, l2],
     )
 
 
 def test_dump_expr_lambda():
-    bvar = W_BVar(0)
+    bvar = BVar(0)
     f = fun(Name.simple("a").binder(type=bvar))(bvar)
     assert from_str(
         # eval run <| dumpExpr (.lam `A (.sort (.succ .zero)) (.lam `a (.bvar 0) (.bvar 0) .default) .implicit)
@@ -91,15 +91,15 @@ def test_dump_expr_lambda():
             fun(Name.simple("A").implicit_binder(type=TYPE))(f),
         ],
         levels=[
-            W_LEVEL_ZERO,
-            W_LEVEL_ZERO.succ(),
+            LEVEL_ZERO,
+            LEVEL_ZERO.succ(),
         ],
         names=[Name.simple("A"), Name.simple("a")],
     )
 
 
 def test_dump_expr_let():
-    bvar = W_BVar(0)
+    bvar = BVar(0)
     x = Name.simple("x")
     Nat = Name.simple("Nat")
     zero = Nat.child("zero")
@@ -127,7 +127,7 @@ def test_dump_expr_let():
 
 
 def test_dump_expr_proj():
-    bvar = W_BVar(0)
+    bvar = BVar(0)
     Prod = Name.simple("Prod")
     assert from_str(
         # eval run <| dumpExpr (.proj `Prod 1 (.bvar 0))
@@ -151,7 +151,7 @@ def test_empty_dump_large_natlit():
         """
         {"ie":0,"natVal":"100000000000000023456789"}
         """,
-    ) == EnvironmentBuilder(exprs=[W_LitNat.long(100000000000000023456789)])
+    ) == EnvironmentBuilder(exprs=[LitNat.long(100000000000000023456789)])
 
 
 def test_empty_dump_natlit():
@@ -160,7 +160,7 @@ def test_empty_dump_natlit():
         """
         {"ie":0,"natVal":"123456789"}
         """,
-    ) == EnvironmentBuilder(exprs=[W_LitNat.int(123456789)])
+    ) == EnvironmentBuilder(exprs=[LitNat.int(123456789)])
 
 
 def test_dump_large_natlit():
@@ -221,7 +221,7 @@ def test_dump_large_natlit():
         {"ie":36,"natVal":"100000000000000023456789"}
         """,
     )
-    assert result.exprs[-1] == W_LitNat.long(100000000000000023456789)
+    assert result.exprs[-1] == LitNat.long(100000000000000023456789)
 
 
 def test_empty_dump_litstr():
@@ -230,7 +230,7 @@ def test_empty_dump_litstr():
         """
         {"ie":0,"strVal":"hi"}
         """,
-    ) == EnvironmentBuilder(exprs=[W_LitStr("hi")])
+    ) == EnvironmentBuilder(exprs=[LitStr("hi")])
 
 
 def test_empty_dump_litstr_escapes():
@@ -240,7 +240,7 @@ def test_empty_dump_litstr_escapes():
         r"""
         {"ie":0,"strVal":"\r\rh\ni\u0009\u0009"}
         """,
-    ) == EnvironmentBuilder(exprs=[W_LitStr("\r\rh\ni\t\t")])
+    ) == EnvironmentBuilder(exprs=[LitStr("\r\rh\ni\t\t")])
 
 
 def test_empty_dump_litstr_unicode():
@@ -251,7 +251,7 @@ def test_empty_dump_litstr_unicode():
         """,
     ) == EnvironmentBuilder(
         exprs=[
-            W_LitStr(
+            LitStr(
                 "اَلْعَرَبِيَّةُ اُرْدُو 普通话 日本語 廣東話 русский язык עִבְרִית‎ 한국어 aаoοpр"
             ),
         ],
@@ -261,8 +261,8 @@ def test_empty_dump_litstr_unicode():
 def test_dump_constant_id():
     a, alpha = Name.simple("a"), Name.simple("α")
     u = Name.simple("u").level()
-    b0 = W_BVar(0)
-    b1 = W_BVar(1)
+    b0 = BVar(0)
+    b1 = BVar(1)
 
     id = Name.simple("id")
     id_type = forall(
@@ -305,7 +305,7 @@ def test_dump_constant_id():
 def test_dump_constant_list():
     u, u_1 = Name.simple("u").level(), Name.simple("u_1").level()
     alpha = Name.simple("α").binder(type=u.succ().sort())
-    b0, b1, b2 = [W_BVar(i) for i in range(3)]
+    b0, b1, b2 = [BVar(i) for i in range(3)]
 
     head, tail, motive = names("head", "tail", "motive")
 
@@ -407,8 +407,8 @@ def test_dump_constant_list():
     ).finish()
     rec = Name.of(["List", "rec"]).recursor(
         type=env["List.rec"].type,
-        rules=env["List.rec"].w_kind.rules,
-        all=env["List.rec"].w_kind.all,
+        rules=env["List.rec"].kind.rules,
+        all=env["List.rec"].kind.all,
         levels=[u_1.name, u.name],
         num_params=1,
         num_motives=1,
@@ -428,8 +428,8 @@ def test_dump_constant_list():
 def test_dump_opaque():
     a, alpha = Name.simple("a"), Name.simple("α")
     u = Name.simple("u").level()
-    b0 = W_BVar(0)
-    b1 = W_BVar(1)
+    b0 = BVar(0)
+    b1 = BVar(1)
 
     id = Name.simple("id")
     id_type = forall(

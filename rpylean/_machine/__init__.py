@@ -13,10 +13,10 @@ from rpylean._analyses import (
 from rpylean._lookup import find_decl
 from rpylean.exceptions import (
     LooseBoundVariable,
-    W_DeepRecursion,
-    W_NotAProp,
-    W_NotASort,
-    W_TypeError,
+    DeepRecursion,
+    NotAProp,
+    NotASort,
+    TypeMismatch,
 )
 from rpylean.objects import (
     NAT,
@@ -24,16 +24,16 @@ from rpylean.objects import (
     PROP,
     SAFETY_SAFE,
     STRING,
-    W_App,
-    W_BVar,
-    W_Const,
-    W_Constructor,
-    W_Definition,
-    W_FVar,
-    W_ForAll,
-    W_LEVEL_ZERO,
-    W_Lambda,
-    W_Recursor,
+    App,
+    BVar,
+    Const,
+    Constructor,
+    Definition,
+    FVar,
+    ForAll,
+    LEVEL_ZERO,
+    Lambda,
+    Recursor,
     _BOOL_FALSE,
     _BOOL_TRUE,
     _NAT_SUCC_NAME,
@@ -175,7 +175,7 @@ class Machine(object):
     @dont_inline
     def _check_stack_slow(self, label):
         if stack_almost_full():
-            raise W_DeepRecursion(label)
+            raise DeepRecursion(label)
 
     def is_warm_ready(self):
         """Whether this machine is small enough to stay warm for another
@@ -289,7 +289,7 @@ class Machine(object):
         store.leaf_prop_mask[j] = _PROP_MASK_DONE
         e = store.leaves[j]
         decl = None
-        if isinstance(e, W_Const):
+        if isinstance(e, Const):
             decl = self._leaf_decl(head, e)
             if decl is None or len(e.levels) != len(decl.levels):
                 return _PROP_MASK_DONE
@@ -305,7 +305,7 @@ class Machine(object):
                 )
                 store.leaf_prop_mask[j] = res
                 return res
-        elif isinstance(e, W_FVar):
+        elif isinstance(e, FVar):
             if _s32(store.leaf_infer[j]) == 0:
                 return _PROP_MASK_DONE
         else:
@@ -350,10 +350,10 @@ class Machine(object):
     @dont_inline
     def _classify_const_leaf(self, h, j):
         const = self.store.leaves[j]
-        assert isinstance(const, W_Const)
+        assert isinstance(const, Const)
         name = const.name
         flags = 0
-        if name.syntactic_eq(W_App._QUOT_LIFT):
+        if name.syntactic_eq(App._QUOT_LIFT):
             flags |= _LF_QUOT_LIFT
         elif name.syntactic_eq(_NAT_SUCC_NAME):
             flags |= _LF_NAT_SUCC
@@ -373,12 +373,12 @@ class Machine(object):
         decl = self._leaf_decl(h, const)
         if decl is not None:
             flags |= _LF_CLASSIFIED
-            dk = decl.w_kind
-            if isinstance(dk, W_Recursor):
+            dk = decl.kind
+            if isinstance(dk, Recursor):
                 flags |= _LF_RECURSOR
-            elif isinstance(dk, W_Constructor):
+            elif isinstance(dk, Constructor):
                 flags |= _LF_CTOR
-            elif isinstance(dk, W_Definition):
+            elif isinstance(dk, Definition):
                 if dk.get_delta_reduce_target() is not None:
                     flags |= _LF_DELTA
                     henc = dk.hint + 2
@@ -392,8 +392,8 @@ class Machine(object):
     def _delta_hint_slow(self, head):
         decl = self.store.leaf_decl[leaf_index(head)]
         assert decl is not None
-        dk = decl.w_kind
-        assert isinstance(dk, W_Definition)
+        dk = decl.kind
+        assert isinstance(dk, Definition)
         return dk.hint
 
     def export(self, h):
@@ -402,28 +402,28 @@ class Machine(object):
     # ---- checking --------------------------------------------------------
 
     def _check_value_joint_ast(self, type, value, prop):
-        """Jointly check a leading `W_ForAll` / `W_Lambda` telescope directly
+        """Jointly check a leading `ForAll` / `Lambda` telescope directly
         on the raw AST: imports binder domains, codomain, and proof body with
         canonical `_top_fvar` handles substituted inline (eliminating both
         throwaway `BVar`-bearing records and `instantiate_multi_rev`).
 
         Returns True when accepted, False to fall back to the general path for
-        diagnostics (top-level NotASort / NotAProp / TypeError)."""
+        diagnostics (top-level NotASort / NotAProp / TypeMismatch)."""
         store = self.store
         levels = []
         fvars = []
         tcur = type
         vcur = value
         try:
-            while isinstance(tcur, W_ForAll) and isinstance(vcur, W_Lambda):
+            while isinstance(tcur, ForAll) and isinstance(vcur, Lambda):
                 t_dom_ast = tcur.type
                 v_dom_ast = vcur.type
                 nf = len(fvars)
                 if t_dom_ast is v_dom_ast:
                     if nf == 0 or t_dom_ast.loose_bvar_range() == 0:
                         dom = store.import_term(t_dom_ast)
-                    elif t_dom_ast.__class__ is W_BVar:
-                        assert isinstance(t_dom_ast, W_BVar)
+                    elif t_dom_ast.__class__ is BVar:
+                        assert isinstance(t_dom_ast, BVar)
                         bid = t_dom_ast.id
                         dom = (
                             fvars[nf - 1 - bid]
@@ -479,7 +479,7 @@ class Machine(object):
             while i >= 0:
                 level = levels[i].imax(level)
                 i -= 1
-            if prop and not level.eq(W_LEVEL_ZERO):
+            if prop and not level.eq(LEVEL_ZERO):
                 return False
             if nf > 0 and vcur.loose_bvar_range() > 0:
                 vcur_h = store.import_term_fvars(vcur, fvars, nf, fgen)
@@ -495,7 +495,7 @@ class Machine(object):
         """
         Check a definition-like declaration: ``type`` must be a sort (a
         proposition when ``prop``, for a theorem) and ``value`` must
-        have that type. Returns ``None`` when accepted, a `W_CheckError`
+        have that type. Returns ``None`` when accepted, a `CheckError`
         when rejected.
         """
         store = self.store
@@ -503,8 +503,8 @@ class Machine(object):
         if value.loose_bvar_range() > 0:
             raise LooseBoundVariable(value.loose_bvar_range() - 1)
         if (not self._def_eq_hooked
-                and isinstance(type, W_ForAll)
-                and isinstance(value, W_Lambda)
+                and isinstance(type, ForAll)
+                and isinstance(value, Lambda)
                 and type.loose_bvar_range() == 0
                 and not type.has_fvar()
                 and not value.has_fvar()
@@ -517,9 +517,9 @@ class Machine(object):
         ty_ty_whnf = self.whnf(ty_ty)
         sort = store.sort_leaf(ty_ty_whnf)
         if sort is None:
-            return W_NotASort(tc, type, inferred_type=self.export(ty_ty), name=None)
-        if prop and not sort.level.eq(W_LEVEL_ZERO):
-            return W_NotAProp(tc, type, inferred_sort=sort, name=None)
+            return NotASort(tc, type, inferred_type=self.export(ty_ty), name=None)
+        if prop and not sort.level.eq(LEVEL_ZERO):
+            return NotAProp(tc, type, inferred_sort=sort, name=None)
         val_ty = self.infer_expected(val, ty)
         if tc.tracer.recording:
             tc.tracer.phase("infer value")
@@ -527,7 +527,7 @@ class Machine(object):
         if tc.tracer.recording:
             tc.tracer.phase("def_eq type")
         if not ok:
-            return W_TypeError(tc, value, type, inferred_type=self.export(val_ty))
+            return TypeMismatch(tc, value, type, inferred_type=self.export(val_ty))
         return None
 
 

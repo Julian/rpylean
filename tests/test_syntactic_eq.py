@@ -5,7 +5,7 @@ Tests for syntactic equality of Lean objects.
 from rpylean.objects import (
     NAT,
     Name,
-    W_BVar,
+    BVar,
     forall,
     fun,
     names,
@@ -14,7 +14,7 @@ from rpylean.objects import (
 
 
 x, y = names("x", "y")
-b0, b1 = W_BVar(0), W_BVar(1)
+b0, b1 = BVar(0), BVar(1)
 
 
 def test_same_bvar():

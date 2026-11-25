@@ -81,17 +81,17 @@ from rpylean.objects import (
     SAFETY_SAFE,
     SAFETY_UNSAFE,
     Name,
-    W_LEVEL_ZERO,
-    W_RecRule,
+    LEVEL_ZERO,
+    RecRule,
     _BINDER_DEFAULT,
     _BINDER_IMPLICIT,
     _BINDER_INSTANCE,
     _BINDER_STRICT_IMPLICIT,
-    _mk_w_bvar,
-    _mk_w_forall_flat,
-    _mk_w_lambda_flat,
-    _mk_w_litnat,
-    _mk_w_litstr,
+    _mk_bvar,
+    _mk_forall_flat,
+    _mk_lambda_flat,
+    _mk_litnat,
+    _mk_litstr,
 )
 
 
@@ -112,8 +112,8 @@ class _WalkState(object):
     _attrs_ = ['exprs', 'levels', 'names']
 
     def __init__(self):
-        self.exprs = {}    # int (ptr addr) -> W_Expr
-        self.levels = {}   # int (ptr addr) -> W_Level
+        self.exprs = {}    # int (ptr addr) -> Expr
+        self.levels = {}   # int (ptr addr) -> Level
         self.names = {}    # int (ptr addr) -> Name
 
     def reset(self):
@@ -214,7 +214,7 @@ def _read_name_uncached(o):
 def read_level(o):
     if _lean.is_scalar(o):
         # Level.zero is the only scalar we expect.
-        return W_LEVEL_ZERO
+        return LEVEL_ZERO
     key = _ptr_key(o)
     cached = _WALK.levels.get(key, None)
     if cached is not None:
@@ -227,7 +227,7 @@ def read_level(o):
 def _read_level_uncached(o):
     tag = _lean.ptr_tag(o)
     if tag == 0:
-        return W_LEVEL_ZERO
+        return LEVEL_ZERO
     if tag == 1:  # succ
         return read_level(_lean.ctor_get(o, 0)).succ()
     if tag == 2:  # max
@@ -290,7 +290,7 @@ def read_expr(o):
 def _read_expr_uncached(o):
     tag = _lean.ptr_tag(o)
     if tag == 0:  # bvar(deBruijnIndex)
-        return _mk_w_bvar(read_nat(_lean.ctor_get(o, 0)).toint())
+        return _mk_bvar(read_nat(_lean.ctor_get(o, 0)).toint())
     if tag == 3:  # sort(u)
         return read_level(_lean.ctor_get(o, 0)).sort()
     if tag == 4:  # const(name, us : List Level)
@@ -306,8 +306,8 @@ def _read_expr_uncached(o):
         body = read_expr(_lean.ctor_get(o, 2))
         style = _binder_style(_lean.ctor_get_byte(o, 3, 8))
         if tag == 6:
-            return _mk_w_lambda_flat(name, style, ty, body)
-        return _mk_w_forall_flat(name, style, ty, body)
+            return _mk_lambda_flat(name, style, ty, body)
+        return _mk_forall_flat(name, style, ty, body)
     if tag == 8:  # letE(name, type, value, body, nondep)
         name = read_name(_lean.ctor_get(o, 0))
         ty = read_expr(_lean.ctor_get(o, 1))
@@ -318,9 +318,9 @@ def _read_expr_uncached(o):
         lit = _lean.ctor_get(o, 0)
         ltag = _lean.ptr_tag(lit)
         if ltag == 0:  # natVal
-            return _mk_w_litnat(read_nat(_lean.ctor_get(lit, 0)))
+            return _mk_litnat(read_nat(_lean.ctor_get(lit, 0)))
         # strVal
-        return _mk_w_litstr(_lean.string_cstr(_lean.ctor_get(lit, 0)))
+        return _mk_litstr(_lean.string_cstr(_lean.ctor_get(lit, 0)))
     if tag == 10:  # mdata: drop the metadata, walk the inner expr
         return read_expr(_lean.ctor_get(o, 1))
     if tag == 11:  # proj(typeName, idx, struct)
@@ -360,11 +360,11 @@ _SAFETY_FROM_LEAN = [SAFETY_UNSAFE, SAFETY_SAFE, SAFETY_PARTIAL]
 
 def read_constant_info(ci):
     """
-    Convert a `Lean.ConstantInfo` runtime object into a `W_Declaration`.
+    Convert a `Lean.ConstantInfo` runtime object into a `Declaration`.
 
     For inductive and recursor variants we do *not* recursively look up
     the related constructor/recursor declarations — those references are
-    returned as `Name`s, and `W_Inductive.constructors` / `W_Recursor`'s
+    returned as `Name`s, and `Inductive.constructors` / `Recursor`'s
     rules etc. are populated via the same mechanism the lean4export
     parser uses for mutual blocks: empty at first, filled in as the
     constructors/recursors are walked separately.
@@ -402,7 +402,7 @@ def read_constant_info(ci):
     if tag == 4:  # quotInfo
         # QuotVal: extends ConstantVal (1 obj ref) + `kind` byte. The byte
         # value matches Lean's `QuotKind` ctor tags 0..3, which is also
-        # what `W_Quotient.KIND_*` uses.
+        # what `Quotient.KIND_*` uses.
         kind = _lean.ctor_get_byte(val, 1, 0)
         return name.quotient(type=type_expr, kind=kind, levels=levels)
     if tag == 5:  # inductInfo
@@ -462,7 +462,7 @@ def read_constant_info(ci):
         rules = []
         while not _lean.is_scalar(rules_obj) and _lean.ptr_tag(rules_obj) == 1:
             rule = _lean.ctor_get(rules_obj, 0)
-            rules.append(W_RecRule(
+            rules.append(RecRule(
                 ctor_name=read_name(_lean.ctor_get(rule, 0)),
                 num_fields=read_nat(_lean.ctor_get(rule, 1)).toint(),
                 rhs=read_expr(_lean.ctor_get(rule, 2)),

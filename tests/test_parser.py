@@ -14,7 +14,7 @@ import pytest
 from rpylean import parser
 from rpylean.parser import EnvironmentBuilder
 from rpylean.objects import (
-    Name, W_LEVEL_ZERO, W_BVar, W_LitNat, W_LitStr,
+    Name, LEVEL_ZERO, BVar, LitNat, LitStr,
     SAFETY_PARTIAL, SAFETY_SAFE, SAFETY_UNSAFE,
 )
 
@@ -40,13 +40,13 @@ def test_names():
 
 def test_sort_expr():
     builder = parse('{"ie":0,"sort":0}')
-    assert builder.exprs == [W_LEVEL_ZERO.sort()]
+    assert builder.exprs == [LEVEL_ZERO.sort()]
 
 
 def test_bvar_expr_disc_first():
     """Lines may emit the discriminator before ``"ie"`` — `{"bvar":N,"ie":N}`."""
     builder = parse('{"bvar":3,"ie":0}')
-    assert builder.exprs == [W_BVar(id=3)]
+    assert builder.exprs == [BVar(id=3)]
 
 
 def test_lambda_strict_implicit():
@@ -59,7 +59,7 @@ def test_lambda_strict_implicit():
     )
     assert builder.names[1] == Name.of(["a"])
     assert len(builder.exprs) == 2
-    assert builder.exprs[0] == W_BVar(id=0)
+    assert builder.exprs[0] == BVar(id=0)
 
 
 def test_axiom():
@@ -93,7 +93,7 @@ def test_opaque():
 def test_large_litnat():
     builder = parse('{"ie":0,"natVal":"18446744073709551616"}')
     assert builder.exprs == [
-        W_LitNat(val=rbigint.fromlong(18446744073709551616)),
+        LitNat(val=rbigint.fromlong(18446744073709551616)),
     ]
 
 
@@ -102,7 +102,7 @@ def test_empty():
     builder = parse("")
     assert len(builder.names) == 1  # just Name.ANONYMOUS
     assert len(builder.exprs) == 0
-    assert builder.levels == [W_LEVEL_ZERO]
+    assert builder.levels == [LEVEL_ZERO]
     assert len(builder.declarations) == 0
 
 
@@ -199,7 +199,7 @@ class TestSafety(object):
         assert env["s"].safety == SAFETY_SAFE
         assert env["u"].safety == SAFETY_UNSAFE
         assert env["p"].safety == SAFETY_PARTIAL
-        assert env["s"].w_kind.all is None
+        assert env["s"].kind.all is None
         assert [env[n].index for n in ("T", "s", "u", "p")] == [0, 1, 2, 3]
         # An unsafe definition forms a block by itself; nothing else does.
         assert env["u"].group == 2
@@ -220,7 +220,7 @@ class TestSafety(object):
             """,
         )
         env = builder.env
-        assert env["ping"].w_kind.all == [Name.simple("ping"), Name.simple("pong")]
+        assert env["ping"].kind.all == [Name.simple("ping"), Name.simple("pong")]
         assert env["ping"].group == env["pong"].group == 1
 
     def test_unsafe_axiom_and_opaque(self):
@@ -407,13 +407,13 @@ def test_compact_fast_paths_all_record_kinds():
         assert d1.safety == d2.safety
         assert d1.type == d2.type
         assert d1.group == d2.group
-    assert b_compact.env["d1"].w_kind.all is None
-    assert b_compact.env["d2"].w_kind.all == [Name.simple("d2"), Name.simple("d3")]
-    assert b_compact.env["d2"].w_kind.hint == 42
+    assert b_compact.env["d1"].kind.all is None
+    assert b_compact.env["d2"].kind.all == [Name.simple("d2"), Name.simple("d3")]
+    assert b_compact.env["d2"].kind.hint == 42
     assert b_compact.env["op1"].is_unsafe() is False
     assert b_compact.env["op2"].is_unsafe() is True
-    assert b_general.exprs[18] == W_LitStr("plain_text")
-    assert b_general.exprs[19] == W_LitStr('escaped "quote"')
+    assert b_general.exprs[18] == LitStr("plain_text")
+    assert b_general.exprs[19] == LitStr('escaped "quote"')
     # Also verify every unescaped compact line stays on the fast path (no fallback)
     unescaped_lines = [l for l in body.splitlines() if '\\' not in l]
     compact_chunk = "\n".join(unescaped_lines) + "\n"
@@ -445,7 +445,7 @@ def test_prescan_malformed_const_does_not_cross_newline():
 
 def test_mutual_inductive_wires_recursors():
     """Regression: mutual inductive block members must wire both constructors
-    and recursors back onto each `W_Inductive`."""
+    and recursors back onto each `Inductive`."""
     builder = parse(
         """
         {"in":1,"str":{"pre":0,"str":"Even"}}
@@ -460,8 +460,8 @@ def test_mutual_inductive_wires_recursors():
         """,
     )
     env = builder.env
-    even = env["Even"].w_kind
-    odd = env["Odd"].w_kind
+    even = env["Even"].kind
+    odd = env["Odd"].kind
     rec = env["Even.rec"]
     assert [c.name for c in even.constructors] == [Name.from_str("Even.zero")]
     assert [c.name for c in odd.constructors] == [Name.from_str("Odd.succ")]
@@ -471,7 +471,7 @@ def test_mutual_inductive_wires_recursors():
 
 def test_disc_first_expr_with_spaces_around_colon():
     builder = parse(' { "bvar" : 3 , "ie" : 0 } ')
-    assert builder.exprs == [W_BVar(id=3)]
+    assert builder.exprs == [BVar(id=3)]
 
 
 def test_swar_read_and_skip_uint_edge_cases():

@@ -125,7 +125,7 @@ class TestDispatch(object):
         assert out.getvalue().decode("utf-8") == "axiom pub : Nat\n"
         assert err.getvalue() == ""
 
-    def test_check_single_decl_reports_w_error(self):
+    def test_check_single_decl_reports_kernel_error(self):
         bad = Name.simple("bad").axiom(type=Name.simple("Missing").const())
         env = Environment.having([bad])
 
@@ -134,7 +134,7 @@ class TestDispatch(object):
         assert "unknown declaration Missing" in out.getvalue().decode("utf-8")
         assert err.getvalue() == ""
 
-    def test_first_reports_w_error_as_diagnostic(self):
+    def test_first_reports_kernel_error_as_diagnostic(self):
         bad = Name.simple("bad").axiom(type=Name.simple("Missing").const())
         env = Environment.having([bad])
 

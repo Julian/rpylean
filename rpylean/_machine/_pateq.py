@@ -5,16 +5,16 @@ Zero-allocation structural pattern-equality mixin and factory for `TermStore`.
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
 from rpylean.objects import (
-    W_App,
-    W_BVar,
-    W_Const,
-    W_ForAll,
-    W_Lambda,
-    W_Let,
-    W_LitNat,
-    W_LitStr,
-    W_Proj,
-    W_Sort,
+    App,
+    BVar,
+    Const,
+    ForAll,
+    Lambda,
+    Let,
+    LitNat,
+    LitStr,
+    Proj,
+    Sort,
 )
 
 from rpylean._machine._ll import (
@@ -101,8 +101,8 @@ def _install_ast_inst_eq(store_cls, cow):
                 if ch != 0:
                     return budget if ch == target else -1
         cls = pat.__class__
-        if cls is W_BVar:
-            assert isinstance(pat, W_BVar)
+        if cls is BVar:
+            assert isinstance(pat, BVar)
             bid = pat.id
             if bid < depth:
                 if (is_leaf(target)
@@ -121,7 +121,7 @@ def _install_ast_inst_eq(store_cls, cow):
             return -1
         recs = self.recs
         leaf_meta = self.leaf_meta
-        if cls is W_App:
+        if cls is App:
             if is_leaf(target):
                 return -1
             tbase = rec_index(target) << 2
@@ -132,11 +132,11 @@ def _install_ast_inst_eq(store_cls, cow):
                 if budget <= 0:
                     return -1
                 budget -= 1
-                assert isinstance(cur, W_App)
+                assert isinstance(cur, App)
                 pa = cur.arg
                 tb = _s32(recs[tbase + F_B])
-                if pa.__class__ is W_BVar:
-                    assert isinstance(pa, W_BVar)
+                if pa.__class__ is BVar:
+                    assert isinstance(pa, BVar)
                     bid = pa.id
                     if bid < depth:
                         if not (is_leaf(tb)
@@ -159,7 +159,7 @@ def _install_ast_inst_eq(store_cls, cow):
                         return -1
                 pf = cur.fn
                 ta = _s32(recs[tbase + F_A])
-                if pf.__class__ is W_App:
+                if pf.__class__ is App:
                     if not pf.has_level_param() and pf.loose_bvar_range() <= depth:
                         fc = pf._cache
                         if (fc >> 32) == self._store_gen:
@@ -178,14 +178,14 @@ def _install_ast_inst_eq(store_cls, cow):
                 return _ast_inst_eq(
                     self, pf, params, clevels, buf, start, n, ta, depth, budget,
                 )
-        if cls is W_Const:
+        if cls is Const:
             if not is_leaf(target):
                 return -1
             te = self.leaves[leaf_index(target)]
-            if te.__class__ is not W_Const:
+            if te.__class__ is not Const:
                 return -1
-            assert isinstance(pat, W_Const)
-            assert isinstance(te, W_Const)
+            assert isinstance(pat, Const)
+            assert isinstance(te, Const)
             if pat.name is not te.name:
                 return -1
             plvls = pat.levels
@@ -208,26 +208,26 @@ def _install_ast_inst_eq(store_cls, cow):
                     return -1
                 k += 1
             return budget
-        if cls is W_Sort:
+        if cls is Sort:
             if not is_leaf(target):
                 return -1
             te = self.leaves[leaf_index(target)]
-            if te.__class__ is not W_Sort:
+            if te.__class__ is not Sort:
                 return -1
-            assert isinstance(pat, W_Sort)
-            assert isinstance(te, W_Sort)
+            assert isinstance(pat, Sort)
+            assert isinstance(te, Sort)
             if _level_subst_eq(pat.level, params, clevels, te.level):
                 return budget
             return -1
-        if cls is W_ForAll or cls is W_Lambda:
+        if cls is ForAll or cls is Lambda:
             if is_leaf(target) or budget <= 0:
                 return -1
             budget -= 1
             tbase = rec_index(target) << 2
-            want = KIND_FORALL if cls is W_ForAll else KIND_LAMBDA
+            want = KIND_FORALL if cls is ForAll else KIND_LAMBDA
             if (_s32(recs[tbase]) & _KIND_MASK) != want:
                 return -1
-            assert isinstance(pat, W_ForAll) or isinstance(pat, W_Lambda)
+            assert isinstance(pat, ForAll) or isinstance(pat, Lambda)
             budget = _ast_inst_eq(
                 self, pat.type, params, clevels, buf, start, n,
                 _s32(recs[tbase + F_A]), depth, budget,
@@ -246,14 +246,14 @@ def _install_ast_inst_eq(store_cls, cow):
     def _ast_inst_eq_cold(self, pat, params, clevels, buf, start, n, target, depth, budget):
         cls = pat.__class__
         recs = self.recs
-        if cls is W_Proj:
+        if cls is Proj:
             if is_leaf(target) or budget <= 0:
                 return -1
             budget -= 1
             tbase = rec_index(target) << 2
             if (_s32(recs[tbase]) & _KIND_MASK) != KIND_PROJ:
                 return -1
-            assert isinstance(pat, W_Proj)
+            assert isinstance(pat, Proj)
             if self.proj_index(target) != pat.field_index:
                 return -1
             if self.name_of(target) is not pat.struct_name:
@@ -262,14 +262,14 @@ def _install_ast_inst_eq(store_cls, cow):
                 self, pat.struct_expr, params, clevels, buf, start, n,
                 _s32(recs[tbase + F_A]), depth, budget,
             )
-        if cls is W_Let:
+        if cls is Let:
             if is_leaf(target) or budget <= 0:
                 return -1
             budget -= 1
             tbase = rec_index(target) << 2
             if (_s32(recs[tbase]) & _KIND_MASK) != KIND_LET:
                 return -1
-            assert isinstance(pat, W_Let)
+            assert isinstance(pat, Let)
             budget = _ast_inst_eq(
                 self, pat.type, params, clevels, buf, start, n,
                 _s32(recs[tbase + F_A]), depth, budget,
@@ -287,7 +287,7 @@ def _install_ast_inst_eq(store_cls, cow):
                 self, pat.body, params, clevels, buf, start, n,
                 self.field_b(tpair), depth + 1, budget,
             )
-        if cls is W_LitNat or cls is W_LitStr:
+        if cls is LitNat or cls is LitStr:
             if not is_leaf(target):
                 return -1
             te = self.leaves[leaf_index(target)]
@@ -318,8 +318,8 @@ def _install_ast_inst_eq(store_cls, cow):
                         self, pat, params, clevels, buf, s1, n1, sub2, depth, budget,
                     )
                 return -1
-            if pat.__class__ is W_BVar:
-                assert isinstance(pat, W_BVar)
+            if pat.__class__ is BVar:
+                assert isinstance(pat, BVar)
                 bid1 = pat.id
                 if bid1 < depth:
                     return -1
@@ -353,8 +353,8 @@ def _install_ast_inst_eq(store_cls, cow):
                         return self._inst_eq_d0(h2, buf, s2, n2, v1, budget)
                     return self._inst_eq_depth(h2, buf, s2, n2, v1, depth, budget)
         cls = pat.__class__
-        if cls is W_BVar:
-            assert isinstance(pat, W_BVar)
+        if cls is BVar:
+            assert isinstance(pat, BVar)
             bid1 = pat.id
             if bid1 < depth:
                 return -1
@@ -366,7 +366,7 @@ def _install_ast_inst_eq(store_cls, cow):
                 if self.loose_bvar_range(sub1) == 0:
                     return self._inst_eq_depth(h2, buf, s2, n2, sub1, depth, budget)
             return -1
-        if cls is W_App:
+        if cls is App:
             if (hdr2 & _KIND_MASK) != KIND_APP:
                 return -1
             cur = pat
@@ -374,11 +374,11 @@ def _install_ast_inst_eq(store_cls, cow):
                 if budget <= 0:
                     return -1
                 budget -= 1
-                assert isinstance(cur, W_App)
+                assert isinstance(cur, App)
                 pa = cur.arg
                 tb = _s32(recs[b2 + F_B])
-                if pa.__class__ is W_BVar and is_leaf(tb):
-                    assert isinstance(pa, W_BVar)
+                if pa.__class__ is BVar and is_leaf(tb):
+                    assert isinstance(pa, BVar)
                     bid1 = pa.id
                     tm = _s32(leaf_meta[leaf_index(tb)])
                     if bid1 >= depth and bid1 - depth < n1:
@@ -412,7 +412,7 @@ def _install_ast_inst_eq(store_cls, cow):
                         return -1
                 pf = cur.fn
                 ta = _s32(recs[b2 + F_A])
-                if pf.__class__ is W_App and not is_leaf(ta):
+                if pf.__class__ is App and not is_leaf(ta):
                     b2 = rec_index(ta) << 2
                     hdr2 = _s32(recs[b2])
                     if (hdr2 >> 4) <= depth:
@@ -426,11 +426,11 @@ def _install_ast_inst_eq(store_cls, cow):
                 return _ast_inst_eq_inst(
                     self, pf, params, clevels, buf, s1, n1, ta, s2, n2, depth, budget,
                 )
-        if cls is W_ForAll or cls is W_Lambda:
-            want = KIND_FORALL if cls is W_ForAll else KIND_LAMBDA
+        if cls is ForAll or cls is Lambda:
+            want = KIND_FORALL if cls is ForAll else KIND_LAMBDA
             if (hdr2 & _KIND_MASK) != want or budget <= 0:
                 return -1
-            assert isinstance(pat, W_ForAll) or isinstance(pat, W_Lambda)
+            assert isinstance(pat, ForAll) or isinstance(pat, Lambda)
             budget = _ast_inst_eq_inst(
                 self, pat.type, params, clevels, buf, s1, n1,
                 _s32(recs[b2 + F_A]), s2, n2, depth, budget - 1,
@@ -441,10 +441,10 @@ def _install_ast_inst_eq(store_cls, cow):
                 self, pat.body, params, clevels, buf, s1, n1,
                 _s32(recs[b2 + F_B]), s2, n2, depth + 1, budget,
             )
-        if cls is W_Proj:
+        if cls is Proj:
             if (hdr2 & _KIND_MASK) != KIND_PROJ or budget <= 0:
                 return -1
-            assert isinstance(pat, W_Proj)
+            assert isinstance(pat, Proj)
             if self.proj_index(h2) != pat.field_index:
                 return -1
             if self.name_of(h2) is not pat.struct_name:

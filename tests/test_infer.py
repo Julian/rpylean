@@ -5,17 +5,17 @@ Type inference of Lean objects.
 import pytest
 
 from rpylean.environment import Environment
-from rpylean.exceptions import InvalidProjection, W_NotASort
+from rpylean.exceptions import InvalidProjection, NotASort
 from rpylean.objects import (
     NAT,
     PROP,
     STRING,
     TYPE,
-    W_LEVEL_ZERO,
+    LEVEL_ZERO,
     Name,
-    W_BVar,
-    W_LitNat,
-    W_LitStr,
+    BVar,
+    LitNat,
+    LitStr,
     forall,
     fun,
     names,
@@ -25,7 +25,7 @@ from rpylean.objects import (
 Empty, T, true, a, f, x = names("Empty", "T", "True", "a", "f", "x")
 EMPTY = Empty.inductive(type=TYPE)
 u, v = Name.simple("u").level(), Name.simple("v").level()
-b0, b1 = W_BVar(0), W_BVar(1)
+b0, b1 = BVar(0), BVar(1)
 
 
 def test_fvar():
@@ -36,30 +36,30 @@ def test_fvar():
 
 class TestSort(object):
     def test_prop(self):
-        Prop = W_LEVEL_ZERO.sort()
+        Prop = LEVEL_ZERO.sort()
         assert Prop.infer(Environment.EMPTY) == TYPE
 
 
 def test_nat():
-    assert W_LitNat.int(37).infer(Environment.EMPTY) is NAT
+    assert LitNat.int(37).infer(Environment.EMPTY) is NAT
 
 
 def test_str():
-    assert W_LitStr("hello").infer(Environment.EMPTY) is STRING
+    assert LitStr("hello").infer(Environment.EMPTY) is STRING
 
 
 class TestLet(object):
     def test_simple(self):
         env = Environment.having([Name.simple("Nat").inductive(type=TYPE)])
 
-        zero = W_LitNat.int(0)
+        zero = LitNat.int(0)
         let = x.let(type=NAT, value=zero, body=b0)
         assert let.infer(env) == NAT
 
     def test_body(self):
         env = Environment.having([Name.simple("Nat").inductive(type=TYPE)])
-        zero = W_LitNat.int(0)
-        let = x.let(type=NAT, value=zero, body=W_LitStr("hi"))
+        zero = LitNat.int(0)
+        let = x.let(type=NAT, value=zero, body=LitStr("hi"))
         assert let.infer(env) == STRING
 
 
@@ -76,7 +76,7 @@ class TestLambda(object):
     def test_with_dependent_body(self):
         env = Environment.having([EMPTY])
         X = x.binder(type=Empty.const())
-        f = fun(X)(W_BVar(0))
+        f = fun(X)(BVar(0))
         assert f.infer(env) == forall(X)(Empty.const())
 
 
@@ -107,7 +107,7 @@ class TestProj(object):
         Foo_decl = Foo.inductive(type=TYPE, constructors=[mk_decl])
         nat_decl = NAT.name.axiom(type=TYPE)
         env = Environment.having([Foo_decl, mk_decl, nat_decl])
-        proj = Foo.proj(0, mk.app(W_LitNat.int(0)))
+        proj = Foo.proj(0, mk.app(LitNat.int(0)))
         inferred = proj.infer(env)
         assert inferred == NAT
 
@@ -119,7 +119,7 @@ class TestProj(object):
         Foo_decl = Foo.inductive(type=TYPE, constructors=[mk_decl])
         nat_decl = NAT.name.axiom(type=TYPE)
         env = Environment.having([Foo_decl, mk_decl, nat_decl])
-        proj = Foo.proj(1, mk.app(W_LitNat.int(0)))
+        proj = Foo.proj(1, mk.app(LitNat.int(0)))
         with pytest.raises(InvalidProjection) as e:
             proj.infer(env)
 
@@ -145,7 +145,7 @@ class TestProj(object):
         Foo_decl = Foo.inductive(type=TYPE, constructors=[mk_decl])
         nat_decl = NAT.name.axiom(type=TYPE)
         env = Environment.having([Foo_decl, mk_decl, nat_decl])
-        proj = Foo.proj(3, mk.app(W_LitNat.int(0)))
+        proj = Foo.proj(3, mk.app(LitNat.int(0)))
         with pytest.raises(InvalidProjection) as e:
             proj.infer(env)
 
@@ -170,9 +170,9 @@ class TestProj(object):
         nat_decl = NAT.name.axiom(type=TYPE)
         Fin_decl = Fin.axiom(type=forall(x.binder(type=NAT))(TYPE))
         fin5 = Name.simple("fin5")
-        fin5_decl = fin5.axiom(type=Fin.app(W_LitNat.int(5)))
+        fin5_decl = fin5.axiom(type=Fin.app(LitNat.int(5)))
         env = Environment.having([T_decl, mk_decl, nat_decl, Fin_decl, fin5_decl])
-        struct_expr = mk.app(W_LitNat.int(5), fin5.const())
+        struct_expr = mk.app(LitNat.int(5), fin5.const())
         proj = T.proj(1, struct_expr)
         assert proj.infer(env) == Fin.app(T.proj(0, struct_expr))
 
@@ -209,7 +209,7 @@ class TestProj(object):
         env = Environment.having([
             Foo_decl, foo_mk_decl, Bar_decl, bar_mk_decl, nat_decl,
         ])
-        proj = Foo.proj(0, bar_mk.app(W_LitNat.int(0)))
+        proj = Foo.proj(0, bar_mk.app(LitNat.int(0)))
         with pytest.raises(InvalidProjection) as e:
             proj.infer(env)
         assert str(e.value) == (
@@ -312,7 +312,7 @@ class TestProj(object):
     def test_parametric_and_dependent_structure_projections(self):
         # Prod-like structure: params α β, fields (fst : α) (snd : β) (tag : α → β)
         b, y = names("b", "y")
-        b2, b3, b4 = W_BVar(2), W_BVar(3), W_BVar(4)
+        b2, b3, b4 = BVar(2), BVar(3), BVar(4)
         A = Name.simple("A")
         B = Name.simple("B")
         P = Name.simple("P")
@@ -373,7 +373,7 @@ class TestProj(object):
         u = Name.simple("u")
         u_lvl = u.as_level_param()
         pred = Name.simple("p")
-        b2, b3 = W_BVar(2), W_BVar(3)
+        b2, b3 = BVar(2), BVar(3)
         Ex = Name.simple("Exists")
         Ex_intro = Ex.child("intro")
         # Exists.{u} : (α : Sort u) → (p : α → Prop) → Prop
@@ -397,7 +397,7 @@ class TestProj(object):
         True_ = Name.simple("True")
         True_decl = True_.inductive(type=PROP)
         nat_decl = NAT.name.inductive(type=TYPE)
-        ex_nat_true = Ex.const([W_LEVEL_ZERO.succ()]).app(
+        ex_nat_true = Ex.const([LEVEL_ZERO.succ()]).app(
             NAT, fun(x.binder(type=NAT))(True_.const()),
         )
         h_decl = Name.simple("h").axiom(type=ex_nat_true)
@@ -416,7 +416,7 @@ class TestProj(object):
     def test_parameterized_prop_projection_prop_field_allowed(self):
         """And (parameterized Prop structure with Prop fields) still projects cleanly."""
         b, h1, h2 = names("b", "h1", "h2")
-        b2, b3 = W_BVar(2), W_BVar(3)
+        b2, b3 = BVar(2), BVar(3)
         And = Name.simple("And")
         And_intro = And.child("intro")
         And_type = forall(a.binder(type=PROP), b.binder(type=PROP))(PROP)
@@ -442,7 +442,7 @@ class TestProj(object):
     def test_whnf_aliased_parameterized_prop_projection_rejected(self):
         """A parameterized Prop structure whose type goes through a def alias is caught."""
         MyPred = Name.simple("MyPred").definition(
-            type=W_LEVEL_ZERO.succ().succ().sort(),
+            type=LEVEL_ZERO.succ().succ().sort(),
             value=forall(a.binder(type=TYPE))(PROP),
         )
         Box = Name.simple("Box")
@@ -474,7 +474,7 @@ class TestProj(object):
         Idx_decl = Idx.inductive(
             type=Idx_type, constructors=[Idx_mk_decl], num_params=0, num_indices=1,
         )
-        v_decl = Name.simple("v").axiom(type=Idx.app(W_LitNat.int(0)))
+        v_decl = Name.simple("v").axiom(type=Idx.app(LitNat.int(0)))
         env = Environment.having([nat_decl, Idx_decl, Idx_mk_decl, v_decl])
         with pytest.raises(InvalidProjection) as e:
             Idx.proj(0, v_decl.const()).infer(env)
@@ -498,8 +498,8 @@ class TestProj(object):
         )
         nat_decl = NAT.name.inductive(type=TYPE)
         P_decl = Name.simple("P").axiom(type=PROP)
-        w_nat = Name.simple("wn").axiom(type=Wrap.const([W_LEVEL_ZERO.succ()]).app(NAT))
-        w_prop = Name.simple("wp").axiom(type=Wrap.const([W_LEVEL_ZERO]).app(P_decl.const()))
+        w_nat = Name.simple("wn").axiom(type=Wrap.const([LEVEL_ZERO.succ()]).app(NAT))
+        w_prop = Name.simple("wp").axiom(type=Wrap.const([LEVEL_ZERO]).app(P_decl.const()))
         env = Environment.having([nat_decl, P_decl, Wrap_decl, Wrap_mk_decl, w_nat, w_prop])
         assert Wrap.proj(0, w_nat.const()).infer(env) == NAT
         assert Wrap.proj(0, w_prop.const()).infer(env) == P_decl.const()

@@ -10,14 +10,14 @@ from rpylean._eval import eval_closed_scalar
 from rpylean._lookup import constructor_decls, find_decl
 from rpylean.objects import (
     HINT_ABBREV,
-    W_Const,
-    W_Constructor,
-    W_Definition,
-    W_FVar,
-    W_Inductive,
-    W_LitNat,
-    W_LitStr,
-    W_Sort,
+    Const,
+    Constructor,
+    Definition,
+    FVar,
+    Inductive,
+    LitNat,
+    LitStr,
+    Sort,
 )
 
 from rpylean._machine._ll import (
@@ -140,9 +140,9 @@ class _DefEqMixin(object):
         kind = store.kind(head)
         if kind == 0:
             e = store.leaf(head)
-            if isinstance(e, W_FVar):
+            if isinstance(e, FVar):
                 return "<fvar>"
-            if isinstance(e, W_Sort):
+            if isinstance(e, Sort):
                 return "<sort>"
             return "<lit>"
         if kind == KIND_LAMBDA:
@@ -253,19 +253,19 @@ class _DefEqMixin(object):
         return self._def_eq_core(h1, h2)
 
     def _is_ctor_body_leaf(self, head):
-        """Whether ``head`` (already known `_LF_DELTA`) is a `W_Definition`
+        """Whether ``head`` (already known `_LF_DELTA`) is a `Definition`
         with a `_CtorBody` (so unfolding it in full inside `_proj_lazy_eq`
         would materialize unused sibling/proof fields instead of letting
         `try_proj` extract only the projected field lazily)."""
         j = leaf_index(head)
         e = self.store.leaves[j]
-        if not isinstance(e, W_Const):
+        if not isinstance(e, Const):
             return False
         decl = self._leaf_decl(head, e)
         if decl is None:
             return False
-        wk = decl.w_kind
-        if not isinstance(wk, W_Definition):
+        wk = decl.kind
+        if not isinstance(wk, Definition):
             return False
         cb = wk._ctor_body
         if cb is None:
@@ -757,17 +757,17 @@ class _DefEqMixin(object):
             e2 = store.leaf(h2)
             cls1 = e1.__class__
             if cls1 is e2.__class__:
-                if cls1 is W_LitNat or cls1 is W_LitStr:
+                if cls1 is LitNat or cls1 is LitStr:
                     # Distinct canonical literal leaves are unequal.
                     return False
-                if cls1 is W_Sort:
-                    assert isinstance(e1, W_Sort)
-                    assert isinstance(e2, W_Sort)
+                if cls1 is Sort:
+                    assert isinstance(e1, Sort)
+                    assert isinstance(e2, Sort)
                     if e1.level.eq(e2.level):
                         return True
-                elif cls1 is W_Const:
-                    assert isinstance(e1, W_Const)
-                    assert isinstance(e2, W_Const)
+                elif cls1 is Const:
+                    assert isinstance(e1, Const)
+                    assert isinstance(e2, Const)
                     if e1.name.syntactic_eq(e2.name) and e1.def_eq(e2):
                         return True
                 # Free variables are canonical by identity: unequal.
@@ -810,13 +810,13 @@ class _DefEqMixin(object):
             )
         if is_leaf(h1):
             s1 = store.leaf(h1)
-            if isinstance(s1, W_LitStr):
+            if isinstance(s1, LitStr):
                 return self.def_eq(
                     store.import_term(s1.build_str_expr()), h2,
                 )
         if is_leaf(h2):
             s2 = store.leaf(h2)
-            if isinstance(s2, W_LitStr):
+            if isinstance(s2, LitStr):
                 return self.def_eq(
                     h1, store.import_term(s2.build_str_expr()),
                 )
@@ -979,8 +979,8 @@ class _DefEqMixin(object):
             return False
         ctor_decl = store.leaf_decl[leaf_index(head)]
         assert ctor_decl is not None
-        ctor_kind = ctor_decl.w_kind
-        assert isinstance(ctor_kind, W_Constructor)
+        ctor_kind = ctor_decl.kind
+        assert isinstance(ctor_kind, Constructor)
         num_params = ctor_kind.num_params
         num_fields = ctor_kind.num_fields
         mark = store._spine_top
@@ -995,10 +995,10 @@ class _DefEqMixin(object):
                 return False
             struct_name = result_const.name
             ind_decl = find_decl(tc.declarations, struct_name)
-            if ind_decl is None or not isinstance(ind_decl.w_kind, W_Inductive):
+            if ind_decl is None or not isinstance(ind_decl.kind, Inductive):
                 return False
-            ind = ind_decl.w_kind
-            assert isinstance(ind, W_Inductive)
+            ind = ind_decl.kind
+            assert isinstance(ind, Inductive)
             if not ind.is_non_recursive_structure():
                 return False
             if not self.def_eq(ctor_ty, self.infer(other_side, False)):
@@ -1024,15 +1024,15 @@ class _DefEqMixin(object):
         decl = self._leaf_decl(t1_head, const)
         if decl is None:
             return False
-        ind = decl.w_kind
-        if not isinstance(ind, W_Inductive):
+        ind = decl.kind
+        if not isinstance(ind, Inductive):
             return False
         if not ind.is_non_recursive_structure():
             return False
         if ind.num_indices != 0:
             return False
-        first_ctor = constructor_decls(ind, tc.declarations)[0].w_kind
-        assert isinstance(first_ctor, W_Constructor)
+        first_ctor = constructor_decls(ind, tc.declarations)[0].kind
+        assert isinstance(first_ctor, Constructor)
         if first_ctor.num_fields != 0:
             return False
         return self.def_eq(t1, self.infer(h2, False))

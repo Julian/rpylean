@@ -210,6 +210,9 @@ def _parse_sample_output(txt: str) -> tuple[int, list[tuple[str, int]], dict[str
                         pfn.startswith("pypy_g_Machine_")
                         or pfn.startswith("pypy_g_Environment")
                         or pfn.startswith("pypy_g_W_")
+                        or pfn.startswith("pypy_g_Expr_")
+                        or pfn.startswith("pypy_g_Declaration_")
+                        or pfn.startswith("pypy_g_Level_")
                     ):
                         high_callers[fn][pfn] += cnt
                         break
@@ -342,9 +345,11 @@ sys.path.insert(0, rpylean_repo)
 from rpython.rlib.streamio import open_file_as_stream
 from rpylean import parser
 from rpylean.parser import EnvironmentBuilder
+from rpylean._analyses import init_ctor_body
+from rpylean._lookup import find_decl
 from rpylean.objects import (
-    W_App, W_Const, W_Constructor, W_Definition, W_Lambda, W_Let,
-    W_Proj, W_Recursor, find_decl,
+    App, Const, Constructor, Definition, Lambda, Let,
+    Proj, Recursor,
 )
 from rpylean.machine import TermStore, Machine, is_leaf, leaf_index
 
@@ -424,7 +429,7 @@ if orig_il is not None:
         infer_leaf_totals[tk][1] += da
         infer_leaf_totals[tk][2] += dr
         e = self.store.leaves[leaf_index(h)]
-        if isinstance(e, W_Const):
+        if isinstance(e, Const):
             dk = tk + "|" + e.name.str()
             v = infer_leaf_decls.get(dk)
             if v is None:
@@ -436,32 +441,32 @@ if orig_il is not None:
 
 # Hook _try_unfold_app_miss
 def shape_of_def(d, declarations):
-    if d is None or not isinstance(d.w_kind, W_Definition):
+    if d is None or not isinstance(d.kind, Definition):
         return "other"
-    cb = d.w_kind._ctor_body
+    cb = d.kind._ctor_body
     if cb is None:
-        cb = d.w_kind.init_ctor_body(declarations)
+        cb = init_ctor_body(d.kind, declarations)
     if cb.m >= 0:
         return "DelegateCB" if cb.delegate_const is not None else "DirectCB"
-    cur = d.w_kind.value
-    while isinstance(cur, W_Lambda):
+    cur = d.kind.value
+    while isinstance(cur, Lambda):
         cur = cur.body
-    while isinstance(cur, W_Let):
+    while isinstance(cur, Let):
         cur = cur.body
-    if isinstance(cur, W_Proj):
+    if isinstance(cur, Proj):
         return "Proj"
-    if isinstance(cur, W_App):
+    if isinstance(cur, App):
         fn = cur
-        while isinstance(fn, W_App):
+        while isinstance(fn, App):
             fn = fn.fn
-        if isinstance(fn, W_Const):
+        if isinstance(fn, Const):
             fd = find_decl(declarations, fn.name)
             if fd is not None:
-                if isinstance(fd.w_kind, W_Recursor):
+                if isinstance(fd.kind, Recursor):
                     return "Rec"
-                if isinstance(fd.w_kind, W_Definition):
+                if isinstance(fd.kind, Definition):
                     return "Def"
-                if isinstance(fd.w_kind, W_Constructor):
+                if isinstance(fd.kind, Constructor):
                     return "Ctor"
     return cur.__class__.__name__
 
@@ -484,7 +489,7 @@ if orig_unf is not None:
             sh = "other"
             if is_leaf(hd):
                 e = self.store.leaves[leaf_index(hd)]
-                if isinstance(e, W_Const):
+                if isinstance(e, Const):
                     nm = e.name.str()
                     sh = shape_of_def(find_decl(self.tc.declarations, e.name), self.tc.declarations)
             ck = caller + "|" + sh

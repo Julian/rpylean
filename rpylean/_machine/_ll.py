@@ -13,14 +13,14 @@ from rpython.rlib.rarithmetic import intmask, r_uint
 from rpython.rlib.rstack import stack_almost_full
 from rpython.rtyper.lltypesystem import lltype, rffi
 
-from rpylean.exceptions import W_DeepRecursion
+from rpylean.exceptions import DeepRecursion
 from rpylean.objects import (
     Binder,
     Name,
     PROP,
-    W_FVar,
-    W_LevelParam,
-    W_LevelSucc,
+    FVar,
+    LevelParam,
+    LevelSucc,
     _CANON_BIT,
 )
 
@@ -41,11 +41,11 @@ INVALID = 0
 #: theorem AST subtrees across warm epochs.
 _ANON_BINDER = Binder.default(Name.ANONYMOUS, PROP)
 
-#: Shared sentinel `W_FVar` stored in `TermStore.leaves` for anonymous binder
-#: openings when `record_nodes=False`, avoiding per-binder `W_FVar` allocations
+#: Shared sentinel `FVar` stored in `TermStore.leaves` for anonymous binder
+#: openings when `record_nodes=False`, avoiding per-binder `FVar` allocations
 #: and `_fvar_uid` hash insertions; `export_term` lazily materializes a unique
-#: `W_FVar` if ever exported.
-_ANON_FVAR = W_FVar(_ANON_BINDER)
+#: `FVar` if ever exported.
+_ANON_FVAR = FVar(_ANON_BINDER)
 
 
 @always_inline
@@ -77,7 +77,7 @@ def leaf_handle(j):
 #
 # Five words per record: kind, three kind-specific fields, and `meta`,
 # which packs `loose_bvar_range << 1 | has_fvar` exactly as a
-# `W_Expr`'s `_packed` upper half does.
+# `Expr`'s `_packed` upper half does.
 
 KIND_APP = 1      # a = fn, b = arg
 KIND_LAMBDA = 2   # a = binder type, b = body; info = the Binder
@@ -257,15 +257,15 @@ _LGEN_MASK = _LGEN_SIZE - 1
 @dont_inline
 def _check_stack_store(label):
     if stack_almost_full():
-        raise W_DeepRecursion(label)
+        raise DeepRecursion(label)
 
 
 @always_inline
 def _subst_lvl_inline(lvl, params, clevels, np):
     if not lvl.has_param:
         return lvl
-    if lvl.__class__ is W_LevelParam:
-        assert isinstance(lvl, W_LevelParam)
+    if lvl.__class__ is LevelParam:
+        assert isinstance(lvl, LevelParam)
         lname = lvl.name
         if np == 1:
             return clevels[0] if lname is params[0] else lvl
@@ -279,11 +279,11 @@ def _subst_lvl_inline(lvl, params, clevels, np):
 
 
 def _subst_level_fast(lvl, params, clevels):
-    """Fast level substitution for `W_LevelParam` without virtual dispatch."""
+    """Fast level substitution for `LevelParam` without virtual dispatch."""
     if not lvl.has_param:
         return lvl
-    if lvl.__class__ is W_LevelParam:
-        assert isinstance(lvl, W_LevelParam)
+    if lvl.__class__ is LevelParam:
+        assert isinstance(lvl, LevelParam)
         lname = lvl.name
         n = len(params)
         if n == 1:
@@ -305,11 +305,11 @@ def _subst_level_fast(lvl, params, clevels):
 
 def _level_subst_eq(lvl, params, clevels, target_lvl):
     """Whether substituting ``params -> clevels`` in ``lvl`` produces a level
-    semantically equal to ``target_lvl``, avoiding `W_LevelSucc` allocation on
+    semantically equal to ``target_lvl``, avoiding `LevelSucc` allocation on
     common `Type u` / `Sort (u + 1)` comparisons."""
-    while lvl.__class__ is W_LevelSucc and target_lvl.__class__ is W_LevelSucc:
-        assert isinstance(lvl, W_LevelSucc)
-        assert isinstance(target_lvl, W_LevelSucc)
+    while lvl.__class__ is LevelSucc and target_lvl.__class__ is LevelSucc:
+        assert isinstance(lvl, LevelSucc)
+        assert isinstance(target_lvl, LevelSucc)
         lvl = lvl.parent
         target_lvl = target_lvl.parent
     sub = _subst_level_fast(lvl, params, clevels)
@@ -350,10 +350,10 @@ _WARM_MAX_NEQ = 1 << 17
 _WARM_MAX_FAILED = 1 << 17
 #: Sentinel stored in `leaf_checked` and `M_CHECKED_GEN` for closed ground
 #: leaves/records proven well-typed under `SAFETY_SAFE`, `group < 0`, zero
-#: `W_LevelParam`s, and `decl.index < current.index`. Valid across all
+#: `LevelParam`s, and `decl.index < current.index`. Valid across all
 #: subsequent monotonic warm declarations even after `check_gen` bumps.
 _CHECKED_PERM = 0x7FFFFFFF
-#: Sentinels stored in `TermStore.leaf_infer[j]` while a `W_Const` leaf stays
+#: Sentinels stored in `TermStore.leaf_infer[j]` while a `Const` leaf stays
 #: on the AST-direct `_infer_app` path. Constants used <= 2 times per warm
 #: epoch never import their `decl.type` (`KIND_FORALL` wrappers and matched
 #: binder domains), while the 3rd application promotes the constant into
@@ -364,7 +364,7 @@ _LEAF_INFER_SEEN = 0x7FFFFFF0
 _LEAF_INFER_PROMOTE = 0x7FFFFFF1
 
 #: Worker-private 4-way set-associative caches for COW-free parallel checking
-#: (`TermStore._cow_mode`), replacing intrusive `W_Expr._cache` writes so
+#: (`TermStore._cow_mode`), replacing intrusive `Expr._cache` writes so
 #: forked workers never dirty shared parent heap pages.
 _COW_P_CAP = 1 << 17
 _COW_P_SET_MASK = _COW_P_CAP - 4
@@ -386,7 +386,7 @@ def _expr_id_hash(e):
 
 def _make_cow_cache_class(name, cap, set_mask, dirty_cap, shift):
     """Import-time factory generating a monomorphic 4-way set-associative
-    COW-free `W_Expr -> handle` cache with compile-time power-of-two sizing."""
+    COW-free `Expr -> handle` cache with compile-time power-of-two sizing."""
 
     class _CowCache(object):
         _attrs_ = ['keys', 'vals', 'dirty', 'dirty_n', 'ovf']

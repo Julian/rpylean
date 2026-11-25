@@ -1,6 +1,6 @@
 """
 Tests for the term store: records, canonical leaves, and the boundary
-to and from `W_Expr`.
+to and from `Expr`.
 """
 
 import pytest
@@ -22,9 +22,9 @@ from rpylean.objects import (
     PROP,
     TYPE,
     Name,
-    W_BVar,
-    W_LitNat,
-    W_LitStr,
+    BVar,
+    LitNat,
+    LitStr,
     forall,
     fun,
     names,
@@ -33,7 +33,7 @@ from rpylean.objects import (
 
 
 f, g, x, y, S = names("f", "g", "x", "y", "S")
-b0, b1, b2, b3_ = W_BVar(0), W_BVar(1), W_BVar(2), W_BVar(3)
+b0, b1, b2, b3_ = BVar(0), BVar(1), BVar(2), BVar(3)
 u = Name.simple("u").level()
 
 
@@ -129,16 +129,16 @@ class TestLeaves(object):
         c1 = Name.simple("Nat").const()
         c2 = Name.simple("Nat").const()
         assert store.import_term(c1) == store.import_term(c2)
-        assert store.import_term(W_LitNat.int(5)) == store.import_term(W_LitNat.int(5))
-        assert store.import_term(W_LitNat.int(5)) != store.import_term(W_LitNat.int(6))
-        assert store.import_term(W_LitStr("a")) == store.import_term(W_LitStr("a"))
+        assert store.import_term(LitNat.int(5)) == store.import_term(LitNat.int(5))
+        assert store.import_term(LitNat.int(5)) != store.import_term(LitNat.int(6))
+        assert store.import_term(LitStr("a")) == store.import_term(LitStr("a"))
         assert store.import_term(TYPE) == store.import_term(u.succ().sort()) or True
         assert store.import_term(PROP) != store.import_term(TYPE)
 
     def test_bvars_by_index(self, store):
-        assert store.import_term(W_BVar(3)) == store.import_term(W_BVar(3))
-        assert store.import_term(W_BVar(3)) != store.import_term(W_BVar(4))
-        h = store.import_term(W_BVar(3))
+        assert store.import_term(BVar(3)) == store.import_term(BVar(3))
+        assert store.import_term(BVar(3)) != store.import_term(BVar(4))
+        h = store.import_term(BVar(3))
         assert is_leaf(h)
         assert store.bvar_id(h) == 3
         assert store.bvar(3) == h
@@ -189,7 +189,7 @@ class TestRecords(object):
         assert store.kind(hp) == KIND_PROJ
         assert store.field_b(hp) == 1
         assert store.name_of(hp) is S
-        let = x.let(type=NAT, value=W_LitNat.int(1), body=f.const().app(b0))
+        let = x.let(type=NAT, value=LitNat.int(1), body=f.const().app(b0))
         hl = roundtrip(store, let)
         assert store.kind(hl) == KIND_LET
         assert store.loose_bvar_range(hl) == 0
@@ -497,7 +497,7 @@ class TestU32Map(object):
             h1_term = s1.import_term(term)
             h1_fv = s1.leaf_for(fv)
             assert s1.has_fvar_leaf(fv)
-            # Importing into a second store overwrites W_Expr._cache,
+            # Importing into a second store overwrites Expr._cache,
             # but s1 must still preserve canonical handles and FVar identity!
             h2_term = s2.import_term(term)
             h2_fv = s2.leaf_for(fv)
@@ -547,12 +547,12 @@ class TestU32Map(object):
 
     def test_lgen_cache_reuse_and_reset_isolation(self):
         from rpylean.machine import TermStore
-        from rpylean.objects import W_LEVEL_ZERO
+        from rpylean.objects import LEVEL_ZERO
         u = Name.simple("u")
         v = Name.simple("v")
         u_lvl = u.as_level_param()
         v_lvl = v.as_level_param()
-        l1 = W_LEVEL_ZERO.succ()
+        l1 = LEVEL_ZERO.succ()
         shared = f.const([u_lvl]).app(u_lvl.sort())
         d1 = Name.simple("D1").axiom(levels=[u], type=shared)
         d2 = Name.simple("D2").axiom(levels=[u], type=g.const([u_lvl]).app(shared))
@@ -562,22 +562,22 @@ class TestU32Map(object):
         )
         store = TermStore(None, capacity=16)
         try:
-            h1_0 = store.import_const_term(d1.name.const([W_LEVEL_ZERO]), d1, d1.type)
+            h1_0 = store.import_const_term(d1.name.const([LEVEL_ZERO]), d1, d1.type)
             h1_1 = store.import_const_term(d1.name.const([l1]), d1, d1.type)
             assert h1_0 != h1_1
-            h2_0 = store.import_const_term(d2.name.const([W_LEVEL_ZERO]), d2, d2.type)
+            h2_0 = store.import_const_term(d2.name.const([LEVEL_ZERO]), d2, d2.type)
             assert store.field_b(h2_0) == h1_0
             h2_1 = store.import_const_term(d2.name.const([l1]), d2, d2.type)
             assert store.field_b(h2_1) == h1_1
-            h3_01 = store.import_const_term(d3.name.const([W_LEVEL_ZERO, l1]), d3, d3.type)
-            h3_10 = store.import_const_term(d3.name.const([l1, W_LEVEL_ZERO]), d3, d3.type)
+            h3_01 = store.import_const_term(d3.name.const([LEVEL_ZERO, l1]), d3, d3.type)
+            h3_10 = store.import_const_term(d3.name.const([l1, LEVEL_ZERO]), d3, d3.type)
             assert h3_01 != h3_10
-            assert store.import_const_term(d3.name.const([W_LEVEL_ZERO, l1]), d3, d3.type) == h3_01
+            assert store.import_const_term(d3.name.const([LEVEL_ZERO, l1]), d3, d3.type) == h3_01
             # Reset invalidates _lgen1/_lgen2 cleanly
             store.reset()
-            h1_0_after = store.import_const_term(d1.name.const([W_LEVEL_ZERO]), d1, d1.type)
+            h1_0_after = store.import_const_term(d1.name.const([LEVEL_ZERO]), d1, d1.type)
             assert store.export_term(h1_0_after).syntactic_eq(
-                f.const([W_LEVEL_ZERO]).app(W_LEVEL_ZERO.sort()),
+                f.const([LEVEL_ZERO]).app(LEVEL_ZERO.sort()),
             )
         finally:
             store.free()
@@ -661,7 +661,7 @@ class TestU32Map(object):
 
     def test_recursive_rec_rule_simple_minor(self):
         from rpylean._analyses import simple_minor
-        from rpylean.objects import W_RecRule, W_BVar, W_Lambda, W_LEVEL_ZERO
+        from rpylean.objects import RecRule, BVar, Lambda, LEVEL_ZERO
         u = Name.simple("u")
         v = Name.simple("v")
         rec_name = Name.from_str("MyList.rec")
@@ -671,7 +671,7 @@ class TestU32Map(object):
         def wrap_lams(n, body):
             cur = body
             for _ in range(n):
-                cur = W_Lambda(b, cur)
+                cur = Lambda(b, cur)
             return cur
 
         # Standard List.cons rule:
@@ -679,27 +679,27 @@ class TestU32Map(object):
         #   cons hd tl (MyList.rec.{u,v} α motive nil cons tl)
         rec_const = rec_name.const([u.as_level_param(), v.as_level_param()])
         rec_call = (
-            rec_const.app(W_BVar(5)).app(W_BVar(4))
-            .app(W_BVar(3)).app(W_BVar(2)).app(W_BVar(0))
+            rec_const.app(BVar(5)).app(BVar(4))
+            .app(BVar(3)).app(BVar(2)).app(BVar(0))
         )
-        rhs = wrap_lams(6, W_BVar(2).app(W_BVar(1)).app(W_BVar(0)).app(rec_call))
-        rule = W_RecRule(Name.from_str("MyList.cons"), 2, rhs)
+        rhs = wrap_lams(6, BVar(2).app(BVar(1)).app(BVar(0)).app(rec_call))
+        rule = RecRule(Name.from_str("MyList.cons"), 2, rhs)
         assert simple_minor(rule, rec_decl, 1, 1, 2, 0) == 1
         assert rule._rec_fields == [1]
 
         # Indexed recursor rejects recursive fast path
-        rule_idx = W_RecRule(Name.from_str("MyList.cons"), 2, rhs)
+        rule_idx = RecRule(Name.from_str("MyList.cons"), 2, rhs)
         assert simple_minor(rule_idx, rec_decl, 1, 1, 2, 1) == -1
         assert rule_idx._rec_fields is None
 
         # Wrong universe levels on recursive call rejects fast path
         bad_rec = rec_name.const([v.as_level_param(), u.as_level_param()])
         bad_call = (
-            bad_rec.app(W_BVar(5)).app(W_BVar(4))
-            .app(W_BVar(3)).app(W_BVar(2)).app(W_BVar(0))
+            bad_rec.app(BVar(5)).app(BVar(4))
+            .app(BVar(3)).app(BVar(2)).app(BVar(0))
         )
-        bad_rhs = wrap_lams(6, W_BVar(2).app(W_BVar(1)).app(W_BVar(0)).app(bad_call))
-        rule_bad = W_RecRule(Name.from_str("MyList.cons"), 2, bad_rhs)
+        bad_rhs = wrap_lams(6, BVar(2).app(BVar(1)).app(BVar(0)).app(bad_call))
+        rule_bad = RecRule(Name.from_str("MyList.cons"), 2, bad_rhs)
         assert simple_minor(rule_bad, rec_decl, 1, 1, 2, 0) == -1
         assert rule_bad._rec_fields is None
 
@@ -764,7 +764,7 @@ class TestJointCheckAndInferExpected(object):
 
     def test_check_value_joint_accepts_and_fallbacks(self):
         from rpylean.environment import Environment, TypeChecker
-        from rpylean.exceptions import W_NotAProp, W_NotASort, W_TypeError
+        from rpylean.exceptions import NotAProp, NotASort, TypeMismatch
 
         nat_decl = Name.simple("Nat").inductive(type=TYPE)
         mynat_name = Name.simple("MyNat")
@@ -793,24 +793,24 @@ class TestJointCheckAndInferExpected(object):
             prop_val = fun(x.binder(type=PROP))(fun(y.binder(type=b0))(b0))
             assert m.check_value(prop_ty, prop_val, True) is None
 
-            # Theorem (prop=True) with Type codomain returns W_NotAProp
+            # Theorem (prop=True) with Type codomain returns NotAProp
             err = m.check_value(
                 forall(x.binder(type=NAT))(NAT),
                 fun(x.binder(type=NAT))(b0),
                 True,
             )
-            assert isinstance(err, W_NotAProp)
+            assert isinstance(err, NotAProp)
 
-            # Type mismatch falls back and returns W_TypeError
+            # Type mismatch falls back and returns TypeMismatch
             err = m.check_value(
                 forall(x.binder(type=NAT))(PROP),
                 fun(x.binder(type=NAT))(b0),
                 False,
             )
-            assert isinstance(err, W_TypeError)
+            assert isinstance(err, TypeMismatch)
 
-            # Non-sort codomain falls back and raises W_NotASort
-            with pytest.raises(W_NotASort):
+            # Non-sort codomain falls back and raises NotASort
+            with pytest.raises(NotASort):
                 m.check_value(
                     forall(x.binder(type=NAT))(b0),
                     fun(x.binder(type=NAT))(b0),
@@ -822,7 +822,7 @@ class TestJointCheckAndInferExpected(object):
     def test_inst_eq_inst_buf_and_nested_expected_pat(self):
         from rpylean.environment import Environment, TypeChecker
         from rpylean.machine import TermStore
-        from rpylean.exceptions import W_TypeError
+        from rpylean.exceptions import TypeMismatch
 
         # 1. Unit test TermStore.inst_eq_inst_buf across apps, binders, proj, let
         store = TermStore(None, capacity=32)
@@ -892,8 +892,8 @@ class TestJointCheckAndInferExpected(object):
                 forall(y.binder(type=b1))(
                     forall(y.binder(type=b2))(
                         forall(y.binder(type=eq_n.const().app(b3_, b2, b1)))(
-                            forall(y.binder(type=eq_n.const().app(W_BVar(4), b2, b1)))(
-                                eq_n.const().app(W_BVar(5), W_BVar(4), b2),
+                            forall(y.binder(type=eq_n.const().app(BVar(4), b2, b1)))(
+                                eq_n.const().app(BVar(5), BVar(4), b2),
                             ),
                         ),
                     ),
@@ -933,9 +933,9 @@ class TestJointCheckAndInferExpected(object):
             step1_h = s.import_term(step1)
             assert m.infer(step1_h, True) == s.import_term(eq_n.const().app(A, v1, v2))
 
-            # Mismatched proof still raises W_TypeError.
+            # Mismatched proof still raises TypeMismatch.
             bad = trans_n.const().app(A, v1, v2, v3, step1, h12.name.const())
-            with pytest.raises(W_TypeError):
+            with pytest.raises(TypeMismatch):
                 m.infer(s.import_term(bad), True)
         finally:
             tc.free()
@@ -944,9 +944,9 @@ class TestJointCheckAndInferExpected(object):
         from rpylean.environment import Environment
         from rpylean.exceptions import (
             UndeclaredLevelParam,
-            W_InvalidDeclaration,
-            W_NotYetDeclared,
-            W_UnsafeReference,
+            InvalidDeclaration,
+            NotYetDeclared,
+            UnsafeReference,
         )
         from rpylean.machine import M_CHECKED_GEN, MEMO_SLOTS, _CHECKED_PERM, rec_index, _s32
         from rpylean.objects import (
@@ -1015,7 +1015,7 @@ class TestJointCheckAndInferExpected(object):
         ])
         assert env.type_check_one(d1, measure=False).error is None
         res_lvl = env.type_check_one(d2_bad, measure=False)
-        assert isinstance(res_lvl.error, W_InvalidDeclaration)
+        assert isinstance(res_lvl.error, InvalidDeclaration)
         assert isinstance(res_lvl.error.inner, UndeclaredLevelParam)
 
         # Safe cohort reuse & _CHECKED_PERM preservation across check_gen bump
@@ -1032,25 +1032,25 @@ class TestJointCheckAndInferExpected(object):
         assert _SPARE.machine.check_gen == g_after_d3 + 1  # [u] -> [] bumped check_gen
         assert _s32(_SPARE.machine.store.memos[rec_index(h_ground) * MEMO_SLOTS + M_CHECKED_GEN]) == _CHECKED_PERM
 
-        # Unsafe -> Safe boundary must reject W_UnsafeReference
+        # Unsafe -> Safe boundary must reject UnsafeReference
         assert env.type_check_one(d6_unsafe, measure=False).error is None
         res_unsafe = env.type_check_one(d7_safe_bad, measure=False)
-        assert isinstance(res_unsafe.error, W_UnsafeReference)
+        assert isinstance(res_unsafe.error, UnsafeReference)
 
-        # Out-of-order check must reset and reject W_NotYetDeclared
+        # Out-of-order check must reset and reject NotYetDeclared
         assert env.type_check_one(d_late_ok, measure=False).error is None
         res_order = env.type_check_one(d_early_bad, measure=False)
-        assert isinstance(res_order.error, W_NotYetDeclared)
+        assert isinstance(res_order.error, NotYetDeclared)
 
     def test_const_leaf1_and_2_direct_dedup_and_normalization(self, store):
-        from rpylean.objects import W_LEVEL_ZERO
+        from rpylean.objects import LEVEL_ZERO
         u_l = Name.simple("u").as_level_param()
         v_l = Name.simple("v").as_level_param()
-        l1 = W_LEVEL_ZERO.succ()
+        l1 = LEVEL_ZERO.succ()
         # Non-normalized max(0, u) must canonicalize to the exact same leaf as u.
         h_u = store.leaf_for(f.const([u_l]))
         assert store._const_leaf1(f, u_l) == h_u
-        assert store._const_leaf1(f, W_LEVEL_ZERO.max(u_l)) == h_u
+        assert store._const_leaf1(f, LEVEL_ZERO.max(u_l)) == h_u
         # Miss path inserts and subsequent call hits without allocating a new leaf.
         nleaves_before = store.nleaves
         h_l1 = store._const_leaf1(f, l1)
@@ -1059,7 +1059,7 @@ class TestJointCheckAndInferExpected(object):
         assert store.leaf_for(f.const([l1])) == h_l1
         # 2-level direct lookup and normalization
         h2 = store._const_leaf2(g, u_l, l1)
-        assert store._const_leaf2(g, W_LEVEL_ZERO.max(u_l), W_LEVEL_ZERO.max(l1)) == h2
+        assert store._const_leaf2(g, LEVEL_ZERO.max(u_l), LEVEL_ZERO.max(l1)) == h2
         assert store.leaf_for(g.const([u_l, l1])) == h2
         assert store._const_leaf2(g, l1, u_l) != h2
 
@@ -1121,7 +1121,7 @@ class TestJointCheckAndInferExpected(object):
 
     def test_infer_expected_let_and_lambda_closed_and_open(self):
         from rpylean.environment import Environment, TypeChecker
-        from rpylean.exceptions import W_TypeError
+        from rpylean.exceptions import TypeMismatch
 
         nat_decl = Name.simple("Nat").inductive(type=TYPE)
         a_decl = Name.simple("a").axiom(type=NAT)
@@ -1242,7 +1242,7 @@ class TestJointCheckAndInferExpected(object):
                     a_decl.name.const(),
                 ),
             )
-            with pytest.raises(W_TypeError):
+            with pytest.raises(TypeMismatch):
                 m.infer(bad_app, True)
         finally:
             tc.free()
@@ -1394,17 +1394,17 @@ class TestJointCheckAndInferExpected(object):
         from rpylean.environment import Environment, TypeChecker
         from rpylean.objects import (
             PROP,
-            W_LEVEL_ZERO,
+            LEVEL_ZERO,
         )
 
         u_name = Name.simple("u")
         u_lvl = u_name.as_level_param()
         sort_u = u_lvl.sort()
         type_u = u_lvl.succ().sort()
-        l0 = W_LEVEL_ZERO
-        l1 = W_LEVEL_ZERO.succ()
-        b3 = W_BVar(3)
-        b4 = W_BVar(4)
+        l0 = LEVEL_ZERO
+        l1 = LEVEL_ZERO.succ()
+        b3 = BVar(3)
+        b4 = BVar(4)
 
         nat_decl = Name.simple("Nat").inductive(type=TYPE)
         # Transparent identity wrapper `outParam.{u} (α : Sort u) : Sort u := α`
@@ -1451,7 +1451,7 @@ class TestJointCheckAndInferExpected(object):
                 y.binder(type=forall(Name.simple("T").binder(type=TYPE))(b0)),
             )(NAT),
         )
-        # Tail definition returning a W_ForAll with a Prop binder:
+        # Tail definition returning a ForAll with a Prop binder:
         # `NeedsProp (P : Prop) : Type := P → Nat`
         # `useNeeds (P : Prop) : NeedsProp P` -> bit 0 = 0 (P : Prop is in Type 0), bit 1 = 1!
         needs_name = Name.simple("NeedsProp")
@@ -1543,7 +1543,7 @@ class TestJointCheckAndInferExpected(object):
 
     def test_try_proj_nested_ctor_fusion_and_cache(self):
         from rpylean.environment import Environment, TypeChecker
-        from rpylean.objects import W_Const
+        from rpylean.objects import Const
 
         nat_decl = Name.simple("Nat").inductive(type=TYPE)
         a_decl = Name.simple("a").axiom(type=NAT)
@@ -1681,7 +1681,7 @@ class TestJointCheckAndInferExpected(object):
             assert store.nrecs == nrecs_before
             # Verify `deadFn` was never even imported as a leaf!
             assert all(
-                not (isinstance(le, W_Const) and le.name.syntactic_eq(dead_fn.name))
+                not (isinstance(le, Const) and le.name.syntactic_eq(dead_fn.name))
                 for le in store.leaves
             )
 
@@ -1711,8 +1711,8 @@ class TestJointCheckAndInferExpected(object):
     def test_infer_app_unchecked_strips_forall_domains(self):
         from rpylean.environment import Environment, TypeChecker
         from rpylean.machine import _s32, leaf_index
-        from rpylean.exceptions import W_NotAFunction, W_TypeError
-        from rpylean.objects import W_Const
+        from rpylean.exceptions import NotAFunction, TypeMismatch
+        from rpylean.objects import Const
 
         u_n = Name.simple("u")
         u_l = u_n.as_level_param()
@@ -1754,7 +1754,7 @@ class TestJointCheckAndInferExpected(object):
                 y.binder(type=dead2.name.const().app(b0)),
             )(b1),
         )
-        # 4. Alias-headed constant (0 < k < n) where body unfolds to W_ForAll
+        # 4. Alias-headed constant (0 < k < n) where body unfolds to ForAll
         alias_ty = Name.simple("AliasTy").definition(
             type=forall(x.binder(type=NAT))(TYPE),
             value=fun(x.binder(type=NAT))(
@@ -1782,7 +1782,7 @@ class TestJointCheckAndInferExpected(object):
                 y.binder(type=dead_poly.name.const([u_l]).app(b0)),
             )(res_poly.name.const([u_l]).app(b1)),
         )
-        # 7. Non-function alias (for W_NotAFunction check on 0 < k < n)
+        # 7. Non-function alias (for NotAFunction check on 0 < k < n)
         f_nonfn = Name.simple("fNonFn").axiom(
             type=forall(x.binder(type=dead1.name.const()))(NAT),
         )
@@ -1811,7 +1811,7 @@ class TestJointCheckAndInferExpected(object):
             h_f1 = store.import_term(f1.name.const().app(A))
             assert m.infer(h_f1, False) == store.import_term(res1_decl.name.const().app(A))
 
-            # Direct W_BVar return allocates zero records
+            # Direct BVar return allocates zero records
             h_rb = store.import_term(ret_bvar.name.const().app(NAT, A))
             nrecs_before = store.nrecs
             assert m.infer(h_rb, False) == h_nat
@@ -1836,17 +1836,17 @@ class TestJointCheckAndInferExpected(object):
             # None of the dead binder-domain constants were ever imported!
             dead_names = {dead1.name, dead2.name, dead_poly.name}
             assert all(
-                not (isinstance(le, W_Const) and any(le.name.syntactic_eq(d) for d in dead_names))
+                not (isinstance(le, Const) and any(le.name.syntactic_eq(d) for d in dead_names))
                 for le in store.leaves
             )
 
-            # W_NotAFunction when 0 < k < n and remaining target is not a Pi
+            # NotAFunction when 0 < k < n and remaining target is not a Pi
             h_nonfn = store.import_term(f_nonfn.name.const().app(A, B))
-            with pytest.raises(W_NotAFunction):
+            with pytest.raises(NotAFunction):
                 m.infer(h_nonfn, False)
 
             # Soundness: check=True on f2 a b MUST check binder domain DeadDom1 != Nat and fail!
-            with pytest.raises(W_TypeError):
+            with pytest.raises(TypeMismatch):
                 m.infer(h_f2, True)
         finally:
             tc.free()
@@ -1854,11 +1854,11 @@ class TestJointCheckAndInferExpected(object):
     def test_check_value_joint_ast_skips_bvar_records_and_reuses_top_fvars(self):
         from rpylean.environment import Environment, TypeChecker
         from rpylean.machine import KIND_FORALL, KIND_LAMBDA
-        from rpylean.exceptions import W_TypeError, W_UnsafeReference
+        from rpylean.exceptions import TypeMismatch, UnsafeReference
         from rpylean.objects import (
             SAFETY_SAFE,
             SAFETY_UNSAFE,
-            W_BVar,
+            BVar,
         )
 
         nat_decl = Name.simple("Nat").inductive(type=TYPE)
@@ -1934,7 +1934,7 @@ class TestJointCheckAndInferExpected(object):
         try:
             store = m.store
             # Checking ty_outer/val_outer directly on AST creates ZERO outer
-            # KIND_LAMBDA records and imports ZERO W_BVar leaves for the body!
+            # KIND_LAMBDA records and imports ZERO BVar leaves for the body!
             assert m.check_value(ty_outer, val_outer, True) is None
             for i in range(1, store.nrecs):
                 assert store.kind(i << 1) != KIND_LAMBDA
@@ -1951,7 +1951,7 @@ class TestJointCheckAndInferExpected(object):
                 ),
                 True,
             )
-            assert isinstance(bad_eq, W_TypeError)
+            assert isinstance(bad_eq, TypeMismatch)
 
             # Inner lambda/let with shared depth>0 DAG nodes works cleanly.
             assert m.check_value(ty_inner, val_inner, True) is None
@@ -1962,7 +1962,7 @@ class TestJointCheckAndInferExpected(object):
         # Cross-declaration warm reuse & safety boundary
         assert env.type_check_one(d_unsafe, measure=False).error is None
         res_bad = env.type_check_one(d_safe_bad, measure=False)
-        assert isinstance(res_bad.error, W_UnsafeReference)
+        assert isinstance(res_bad.error, UnsafeReference)
         assert env.type_check_one(d_safe_ok1, measure=False).error is None
         from rpylean.machine import _SPARE
         recs_after_1 = _SPARE.machine.store.nrecs
@@ -1972,7 +1972,7 @@ class TestJointCheckAndInferExpected(object):
 
     def test_proj_lazy_eq_skips_ctor_body_unfold(self):
         from rpylean.environment import Environment, TypeChecker
-        from rpylean.objects import W_Const
+        from rpylean.objects import Const
 
         nat_decl = Name.simple("Nat").inductive(type=TYPE)
         a_decl = Name.simple("a").axiom(type=NAT)
@@ -2018,7 +2018,7 @@ class TestJointCheckAndInferExpected(object):
             # Neither deadJunk1 nor deadJunk2 was ever imported!
             assert all(
                 not (
-                    isinstance(le, W_Const)
+                    isinstance(le, Const)
                     and (le.name.syntactic_eq(dead1.name) or le.name.syntactic_eq(dead2.name))
                 )
                 for le in store.leaves
@@ -2028,7 +2028,7 @@ class TestJointCheckAndInferExpected(object):
 
     def test_try_proj_transitive_ctor_body_delegation(self):
         from rpylean.environment import Environment, TypeChecker
-        from rpylean.objects import W_Const
+        from rpylean.objects import Const
 
         u_n = Name.simple("u")
         u_l = u_n.as_level_param()
@@ -2193,7 +2193,7 @@ class TestJointCheckAndInferExpected(object):
             # Verify NONE of deadProof1/2/3 or deadLet were ever imported!
             dead_names = [dead1.name, dead2.name, dead3.name, dead_let.name]
             assert all(
-                not (isinstance(le, W_Const) and any(le.name.syntactic_eq(dn) for dn in dead_names))
+                not (isinstance(le, Const) and any(le.name.syntactic_eq(dn) for dn in dead_names))
                 for le in store.leaves
             )
 
@@ -2203,7 +2203,7 @@ class TestJointCheckAndInferExpected(object):
 
             # 7. Self-recursive cycle terminates cleanly with _NO_CTOR_BODY (m == -1).
             from rpylean._analyses import init_ctor_body
-            assert init_ctor_body(cyc.w_kind, tc.declarations).m == -1
+            assert init_ctor_body(cyc.kind, tc.declarations).m == -1
         finally:
             tc.free()
 
@@ -2211,10 +2211,10 @@ class TestJointCheckAndInferExpected(object):
         from rpylean.environment import Environment, TypeChecker
         from rpylean.exceptions import (
             UndeclaredLevelParam,
-            W_InvalidDeclaration,
-            W_NotYetDeclared,
-            W_TypeError,
-            W_UnsafeReference,
+            InvalidDeclaration,
+            NotYetDeclared,
+            TypeMismatch,
+            UnsafeReference,
         )
         from rpylean.machine import (
             KIND_FORALL, _LEAF_INFER_PROMOTE, _LEAF_INFER_SEEN, _s32, leaf_index,
@@ -2222,7 +2222,7 @@ class TestJointCheckAndInferExpected(object):
         from rpylean.objects import (
             SAFETY_SAFE,
             SAFETY_UNSAFE,
-            W_LEVEL_ZERO,
+            LEVEL_ZERO,
         )
 
         u_n = Name.simple("u")
@@ -2252,15 +2252,15 @@ class TestJointCheckAndInferExpected(object):
         )
         # 1-arg constant `f1 (x : Box.{0} Nat) : Res.{0} Nat a`
         f1_decl = Name.simple("f1").axiom(
-            type=forall(x.binder(type=box_decl.name.const([W_LEVEL_ZERO]).app(NAT)))(
-                res_decl.name.const([W_LEVEL_ZERO]).app(NAT, a_decl.name.const()),
+            type=forall(x.binder(type=box_decl.name.const([LEVEL_ZERO]).app(NAT)))(
+                res_decl.name.const([LEVEL_ZERO]).app(NAT, a_decl.name.const()),
             ),
         )
-        # Alias-headed constant (mid-spine non-W_ForAll)
+        # Alias-headed constant (mid-spine non-ForAll)
         alias_ty = Name.simple("AliasPi").definition(
             type=forall(x.binder(type=NAT))(TYPE),
             value=fun(x.binder(type=NAT))(
-                forall(y.binder(type=NAT))(res_decl.name.const([W_LEVEL_ZERO]).app(NAT, b1)),
+                forall(y.binder(type=NAT))(res_decl.name.const([LEVEL_ZERO]).app(NAT, b1)),
             ),
         )
         f_alias = Name.simple("fAlias").axiom(
@@ -2272,7 +2272,7 @@ class TestJointCheckAndInferExpected(object):
         )
         # Def-eq non-structural domain (`fNat (x : Nat) : Nat`)
         fnat_decl = Name.simple("fNat").axiom(type=forall(x.binder(type=NAT))(NAT))
-        bx_nat = Name.simple("bxNat").axiom(type=box_decl.name.const([W_LEVEL_ZERO]).app(NAT))
+        bx_nat = Name.simple("bxNat").axiom(type=box_decl.name.const([LEVEL_ZERO]).app(NAT))
         unsafe_fn = Name.simple("uFn").axiom(
             type=forall(x.binder(type=NAT))(NAT), is_unsafe=True,
         )
@@ -2300,8 +2300,8 @@ class TestJointCheckAndInferExpected(object):
             store = m.store
             A = a_decl.name.const()
             BX = bx_nat.name.const()
-            pf_app = store.import_term(pf_decl.name.const([W_LEVEL_ZERO]).app(NAT, BX, A))
-            exp = store.import_term(res_decl.name.const([W_LEVEL_ZERO]).app(NAT, A))
+            pf_app = store.import_term(pf_decl.name.const([LEVEL_ZERO]).app(NAT, BX, A))
+            exp = store.import_term(res_decl.name.const([LEVEL_ZERO]).app(NAT, A))
             # Pre-infer arguments so we measure strictly `_infer_app_const_ast_buf` allocations.
             for leaf_e in [NAT, BX, A]:
                 m.infer(store.import_term(leaf_e), True)
@@ -2309,15 +2309,15 @@ class TestJointCheckAndInferExpected(object):
             assert m.infer_expected(pf_app, exp) == exp
             # ZERO new records allocated for pf's entire `decl.type`!
             assert store.nrecs == nrecs_before
-            pf_head = store.import_term(pf_decl.name.const([W_LEVEL_ZERO]))
+            pf_head = store.import_term(pf_decl.name.const([LEVEL_ZERO]))
             assert _s32(store.leaf_infer[leaf_index(pf_head)]) == _LEAF_INFER_SEEN
             # Applications 2..6 stay on AST-direct; the 7th promotes `leaf_infer`
             # to a real imported handle (`0 < li < _LEAF_INFER_SEEN`).
             from rpylean.machine import M_CHECKED_GEN, M_INFER, MEMO_SLOTS, _u32, rec_index
             expected_my = store.import_term(
-                res_decl.name.const([W_LEVEL_ZERO]).app(NAT, a_my.name.const()),
+                res_decl.name.const([LEVEL_ZERO]).app(NAT, a_my.name.const()),
             )
-            pf_app2 = store.import_term(pf_decl.name.const([W_LEVEL_ZERO]).app(NAT, BX, a_my.name.const()))
+            pf_app2 = store.import_term(pf_decl.name.const([LEVEL_ZERO]).app(NAT, BX, a_my.name.const()))
             mb2 = rec_index(pf_app2) * MEMO_SLOTS
             for step in range(1, _LEAF_INFER_PROMOTE - _LEAF_INFER_SEEN + 1):
                 store.memos[mb2 + M_CHECKED_GEN] = _u32(0)
@@ -2349,21 +2349,21 @@ class TestJointCheckAndInferExpected(object):
             h_ho = store.import_term(ho_decl.name.const().app(fun(x.binder(type=NAT))(b0)))
             assert m.infer(h_ho, True) == store.import_term(NAT)
 
-            # Ill-typed argument raises W_TypeError!
-            h_bad = store.import_term(pf_decl.name.const([W_LEVEL_ZERO]).app(NAT, A, A))
-            with pytest.raises(W_TypeError):
+            # Ill-typed argument raises TypeMismatch!
+            h_bad = store.import_term(pf_decl.name.const([LEVEL_ZERO]).app(NAT, A, A))
+            with pytest.raises(TypeMismatch):
                 m.infer(h_bad, True)
             h_bad1 = store.import_term(f1_decl.name.const().app(A))
-            with pytest.raises(W_TypeError):
+            with pytest.raises(TypeMismatch):
                 m.infer(h_bad1, True)
         finally:
             tc.free()
 
         # Soundness checks: unsafe reference, undeclared level param, out-of-order decl!
-        assert isinstance(env.type_check_one(d_safe_bad_unsafe, measure=False).error, W_UnsafeReference)
+        assert isinstance(env.type_check_one(d_safe_bad_unsafe, measure=False).error, UnsafeReference)
         err_lvl = env.type_check_one(d_bad_lvl, measure=False).error
-        assert isinstance(err_lvl, W_InvalidDeclaration) and isinstance(err_lvl.inner, UndeclaredLevelParam)
-        assert isinstance(env.type_check_one(d_early, measure=False).error, W_NotYetDeclared)
+        assert isinstance(err_lvl, InvalidDeclaration) and isinstance(err_lvl.inner, UndeclaredLevelParam)
+        assert isinstance(env.type_check_one(d_early, measure=False).error, NotYetDeclared)
 
     def test_import_const_subst_buf_and_adaptive_one_shot_unfold(self):
         from rpylean.environment import Environment, TypeChecker
@@ -2430,7 +2430,7 @@ class TestJointCheckAndInferExpected(object):
             store.spine_push(store.bvar(0))  # n = BVar(0) (open!)
             store.spine_push(store.import_term(v_l.sort()))  # α = Sort v
             try:
-                inner_body = poly_def.w_kind.value.body.body
+                inner_body = poly_def.kind.value.body.body
                 res_open = store.import_const_subst_buf(
                     poly_def.name.const([v_l]), poly_def, inner_body, sm, 2,
                 )
@@ -2475,12 +2475,12 @@ class TestJointCheckAndInferExpected(object):
             cached_fh = m._proj_field_cache.get(pkey, 0)
             assert 0 < cached_fh < _LEAF_INFER_SEEN
 
-            # 4. ast_inst_eq_buf comparing W_LitNat / W_LitStr against a different
-            #    leaf class (e.g. W_Const) must return False rather than asserting.
+            # 4. ast_inst_eq_buf comparing LitNat / LitStr against a different
+            #    leaf class (e.g. Const) must return False rather than asserting.
             from rpython.rlib.rbigint import rbigint
-            from rpylean.objects import W_LitNat, W_LitStr
-            lit0 = W_LitNat(rbigint.fromint(0))
-            lits = W_LitStr("hi")
+            from rpylean.objects import LitNat, LitStr
+            lit0 = LitNat(rbigint.fromint(0))
+            lits = LitStr("hi")
             h_lit0 = store.import_term(lit0)
             h_lits = store.import_term(lits)
             assert not store.ast_inst_eq_buf(lit0, [], [], 0, 0, h_a)
@@ -2509,9 +2509,9 @@ class TestJointCheckAndInferExpected(object):
         from rpython.rlib.rbigint import rbigint
         from rpylean.environment import Environment, TypeChecker
         from rpylean.machine import _LF_CASES, leaf_index
-        from rpylean.objects import W_BVar, W_LEVEL_ZERO, W_LitNat, W_RecRule
+        from rpylean.objects import BVar, LEVEL_ZERO, LitNat, RecRule
 
-        b3 = W_BVar(3)
+        b3 = BVar(3)
 
         nat_n = Name.simple("Nat")
         zero_n = nat_n.child("zero")
@@ -2538,8 +2538,8 @@ class TestJointCheckAndInferExpected(object):
         # Nat.rec rules:
         #   zero: fun motive z s => z
         #   succ: fun motive z s n => s n (Nat.rec motive z s n)
-        rule_zero = W_RecRule(ctor_name=zero_n, num_fields=0, rhs=fun(m_b, z_b, s_b)(b1))
-        rule_succ = W_RecRule(
+        rule_zero = RecRule(ctor_name=zero_n, num_fields=0, rhs=fun(m_b, z_b, s_b)(b1))
+        rule_succ = RecRule(
             ctor_name=succ_n,
             num_fields=1,
             rhs=fun(m_b, z_b, s_b, t_b)(
@@ -2597,23 +2597,23 @@ class TestJointCheckAndInferExpected(object):
             F = f_decl.name.const()
             G = g_decl.name.const()
             M = fun(x.binder(type=NAT))(NAT)
-            C = cases_n.const([W_LEVEL_ZERO.succ()])
-            R = recon_n.const([W_LEVEL_ZERO.succ()])
-            MM = match_n.const([W_LEVEL_ZERO.succ()])
+            C = cases_n.const([LEVEL_ZERO.succ()])
+            R = recon_n.const([LEVEL_ZERO.succ()])
+            MM = match_n.const([LEVEL_ZERO.succ()])
 
             # 1. Nat.casesOn on LitNat(0) and LitNat(5) with lambda minor + extra arg
             c_head = store.import_term(C)
             cj = leaf_index(c_head)
-            h_zero = store.import_term(C.app(M, W_LitNat(rbigint.fromint(0)), A, F))
+            h_zero = store.import_term(C.app(M, LitNat(rbigint.fromint(0)), A, F))
             assert m.try_unfold_head(h_zero) == store.import_term(A)
             assert (store.leaf_head_kind[cj] & _LF_CASES) != 0
             assert store.leaf_delta_body[cj] == 0  # body was never even imported!
 
             h_five = store.import_term(
-                C.app(M, W_LitNat(rbigint.fromint(5)), A, fun(x.binder(type=NAT))(F.app(b0))),
+                C.app(M, LitNat(rbigint.fromint(5)), A, fun(x.binder(type=NAT))(F.app(b0))),
             )
             assert m.try_unfold_head(h_five) == store.import_term(
-                F.app(W_LitNat(rbigint.fromint(4))),
+                F.app(LitNat(rbigint.fromint(4))),
             )
 
             # 2. Nat.casesOn on Nat.succ a with extra trailing argument
@@ -2622,11 +2622,11 @@ class TestJointCheckAndInferExpected(object):
                     M, succ_n.const().app(A),
                     fun(x.binder(type=NAT))(b0),
                     fun(x.binder(type=NAT), y.binder(type=NAT))(G.app(b1, b0)),
-                    W_LitNat(rbigint.fromint(9)),
+                    LitNat(rbigint.fromint(9)),
                 ),
             )
             assert m.try_unfold_head(h_extra) == store.import_term(
-                G.app(A, W_LitNat(rbigint.fromint(9))),
+                G.app(A, LitNat(rbigint.fromint(9))),
             )
 
             # 3. Single-scrutinee myMatch delegates straight through Nat.casesOn!
@@ -2643,16 +2643,16 @@ class TestJointCheckAndInferExpected(object):
             unfolded_stuck = m.try_unfold_head(h_stuck)
             assert unfolded_stuck != 0
             assert store.head(unfolded_stuck) == store.import_term(
-                rec_n.const([W_LEVEL_ZERO.succ()]),
+                rec_n.const([LEVEL_ZERO.succ()]),
             )
 
             # 5. Nat.recOn shortcuts zero directly, and falls back to Nat.rec on succ
-            h_r0 = store.import_term(R.app(M, W_LitNat(rbigint.fromint(0)), A, G))
+            h_r0 = store.import_term(R.app(M, LitNat(rbigint.fromint(0)), A, G))
             assert m.try_unfold_head(h_r0) == store.import_term(A)
             h_rs = store.import_term(R.app(M, succ_n.const().app(A), A, G))
             unfolded_rs = m.try_unfold_head(h_rs)
             assert store.head(unfolded_rs) == store.import_term(
-                rec_n.const([W_LEVEL_ZERO.succ()]),
+                rec_n.const([LEVEL_ZERO.succ()]),
             )
         finally:
             tc.free()
@@ -2660,7 +2660,7 @@ class TestJointCheckAndInferExpected(object):
     def test_anon_fvar_leaf_avoids_alloc_and_exports_distinct(self):
         from rpylean.environment import Environment, TypeChecker
         from rpylean.machine import _ANON_FVAR, leaf_index
-        from rpylean.objects import W_FVar
+        from rpylean.objects import FVar
 
         env = Environment.having([NAT.name.axiom(type=TYPE)])
         tc = TypeChecker(env, None)
@@ -2680,10 +2680,10 @@ class TestJointCheckAndInferExpected(object):
             assert store.leaves[leaf_index(fv3)] is _ANON_FVAR
             assert store._fvar_uid.size == 0
             assert store.has_fvar(fv1) and store.loose_bvar_range(fv1) == 0
-            # Lazy materialization on export yields distinct W_FVars.
+            # Lazy materialization on export yields distinct FVars.
             e1 = store.export_term(fv1)
             e2 = store.export_term(fv2)
-            assert isinstance(e1, W_FVar) and isinstance(e2, W_FVar)
+            assert isinstance(e1, FVar) and isinstance(e2, FVar)
             assert e1 is not e2 and e1.id != e2.id
             assert store.export_term(fv1) is e1
         finally:
@@ -2691,8 +2691,8 @@ class TestJointCheckAndInferExpected(object):
 
     def test_ast_lambda_expected_and_lgen_cache(self):
         from rpylean.environment import Environment, TypeChecker
-        from rpylean.exceptions import W_TypeError
-        from rpylean.objects import W_LEVEL_ZERO
+        from rpylean.exceptions import TypeMismatch
+        from rpylean.objects import LEVEL_ZERO
 
         a, b, c, d, e, z = names("a", "b", "c", "d", "e", "z")
         u = Name.simple("u")
@@ -2705,18 +2705,18 @@ class TestJointCheckAndInferExpected(object):
             levels=[u],
         )
         mk_box = Name.simple("mkBox").axiom(
-            type=forall(x.binder(type=u_s))(box_decl.name.const([u_l]).app(W_BVar(0))),
+            type=forall(x.binder(type=u_s))(box_decl.name.const([u_l]).app(BVar(0))),
             levels=[u],
         )
         # Higher-order polymorphic function:
         #   ho.{u} (α : Sort u) (f1 : α -> Box.{u} α) (f2 : α -> α -> α) (f3 : Nat -> Nat) : Box.{u} α
-        box_b1 = box_decl.name.const([u_l]).app(W_BVar(1))
-        box_b3 = box_decl.name.const([u_l]).app(W_BVar(3))
+        box_b1 = box_decl.name.const([u_l]).app(BVar(1))
+        box_b3 = box_decl.name.const([u_l]).app(BVar(3))
         ho_decl = Name.simple("ho").axiom(
             type=forall(x.binder(type=u_s))(
-                forall(y.binder(type=forall(z.binder(type=W_BVar(0)))(box_b1)))(
-                    forall(a.binder(type=forall(b.binder(type=W_BVar(1)))(
-                        forall(c.binder(type=W_BVar(2)))(W_BVar(3)),
+                forall(y.binder(type=forall(z.binder(type=BVar(0)))(box_b1)))(
+                    forall(a.binder(type=forall(b.binder(type=BVar(1)))(
+                        forall(c.binder(type=BVar(2)))(BVar(3)),
                     )))(
                         forall(d.binder(type=forall(e.binder(type=NAT))(NAT)))(
                             box_b3,
@@ -2738,7 +2738,7 @@ class TestJointCheckAndInferExpected(object):
         try:
             m = tc.machine
             store = m.store
-            u1 = W_LEVEL_ZERO.succ()
+            u1 = LEVEL_ZERO.succ()
             box_nat_ast = box_decl.name.const([u_l]).app(NAT)
             h_box_nat = store.import_const_term(
                 box_decl.name.const([u1]), box_decl, box_nat_ast,
@@ -2752,15 +2752,15 @@ class TestJointCheckAndInferExpected(object):
             # Exercising: single-binder open codomain, multi-binder BVar codomain,
             # and non-structural domain fallback (`MyNat` vs `Nat`).
             lam1 = fun(z.binder(type=NAT))(mk_box.name.const([u1]).app(NAT))
-            lam2 = fun(b.binder(type=NAT))(fun(c.binder(type=NAT))(W_BVar(1)))
-            lam3_defeq = fun(e.binder(type=my_nat.name.const()))(W_BVar(0))
+            lam2 = fun(b.binder(type=NAT))(fun(c.binder(type=NAT))(BVar(1)))
+            lam3_defeq = fun(e.binder(type=my_nat.name.const()))(BVar(0))
             app_ok = store.import_term(
                 ho_decl.name.const([u1]).app(NAT, lam1, lam2, lam3_defeq),
             )
             assert m.infer_expected(app_ok, h_box_nat) == h_box_nat
 
             # Already-checked lambda passed again succeeds without re-importing `dom_ast`.
-            lam3_nat = fun(e.binder(type=NAT))(W_BVar(0))
+            lam3_nat = fun(e.binder(type=NAT))(BVar(0))
             h_lam3 = store.import_term(lam3_nat)
             m.infer(h_lam3, True)
             app_ok2 = store.import_term(
@@ -2768,10 +2768,10 @@ class TestJointCheckAndInferExpected(object):
             )
             assert m.infer(app_ok2, True) == h_box_nat
 
-            # Genuine ill-typed lambda argument must still raise W_TypeError!
+            # Genuine ill-typed lambda argument must still raise TypeMismatch!
             lam_bad = fun(y.binder(type=NAT))(NAT)  # returns Type, not Nat!
             h_bad = store.import_term(f_bad_host.name.const().app(lam_bad))
-            with pytest.raises(W_TypeError):
+            with pytest.raises(TypeMismatch):
                 m.infer(h_bad, True)
         finally:
             tc.free()

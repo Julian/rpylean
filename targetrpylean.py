@@ -16,7 +16,7 @@ import rpylean
 
 # Floor the GC nursery to 32 MB.
 #
-# Type-checking allocates aggressively (intermediate W_App / W_Lambda from
+# Type-checking allocates aggressively (intermediate App / Lambda from
 # WHNF, dict resizes in the def_eq cache); on cache-fit-tuned defaults
 # minor GCs dominate measured time. A 32 MB nursery cuts wall time ~29% on
 # our benchmarks vs the 4 MB auto-estimate, and plateaus from there.

@@ -14,13 +14,13 @@ from rpython.rtyper.lltypesystem import lltype
 from rpylean.objects import (
     Name,
     PROP,
-    W_BVar,
-    W_Const,
-    W_FVar,
-    W_LitNat,
-    _mk_w_const,
-    _mk_w_const1,
-    _mk_w_const2,
+    BVar,
+    Const,
+    FVar,
+    LitNat,
+    _mk_const,
+    _mk_const1,
+    _mk_const2,
     _next_cache_gen,
     name_dict,
 )
@@ -107,7 +107,7 @@ class TermStore(object):
     """
     The record arena for one declaration's check: records, the consing
     table over them, the leaf table, and the memoised boundary to and
-    from `W_Expr` in both directions.
+    from `Expr` in both directions.
     """
 
     _attrs_ = [
@@ -159,7 +159,7 @@ class TermStore(object):
         self._bind_span = r_uint(0)
         self._inst_all_closed = -1
         #: Leaves by index; `leaf_meta` mirrors `(loose_bvar_range << 1) | has_fvar`
-        #: in 32 bits (for a `W_BVar(id)`, `leaf_meta == (id + 1) << 1 > 1`, so
+        #: in 32 bits (for a `BVar(id)`, `leaf_meta == (id + 1) << 1 > 1`, so
         #: `id == (leaf_meta >> 1) - 1` without a separate `leaf_bvar` array).
         self.leaf_cap = 1 << 10
         self.leaf_meta = _alloc_u32_uninit(self.leaf_cap)
@@ -172,7 +172,7 @@ class TermStore(object):
         self.leaf_delta = _alloc_i32(self.leaf_cap)
         #: Stripped delta-unfold body for an applied constant leaf:
         #: 0 = uncached, -1 = none, else `(arity << 32) | body_handle` after
-        #: peeling all leading `W_Lambda` binders without importing their types.
+        #: peeling all leading `Lambda` binders without importing their types.
         self.leaf_delta_body = _alloc_words(self.leaf_cap)
         #: Collision chain for unmanaged `_content_head` leaf interning.
         self.leaf_next = _alloc_u32(self.leaf_cap)
@@ -186,12 +186,12 @@ class TermStore(object):
         #: Flat array for small bound-variable leaf handles (`id < 256`).
         self._bvar_arr = _alloc_words(_BVAR_ARR_LEN)
         self._bvar_max = 0
-        #: Per-store `W_FVar._uid -> leaf handle` map (preserves FVar identity
+        #: Per-store `FVar._uid -> leaf handle` map (preserves FVar identity
         #: even when multiple `TermStore`s coexist).
         self._fvar_uid = U32Map(1 << 8, keep_cap=1 << 12)
         #: `(e.hash() & 0x7FFFFFFF or 1) -> first canonical leaf handle`.
         self._content_head = U32Map(1 << 11, keep_cap=1 << 15)
-        #: Unique generation tag stamping `W_Expr._cache` for this store epoch.
+        #: Unique generation tag stamping `Expr._cache` for this store epoch.
         self._store_gen = _next_cache_gen()
         self._import_spine = [None] * 64
         self._import_spine_len = 0
@@ -211,7 +211,7 @@ class TermStore(object):
         self._cs_m = 0
         #: Direct-mapped per-epoch level-substitution generation caches so
         #: polymorphic DAG subterms shared across declarations at the same
-        #: concrete universe levels reuse `W_Expr._cache` hits.
+        #: concrete universe levels reuse `Expr._cache` hits.
         self._lgen1_p = [None] * _LGEN_SIZE
         self._lgen1_l = [None] * _LGEN_SIZE
         self._lgen1_g = _alloc_words(_LGEN_SIZE)
@@ -611,7 +611,7 @@ class TermStore(object):
         return self.names[self.info(h)]
 
     def leaf(self, h):
-        """The `W_Expr` a leaf handle names."""
+        """The `Expr` a leaf handle names."""
         return self.leaves[leaf_index(h)]
 
     @always_inline
@@ -1164,7 +1164,7 @@ class TermStore(object):
         self.leaves[j] = e
         self.leaf_meta[j] = _u32((e._packed >> 32) & 0x07FFFFFF)
         self.leaf_head_kind[j] = _u32(
-            0 if e.__class__ is W_Const else _LF_CLASSIFIED,
+            0 if e.__class__ is Const else _LF_CLASSIFIED,
         )
         self.nleaves = j + 1
         return leaf_handle(j)
@@ -1174,7 +1174,7 @@ class TermStore(object):
             h = self._bvar_arr[id]
             if h != 0:
                 return h
-            h = self._new_leaf(W_BVar(id))
+            h = self._new_leaf(BVar(id))
             self._bvar_arr[id] = h
             if id + 1 > self._bvar_max:
                 self._bvar_max = id + 1
@@ -1182,13 +1182,13 @@ class TermStore(object):
         h = self._bvar_leaves.get(id, 0)
         if h != 0:
             return h
-        h = self._new_leaf(W_BVar(id))
+        h = self._new_leaf(BVar(id))
         self._bvar_leaves[id] = h
         return h
 
     @dont_inline
     def _bvar_leaf_slow(self, e):
-        assert isinstance(e, W_BVar)
+        assert isinstance(e, BVar)
         id = e.id
         h = self._bvar_leaves.get(id, 0)
         if h != 0:
@@ -1199,7 +1199,7 @@ class TermStore(object):
 
     @always_inline
     def _bvar_leaf_fast(self, e):
-        assert isinstance(e, W_BVar)
+        assert isinstance(e, BVar)
         bid = e.id
         if 0 <= bid < _BVAR_ARR_LEN:
             h = self._bvar_arr[bid]
@@ -1231,14 +1231,14 @@ class TermStore(object):
     @always_inline
     def has_fvar_leaf(self, fvar):
         """Whether the free variable ``fvar`` already has a leaf."""
-        assert isinstance(fvar, W_FVar)
+        assert isinstance(fvar, FVar)
         if not self._cow_mode and (fvar._cache >> 32) == self._store_gen:
             return True
         return self._fvar_uid.get(fvar._uid, 0) != 0
 
     def _new_fvar_leaf(self, fvar):
         """Register a free variable known not to have a leaf in this store yet."""
-        assert isinstance(fvar, W_FVar)
+        assert isinstance(fvar, FVar)
         h = self._new_leaf(fvar)
         self._fvar_uid.set(fvar._uid, h)
         gen = self._store_gen
@@ -1248,7 +1248,7 @@ class TermStore(object):
 
     def _new_anon_fvar_leaf(self):
         """Allocate a fresh anonymous free-variable leaf handle when
-        `record_nodes` is false, avoiding GC allocation of `W_FVar` and
+        `record_nodes` is false, avoiding GC allocation of `FVar` and
         `_fvar_uid` hash insertion since no external caller holds a
         reference to it."""
         j = self.nleaves
@@ -1266,7 +1266,7 @@ class TermStore(object):
         variables by index, free variables by identity, everything else
         by content.
         """
-        if e.__class__ is W_BVar:
+        if e.__class__ is BVar:
             return self._bvar_leaf_fast(e)
         gen = self._store_gen
         c = e._cache
@@ -1278,23 +1278,23 @@ class TermStore(object):
 
     @dont_inline
     def _const_leaf1_miss(self, name, nl0):
-        return self.leaf_for(_mk_w_const1(name, nl0))
+        return self.leaf_for(_mk_const1(name, nl0))
 
     @dont_inline
     def _const_leaf2_miss(self, name, nl0, nl1):
-        return self.leaf_for(_mk_w_const2(name, nl0, nl1))
+        return self.leaf_for(_mk_const2(name, nl0, nl1))
 
     @dont_inline
     def _const_leaf3_miss(self, name, nl0, nl1, nl2):
-        return self.leaf_for(_mk_w_const(name, [nl0, nl1, nl2]))
+        return self.leaf_for(_mk_const(name, [nl0, nl1, nl2]))
 
     @dont_inline
     def _const_leaf4_miss(self, name, nl0, nl1, nl2, nl3):
-        return self.leaf_for(_mk_w_const(name, [nl0, nl1, nl2, nl3]))
+        return self.leaf_for(_mk_const(name, [nl0, nl1, nl2, nl3]))
 
     @dont_inline
     def _const_leaf_many(self, e, params, clevels):
-        """Slow path for `W_Const` with >= 5 universe levels."""
+        """Slow path for `Const` with >= 5 universe levels."""
         lvls = e.levels
         nlvls = len(lvls)
         new_lvls = None
@@ -1328,7 +1328,7 @@ class TermStore(object):
     def unapp(self, h):
         """
         ``(head, args)`` for the spine ``h``, args outermost-first (the
-        last argument first), as `W_Expr.unapp` returns them.
+        last argument first), as `Expr.unapp` returns them.
         """
         args = newlist_hint(4)
         recs = self.recs
@@ -1419,20 +1419,20 @@ class TermStore(object):
         return fn
 
     def const_leaf(self, h):
-        """The `W_Const` a leaf handle names, or ``None``."""
+        """The `Const` a leaf handle names, or ``None``."""
         if not is_leaf(h):
             return None
         e = self.leaves[leaf_index(h)]
-        if isinstance(e, W_Const):
+        if isinstance(e, Const):
             return e
         return None
 
     def litnat_leaf(self, h):
-        """The `W_LitNat` a leaf handle names, or ``None``."""
+        """The `LitNat` a leaf handle names, or ``None``."""
         if not is_leaf(h):
             return None
         e = self.leaves[leaf_index(h)]
-        if isinstance(e, W_LitNat):
+        if isinstance(e, LitNat):
             return e
         return None
 
@@ -1462,8 +1462,8 @@ def _install_const_leaf_probes(store_cls):
             while cur != 0:
                 j = leaf_index(cur)
                 le = self.leaves[j]
-                if le.__class__ is W_Const:
-                    assert isinstance(le, W_Const)
+                if le.__class__ is Const:
+                    assert isinstance(le, Const)
                     if le.name is name:
                         el = le.levels
                         if (len(el) == k and el[0] is nl0

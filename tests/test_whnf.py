@@ -8,11 +8,11 @@ from rpylean.objects import (
     TYPE,
     PROP,
     Name,
-    W_App,
-    W_BVar,
-    W_LitNat,
-    W_LitStr,
-    W_RecRule,
+    App,
+    BVar,
+    LitNat,
+    LitStr,
+    RecRule,
     forall,
     fun,
     names,
@@ -35,7 +35,7 @@ class _CollectingTracer(Tracer):
 
 Quot = Name.simple("Quot")
 S, a, b, f, x, y, z = names("S", "a", "b", "f", "x", "y", "z")
-b0, b1, b2, b3 = W_BVar(0), W_BVar(1), W_BVar(2), W_BVar(3)
+b0, b1, b2, b3 = BVar(0), BVar(1), BVar(2), BVar(3)
 u, v = Name.simple("u").level(), Name.simple("v").level()
 
 
@@ -47,13 +47,13 @@ class TestFVar(object):
 
 class TestLitStr(object):
     def test_already_whnf(self):
-        lit = W_LitStr("hello")
+        lit = LitStr("hello")
         assert lit.whnf(Environment.EMPTY) is lit
 
 
 class TestLitNat(object):
     def test_already_whnf(self):
-        lit = W_LitNat.int(42)
+        lit = LitNat.int(42)
         assert lit.whnf(Environment.EMPTY) is lit
 
 
@@ -127,7 +127,7 @@ class TestConst(object):
 
 
 class TestApp(object):
-    """W_App.whnf performs beta reduction when head is a lambda."""
+    """App.whnf performs beta reduction when head is a lambda."""
 
     def test_app_of_axiom_is_whnf(self):
         """Application of axiom (non-lambda) is already in WHNF."""
@@ -242,8 +242,8 @@ class TestProj(object):
         # Projection on a struct that doesn't reduce to a constructor is
         # already in WHNF — the head is `Proj` over a non-ctor head. The
         # struct's reduction is cached internally so subsequent whnf calls
-        # don't redo the work, but the W_Proj instance itself is unchanged
-        # (struct_expr is immutable; required for `W_Proj` hash-consing).
+        # don't redo the work, but the Proj instance itself is unchanged
+        # (struct_expr is immutable; required for `Proj` hash-consing).
         a_decl = a.axiom(type=NAT)
         f_decl = f.definition(type=NAT, value=a_decl.const())
         env = Environment.having([a_decl, f_decl])
@@ -556,47 +556,47 @@ class TestIotaReduction(object):
         rec_type = forall(
             motive.binder(type=motive_type),
             Name.simple("hf").binder(
-                type=W_BVar(0).app(MyBool_false.const()),
+                type=BVar(0).app(MyBool_false.const()),
             ),
             Name.simple("ht").binder(
-                type=W_BVar(1).app(MyBool_true.const()),
+                type=BVar(1).app(MyBool_true.const()),
             ),
             t.binder(type=MyBool.const()),
-        )(W_BVar(3).app(W_BVar(0)))
+        )(BVar(3).app(BVar(0)))
 
         # Rec rule for false:
         #   fun (motive) (hf) (ht) => hf
         false_rule_val = fun(
             motive.binder(type=motive_type),
             Name.simple("hf").binder(
-                type=W_BVar(0).app(MyBool_false.const()),
+                type=BVar(0).app(MyBool_false.const()),
             ),
             Name.simple("ht").binder(
-                type=W_BVar(1).app(MyBool_true.const()),
+                type=BVar(1).app(MyBool_true.const()),
             ),
-        )(W_BVar(1))
+        )(BVar(1))
 
         # Rec rule for true:
         #   fun (motive) (hf) (ht) => ht
         true_rule_val = fun(
             motive.binder(type=motive_type),
             Name.simple("hf").binder(
-                type=W_BVar(0).app(MyBool_false.const()),
+                type=BVar(0).app(MyBool_false.const()),
             ),
             Name.simple("ht").binder(
-                type=W_BVar(1).app(MyBool_true.const()),
+                type=BVar(1).app(MyBool_true.const()),
             ),
-        )(W_BVar(0))
+        )(BVar(0))
 
         rec_decl = MyBool_rec.recursor(
             type=rec_type,
             rules=[
-                W_RecRule(
+                RecRule(
                     ctor_name=MyBool_false,
                     num_fields=0,
                     rhs=false_rule_val,
                 ),
-                W_RecRule(
+                RecRule(
                     ctor_name=MyBool_true,
                     num_fields=0,
                     rhs=true_rule_val,
@@ -662,7 +662,7 @@ class TestIotaReduction(object):
         that WHNF-reduces to a constructor.
 
         This is the bug scenario: without WHNF-reducing the major premise,
-        the recursor sees a W_Const (the definition name) instead of the
+        the recursor sees a Const (the definition name) instead of the
         constructor, and fails to match any rec rule.
         """
         myTrue = Name.simple("myTrue")
@@ -739,44 +739,44 @@ class TestIotaReduction(object):
         # In the hs binder context, motive is bvar 2 (after motive, hz).
         hs_binder_type = forall(
             n.binder(type=NAT),
-            ih.binder(type=W_BVar(2).app(W_BVar(0))),
-        )(W_BVar(3).app(Nat_succ.const().app(W_BVar(1))))
+            ih.binder(type=BVar(2).app(BVar(0))),
+        )(BVar(3).app(Nat_succ.const().app(BVar(1))))
 
         rec_type = forall(
             motive.binder(type=motive_type),
-            Name.simple("hz").binder(type=W_BVar(0).app(Nat_zero.const())),
+            Name.simple("hz").binder(type=BVar(0).app(Nat_zero.const())),
             Name.simple("hs").binder(type=hs_binder_type),
             t.binder(type=NAT),
-        )(W_BVar(3).app(W_BVar(0)))
+        )(BVar(3).app(BVar(0)))
 
         # Zero rule: λ motive hz hs => hz
         zero_rule_val = fun(
             motive.binder(type=motive_type),
-            Name.simple("hz").binder(type=W_BVar(0).app(Nat_zero.const())),
+            Name.simple("hz").binder(type=BVar(0).app(Nat_zero.const())),
             Name.simple("hs").binder(type=hs_binder_type),
-        )(W_BVar(1))
+        )(BVar(1))
 
         # Succ rule: λ motive hz hs n => hs n (Nat.rec.{u} motive hz hs n)
         succ_rule_val = fun(
             motive.binder(type=motive_type),
-            Name.simple("hz").binder(type=W_BVar(0).app(Nat_zero.const())),
+            Name.simple("hz").binder(type=BVar(0).app(Nat_zero.const())),
             Name.simple("hs").binder(type=hs_binder_type),
             n.binder(type=NAT),
         )(
-            W_BVar(1).app(W_BVar(0)).app(
+            BVar(1).app(BVar(0)).app(
                 Nat_rec.const(levels=[u_level])
-                    .app(W_BVar(3))
-                    .app(W_BVar(2))
-                    .app(W_BVar(1))
-                    .app(W_BVar(0))
+                    .app(BVar(3))
+                    .app(BVar(2))
+                    .app(BVar(1))
+                    .app(BVar(0))
             )
         )
 
         rec_decl = Nat_rec.recursor(
             type=rec_type,
             rules=[
-                W_RecRule(ctor_name=Nat_zero, num_fields=0, rhs=zero_rule_val),
-                W_RecRule(ctor_name=Nat_succ, num_fields=1, rhs=succ_rule_val),
+                RecRule(ctor_name=Nat_zero, num_fields=0, rhs=zero_rule_val),
+                RecRule(ctor_name=Nat_succ, num_fields=1, rhs=succ_rule_val),
             ],
             num_motives=1,
             num_params=0,
@@ -793,7 +793,7 @@ class TestIotaReduction(object):
         }
 
     def test_iota_natrec_on_huge_litnat_is_lazy(self):
-        """Nat.rec on a huge W_LitNat does one constructor step instead of building a deep succ chain."""
+        """Nat.rec on a huge LitNat does one constructor step instead of building a deep succ chain."""
         env, d = self._make_nat_env()
 
         n = Name.simple("n")
@@ -803,7 +803,7 @@ class TestIotaReduction(object):
         ms = fun(
             n.binder(type=NAT),
             ih.binder(type=NAT),
-        )(Nat_succ.app(W_BVar(0)))
+        )(Nat_succ.app(BVar(0)))
 
         motive = fun(Name.simple("_").binder(type=NAT))(NAT)
 
@@ -813,11 +813,11 @@ class TestIotaReduction(object):
                 .app(motive)
                 .app(d["Nat_zero"].const())
                 .app(ms)
-                .app(W_LitNat.int(depth))
+                .app(LitNat.int(depth))
         )
 
         result = app.whnf(env)
-        assert (isinstance(result, W_App)
+        assert (isinstance(result, App)
                 and syntactic_eq(result.fn, Nat_succ))
 
 
@@ -841,7 +841,7 @@ class TestNativeNatReduction(object):
 
     def test_nat_succ_not_natively_reduced(self):
         """Nat.succ is not natively reduced; it stays as a constructor app."""
-        app = Name.simple("Nat").child("succ").const().app(W_LitNat.int(5))
+        app = Name.simple("Nat").child("succ").const().app(LitNat.int(5))
         assert app.whnf(NAT_OPS_ENV) is app
 
     def test_nat_add(self):
@@ -849,11 +849,11 @@ class TestNativeNatReduction(object):
             Name.simple("Nat")
             .child("add")
             .const()
-            .app(W_LitNat.int(3))
-            .app(W_LitNat.int(7))
+            .app(LitNat.int(3))
+            .app(LitNat.int(7))
         )
         result = app.whnf(NAT_OPS_ENV)
-        assert isinstance(result, W_LitNat)
+        assert isinstance(result, LitNat)
         assert result.val.str() == "10"
 
     def test_nat_sub(self):
@@ -861,11 +861,11 @@ class TestNativeNatReduction(object):
             Name.simple("Nat")
             .child("sub")
             .const()
-            .app(W_LitNat.int(10))
-            .app(W_LitNat.int(3))
+            .app(LitNat.int(10))
+            .app(LitNat.int(3))
         )
         result = app.whnf(NAT_OPS_ENV)
-        assert isinstance(result, W_LitNat)
+        assert isinstance(result, LitNat)
         assert result.val.str() == "7"
 
     def test_nat_sub_underflow_is_zero(self):
@@ -873,11 +873,11 @@ class TestNativeNatReduction(object):
             Name.simple("Nat")
             .child("sub")
             .const()
-            .app(W_LitNat.int(3))
-            .app(W_LitNat.int(10))
+            .app(LitNat.int(3))
+            .app(LitNat.int(10))
         )
         result = app.whnf(NAT_OPS_ENV)
-        assert isinstance(result, W_LitNat)
+        assert isinstance(result, LitNat)
         assert result.val.str() == "0"
 
     def test_nat_mul(self):
@@ -885,11 +885,11 @@ class TestNativeNatReduction(object):
             Name.simple("Nat")
             .child("mul")
             .const()
-            .app(W_LitNat.int(6))
-            .app(W_LitNat.int(7))
+            .app(LitNat.int(6))
+            .app(LitNat.int(7))
         )
         result = app.whnf(NAT_OPS_ENV)
-        assert isinstance(result, W_LitNat)
+        assert isinstance(result, LitNat)
         assert result.val.str() == "42"
 
     def test_nat_pow(self):
@@ -897,11 +897,11 @@ class TestNativeNatReduction(object):
             Name.simple("Nat")
             .child("pow")
             .const()
-            .app(W_LitNat.int(2))
-            .app(W_LitNat.int(32))
+            .app(LitNat.int(2))
+            .app(LitNat.int(32))
         )
         result = app.whnf(NAT_OPS_ENV)
-        assert isinstance(result, W_LitNat)
+        assert isinstance(result, LitNat)
         assert result.val.str() == "4294967296"
 
     def test_nat_div(self):
@@ -909,11 +909,11 @@ class TestNativeNatReduction(object):
             Name.simple("Nat")
             .child("div")
             .const()
-            .app(W_LitNat.int(10))
-            .app(W_LitNat.int(3))
+            .app(LitNat.int(10))
+            .app(LitNat.int(3))
         )
         result = app.whnf(NAT_OPS_ENV)
-        assert isinstance(result, W_LitNat)
+        assert isinstance(result, LitNat)
         assert result.val.str() == "3"
 
     def test_nat_div_by_zero(self):
@@ -921,11 +921,11 @@ class TestNativeNatReduction(object):
             Name.simple("Nat")
             .child("div")
             .const()
-            .app(W_LitNat.int(10))
-            .app(W_LitNat.int(0))
+            .app(LitNat.int(10))
+            .app(LitNat.int(0))
         )
         result = app.whnf(NAT_OPS_ENV)
-        assert isinstance(result, W_LitNat)
+        assert isinstance(result, LitNat)
         assert result.val.str() == "0"
 
     def test_nat_mod(self):
@@ -933,11 +933,11 @@ class TestNativeNatReduction(object):
             Name.simple("Nat")
             .child("mod")
             .const()
-            .app(W_LitNat.int(10))
-            .app(W_LitNat.int(3))
+            .app(LitNat.int(10))
+            .app(LitNat.int(3))
         )
         result = app.whnf(NAT_OPS_ENV)
-        assert isinstance(result, W_LitNat)
+        assert isinstance(result, LitNat)
         assert result.val.str() == "1"
 
     def test_nat_mod_by_zero(self):
@@ -945,11 +945,11 @@ class TestNativeNatReduction(object):
             Name.simple("Nat")
             .child("mod")
             .const()
-            .app(W_LitNat.int(10))
-            .app(W_LitNat.int(0))
+            .app(LitNat.int(10))
+            .app(LitNat.int(0))
         )
         result = app.whnf(NAT_OPS_ENV)
-        assert isinstance(result, W_LitNat)
+        assert isinstance(result, LitNat)
         assert result.val.str() == "10"
 
     def test_nat_beq_true(self):
@@ -959,8 +959,8 @@ class TestNativeNatReduction(object):
             Name.simple("Nat")
             .child("beq")
             .const()
-            .app(W_LitNat.int(5))
-            .app(W_LitNat.int(5))
+            .app(LitNat.int(5))
+            .app(LitNat.int(5))
         )
         result = app.whnf(NAT_OPS_ENV)
         assert syntactic_eq(result, _BOOL_TRUE)
@@ -972,8 +972,8 @@ class TestNativeNatReduction(object):
             Name.simple("Nat")
             .child("beq")
             .const()
-            .app(W_LitNat.int(5))
-            .app(W_LitNat.int(3))
+            .app(LitNat.int(5))
+            .app(LitNat.int(3))
         )
         result = app.whnf(NAT_OPS_ENV)
         assert syntactic_eq(result, _BOOL_FALSE)
@@ -985,8 +985,8 @@ class TestNativeNatReduction(object):
             Name.simple("Nat")
             .child("ble")
             .const()
-            .app(W_LitNat.int(3))
-            .app(W_LitNat.int(5))
+            .app(LitNat.int(3))
+            .app(LitNat.int(5))
         )
         result = app.whnf(NAT_OPS_ENV)
         assert syntactic_eq(result, _BOOL_TRUE)
@@ -998,8 +998,8 @@ class TestNativeNatReduction(object):
             Name.simple("Nat")
             .child("ble")
             .const()
-            .app(W_LitNat.int(5))
-            .app(W_LitNat.int(5))
+            .app(LitNat.int(5))
+            .app(LitNat.int(5))
         )
         result = app.whnf(NAT_OPS_ENV)
         assert syntactic_eq(result, _BOOL_TRUE)
@@ -1011,27 +1011,27 @@ class TestNativeNatReduction(object):
             Name.simple("Nat")
             .child("ble")
             .const()
-            .app(W_LitNat.int(5))
-            .app(W_LitNat.int(3))
+            .app(LitNat.int(5))
+            .app(LitNat.int(3))
         )
         result = app.whnf(NAT_OPS_ENV)
         assert syntactic_eq(result, _BOOL_FALSE)
 
     def test_nat_shift_huge_counts(self):
-        huge = W_LitNat.long(1 << 64)
+        huge = LitNat.long(1 << 64)
         shr = Name.simple("Nat").child("shiftRight").const()
         shl = Name.simple("Nat").child("shiftLeft").const()
 
-        res_shr = shr.app(W_LitNat.int(42), huge).whnf(NAT_OPS_ENV)
-        assert isinstance(res_shr, W_LitNat)
+        res_shr = shr.app(LitNat.int(42), huge).whnf(NAT_OPS_ENV)
+        assert isinstance(res_shr, LitNat)
         assert res_shr.val.str() == "0"
 
-        res_shl_zero = shl.app(W_LitNat.int(0), huge).whnf(NAT_OPS_ENV)
-        assert isinstance(res_shl_zero, W_LitNat)
+        res_shl_zero = shl.app(LitNat.int(0), huge).whnf(NAT_OPS_ENV)
+        assert isinstance(res_shl_zero, LitNat)
         assert res_shl_zero.val.str() == "0"
 
         # Non-zero shiftLeft past the cap declines cleanly instead of overflowing.
-        capped = shl.app(W_LitNat.int(1), huge)
+        capped = shl.app(LitNat.int(1), huge)
         assert capped.whnf(NAT_OPS_ENV) is capped
 
     def test_non_literal_arg_falls_through(self):
@@ -1045,7 +1045,7 @@ class TestNativeNatReduction(object):
             .child("add")
             .const()
             .app(a_decl.const())
-            .app(W_LitNat.int(3))
+            .app(LitNat.int(3))
         )
         assert app.whnf(env) is app
 
@@ -1055,9 +1055,9 @@ class TestNativeNatReduction(object):
             Name.simple("Nat").child("succ").const()
             .app(Name.simple("Nat").child("zero").const())
         )
-        app = Name.simple("Nat").child("add").const().app(one, W_LitNat.int(3))
+        app = Name.simple("Nat").child("add").const().app(one, LitNat.int(3))
         result = app.whnf(NAT_OPS_ENV)
-        assert isinstance(result, W_LitNat)
+        assert isinstance(result, LitNat)
         assert result.val.str() == "4"
 
     def test_long_succ_chain_is_a_nat_value(self):
@@ -1067,9 +1067,9 @@ class TestNativeNatReduction(object):
         depth = 300
         for _ in range(depth):
             expr = succ.app(expr)
-        app = Name.simple("Nat").child("add").const().app(expr, W_LitNat.int(1))
+        app = Name.simple("Nat").child("add").const().app(expr, LitNat.int(1))
         result = app.whnf(NAT_OPS_ENV)
-        assert isinstance(result, W_LitNat)
+        assert isinstance(result, LitNat)
         assert result.val.str() == str(depth + 1)
 
     def test_projection_of_constructor_reduces(self):
@@ -1169,12 +1169,12 @@ def test_struct_eta_reduction_on_stuck_major():
     mk_case_type = forall(
         fst_name.binder(type=NAT),
         snd_name.binder(type=NAT),
-    )(W_BVar(2).app(Pair_mk.const().app(W_BVar(1), W_BVar(0))))
+    )(BVar(2).app(Pair_mk.const().app(BVar(1), BVar(0))))
     rec_type = forall(
         motive.binder(type=motive_type),
         Name.simple("mk_case").binder(type=mk_case_type),
         s_name.binder(type=Pair.const()),
-    )(W_BVar(2).app(W_BVar(0)))
+    )(BVar(2).app(BVar(0)))
 
     # Rec rule for mk: fun motive mk_case fst snd => mk_case fst snd
     mk_rule_val = fun(
@@ -1182,11 +1182,11 @@ def test_struct_eta_reduction_on_stuck_major():
         Name.simple("mk_case").binder(type=mk_case_type),
         fst_name.binder(type=NAT),
         snd_name.binder(type=NAT),
-    )(W_BVar(2).app(W_BVar(1), W_BVar(0)))
+    )(BVar(2).app(BVar(1), BVar(0)))
     rec_decl = Pair_rec.recursor(
         type=rec_type,
         rules=[
-            W_RecRule(ctor_name=Pair_mk, num_fields=2, rhs=mk_rule_val),
+            RecRule(ctor_name=Pair_mk, num_fields=2, rhs=mk_rule_val),
         ],
         num_motives=1,
         num_params=0,
@@ -1207,7 +1207,7 @@ def test_struct_eta_reduction_on_stuck_major():
     fst_minor = fun(
         fst_name.binder(type=NAT),
         snd_name.binder(type=NAT),
-    )(W_BVar(1))  # returns fst
+    )(BVar(1))  # returns fst
     rec_app = (
         Pair_rec.const(levels=[one])
         .app(motive_lam)
@@ -1258,22 +1258,22 @@ def test_struct_eta_inside_outer_recursor_major():
     mk_case_type = forall(
         fst_name.binder(type=NAT),
         snd_name.binder(type=NAT),
-    )(W_BVar(2).app(Pair_mk.const().app(W_BVar(1), W_BVar(0))))
+    )(BVar(2).app(Pair_mk.const().app(BVar(1), BVar(0))))
     pair_rec_type = forall(
         motive.binder(type=pair_motive_type),
         Name.simple("mk_case").binder(type=mk_case_type),
         s_name.binder(type=Pair.const()),
-    )(W_BVar(2).app(W_BVar(0)))
+    )(BVar(2).app(BVar(0)))
     mk_rule_val = fun(
         motive.binder(type=pair_motive_type),
         Name.simple("mk_case").binder(type=mk_case_type),
         fst_name.binder(type=NAT),
         snd_name.binder(type=NAT),
-    )(W_BVar(2).app(W_BVar(1), W_BVar(0)))
+    )(BVar(2).app(BVar(1), BVar(0)))
     pair_rec_decl = Pair_rec.recursor(
         type=pair_rec_type,
         rules=[
-            W_RecRule(ctor_name=Pair_mk, num_fields=2, rhs=mk_rule_val),
+            RecRule(ctor_name=Pair_mk, num_fields=2, rhs=mk_rule_val),
         ],
         num_motives=1,
         num_params=0,
@@ -1306,34 +1306,34 @@ def test_struct_eta_inside_outer_recursor_major():
     t_name = Name.simple("t")
     e_motive_type = forall(t_name.binder(type=E.const()))(u_level.sort())
     ok_case_type = forall(n_name.binder(type=NAT))(
-        W_BVar(1).app(E_ok.const().app(W_BVar(0))),
+        BVar(1).app(E_ok.const().app(BVar(0))),
     )
     err_case_type = forall(n_name.binder(type=NAT))(
-        W_BVar(2).app(E_err.const().app(W_BVar(0))),
+        BVar(2).app(E_err.const().app(BVar(0))),
     )
     e_rec_type = forall(
         motive.binder(type=e_motive_type),
         Name.simple("ok_case").binder(type=ok_case_type),
         Name.simple("err_case").binder(type=err_case_type),
         t_name.binder(type=E.const()),
-    )(W_BVar(3).app(W_BVar(0)))
+    )(BVar(3).app(BVar(0)))
     ok_rule_val = fun(
         motive.binder(type=e_motive_type),
         Name.simple("ok_case").binder(type=ok_case_type),
         Name.simple("err_case").binder(type=err_case_type),
         n_name.binder(type=NAT),
-    )(W_BVar(2).app(W_BVar(0)))
+    )(BVar(2).app(BVar(0)))
     err_rule_val = fun(
         motive.binder(type=e_motive_type),
         Name.simple("ok_case").binder(type=ok_case_type),
         Name.simple("err_case").binder(type=err_case_type),
         n_name.binder(type=NAT),
-    )(W_BVar(1).app(W_BVar(0)))
+    )(BVar(1).app(BVar(0)))
     e_rec_decl = E_rec.recursor(
         type=e_rec_type,
         rules=[
-            W_RecRule(ctor_name=E_ok, num_fields=1, rhs=ok_rule_val),
-            W_RecRule(ctor_name=E_err, num_fields=1, rhs=err_rule_val),
+            RecRule(ctor_name=E_ok, num_fields=1, rhs=ok_rule_val),
+            RecRule(ctor_name=E_err, num_fields=1, rhs=err_rule_val),
         ],
         num_motives=1,
         num_params=0,
@@ -1359,7 +1359,7 @@ def test_struct_eta_inside_outer_recursor_major():
         .app(fun(
             fst_name.binder(type=NAT),
             snd_name.binder(type=NAT),
-        )(E_ok.const().app(W_BVar(1))))
+        )(E_ok.const().app(BVar(1))))
         .app(stuck.const())
     )
 
@@ -1367,8 +1367,8 @@ def test_struct_eta_inside_outer_recursor_major():
     outer = (
         E_rec.const(levels=[one])
         .app(fun(t_name.binder(type=E.const()))(NAT))
-        .app(fun(n_name.binder(type=NAT))(W_BVar(0)))
-        .app(fun(n_name.binder(type=NAT))(W_BVar(0)))
+        .app(fun(n_name.binder(type=NAT))(BVar(0)))
+        .app(fun(n_name.binder(type=NAT))(BVar(0)))
         .app(inner)
     )
 
@@ -1559,34 +1559,34 @@ def test_quot_lift_inside_recursor_major():
 
     e_motive_type = forall(t_name.binder(type=E.const()))(u_level.sort())
     ok_case_type = forall(n_name.binder(type=NAT))(
-        W_BVar(1).app(E_ok.const().app(W_BVar(0))),
+        BVar(1).app(E_ok.const().app(BVar(0))),
     )
     err_case_type = forall(n_name.binder(type=NAT))(
-        W_BVar(2).app(E_err.const().app(W_BVar(0))),
+        BVar(2).app(E_err.const().app(BVar(0))),
     )
     e_rec_type = forall(
         motive.binder(type=e_motive_type),
         Name.simple("ok_case").binder(type=ok_case_type),
         Name.simple("err_case").binder(type=err_case_type),
         t_name.binder(type=E.const()),
-    )(W_BVar(3).app(W_BVar(0)))
+    )(BVar(3).app(BVar(0)))
     ok_rule_val = fun(
         motive.binder(type=e_motive_type),
         Name.simple("ok_case").binder(type=ok_case_type),
         Name.simple("err_case").binder(type=err_case_type),
         n_name.binder(type=NAT),
-    )(W_BVar(2).app(W_BVar(0)))
+    )(BVar(2).app(BVar(0)))
     err_rule_val = fun(
         motive.binder(type=e_motive_type),
         Name.simple("ok_case").binder(type=ok_case_type),
         Name.simple("err_case").binder(type=err_case_type),
         n_name.binder(type=NAT),
-    )(W_BVar(1).app(W_BVar(0)))
+    )(BVar(1).app(BVar(0)))
     e_rec_decl = E_rec.recursor(
         type=e_rec_type,
         rules=[
-            W_RecRule(ctor_name=E_ok, num_fields=1, rhs=ok_rule_val),
-            W_RecRule(ctor_name=E_err, num_fields=1, rhs=err_rule_val),
+            RecRule(ctor_name=E_ok, num_fields=1, rhs=ok_rule_val),
+            RecRule(ctor_name=E_err, num_fields=1, rhs=err_rule_val),
         ],
         num_motives=1,
         num_params=0,
@@ -1612,7 +1612,7 @@ def test_quot_lift_inside_recursor_major():
     )
     lift_app = Quot.child("lift").const(levels=[one, one]).app(
         NAT, r_decl.const(), E.const(),
-        fun(n_name.binder(type=NAT))(E_ok.const().app(W_BVar(0))),
+        fun(n_name.binder(type=NAT))(E_ok.const().app(BVar(0))),
         h_decl.const(), mk_app,
     )
 
@@ -1620,8 +1620,8 @@ def test_quot_lift_inside_recursor_major():
     outer = (
         E_rec.const(levels=[one])
         .app(fun(t_name.binder(type=E.const()))(NAT))
-        .app(fun(n_name.binder(type=NAT))(W_BVar(0)))
-        .app(fun(n_name.binder(type=NAT))(W_BVar(0)))
+        .app(fun(n_name.binder(type=NAT))(BVar(0)))
+        .app(fun(n_name.binder(type=NAT))(BVar(0)))
         .app(lift_app)
     )
 

@@ -869,7 +869,7 @@ class TestShortOptionsAndJobs(object):
         from rpylean._parallel import (
             ChunkRunner, finish_parallel_batch, start_parallel_batch,
         )
-        from rpylean.objects import W_Axiom, W_Declaration, W_LEVEL_ZERO
+        from rpylean.objects import Axiom, Declaration, LEVEL_ZERO
 
         class _RaiseKeyboardInterrupt(ChunkRunner):
             def run_chunk(self, start, end, sink):
@@ -880,7 +880,7 @@ class TestShortOptionsAndJobs(object):
 
         parent_pid = os.getpid()
         batch = [
-            W_Declaration(Name.simple("K%d" % i), W_LEVEL_ZERO.sort(), W_Axiom(), [])
+            Declaration(Name.simple("K%d" % i), LEVEL_ZERO.sort(), Axiom(), [])
             for i in range(6)
         ]
         import time
@@ -923,11 +923,11 @@ class TestShortOptionsAndJobs(object):
         assert "8/8 decls checked" in err_def
         assert "8/8 decls checked" in err1
         # Verify start_parallel_batch skips fork below MIN_FORK_DECLS even for non-empty batches.
-        from rpylean.objects import W_Axiom, W_Declaration, W_LEVEL_ZERO
+        from rpylean.objects import Axiom, Declaration, LEVEL_ZERO
         env = Environment(declarations=name_dict())
         tiny = [
-            W_Declaration(Name.simple("A"), W_LEVEL_ZERO.sort(), W_Axiom(), []),
-            W_Declaration(Name.simple("B"), W_LEVEL_ZERO.sort(), W_Axiom(), []),
+            Declaration(Name.simple("A"), LEVEL_ZERO.sort(), Axiom(), []),
+            Declaration(Name.simple("B"), LEVEL_ZERO.sort(), Axiom(), []),
         ]
         for d in tiny:
             env.register_declaration(d)
@@ -1059,7 +1059,7 @@ class TestShortOptionsAndJobs(object):
             ["rpylean", "check", "--color=no", "-j", "4", str(export)],
             exit=1,
         )
-        # Both -j 1 (UnknownDeclaration) and -j 4 (W_NotYetDeclared) reject D1.
+        # Both -j 1 (UnknownDeclaration) and -j 4 (NotYetDeclared) reject D1.
         assert "D1" in err1 and "D2" in err1
         assert "D1" in err4 and "D2" in err4
         assert "2/2 decls checked" in err1 and "2/2 decls checked" in err4
@@ -1068,7 +1068,7 @@ class TestShortOptionsAndJobs(object):
         # Valid inductive `Unit` + 6 theorems checked with tiny batch_size=2
         # to exercise multiple fork waves and proof dropping.
         from rpylean.parser import EnvironmentBuilder, validate_export_metadata
-        from rpylean.objects import W_Theorem, name_dict
+        from rpylean.objects import Theorem, name_dict
         from rpython.rlib.streamio import open_file_as_stream
 
         export = tmpdir.join("ind.ndjson")
@@ -1140,8 +1140,8 @@ class TestShortOptionsAndJobs(object):
         assert checker.n_checked == 7
         assert not env.cow_mode
         for tname in ["T1", "T2", "T3", "T4"]:
-            wk = env.declarations[Name.simple(tname)].w_kind
-            assert isinstance(wk, W_Theorem)
+            wk = env.declarations[Name.simple(tname)].kind
+            assert isinstance(wk, Theorem)
             assert wk.value is None
 
     def test_parallel_flushes_buffered_decls_before_export_error(self, tmpdir):
@@ -1181,8 +1181,8 @@ class TestShortOptionsAndJobs(object):
 
     def test_cow_mode_never_mutates_expr_cache(self):
         from rpylean.objects import (
-            Binder, HINT_ABBREV, W_App, W_BVar, W_ForAll, W_Lambda, W_Let,
-            W_LEVEL_ZERO, W_Declaration, W_Definition, name_dict,
+            Binder, HINT_ABBREV, App, BVar, ForAll, Lambda, Let,
+            LEVEL_ZERO, Declaration, Definition, name_dict,
         )
         from rpylean.machine import reset_spare
 
@@ -1192,44 +1192,44 @@ class TestShortOptionsAndJobs(object):
         sort_u = u_lvl.sort()
         # Polymorphic identity: id.{u} : (A : Sort u) -> (a : A) -> A := fun A a => a
         id_name = Name.simple("id")
-        id_type = W_ForAll(
+        id_type = ForAll(
             Binder(Name.simple("A"), sort_u),
-            W_ForAll(Binder(Name.simple("a"), W_BVar(0)), W_BVar(1)),
+            ForAll(Binder(Name.simple("a"), BVar(0)), BVar(1)),
         )
-        id_val = W_Lambda(
+        id_val = Lambda(
             Binder(Name.simple("A"), sort_u),
-            W_Lambda(Binder(Name.simple("a"), W_BVar(0)), W_BVar(0)),
+            Lambda(Binder(Name.simple("a"), BVar(0)), BVar(0)),
         )
-        id_decl = W_Declaration(
+        id_decl = Declaration(
             name=id_name,
             levels=[u],
             type=id_type,
-            w_kind=W_Definition(value=id_val, hint=HINT_ABBREV),
+            kind=Definition(value=id_val, hint=HINT_ABBREV),
         )
         # Consumer with shared DAG subterms, let, and polymorphic constant app
-        id_prop = id_name.const([W_LEVEL_ZERO.succ()])
-        prop = W_LEVEL_ZERO.sort()
+        id_prop = id_name.const([LEVEL_ZERO.succ()])
+        prop = LEVEL_ZERO.sort()
         shared = id_prop.app(prop)
-        body = W_Let(
+        body = Let(
             Name.simple("z"),
-            W_ForAll(Binder(Name.simple("x"), prop), prop),
+            ForAll(Binder(Name.simple("x"), prop), prop),
             shared,
-            W_App(W_BVar(0), W_App(shared, W_BVar(1))),
+            App(BVar(0), App(shared, BVar(1))),
         )
-        use_type = W_ForAll(Binder(Name.simple("p"), prop), prop)
-        use_val = W_Lambda(Binder(Name.simple("p"), prop), body)
-        use_decl = W_Declaration(
+        use_type = ForAll(Binder(Name.simple("p"), prop), prop)
+        use_val = Lambda(Binder(Name.simple("p"), prop), body)
+        use_decl = Declaration(
             name=Name.simple("use"),
             levels=[],
             type=use_type,
-            w_kind=W_Definition(value=use_val, hint=HINT_ABBREV),
+            kind=Definition(value=use_val, hint=HINT_ABBREV),
         )
         env = Environment(declarations=name_dict())
         env.cow_mode = True
         env.register_declaration(id_decl)
         env.register_declaration(use_decl)
 
-        # Ensure every W_Expr starts with _cache == 0
+        # Ensure every Expr starts with _cache == 0
         all_exprs = [
             sort_u, id_type, id_type.body, id_val, id_val.body,
             id_prop, prop, shared, body, body.type, body.body,

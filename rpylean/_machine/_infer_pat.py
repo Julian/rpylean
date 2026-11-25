@@ -5,8 +5,8 @@ for `Machine`.
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
-from rpylean.exceptions import W_TypeError
-from rpylean.objects import W_BVar, W_ForAll
+from rpylean.exceptions import TypeMismatch
+from rpylean.objects import BVar, ForAll
 
 from rpylean._machine._ll import (
     KIND_APP,
@@ -92,7 +92,7 @@ class _InferPatMixin(object):
         self._ensure_sort(type_h, True)
         value_type = self.infer_expected(value, type_h)
         if not self.def_eq(value_type, type_h):
-            raise W_TypeError(
+            raise TypeMismatch(
                 self.tc, self.export(value), self.export(type_h),
                 inferred_type=self.export(value_type),
             )
@@ -277,7 +277,7 @@ class _InferPatMixin(object):
         self._ensure_sort(type_h, True)
         value_type = self.infer_expected(value, type_h)
         if not self.def_eq(value_type, type_h):
-            raise W_TypeError(
+            raise TypeMismatch(
                 self.tc, self.export(value), self.export(type_h),
                 inferred_type=self.export(value_type),
             )
@@ -325,7 +325,7 @@ def _install_infer_lambda_expected(machine_cls):
                     and store.is_heavy(h)):
                 return self._infer_miss(h, ri, mbase, True)
             if is_ast:
-                assert isinstance(dom_ast, W_ForAll)
+                assert isinstance(dom_ast, ForAll)
                 if not store.ast_inst_eq_buf(
                         dom_ast.type, params, clevels, exp_start, exp_n,
                         store.field_a(h)):
@@ -345,13 +345,13 @@ def _install_infer_lambda_expected(machine_cls):
             tc = dom_ast.body if is_ast else store.field_b(exp_pat)
             is_single_lam = (
                 store.kind(vc) != KIND_LAMBDA
-                or (not isinstance(tc, W_ForAll) if is_ast else store.kind(tc) != KIND_FORALL)
+                or (not isinstance(tc, ForAll) if is_ast else store.kind(tc) != KIND_FORALL)
             )
             if is_single_lam:
                 domain = store.field_a(h)
                 self._ensure_sort(domain, True)
                 tc_closed = (tc.loose_bvar_range() == 0) if is_ast else (store.loose_bvar_range(tc) == 0)
-                tc_is_bvar = (tc.__class__ is W_BVar) if is_ast else is_leaf(tc)
+                tc_is_bvar = (tc.__class__ is BVar) if is_ast else is_leaf(tc)
                 if is_ast and tc_closed:
                     fvar = 0
                     if store.loose_bvar_range(vc) > 0:
@@ -384,7 +384,7 @@ def _install_infer_lambda_expected(machine_cls):
                         tb_needs_fv = False
                     else:
                         if is_ast:
-                            assert isinstance(tc, W_BVar)
+                            assert isinstance(tc, BVar)
                             bid = tc.id
                         else:
                             bid = (_s32(store.leaf_meta[leaf_index(tc)]) >> 1) - 1
@@ -485,7 +485,7 @@ def _install_infer_lambda_expected(machine_cls):
             vc = store.field_b(vc)
             tc = tc.body if is_ast else store.field_b(tc)
             while (store.kind(vc) == KIND_LAMBDA
-                   and (isinstance(tc, W_ForAll) if is_ast else store.kind(tc) == KIND_FORALL)):
+                   and (isinstance(tc, ForAll) if is_ast else store.kind(tc) == KIND_FORALL)):
                 k += 1
                 vc = store.field_b(vc)
                 tc = tc.body if is_ast else store.field_b(tc)
@@ -515,7 +515,7 @@ def _install_infer_lambda_expected(machine_cls):
                 tcur = dom_ast if is_ast else exp_pat
                 while m < k:
                     if is_ast:
-                        assert isinstance(tcur, W_ForAll)
+                        assert isinstance(tcur, ForAll)
                     orig_d = store.field_a(vcur)
                     if m > 0 and store.loose_bvar_range(orig_d) > 0:
                         if is_leaf(orig_d):
@@ -553,7 +553,7 @@ def _install_infer_lambda_expected(machine_cls):
                 cur_start = smark + k - m
                 cur_n = m + exp_n
                 tcur_closed = (tcur.loose_bvar_range() == 0) if is_ast else (store.loose_bvar_range(tcur) == 0)
-                tcur_is_bvar = (tcur.__class__ is W_BVar) if is_ast else is_leaf(tcur)
+                tcur_is_bvar = (tcur.__class__ is BVar) if is_ast else is_leaf(tcur)
                 if tcur_closed:
                     if is_ast:
                         exp_h = 0
@@ -578,7 +578,7 @@ def _install_infer_lambda_expected(machine_cls):
                         matched = (r == tcur or self.def_eq(tcur, r))
                 elif tcur_is_bvar:
                     if is_ast:
-                        assert isinstance(tcur, W_BVar)
+                        assert isinstance(tcur, BVar)
                         bid = tcur.id
                     else:
                         bid = (_s32(store.leaf_meta[leaf_index(tcur)]) >> 1) - 1

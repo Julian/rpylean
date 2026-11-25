@@ -9,21 +9,21 @@ from rpylean._lookup import _decl_visible, find_decl, get_decl
 from rpylean.exceptions import (
     InvalidProjection,
     LooseBoundVariable,
-    W_NotAFunction,
-    W_NotASort,
-    W_TypeError,
+    NotAFunction,
+    NotASort,
+    TypeMismatch,
 )
 from rpylean.objects import (
     SAFETY_SAFE,
-    W_BVar,
-    W_Const,
-    W_FVar,
-    W_ForAll,
-    W_Inductive,
-    W_LEVEL_ZERO,
-    W_LitNat,
-    W_LitStr,
-    W_Sort,
+    BVar,
+    Const,
+    FVar,
+    ForAll,
+    Inductive,
+    LEVEL_ZERO,
+    LitNat,
+    LitStr,
+    Sort,
 )
 
 from rpylean._machine._ll import (
@@ -81,7 +81,7 @@ class _InferMixin(object):
             binder = store.binder_of(h)
             own = binder.fvar()
             if store.has_fvar_leaf(own):
-                fv = store._new_fvar_leaf(W_FVar(binder))
+                fv = store._new_fvar_leaf(FVar(binder))
             else:
                 # The binder's own variable serves its first opening, so an
                 # error in it is marked where whoever opens the binder
@@ -101,7 +101,7 @@ class _InferMixin(object):
         if not store.record_nodes:
             fv = store._new_anon_fvar_leaf()
         else:
-            fv = store._new_fvar_leaf(W_FVar(store.binder_of(h)))
+            fv = store._new_fvar_leaf(FVar(store.binder_of(h)))
         j = leaf_index(fv)
         store.leaf_infer[j] = _u32(domain)
         store.leaf_checked[j] = _u32(self.check_gen)
@@ -125,7 +125,7 @@ class _InferMixin(object):
             binder = fun_expr.get_binder()
             own = binder.fvar()
             if store.has_fvar_leaf(own):
-                fv = store._new_fvar_leaf(W_FVar(binder))
+                fv = store._new_fvar_leaf(FVar(binder))
             else:
                 fv = store._new_fvar_leaf(own)
         j = leaf_index(fv)
@@ -331,7 +331,7 @@ class _InferMixin(object):
                     if tracing:
                         tc.tracer.end_argcheck(self._head_label(head), n - 1 - i)
                     if not ok:
-                        raise W_TypeError(
+                        raise TypeMismatch(
                             tc,
                             self.export(self._materialize(arg, ctx, chain)),
                             self.export(domain),
@@ -390,7 +390,7 @@ class _InferMixin(object):
         t = self._infer_open(e, ctx, chain, check)
         sort = store.sort_leaf(self.whnf(t))
         if sort is None:
-            raise W_NotASort(
+            raise NotASort(
                 self.tc,
                 self.export(self._materialize(e, ctx, chain)),
                 inferred_type=self.export(t),
@@ -414,7 +414,7 @@ class _InferMixin(object):
                 self._ensure_sort(type_h, True)
                 value_type = self.infer(value, True)
                 if not self.def_eq(value_type, type_h):
-                    raise W_TypeError(
+                    raise TypeMismatch(
                         self.tc, self.export(value), self.export(type_h),
                         inferred_type=self.export(value_type),
                     )
@@ -460,19 +460,19 @@ class _InferMixin(object):
         tc = self.tc
         j = leaf_index(h)
         e = store.leaf(h)
-        if isinstance(e, W_Const):
+        if isinstance(e, Const):
             decl = self._leaf_decl(h, e)
             if decl is None:
                 decl = get_decl(tc.declarations, e.name)
             self._check_const_leaf(j, e, decl)
-        elif isinstance(e, W_Sort):
+        elif isinstance(e, Sort):
             if e.level.has_param:
                 tc.check_level(e.level)
                 store.leaf_checked[j] = _u32(self.check_gen)
                 self._saw_nonperm = True
             else:
                 store.leaf_checked[j] = _u32(_CHECKED_PERM)
-        elif isinstance(e, W_LitNat) or isinstance(e, W_LitStr):
+        elif isinstance(e, LitNat) or isinstance(e, LitStr):
             store.leaf_checked[j] = _u32(_CHECKED_PERM)
         else:
             store.leaf_checked[j] = _u32(self.check_gen)
@@ -485,14 +485,14 @@ class _InferMixin(object):
         tc = self.tc
         j = leaf_index(h)
         e = store.leaf(h)
-        if isinstance(e, W_Const):
+        if isinstance(e, Const):
             decl = self._leaf_decl(h, e)
             if decl is None:
                 decl = get_decl(tc.declarations, e.name)
             if check:
                 self._check_const_leaf(j, e, decl)
             t = store.import_const_term(e, decl, decl.type)
-        elif isinstance(e, W_Sort):
+        elif isinstance(e, Sort):
             if check:
                 if e.level.has_param:
                     tc.check_level(e.level)
@@ -501,13 +501,13 @@ class _InferMixin(object):
                 else:
                     store.leaf_checked[j] = _u32(_CHECKED_PERM)
             t = store.leaf_for(e.level.succ().sort())
-        elif isinstance(e, W_LitNat):
+        elif isinstance(e, LitNat):
             t = self.h_nat
             store.leaf_checked[j] = _u32(_CHECKED_PERM)
-        elif isinstance(e, W_LitStr):
+        elif isinstance(e, LitStr):
             t = self.h_string
             store.leaf_checked[j] = _u32(_CHECKED_PERM)
-        elif isinstance(e, W_FVar):
+        elif isinstance(e, FVar):
             t = store.import_term(e.binder.type)
             store.leaf_checked[j] = _u32(self.check_gen)
             if check:
@@ -523,7 +523,7 @@ class _InferMixin(object):
         t_whnf = self.whnf(t)
         sort = self.store.sort_leaf(t_whnf)
         if sort is None:
-            raise W_NotASort(self.tc, self.export(h), inferred_type=self.export(t))
+            raise NotASort(self.tc, self.export(h), inferred_type=self.export(t))
         return sort.level
 
     def _infer_app(self, h, check, expected=0, exp_start=0, exp_n=0):
@@ -540,7 +540,7 @@ class _InferMixin(object):
                         return self._infer_app1_only_leaf(fn, j, arg)
                     if fn_type < _LEAF_INFER_PROMOTE and not self._def_eq_hooked:
                         e = store.leaves[j]
-                        if isinstance(e, W_Const):
+                        if isinstance(e, Const):
                             store.leaf_infer[j] = _u32(
                                 _LEAF_INFER_SEEN if fn_type == 0 else fn_type + 1,
                             )
@@ -559,7 +559,7 @@ class _InferMixin(object):
             if store.kind(fn_type) != KIND_FORALL:
                 fn_type = self.whnf(fn_type)
                 if store.kind(fn_type) != KIND_FORALL:
-                    raise W_NotAFunction(
+                    raise NotAFunction(
                         tc, self.export(fn), inferred_type=self.export(fn_type),
                     )
             if check:
@@ -572,7 +572,7 @@ class _InferMixin(object):
                 if tracing:
                     tc.tracer.end_argcheck(self._head_label(fn), 0)
                 if not ok:
-                    raise W_TypeError(
+                    raise TypeMismatch(
                         tc, self.export(arg), self.export(domain),
                         inferred_type=self.export(arg_type),
                     )
@@ -620,7 +620,7 @@ class _InferMixin(object):
                 if fn_type == 0 or fn_type >= _LEAF_INFER_SEEN:
                     if fn_type < _LEAF_INFER_PROMOTE and not self._def_eq_hooked:
                         e = store.leaves[j]
-                        if isinstance(e, W_Const):
+                        if isinstance(e, Const):
                             store.leaf_infer[j] = _u32(
                                 _LEAF_INFER_SEEN if fn_type == 0 else fn_type + 1,
                             )
@@ -728,7 +728,7 @@ class _InferMixin(object):
             if tracing:
                 tc.tracer.end_argcheck(self._head_label(head), n - 1 - i)
             if not ok:
-                raise W_TypeError(
+                raise TypeMismatch(
                     tc, self.export(arg), self.export(domain),
                     inferred_type=self.export(arg_type),
                 )
@@ -759,7 +759,7 @@ class _InferMixin(object):
     @dont_inline
     def _infer_app1_const_ast(self, fn, j, e, arg, expected, exp_start, exp_n):
         """Check 1-arg application ``fn arg`` directly on ``decl.type`` AST
-        when ``fn`` is an unimported `W_Const` leaf (``leaf_infer[j] == 0``),
+        when ``fn`` is an unimported `Const` leaf (``leaf_infer[j] == 0``),
         avoiding importing unused binder domains and `KIND_FORALL` records."""
         store = self.store
         tc = self.tc
@@ -772,12 +772,12 @@ class _InferMixin(object):
         elif cg != _CHECKED_PERM:
             self._saw_nonperm = True
         dt = decl.type
-        if not isinstance(dt, W_ForAll):
+        if not isinstance(dt, ForAll):
             fn_type = store.import_const_term(e, decl, dt)
             store.leaf_infer[j] = _u32(fn_type)
             fn_type = self.whnf(fn_type)
             if store.kind(fn_type) != KIND_FORALL:
-                raise W_NotAFunction(
+                raise NotAFunction(
                     tc, self.export(fn), inferred_type=self.export(fn_type),
                 )
             domain = store.field_a(fn_type)
@@ -789,7 +789,7 @@ class _InferMixin(object):
             if tracing:
                 tc.tracer.end_argcheck(self._head_label(fn), 0)
             if not ok:
-                raise W_TypeError(
+                raise TypeMismatch(
                     tc, self.export(arg), self.export(domain),
                     inferred_type=self.export(arg_type),
                 )
@@ -806,7 +806,7 @@ class _InferMixin(object):
         matched = False
         if (not is_leaf(arg)
                 and (_s32(store.recs[rec_index(arg) << 2]) & _KIND_MASK) == KIND_LAMBDA
-                and isinstance(dom_ast, W_ForAll)):
+                and isinstance(dom_ast, ForAll)):
             arg_type = self._infer_lambda_expected_ast(
                 arg, e, decl, dom_ast, params, clevels, 0, 0,
             )
@@ -829,7 +829,7 @@ class _InferMixin(object):
             if tracing:
                 tc.tracer.end_argcheck(self._head_label(fn), 0)
             if not ok:
-                raise W_TypeError(
+                raise TypeMismatch(
                     tc, self.export(arg), self.export(domain),
                     inferred_type=self.export(arg_type),
                 )
@@ -844,8 +844,8 @@ class _InferMixin(object):
                         expected, exp_start, exp_n):
                     return 0
             return store.import_const_term(e, decl, body_ast)
-        if body_ast.__class__ is W_BVar:
-            assert isinstance(body_ast, W_BVar)
+        if body_ast.__class__ is BVar:
+            assert isinstance(body_ast, BVar)
             return arg if body_ast.id == 0 else store.bvar(body_ast.id - 1)
         sm = store._spine_top
         store.spine_push(arg)
@@ -866,7 +866,7 @@ class _InferMixin(object):
     def _infer_app_const_ast_buf(self, head, j, e, mark, n,
                                  expected, exp_start, exp_n):
         """Check multi-arg application ``head args`` (at `_spine_buf[mark:mark+n]`)
-        directly on ``decl.type`` AST when ``head`` is an unimported `W_Const`
+        directly on ``decl.type`` AST when ``head`` is an unimported `Const`
         leaf (``leaf_infer[j] == 0``), verifying binder domains structurally via
         `ast_inst_eq_buf` so matched domains and `KIND_FORALL` records are never
         imported into `TermStore`."""
@@ -881,7 +881,7 @@ class _InferMixin(object):
         elif cg != _CHECKED_PERM:
             self._saw_nonperm = True
         cur = decl.type
-        if not isinstance(cur, W_ForAll):
+        if not isinstance(cur, ForAll):
             fn_type = store.import_const_term(e, decl, cur)
             store.leaf_infer[j] = _u32(fn_type)
             return self._infer_app_rem_buf(
@@ -892,15 +892,15 @@ class _InferMixin(object):
         plen = 0
         i = n - 1
         while i >= 0:
-            if not isinstance(cur, W_ForAll):
+            if not isinstance(cur, ForAll):
                 fn_type = store.import_const_term(e, decl, cur)
                 return self._infer_app_rem_buf(
                     head, mark, n, i, plen, fn_type, expected, exp_start, exp_n,
                 )
             arg = store.spine_arg(mark + i)
             dom_ast = cur.type
-            if plen > 0 and dom_ast.__class__ is W_BVar:
-                assert isinstance(dom_ast, W_BVar)
+            if plen > 0 and dom_ast.__class__ is BVar:
+                assert isinstance(dom_ast, BVar)
                 bid = dom_ast.id
                 if bid < plen:
                     domain = store.spine_arg(mark + i + 1 + bid)
@@ -909,7 +909,7 @@ class _InferMixin(object):
                 arg_type = self.infer_expected(arg, domain)
             elif (not is_leaf(arg)
                     and (_s32(store.recs[rec_index(arg) << 2]) & _KIND_MASK) == KIND_LAMBDA
-                    and isinstance(dom_ast, W_ForAll)):
+                    and isinstance(dom_ast, ForAll)):
                 dom_n = 0 if (plen == 0 or dom_ast.loose_bvar_range() == 0) else plen
                 arg_type = self._infer_lambda_expected_ast(
                     arg, e, decl, dom_ast, params, clevels,
@@ -963,7 +963,7 @@ class _InferMixin(object):
             if tracing:
                 tc.tracer.end_argcheck(self._head_label(head), n - 1 - i)
             if not ok:
-                raise W_TypeError(
+                raise TypeMismatch(
                     tc, self.export(arg), self.export(domain),
                     inferred_type=self.export(arg_type),
                 )
@@ -973,8 +973,8 @@ class _InferMixin(object):
             else:
                 plen += 1
             i -= 1
-        if plen > 0 and cur.__class__ is W_BVar:
-            assert isinstance(cur, W_BVar)
+        if plen > 0 and cur.__class__ is BVar:
+            assert isinstance(cur, BVar)
             bid = cur.id
             return store.spine_arg(mark + bid) if bid < plen else store.bvar(bid - plen)
         if expected != 0:
@@ -992,18 +992,18 @@ class _InferMixin(object):
     @dont_inline
     def _infer_app1_only_leaf(self, fn, j, arg):
         """Infer the type of ``fn arg`` in ``check=False`` mode when ``fn`` is
-        a leaf with ``leaf_infer[j] == 0``. Peels a leading ``W_ForAll`` on
+        a leaf with ``leaf_infer[j] == 0``. Peels a leading ``ForAll`` on
         ``decl.type`` before importing so its unused domain is never imported."""
         store = self.store
         e = store.leaves[j]
-        if isinstance(e, W_Const):
+        if isinstance(e, Const):
             decl = self._leaf_decl(fn, e)
             if decl is None:
                 decl = get_decl(self.tc.declarations, e.name)
             dt = decl.type
-            if isinstance(dt, W_ForAll):
+            if isinstance(dt, ForAll):
                 cur = dt.body
-                if isinstance(cur, W_BVar):
+                if isinstance(cur, BVar):
                     bid = cur.id
                     return arg if bid == 0 else store.bvar(bid - 1)
                 if cur.loose_bvar_range() == 0:
@@ -1018,7 +1018,7 @@ class _InferMixin(object):
         if store.kind(fn_type) != KIND_FORALL:
             fn_type = self.whnf(fn_type)
             if store.kind(fn_type) != KIND_FORALL:
-                raise W_NotAFunction(
+                raise NotAFunction(
                     self.tc, self.export(fn), inferred_type=self.export(fn_type),
                 )
         body = store.field_b(fn_type)
@@ -1034,22 +1034,22 @@ class _InferMixin(object):
         """Infer the type of ``head args`` (with ``args`` at
         `_spine_buf[mark:mark+n]`) in ``check=False`` mode when ``head`` is a
         leaf with ``leaf_infer[j] == 0``. Strips up to ``n`` leading
-        ``W_ForAll`` binders on ``decl.type`` before importing so unused binder
+        ``ForAll`` binders on ``decl.type`` before importing so unused binder
         domains are never imported into the store."""
         store = self.store
         e = store.leaves[j]
-        if isinstance(e, W_Const):
+        if isinstance(e, Const):
             decl = self._leaf_decl(head, e)
             if decl is None:
                 decl = get_decl(self.tc.declarations, e.name)
             cur = decl.type
             k = 0
-            while k < n and isinstance(cur, W_ForAll):
+            while k < n and isinstance(cur, ForAll):
                 cur = cur.body
                 k += 1
             if k > 0:
                 if k == n:
-                    if isinstance(cur, W_BVar):
+                    if isinstance(cur, BVar):
                         bid = cur.id
                         return (
                             store.spine_arg(mark + bid)
@@ -1058,7 +1058,7 @@ class _InferMixin(object):
                         )
                     return store.import_const_subst_buf(e, decl, cur, mark, n)
                 rem = n - k
-                if isinstance(cur, W_BVar):
+                if isinstance(cur, BVar):
                     bid = cur.id
                     fn_type = (
                         store.spine_arg(mark + rem + bid)
@@ -1118,7 +1118,7 @@ class _InferMixin(object):
         while j > i:
             spine = store.cons_app(spine, store.spine_arg(mark + j))
             j -= 1
-        raise W_NotAFunction(
+        raise NotAFunction(
             self.tc, self.export(spine), inferred_type=self.export(fn_type),
         )
 
@@ -1129,7 +1129,7 @@ class _InferMixin(object):
         while j > i:
             spine = store.cons_app(spine, args[j])
             j -= 1
-        raise W_NotAFunction(
+        raise NotAFunction(
             self.tc, self.export(spine), inferred_type=self.export(fn_type),
         )
 
@@ -1282,7 +1282,7 @@ class _InferMixin(object):
             self._ensure_sort(type_h, True)
             value_type = self.infer_expected(value, type_h)
             if not self.def_eq(value_type, type_h):
-                raise W_TypeError(
+                raise TypeMismatch(
                     self.tc, self.export(value), self.export(type_h),
                     inferred_type=self.export(value_type),
                 )
@@ -1321,8 +1321,8 @@ class _InferMixin(object):
                     struct_name, field_index, head_const.name,
                     self.export(self._materialize(struct, ctx, chain)),
                 )
-            struct_kind = struct_decl.w_kind
-            if not isinstance(struct_kind, W_Inductive):
+            struct_kind = struct_decl.kind
+            if not isinstance(struct_kind, Inductive):
                 raise InvalidProjection.not_an_inductive(
                     struct_name, field_index,
                     self.export(self._materialize(struct, ctx, chain)),
@@ -1353,20 +1353,20 @@ class _InferMixin(object):
                 if rlvl.is_not_zero():
                     is_prop_type = False
                 elif not rsort.has_level_param():
-                    is_prop_type = rlvl.eq(W_LEVEL_ZERO)
+                    is_prop_type = rlvl.eq(LEVEL_ZERO)
                 else:
                     is_prop_type = _subst_level_fast(
                         rlvl, struct_decl.levels, head_const.levels,
-                    ).eq(W_LEVEL_ZERO)
+                    ).eq(LEVEL_ZERO)
             else:
                 st_sort_h = self.whnf(self.infer(struct_type, False))
                 ind_sort = store.sort_leaf(st_sort_h)
                 if ind_sort is None:
-                    raise W_NotASort(
+                    raise NotASort(
                         tc, self.export(struct_type),
                         inferred_type=self.export(st_sort_h),
                     )
-                is_prop_type = ind_sort.level.eq(W_LEVEL_ZERO)
+                is_prop_type = ind_sort.level.eq(LEVEL_ZERO)
             fields = struct_kind._proj_fields
             if (not is_prop_type
                     and fields is not None
@@ -1374,7 +1374,7 @@ class _InferMixin(object):
                     and 0 <= field_index < len(fields)
                     and len(head_const.levels) == len(ctor_decl.levels)):
                 raw_ft = fields[field_index]
-                if isinstance(raw_ft, W_BVar):
+                if isinstance(raw_ft, BVar):
                     bid = raw_ft.id
                     if bid >= field_index and bid - field_index < nt:
                         return store.spine_arg(tmark + (bid - field_index))
@@ -1487,4 +1487,4 @@ class _InferMixin(object):
     def _is_prop(self, h, check):
         """Whether the type ``h`` lives in `Prop`."""
         sort = self.store.sort_leaf(self.whnf(self.infer(h, check)))
-        return sort is not None and sort.level.eq(W_LEVEL_ZERO)
+        return sort is not None and sort.level.eq(LEVEL_ZERO)

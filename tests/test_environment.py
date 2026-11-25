@@ -8,35 +8,35 @@ from rpylean.exceptions import (
     AlreadyDeclared,
     DuplicateLevels,
     UnknownDeclaration,
-    W_ConstructorFieldCountMismatch,
-    W_InvalidConstructorResult,
-    W_InvalidDeclaration,
-    W_InvalidInductive,
-    W_InvalidQuotient,
-    W_InvalidRecursorRule,
-    W_NonPositiveOccurrence,
-    W_NotAFunction,
-    W_NotAProp,
-    W_NotASort,
-    W_NotYetDeclared,
-    W_TypeError,
-    W_UniverseTooHigh,
-    W_UnsafeReference,
+    ConstructorFieldCountMismatch,
+    InvalidConstructorResult,
+    InvalidDeclaration,
+    InvalidInductive,
+    InvalidQuotient,
+    InvalidRecursorRule,
+    NonPositiveOccurrence,
+    NotAFunction,
+    NotAProp,
+    NotASort,
+    NotYetDeclared,
+    TypeMismatch,
+    UniverseTooHigh,
+    UnsafeReference,
 )
 from rpylean.objects import (
     NAT,
     PROP,
     TYPE,
     Name,
-    W_BVar,
-    W_LEVEL_ZERO,
-    W_LevelParam,
-    W_LitNat,
-    W_Quotient,
-    W_RecRule,
+    BVar,
+    LEVEL_ZERO,
+    LevelParam,
+    LitNat,
+    Quotient,
+    RecRule,
     SAFETY_PARTIAL,
     SAFETY_UNSAFE,
-    W_Sort,
+    Sort,
     forall,
     fun,
     names,
@@ -44,7 +44,7 @@ from rpylean.objects import (
 
 
 a, x, y, f, T = names("a", "x", "y", "f", "T")
-b0, b1 = W_BVar(0), W_BVar(1)
+b0, b1 = BVar(0), BVar(1)
 
 
 def type_check(declarations=(), env=Environment.EMPTY):
@@ -80,12 +80,12 @@ class TestTypeCheck(object):
         """
         The type of a theorem must itself be a proposition (Sort 0).
         """
-        non_prop_value = forall(x.binder(type=PROP))(W_BVar(0))
+        non_prop_value = forall(x.binder(type=PROP))(BVar(0))
         invalid = Name.simple("nonPropThm").theorem(type=PROP, value=non_prop_value)
 
         error = Environment.EMPTY.check_decl(invalid)
 
-        assert isinstance(error, W_NotAProp)
+        assert isinstance(error, NotAProp)
 
     def test_definition_type_must_be_sort(self):
         """
@@ -187,15 +187,15 @@ class TestInductive(object):
         refl = Eq.child("refl")
 
         body_type = forall(
-            a.binder(type=W_BVar(0)),
-            a.binder(type=W_BVar(1)),
+            a.binder(type=BVar(0)),
+            a.binder(type=BVar(1)),
         )(PROP)
 
         inductive_type = forall(alpha.binder(type=TYPE))(body_type)
 
         refl_body = forall(
-            a.binder(type=W_BVar(0)),
-        )(Eq.const().app(W_BVar(1)).app(W_BVar(0)).app(W_BVar(0)))
+            a.binder(type=BVar(0)),
+        )(Eq.const().app(BVar(1)).app(BVar(0)).app(BVar(0)))
 
         refl_ctor_type = forall(alpha.binder(type=TYPE))(refl_body)
 
@@ -275,7 +275,7 @@ class TestTypeError(object):
         )
         env = Environment.having([ctor, ind])
         errors = type_check(env=env)
-        assert isinstance(errors[0], W_InvalidConstructorResult)
+        assert isinstance(errors[0], InvalidConstructorResult)
 
     def test_constructor_result_head_not_const(self):
         """Rejects a constructor whose result type head is not a constant."""
@@ -283,7 +283,7 @@ class TestTypeError(object):
         ind_type = forall(x.binder(type=PROP))(TYPE)
 
         # mk : (x : Prop) → x   (result head is a variable, not Ind)
-        ctor_type = forall(x.binder(type=PROP))(W_BVar(0))
+        ctor_type = forall(x.binder(type=PROP))(BVar(0))
         ctor = ind_name.child("mk").constructor(
             type=ctor_type,
             num_params=1,
@@ -294,7 +294,7 @@ class TestTypeError(object):
         )
         env = Environment.having([ctor, ind])
         errors = type_check(env=env)
-        assert isinstance(errors[0], W_InvalidConstructorResult)
+        assert isinstance(errors[0], InvalidConstructorResult)
 
     def test_constructor_result_head_wrong_inductive(self):
         """Rejects a constructor whose result type names a different inductive."""
@@ -304,7 +304,7 @@ class TestTypeError(object):
 
         # mk : (x : Prop) → Other x   (wrong inductive name)
         ctor_type = forall(x.binder(type=PROP))(
-            other_name.const().app(W_BVar(0)),
+            other_name.const().app(BVar(0)),
         )
         ctor = ind_name.child("mk").constructor(
             type=ctor_type,
@@ -317,7 +317,7 @@ class TestTypeError(object):
         )
         env = Environment.having([other, ctor, ind])
         errors = type_check(env=env)
-        assert isinstance(errors[0], W_InvalidConstructorResult)
+        assert isinstance(errors[0], InvalidConstructorResult)
 
     def test_mutual_block_member_constructors_validate(self):
         """Every member of a mutual block validates its own constructors.
@@ -348,8 +348,8 @@ class TestTypeError(object):
         env = Environment.having([a_decl, a_ctor, b_decl, b_ctor])
         errors = type_check(env=env)
         assert [each.__class__ for each in errors] == [
-            W_InvalidConstructorResult,
-            W_InvalidConstructorResult,
+            InvalidConstructorResult,
+            InvalidConstructorResult,
         ]
 
     def test_constructor_result_too_few_args(self):
@@ -369,7 +369,7 @@ class TestTypeError(object):
         )
         env = Environment.having([ctor, ind])
         errors = type_check(env=env)
-        assert isinstance(errors[0], W_InvalidConstructorResult)
+        assert isinstance(errors[0], InvalidConstructorResult)
 
     def test_constructor_params_must_match_inductive_params(self):
         """Constructor result must apply the inductive to its parameter variables."""
@@ -399,7 +399,7 @@ class TestTypeError(object):
         env = Environment.having([aProp, ctor, ind])
         errors = type_check(env=env)
         assert len(errors) == 1
-        assert isinstance(errors[0], W_InvalidConstructorResult)
+        assert isinstance(errors[0], InvalidConstructorResult)
         assert errors[0].name == ind_name
 
     def test_constructor_result_wrong_level_with_zero_params(self):
@@ -409,7 +409,7 @@ class TestTypeError(object):
         ind_name = Name.simple("Foo")
 
         # Foo.{u} : Type (u+1)
-        ind_type = W_Sort(u.level().succ())
+        ind_type = Sort(u.level().succ())
 
         # mk.{u} : Foo.{v}   (wrong: should be Foo.{u})
         ctor = ind_name.child("mk").constructor(
@@ -426,7 +426,7 @@ class TestTypeError(object):
         )
         env = Environment.having([ctor, ind])
         errors = type_check(env=env)
-        assert isinstance(errors[0], W_InvalidConstructorResult)
+        assert isinstance(errors[0], InvalidConstructorResult)
 
     def test_constructor_result_level_params_must_match(self):
         """Rejects a constructor whose result type swaps the inductive's level params."""
@@ -435,17 +435,17 @@ class TestTypeError(object):
 
         # Ind.{u1, u2} : Sort u1 → Sort u2 → Type
         ind_type = forall(
-            x.binder(type=W_Sort(u1.level())),
-            y.binder(type=W_Sort(u2.level())),
+            x.binder(type=Sort(u1.level())),
+            y.binder(type=Sort(u2.level())),
         )(TYPE)
 
         # mk.{u1, u2} : (x : Sort u1) → (y : Sort u2) → Ind.{u2, u1} x y
         #   wrong: levels are swapped
         ctor_type = forall(
-            x.binder(type=W_Sort(u1.level())),
-            y.binder(type=W_Sort(u2.level())),
+            x.binder(type=Sort(u1.level())),
+            y.binder(type=Sort(u2.level())),
         )(ind_name.const(levels=[u2.level(), u1.level()])
-            .app(W_BVar(1)).app(W_BVar(0)))
+            .app(BVar(1)).app(BVar(0)))
 
         ctor = ind_name.child("mk").constructor(
             type=ctor_type,
@@ -461,7 +461,7 @@ class TestTypeError(object):
         )
         env = Environment.having([ctor, ind])
         errors = type_check(env=env)
-        assert isinstance(errors[0], W_InvalidConstructorResult)
+        assert isinstance(errors[0], InvalidConstructorResult)
 
     def test_constructor_inductive_in_own_index(self):
         """Rejects a constructor whose result type has the inductive in an index."""
@@ -485,7 +485,7 @@ class TestTypeError(object):
         )
         env = Environment.having([aProp, ctor, ind])
         errors = type_check(env=env)
-        assert isinstance(errors[0], W_InvalidConstructorResult)
+        assert isinstance(errors[0], InvalidConstructorResult)
 
     def test_constructor_inductive_in_field_index(self):
         """Rejects a constructor whose field type has the inductive in an index."""
@@ -498,7 +498,7 @@ class TestTypeError(object):
         # mk : (x : Nat) → Ind (Ind x)  (Ind in its own index)
         ctor_type = forall(
             x.binder(type=NAT),
-        )(ind_name.const().app(ind_name.const().app(W_BVar(0))))
+        )(ind_name.const().app(ind_name.const().app(BVar(0))))
 
         ctor = ind_name.child("mk").constructor(
             type=ctor_type,
@@ -513,7 +513,7 @@ class TestTypeError(object):
         )
         env = Environment.having([nat, ctor, ind])
         errors = type_check(env=env)
-        assert isinstance(errors[0], W_InvalidConstructorResult)
+        assert isinstance(errors[0], InvalidConstructorResult)
 
     def test_constructor_non_positive_occurrence(self):
         """Rejects a constructor where the inductive occurs in a negative position."""
@@ -556,7 +556,7 @@ class TestTypeError(object):
         ind = ind_name.inductive(type=TYPE, constructors=[ctor])
         env = Environment.having([ctor, ind])
         errors = type_check(env=env)
-        assert isinstance(errors[0], W_NonPositiveOccurrence)
+        assert isinstance(errors[0], NonPositiveOccurrence)
 
     def test_constructor_field_universe_too_high(self):
         """Rejects a constructor whose field lives in a universe above the inductive."""
@@ -602,7 +602,7 @@ class TestTypeError(object):
         env = Environment.having([nat, ctor, ind])
         errors = type_check(env=env)
         assert len(errors) == 1
-        assert isinstance(errors[0], W_ConstructorFieldCountMismatch)
+        assert isinstance(errors[0], ConstructorFieldCountMismatch)
         assert errors[0].as_diagnostic().format_with(FORMAT_PLAIN) == (
             "inductive Ind : Type\n"
             "| mk : Nat → Nat → Ind\n"
@@ -626,7 +626,7 @@ class TestTypeError(object):
                 alpha.binder(type=TYPE),
                 x.binder(type=NAT),
                 y.binder(type=NAT),
-            )(ind_name.const().app(W_BVar(2))),
+            )(ind_name.const().app(BVar(2))),
             num_params=1,
             num_fields=3,
         )
@@ -636,7 +636,7 @@ class TestTypeError(object):
         env = Environment.having([nat, ctor, ind])
         errors = type_check(env=env)
         assert len(errors) == 1
-        assert isinstance(errors[0], W_ConstructorFieldCountMismatch)
+        assert isinstance(errors[0], ConstructorFieldCountMismatch)
         assert errors[0].as_diagnostic().format_with(FORMAT_PLAIN) == (
             "inductive Ind : Type → Type\n"
             "| mk : (α : Type) → Nat → Nat → Ind α\n"
@@ -684,7 +684,7 @@ class TestTypeError(object):
         env = Environment.having([ind, rogue])
         errors = type_check(env=env)
         assert len(errors) == 1
-        assert isinstance(errors[0], W_InvalidConstructorResult)
+        assert isinstance(errors[0], InvalidConstructorResult)
         assert errors[0].name == rogue.name
 
     def test_unattached_constructor_in_mutual_export_rejected(self):
@@ -702,7 +702,7 @@ class TestTypeError(object):
         ).finish()
         errors = type_check(env=env)
         assert len(errors) == 1
-        assert isinstance(errors[0], W_InvalidConstructorResult)
+        assert isinstance(errors[0], InvalidConstructorResult)
         assert errors[0].name == Name.simple("Rogue")
 
     def test_constructor_num_params_mismatch_rejected(self):
@@ -721,7 +721,7 @@ class TestTypeError(object):
         env = Environment.having([ind, mk])
         errors = type_check(env=env)
         assert len(errors) == 1
-        assert isinstance(errors[0], W_InvalidConstructorResult)
+        assert isinstance(errors[0], InvalidConstructorResult)
 
     def test_inductive_non_sort_param_binder_rejected(self):
         """An inductive whose parameter domain is not a Sort is rejected."""
@@ -734,7 +734,7 @@ class TestTypeError(object):
         env = Environment.having([Nat_decl, zero, Bad])
         errors = type_check(env=env)
         assert len(errors) == 1
-        assert isinstance(errors[0], W_NotASort)
+        assert isinstance(errors[0], NotASort)
 
     def test_inductive_self_reference_in_type_rejected(self):
         """An inductive's own type may not mention the inductive itself."""
@@ -746,7 +746,7 @@ class TestTypeError(object):
         env = Environment.having([decl])
         errors = type_check(env=env)
         assert len(errors) == 1
-        assert isinstance(errors[0], W_NotYetDeclared)
+        assert isinstance(errors[0], NotYetDeclared)
 
     def test_safe_inductive_unsafe_reference_in_type_rejected(self):
         """A safe inductive may not mention an unsafe constant in its type."""
@@ -758,7 +758,7 @@ class TestTypeError(object):
         env = Environment.having([secret, Leak])
         errors = type_check(env=env)
         assert len(errors) == 1
-        assert isinstance(errors[0], W_UnsafeReference)
+        assert isinstance(errors[0], UnsafeReference)
 
     def test_constructor_ill_typed_result_index_rejected(self):
         """A constructor whose result index has the wrong type is rejected."""
@@ -778,7 +778,7 @@ class TestTypeError(object):
         env = Environment.having([Nat_decl, Bool_decl, btrue, ind, mk])
         errors = type_check(env=env)
         assert len(errors) == 1
-        assert isinstance(errors[0], W_TypeError)
+        assert isinstance(errors[0], TypeMismatch)
 
     def test_constructor_referencing_sibling_constructor_rejected(self):
         """Constructors of a block are not in scope inside constructor types."""
@@ -792,7 +792,7 @@ class TestTypeError(object):
         env = Environment.having([ind, c0, c1])
         errors = type_check(env=env)
         assert len(errors) == 1
-        assert isinstance(errors[0], W_NotYetDeclared)
+        assert isinstance(errors[0], NotYetDeclared)
 
     def test_mutual_block_param_type_mismatch_rejected(self):
         """Members of a mutual block must agree on parameter binder types."""
@@ -808,13 +808,13 @@ class TestTypeError(object):
         env = Environment.having([Nat_decl, a_decl, b_decl])
         errors = type_check(env=env)
         assert [each.__class__ for each in errors] == [
-            W_InvalidInductive,
-            W_InvalidInductive,
+            InvalidInductive,
+            InvalidInductive,
         ]
 
 
 class TestRecursorRuleShape(object):
-    """`W_Recursor.type_check`'s shape-level validation: rule count,
+    """`Recursor.type_check`'s shape-level validation: rule count,
     ctor membership, and `num_fields` consistency."""
 
     def _build_unit_ind(self):
@@ -829,7 +829,7 @@ class TestRecursorRuleShape(object):
     def _motive(self, ind_name):
         u = Name.simple("u").as_level_param()
         return Name.simple("motive").binder(
-            type=forall(x.binder(type=ind_name.const()))(W_Sort(u)),
+            type=forall(x.binder(type=ind_name.const()))(Sort(u)),
         )
 
     def _rec_type(self, ind_name):
@@ -842,11 +842,11 @@ class TestRecursorRuleShape(object):
                 type=b0.app(ind_name.child("mk").const()),
             ),
             Name.simple("t").binder(type=ind_name.const()),
-        )(W_BVar(2).app(b0))
+        )(BVar(2).app(b0))
 
     def test_rule_count_mismatch_rejected(self):
-        from rpylean.exceptions import W_InvalidRecursorRule
-        from rpylean.objects import W_RecRule
+        from rpylean.exceptions import InvalidRecursorRule
+        from rpylean.objects import RecRule
         U, mk, ind = self._build_unit_ind()
         # Recursor with zero rules but inductive has one ctor.
         bad_rec = U.child("rec").recursor(
@@ -855,46 +855,46 @@ class TestRecursorRuleShape(object):
         env = Environment.having([ind, mk, bad_rec])
         errors = list(env.type_check([bad_rec]))
         assert len(errors) == 1
-        assert isinstance(errors[0], W_InvalidRecursorRule)
+        assert isinstance(errors[0], InvalidRecursorRule)
 
     def test_rule_for_unknown_ctor_rejected(self):
-        from rpylean.exceptions import W_InvalidRecursorRule
-        from rpylean.objects import W_RecRule
+        from rpylean.exceptions import InvalidRecursorRule
+        from rpylean.objects import RecRule
         U, mk, ind = self._build_unit_ind()
         ghost = Name.of(["U", "ghost"])
         bad_rec = U.child("rec").recursor(
             type=self._rec_type(U),
             num_minors=1,
-            rules=[W_RecRule(ctor_name=ghost, num_fields=0, rhs=U.const())],
+            rules=[RecRule(ctor_name=ghost, num_fields=0, rhs=U.const())],
             all=[U],
         )
         env = Environment.having([ind, mk, bad_rec])
         errors = list(env.type_check([bad_rec]))
         assert len(errors) == 1
-        assert isinstance(errors[0], W_InvalidRecursorRule)
+        assert isinstance(errors[0], InvalidRecursorRule)
 
     def test_rule_nfields_mismatch_rejected(self):
-        from rpylean.exceptions import W_InvalidRecursorRule
-        from rpylean.objects import W_RecRule
+        from rpylean.exceptions import InvalidRecursorRule
+        from rpylean.objects import RecRule
         U, mk, ind = self._build_unit_ind()
         # mk has 0 fields, but the rule claims 1.
         bad_rec = U.child("rec").recursor(
             type=self._rec_type(U),
             num_minors=1,
-            rules=[W_RecRule(ctor_name=mk.name, num_fields=1, rhs=U.const())],
+            rules=[RecRule(ctor_name=mk.name, num_fields=1, rhs=U.const())],
             all=[U],
         )
         env = Environment.having([ind, mk, bad_rec])
         errors = list(env.type_check([bad_rec]))
         assert len(errors) == 1
-        assert isinstance(errors[0], W_InvalidRecursorRule)
+        assert isinstance(errors[0], InvalidRecursorRule)
 
     def test_motive_count_mismatch_rejected(self):
         """The tutorial `BogusRecursor` shape: `num_motives = 0` (a
         count the kernel never generates) used to dodge every
         count-gated rule check, letting a recursor whose declared type
         is `False` through."""
-        from rpylean.exceptions import W_InvalidRecursorRule
+        from rpylean.exceptions import InvalidRecursorRule
         U, mk, ind = self._build_unit_ind()
         bad_rec = U.child("rec").recursor(
             type=self._rec_type(U), num_motives=0, rules=[], all=[U],
@@ -902,14 +902,14 @@ class TestRecursorRuleShape(object):
         env = Environment.having([ind, mk, bad_rec])
         errors = list(env.type_check([bad_rec]))
         assert len(errors) == 1
-        assert isinstance(errors[0], W_InvalidRecursorRule)
+        assert isinstance(errors[0], InvalidRecursorRule)
 
     def test_non_telescope_type_rejected(self):
         """A recursor whose declared type is an arbitrary proposition
         (not the motive-headed Pi telescope the kernel generates) is a
         lie regardless of how plausible its counts and rules look."""
-        from rpylean.exceptions import W_InvalidRecursorRule
-        from rpylean.objects import W_RecRule
+        from rpylean.exceptions import InvalidRecursorRule
+        from rpylean.objects import RecRule
         U, mk, ind = self._build_unit_ind()
         motive_binder = Name.simple("motive").binder(type=TYPE)
         minor_binder = Name.simple("minor_mk").binder(type=U.const())
@@ -918,16 +918,16 @@ class TestRecursorRuleShape(object):
             type=U.const(),
             num_motives=1,
             num_minors=1,
-            rules=[W_RecRule(ctor_name=mk.name, num_fields=0, rhs=rhs)],
+            rules=[RecRule(ctor_name=mk.name, num_fields=0, rhs=rhs)],
             all=[U],
         )
         env = Environment.having([ind, mk, bad_rec])
         errors = list(env.type_check([bad_rec]))
         assert len(errors) == 1
-        assert isinstance(errors[0], W_InvalidRecursorRule)
+        assert isinstance(errors[0], InvalidRecursorRule)
 
     def test_well_shaped_rule_accepted(self):
-        from rpylean.objects import W_RecRule
+        from rpylean.objects import RecRule
         U, mk, ind = self._build_unit_ind()
         good_rhs = fun(
             self._motive(U),
@@ -937,7 +937,7 @@ class TestRecursorRuleShape(object):
             type=self._rec_type(U),
             num_motives=1,
             num_minors=1,
-            rules=[W_RecRule(ctor_name=mk.name, num_fields=0, rhs=good_rhs)],
+            rules=[RecRule(ctor_name=mk.name, num_fields=0, rhs=good_rhs)],
             all=[U],
             levels=[Name.simple("u")],
         )
@@ -949,8 +949,8 @@ class TestRecursorRuleShape(object):
         """The arena `nat-rec-rules` shape: rule has correct count/
         ctor/nfields but its body returns the wrong minor (Nat.succ's
         rule returns `zero_case` instead of `succ_case`)."""
-        from rpylean.exceptions import W_InvalidRecursorRule
-        from rpylean.objects import W_RecRule
+        from rpylean.exceptions import InvalidRecursorRule
+        from rpylean.objects import RecRule
         # Two-ctor inductive, recursor with num_minors=2.
         B = Name.simple("B")
         ff = B.child("false").constructor(
@@ -972,16 +972,16 @@ class TestRecursorRuleShape(object):
             num_motives=1,
             num_minors=2,
             rules=[
-                W_RecRule(ctor_name=ff.name, num_fields=0,
+                RecRule(ctor_name=ff.name, num_fields=0,
                           rhs=good_false_rhs),
-                W_RecRule(ctor_name=tt.name, num_fields=0, rhs=bad_rhs),
+                RecRule(ctor_name=tt.name, num_fields=0, rhs=bad_rhs),
             ],
             all=[B],
         )
         env = Environment.having([ind, ff, tt, bad_rec])
         errors = list(env.type_check([bad_rec]))
         assert len(errors) == 1
-        assert isinstance(errors[0], W_InvalidRecursorRule)
+        assert isinstance(errors[0], InvalidRecursorRule)
 
     def test_rule_wrong_constructor_argument_rejected(self):
         """Arena `rec-rule-wrong-arg`: right minor applied to wrong value."""
@@ -1003,14 +1003,14 @@ class TestRecursorRuleShape(object):
             ),
         )
         major = Name.simple("w").binder(type=W.const())
-        rec_type = forall(motive, minor, major)(W_BVar(2).app(b0))
+        rec_type = forall(motive, minor, major)(BVar(2).app(b0))
         wrong_rhs = fun(
             motive, minor, Name.simple("b").binder(type=Bool.const()),
         )(b1.app(Bool_true.const()))
         rec = W.child("rec").recursor(
             type=rec_type,
             num_minors=1,
-            rules=[W_RecRule(mk.name, 1, wrong_rhs)],
+            rules=[RecRule(mk.name, 1, wrong_rhs)],
             all=[W],
             levels=[u],
         )
@@ -1020,7 +1020,7 @@ class TestRecursorRuleShape(object):
         ])
         errors = list(env.type_check([rec]))
         assert len(errors) == 1
-        assert isinstance(errors[0], W_InvalidRecursorRule)
+        assert isinstance(errors[0], InvalidRecursorRule)
 
     def test_forged_minor_binder_cannot_hide_wrong_argument(self):
         """Forged Prop minor binders (even on both rec.type and rule.rhs)
@@ -1045,7 +1045,7 @@ class TestRecursorRuleShape(object):
         )
         major = Name.simple("w").binder(type=W.const())
         forged_rec_type = forall(motive, forged_minor, major)(
-            W_BVar(2).app(b0),
+            BVar(2).app(b0),
         )
         wrong_rhs = fun(
             motive, forged_minor, Name.simple("b").binder(type=Bool.const()),
@@ -1053,7 +1053,7 @@ class TestRecursorRuleShape(object):
         rec = W.child("rec").recursor(
             type=forged_rec_type,
             num_minors=1,
-            rules=[W_RecRule(mk.name, 1, wrong_rhs)],
+            rules=[RecRule(mk.name, 1, wrong_rhs)],
             all=[W],
             levels=[u],
         )
@@ -1063,7 +1063,7 @@ class TestRecursorRuleShape(object):
         ])
         errors = list(env.type_check([rec]))
         assert len(errors) == 1
-        assert isinstance(errors[0], W_InvalidRecursorRule)
+        assert isinstance(errors[0], InvalidRecursorRule)
 
     def test_direct_recursive_rule_missing_ih_rejected(self):
         """A recursive rule applying the right minor without its IH fails."""
@@ -1085,11 +1085,11 @@ class TestRecursorRuleShape(object):
         sminor = Name.simple("s").binder(
             type=forall(
                 Name.simple("n").binder(type=R.const()),
-                Name.simple("ih").binder(type=W_BVar(2).app(b0)),
-            )(W_BVar(3).app(succ.name.const().app(b1))),
+                Name.simple("ih").binder(type=BVar(2).app(b0)),
+            )(BVar(3).app(succ.name.const().app(b1))),
         )
         major = Name.simple("r").binder(type=R.const())
-        rec_type = forall(motive, zminor, sminor, major)(W_BVar(3).app(b0))
+        rec_type = forall(motive, zminor, sminor, major)(BVar(3).app(b0))
         zero_rhs = fun(motive, zminor, sminor)(b1)
         missing_ih_rhs = fun(
             motive, zminor, sminor, Name.simple("n").binder(type=R.const()),
@@ -1098,8 +1098,8 @@ class TestRecursorRuleShape(object):
             type=rec_type,
             num_minors=2,
             rules=[
-                W_RecRule(zero.name, 0, zero_rhs),
-                W_RecRule(succ.name, 1, missing_ih_rhs),
+                RecRule(zero.name, 0, zero_rhs),
+                RecRule(succ.name, 1, missing_ih_rhs),
             ],
             all=[R],
             levels=[u],
@@ -1107,7 +1107,7 @@ class TestRecursorRuleShape(object):
         env = Environment.having([ind, zero, succ, rec])
         errors = list(env.type_check([rec]))
         assert len(errors) == 1
-        assert isinstance(errors[0], W_InvalidRecursorRule)
+        assert isinstance(errors[0], InvalidRecursorRule)
 
 
 class TestDiagnosticTokens(object):
@@ -1147,7 +1147,7 @@ class TestDiagnosticTokens(object):
         )
 
     def test_raised_not_a_sort_diagnostic(self):
-        """W_NotASort raised during inference still gets carets."""
+        """NotASort raised during inference still gets carets."""
         bad = Name.simple("bad").definition(
             type=PROP,
             value=forall(x.binder(type=PROP))(
@@ -1167,7 +1167,7 @@ class TestDiagnosticTokens(object):
         )
 
     def test_not_a_prop_diagnostic(self):
-        non_prop_value = forall(x.binder(type=PROP))(W_BVar(0))
+        non_prop_value = forall(x.binder(type=PROP))(BVar(0))
         invalid = Name.simple("nonPropThm").theorem(type=PROP, value=non_prop_value)
         error = Environment.EMPTY.check_decl(invalid)
 
@@ -1251,7 +1251,7 @@ class TestInvalidDeclaration(object):
                 a.binder(type=PROP), x.binder(type=PROP),
                 Name.simple("left").binder(type=b1),
                 Name.simple("right").binder(type=b1),
-            )(And.app(W_BVar(3), W_BVar(2))),
+            )(And.app(BVar(3), BVar(2))),
             num_params=2,
             num_fields=2,
         )
@@ -1340,7 +1340,7 @@ class TestInvalidDeclaration(object):
         ])
         errors = type_check(env=env)
         assert len(errors) == 1
-        assert isinstance(errors[0], W_TypeError)
+        assert isinstance(errors[0], TypeMismatch)
         assert errors[0].expected_type == False_.const()
         assert errors[0].inferred_type == True_.const()
         assert errors[0].as_diagnostic().format_with(FORMAT_PLAIN) == dedent(
@@ -1365,7 +1365,7 @@ class TestInvalidDeclaration(object):
         env = Environment.having([Nat_decl, n, bad])
         errors = type_check(env=env)
         assert len(errors) == 1
-        assert isinstance(errors[0], W_NotAFunction)
+        assert isinstance(errors[0], NotAFunction)
         assert errors[0].inferred_type == NAT
         assert errors[0].as_diagnostic().format_with(FORMAT_PLAIN) == dedent(
             """\
@@ -1508,31 +1508,31 @@ class TestRecursorRuleValidation(object):
         )
 
         bmotive = forall(t.binder(type=Bool.const()))(u_level.sort())
-        hf_ty = W_BVar(0).app(Bool_false.const())
-        ht_ty = W_BVar(1).app(Bool_true.const())
+        hf_ty = BVar(0).app(Bool_false.const())
+        ht_ty = BVar(1).app(Bool_true.const())
         bool_rec_decl = Bool_rec.recursor(
             type=forall(
                 Name.simple("motive").implicit_binder(type=bmotive),
                 Name.simple("hf").binder(type=hf_ty),
                 Name.simple("ht").binder(type=ht_ty),
                 t.binder(type=Bool.const()),
-            )(W_BVar(3).app(W_BVar(0))),
+            )(BVar(3).app(BVar(0))),
             rules=[
-                W_RecRule(
+                RecRule(
                     ctor_name=Bool_false, num_fields=0,
                     rhs=fun(
                         Name.simple("motive").binder(type=bmotive),
                         Name.simple("hf").binder(type=hf_ty),
                         Name.simple("ht").binder(type=ht_ty),
-                    )(W_BVar(1)),  # hf
+                    )(BVar(1)),  # hf
                 ),
-                W_RecRule(
+                RecRule(
                     ctor_name=Bool_true, num_fields=0,
                     rhs=fun(
                         Name.simple("motive").binder(type=bmotive),
                         Name.simple("hf").binder(type=hf_ty),
                         Name.simple("ht").binder(type=ht_ty),
-                    )(W_BVar(0)),  # ht
+                    )(BVar(0)),  # ht
                 ),
             ],
             num_motives=1, num_minors=2, levels=[u],
@@ -1551,11 +1551,11 @@ class TestRecursorRuleValidation(object):
         )
 
         nmotive = forall(t.binder(type=Nat.const()))(u_level.sort())
-        hz_ty = W_BVar(0).app(Nat_zero.const())
+        hz_ty = BVar(0).app(Nat_zero.const())
         hs_ty = forall(
             n.binder(type=Nat.const()),
-            Name.simple("ih").binder(type=W_BVar(2).app(W_BVar(0))),
-        )(W_BVar(3).app(Nat_succ.const().app(W_BVar(1))))
+            Name.simple("ih").binder(type=BVar(2).app(BVar(0))),
+        )(BVar(3).app(Nat_succ.const().app(BVar(1))))
 
         nat_rec_decl = Nat_rec.recursor(
             type=forall(
@@ -1563,27 +1563,27 @@ class TestRecursorRuleValidation(object):
                 Name.simple("hz").binder(type=hz_ty),
                 Name.simple("hs").binder(type=hs_ty),
                 t.binder(type=Nat.const()),
-            )(W_BVar(3).app(W_BVar(0))),
+            )(BVar(3).app(BVar(0))),
             rules=[
                 # zero rule (correct): fun motive hz hs => hz
-                W_RecRule(
+                RecRule(
                     ctor_name=Nat_zero, num_fields=0,
                     rhs=fun(
                         Name.simple("motive").binder(type=nmotive),
                         Name.simple("hz").binder(type=hz_ty),
                         Name.simple("hs").binder(type=hs_ty),
-                    )(W_BVar(1)),
+                    )(BVar(1)),
                 ),
                 # succ rule (WRONG): fun motive hz hs n => hz
                 # Should be: fun motive hz hs n => hs n (rec motive hz hs n)
-                W_RecRule(
+                RecRule(
                     ctor_name=Nat_succ, num_fields=1,
                     rhs=fun(
                         Name.simple("motive").binder(type=nmotive),
                         Name.simple("hz").binder(type=hz_ty),
                         Name.simple("hs").binder(type=hs_ty),
                         n.binder(type=Nat.const()),
-                    )(W_BVar(2)),  # hz, ignoring hs and n
+                    )(BVar(2)),  # hz, ignoring hs and n
                 ),
             ],
             num_motives=1, num_minors=2, levels=[u],
@@ -1609,7 +1609,7 @@ class TestRecursorRuleValidation(object):
                         n.binder(type=Nat.const()),
                         x.binder(type=Bool.const()),
                     )(Bool_false.const()),
-                ).app(W_BVar(1)),
+                ).app(BVar(1)),
             ),
         )
 
@@ -1622,21 +1622,21 @@ class TestRecursorRuleValidation(object):
             .app(fun(x.binder(type=Bool.const()))(PROP))
             .app(False_.const())
             .app(True_.const())
-            .app(Nat_beq.const().app(W_BVar(0)).app(W_LitNat.int(0)))
+            .app(Nat_beq.const().app(BVar(0)).app(LitNat.int(0)))
         )
         proof_motive = fun(n.binder(type=Nat.const()))(motive_body)
 
         proof_of_false = Name.simple("proof_of_false").definition(
             type=False_.const(),
             value=(
-                Nat_rec.const(levels=[W_LEVEL_ZERO])
+                Nat_rec.const(levels=[LEVEL_ZERO])
                 .app(proof_motive)
                 .app(True_intro.const())
                 .app(fun(
                     n.binder(type=Nat.const()),
                     Name.simple("ih").binder(type=motive_body),
                 )(True_intro.const()))
-                .app(W_LitNat.int(1))
+                .app(LitNat.int(1))
             ),
         )
 
@@ -1649,7 +1649,7 @@ class TestRecursorRuleValidation(object):
         ])
         errors = type_check(env=env)
         assert len(errors) == 1
-        assert isinstance(errors[0], W_InvalidRecursorRule)
+        assert isinstance(errors[0], InvalidRecursorRule)
         assert errors[0].name == Nat_rec
 
 
@@ -1744,7 +1744,7 @@ class TestDeclarationOrder(object):
         env = Environment.having([thm])
         errors = list(env.type_check([thm]))
         assert len(errors) == 1
-        assert isinstance(errors[0], W_NotYetDeclared)
+        assert isinstance(errors[0], NotYetDeclared)
         assert "`selfProof` is not yet declared" in str(errors[0])
 
     def test_later_declaration_rejected(self):
@@ -1752,7 +1752,7 @@ class TestDeclarationOrder(object):
         d = Name.simple("d").definition(type=TYPE, value=later.const())
         errors = list(Environment.having([d, later]).type_check([d]))
         assert len(errors) == 1
-        assert isinstance(errors[0], W_NotYetDeclared)
+        assert isinstance(errors[0], NotYetDeclared)
 
     def test_earlier_declaration_accepted(self):
         earlier = Name.simple("earlier").axiom(type=TYPE)
@@ -1775,7 +1775,7 @@ class TestDeclarationOrder(object):
         env = Environment.having([T.axiom(type=TYPE), decl])
         errors = list(env.type_check([decl]))
         assert len(errors) == 1
-        assert isinstance(errors[0], W_NotYetDeclared)
+        assert isinstance(errors[0], NotYetDeclared)
 
     def test_mutual_unsafe_definitions_may_use_each_other(self):
         ping, pong = Name.simple("ping"), Name.simple("pong")
@@ -1817,7 +1817,7 @@ class TestDeclarationOrder(object):
         env = Environment.having([T.axiom(type=TYPE), ping_decl, pong_decl])
         errors = list(env.type_check([ping_decl]))
         assert len(errors) == 1
-        assert isinstance(errors[0], W_NotYetDeclared)
+        assert isinstance(errors[0], NotYetDeclared)
 
 
 class TestSafety(object):
@@ -1840,7 +1840,7 @@ class TestSafety(object):
         env = Environment.having([F, loop_decl, thm])
         errors = list(env.type_check([thm]))
         assert len(errors) == 1
-        assert isinstance(errors[0], W_UnsafeReference)
+        assert isinstance(errors[0], UnsafeReference)
         assert "`unsafeLoop` is unsafe" in str(errors[0])
 
     def test_safe_definition_may_not_use_partial(self):
@@ -1851,7 +1851,7 @@ class TestSafety(object):
         env = Environment.having([T.axiom(type=TYPE), a.axiom(type=T.const()), stuck, d])
         errors = list(env.type_check([d]))
         assert len(errors) == 1
-        assert isinstance(errors[0], W_UnsafeReference)
+        assert isinstance(errors[0], UnsafeReference)
         assert "`stuck` is partial" in str(errors[0])
 
     def test_partial_definition_may_not_use_unsafe(self):
@@ -1864,7 +1864,7 @@ class TestSafety(object):
         env = Environment.having([T.axiom(type=TYPE), a.axiom(type=T.const()), u, d])
         errors = list(env.type_check([d]))
         assert len(errors) == 1
-        assert isinstance(errors[0], W_UnsafeReference)
+        assert isinstance(errors[0], UnsafeReference)
 
     def test_partial_definition_may_use_partial(self):
         stuck = Name.simple("stuck").definition(
@@ -1902,7 +1902,7 @@ class TestSafety(object):
         env = Environment.having([F, ax, thm])
         errors = list(env.type_check([thm]))
         assert len(errors) == 1
-        assert isinstance(errors[0], W_UnsafeReference)
+        assert isinstance(errors[0], UnsafeReference)
 
 
 class TestWarmCacheSoundness(object):
@@ -1928,19 +1928,19 @@ class TestWarmCacheSoundness(object):
         env = Environment.having([T.axiom(type=TYPE), id_decl, bad_ax, ok_unsafe, bad_safe])
         errors = list(env.type_check([ok_unsafe, bad_safe]))
         assert len(errors) == 1
-        assert isinstance(errors[0], W_UnsafeReference)
+        assert isinstance(errors[0], UnsafeReference)
         assert errors[0].name == bad_safe.name
 
     def test_warm_cache_still_rejects_undeclared_level_after_poly_decl(self):
         u_name = Name.simple("u")
-        u_lvl = W_LevelParam(u_name)
+        u_lvl = LevelParam(u_name)
         const_prop = Name.simple("constProp")
         const_prop_decl = const_prop.definition(
             levels=[u_name],
-            type=forall(x.binder(type=W_Sort(u_lvl.succ())))(TYPE),
-            value=fun(x.binder(type=W_Sort(u_lvl.succ())))(PROP),
+            type=forall(x.binder(type=Sort(u_lvl.succ())))(TYPE),
+            value=fun(x.binder(type=Sort(u_lvl.succ())))(PROP),
         )
-        shared_val = const_prop.const([u_lvl]).app(W_Sort(u_lvl))
+        shared_val = const_prop.const([u_lvl]).app(Sort(u_lvl))
         ok_poly = Name.simple("okPoly").definition(
             levels=[u_name], type=TYPE, value=shared_val,
         )
@@ -1950,7 +1950,7 @@ class TestWarmCacheSoundness(object):
         env = Environment.having([const_prop_decl, ok_poly, bad_mono])
         errors = list(env.type_check([ok_poly, bad_mono]))
         assert len(errors) == 1
-        assert isinstance(errors[0], W_InvalidDeclaration)
+        assert isinstance(errors[0], InvalidDeclaration)
         assert errors[0].declaration is bad_mono
 
     def test_warm_cache_still_rejects_forward_ref_when_checked_out_of_order(self):
@@ -1972,7 +1972,7 @@ class TestWarmCacheSoundness(object):
         env = Environment.having([T.axiom(type=TYPE), id_decl, earlier, mid, later])
         errors = list(env.type_check([later, earlier]))
         assert len(errors) == 1
-        assert isinstance(errors[0], W_NotYetDeclared)
+        assert isinstance(errors[0], NotYetDeclared)
         assert errors[0].name == earlier.name
 
     def test_warm_cache_recheck_preserves_diagnostic_spans(self):
@@ -1998,13 +1998,13 @@ def _valid_eq_decls():
     Eq = Name.simple("Eq")
     eq_type = forall(
         alpha.implicit_binder(u.sort()),
-        Name.ANONYMOUS.binder(W_BVar(0)),
-        Name.ANONYMOUS.binder(W_BVar(1)),
+        Name.ANONYMOUS.binder(BVar(0)),
+        Name.ANONYMOUS.binder(BVar(1)),
     )(PROP)
     eq_refl = Eq.child("refl").constructor(
         levels=[u_name],
-        type=forall(alpha.implicit_binder(u.sort()), a_name.binder(W_BVar(0)))(
-            Eq.const([u]).app(W_BVar(1), W_BVar(0), W_BVar(0)),
+        type=forall(alpha.implicit_binder(u.sort()), a_name.binder(BVar(0)))(
+            Eq.const([u]).app(BVar(1), BVar(0), BVar(0)),
         ),
         num_params=2,
         num_fields=0,
@@ -2028,7 +2028,7 @@ def _valid_quot_decls(u_name=None, v_name=None):
     v = v_name.as_level_param()
     alpha, r, a_name, b_name, beta, q = names("α", "r", "a", "b", "β", "q")
     anon = Name.ANONYMOUS
-    r_type = forall(anon.binder(W_BVar(0)), anon.binder(W_BVar(1)))(PROP)
+    r_type = forall(anon.binder(BVar(0)), anon.binder(BVar(1)))(PROP)
     Quot = Name.simple("Quot")
     Quot_u = Quot.const([u])
     Quot_mk = Quot.child("mk")
@@ -2037,50 +2037,50 @@ def _valid_quot_decls(u_name=None, v_name=None):
 
     quot_decl = Quot.quotient(
         levels=[u_name],
-        kind=W_Quotient.KIND_TYPE,
+        kind=Quotient.KIND_TYPE,
         type=forall(alpha.implicit_binder(u.sort()), r.binder(r_type))(u.sort()),
     )
     mk_decl = Quot_mk.quotient(
         levels=[u_name],
-        kind=W_Quotient.KIND_CTOR,
+        kind=Quotient.KIND_CTOR,
         type=forall(
             alpha.implicit_binder(u.sort()),
             r.binder(r_type),
-            a_name.binder(W_BVar(1)),
-        )(Quot_u.app(W_BVar(2), W_BVar(1))),
+            a_name.binder(BVar(1)),
+        )(Quot_u.app(BVar(2), BVar(1))),
     )
-    f_type = forall(anon.binder(W_BVar(2)))(W_BVar(1))
+    f_type = forall(anon.binder(BVar(2)))(BVar(1))
     sanity = forall(
-        a_name.binder(W_BVar(3)),
-        b_name.binder(W_BVar(4)),
-        anon.binder(W_BVar(4).app(W_BVar(1), W_BVar(0))),
-    )(Eq_v.app(W_BVar(4), W_BVar(3).app(W_BVar(2)), W_BVar(3).app(W_BVar(1))))
+        a_name.binder(BVar(3)),
+        b_name.binder(BVar(4)),
+        anon.binder(BVar(4).app(BVar(1), BVar(0))),
+    )(Eq_v.app(BVar(4), BVar(3).app(BVar(2)), BVar(3).app(BVar(1))))
     lift_decl = Quot.child("lift").quotient(
         levels=[u_name, v_name],
-        kind=W_Quotient.KIND_LIFT,
+        kind=Quotient.KIND_LIFT,
         type=forall(
             alpha.implicit_binder(u.sort()),
             r.implicit_binder(r_type),
             beta.implicit_binder(v.sort()),
             f.binder(f_type),
             anon.binder(sanity),
-            anon.binder(Quot_u.app(W_BVar(4), W_BVar(3))),
-        )(W_BVar(3)),
+            anon.binder(Quot_u.app(BVar(4), BVar(3))),
+        )(BVar(3)),
     )
-    beta_type = forall(anon.binder(Quot_u.app(W_BVar(1), W_BVar(0))))(PROP)
-    mk_hyp = forall(a_name.binder(W_BVar(2)))(
-        W_BVar(1).app(Quot_mk_u.app(W_BVar(3), W_BVar(2), W_BVar(0))),
+    beta_type = forall(anon.binder(Quot_u.app(BVar(1), BVar(0))))(PROP)
+    mk_hyp = forall(a_name.binder(BVar(2)))(
+        BVar(1).app(Quot_mk_u.app(BVar(3), BVar(2), BVar(0))),
     )
     ind_decl = Quot.child("ind").quotient(
         levels=[u_name],
-        kind=W_Quotient.KIND_IND,
+        kind=Quotient.KIND_IND,
         type=forall(
             alpha.implicit_binder(u.sort()),
             r.implicit_binder(r_type),
             beta.implicit_binder(beta_type),
             anon.binder(mk_hyp),
-            q.binder(Quot_u.app(W_BVar(3), W_BVar(2))),
-        )(W_BVar(2).app(W_BVar(0))),
+            q.binder(Quot_u.app(BVar(3), BVar(2))),
+        )(BVar(2).app(BVar(0))),
     )
     return quot_decl, mk_decl, lift_decl, ind_decl
 
@@ -2099,34 +2099,34 @@ class TestQuotientValidation(object):
         u_name = Name.simple("u")
         forged = Name.simple("Quot").quotient(
             levels=[u_name],
-            kind=W_Quotient.KIND_TYPE,
+            kind=Quotient.KIND_TYPE,
             type=False_ind.const(),
         )
         env = Environment.having(_valid_eq_decls() + [False_ind, forged])
         err = env.check_decl(forged)
-        assert isinstance(err, W_InvalidQuotient)
+        assert isinstance(err, InvalidQuotient)
 
     def test_mismatched_quot_kind_rejected(self):
         quot_d, _, _, _ = _valid_quot_decls()
         wrong_kind = Name.simple("Quot").quotient(
             levels=quot_d.levels,
-            kind=W_Quotient.KIND_CTOR,
+            kind=Quotient.KIND_CTOR,
             type=quot_d.type,
         )
         env = Environment.having([wrong_kind])
         err = env.check_decl(wrong_kind)
-        assert isinstance(err, W_InvalidQuotient)
+        assert isinstance(err, InvalidQuotient)
 
     def test_wrong_universe_arity_rejected(self):
         quot_d, _, _, _ = _valid_quot_decls()
         bad_arity = Name.simple("Quot").quotient(
             levels=[Name.simple("u"), Name.simple("v")],
-            kind=W_Quotient.KIND_TYPE,
+            kind=Quotient.KIND_TYPE,
             type=quot_d.type,
         )
         env = Environment.having([bad_arity])
         err = env.check_decl(bad_arity)
-        assert isinstance(err, W_InvalidQuotient)
+        assert isinstance(err, InvalidQuotient)
 
     def test_quot_lift_without_eq_rejected(self):
         quot_d, mk_d, lift_d, _ = _valid_quot_decls()
@@ -2138,20 +2138,20 @@ class TestQuotientValidation(object):
             levels=[u_name],
             type=forall(
                 Name.simple("α").implicit_binder(u.sort()),
-                Name.ANONYMOUS.binder(W_BVar(0)),
-                Name.ANONYMOUS.binder(W_BVar(1)),
+                Name.ANONYMOUS.binder(BVar(0)),
+                Name.ANONYMOUS.binder(BVar(1)),
             )(PROP),
         )
         env = Environment.having([fake_eq, quot_d, mk_d, lift_d])
         err = env.check_decl(lift_d)
-        assert isinstance(err, W_InvalidQuotient)
+        assert isinstance(err, InvalidQuotient)
 
     def test_quot_ind_requires_real_quot_mk(self):
         quot_d, mk_d, _, ind_d = _valid_quot_decls()
         fake_mk = mk_d.name.axiom(levels=mk_d.levels, type=mk_d.type)
         env = Environment.having([quot_d, fake_mk, ind_d])
         err = env.check_decl(ind_d)
-        assert isinstance(err, W_InvalidQuotient)
+        assert isinstance(err, InvalidQuotient)
 
 
 class TestPublicDeclarations(object):
@@ -2177,10 +2177,10 @@ class TestInvalidDeclarationBudget(object):
         bad = Name.simple("bad").axiom(type=Name.simple("Missing").const())
         calls = []
 
-        class CountingInvalid(W_InvalidDeclaration):
+        class CountingInvalid(InvalidDeclaration):
             def as_diagnostic(self):
                 calls.append(_RENDER_BUDGET.remaining)
-                return W_InvalidDeclaration.as_diagnostic(self)
+                return InvalidDeclaration.as_diagnostic(self)
 
         err = CountingInvalid(bad, UnknownDeclaration(Name.simple("Missing")), {})
         tokens = err.tokens()
@@ -2194,7 +2194,7 @@ class TestInvalidDeclarationBudget(object):
 
         bad = Name.simple("bad").axiom(type=PROP)
 
-        class FailingInvalid(W_InvalidDeclaration):
+        class FailingInvalid(InvalidDeclaration):
             def as_diagnostic(self):
                 raise RuntimeError("boom")
 
@@ -2234,7 +2234,7 @@ class TestInductiveDagMemos(object):
         f = Name.simple("f").const()
         p = Name.simple("p").const()
         q = Name.simple("q").const()
-        b0, b1 = W_BVar(0), W_BVar(1)
+        b0, b1 = BVar(0), BVar(1)
         # Same shared sub-DAG visited at depth 0 AND depth 1.
         shared = f.app(b0, b1)
         term = f.app(shared, forall(x.binder(type=NAT))(shared))
@@ -2258,15 +2258,15 @@ class TestInductiveDagMemos(object):
         from rpylean._inductive import alpha_eq
 
         f = Name.simple("f").const()
-        lam_a = fun(x.binder(type=NAT))(W_BVar(0))
-        lam_b1 = fun(y.binder(type=NAT))(W_BVar(0))
-        lam_b2 = fun(Name.simple("z").binder(type=NAT))(W_BVar(0))
+        lam_a = fun(x.binder(type=NAT))(BVar(0))
+        lam_b1 = fun(y.binder(type=NAT))(BVar(0))
+        lam_b2 = fun(Name.simple("z").binder(type=NAT))(BVar(0))
         # Same left node `lam_a` paired against two distinct right nodes.
         lhs = f.app(lam_a, lam_a)
         rhs = f.app(lam_b1, lam_b2)
         assert alpha_eq(lhs, rhs)
         # And mismatching second partner must still return False.
-        lam_bad = fun(y.binder(type=PROP))(W_BVar(0))
+        lam_bad = fun(y.binder(type=PROP))(BVar(0))
         assert not alpha_eq(lhs, f.app(lam_b1, lam_bad))
 
 
@@ -2279,7 +2279,7 @@ class TestIssue38UniverseLevelArity(object):
 
         u = Name.simple("u")
         u_lvl = u.as_level_param()
-        u1 = W_LEVEL_ZERO.succ()
+        u1 = LEVEL_ZERO.succ()
         nat_decl = NAT.name.inductive(type=TYPE)
         # idPoly.{u} : (α : Sort u) → α → α := fun α x => x
         idPoly = Name.simple("idPoly")
@@ -2292,11 +2292,11 @@ class TestIssue38UniverseLevelArity(object):
         phantom = Name.simple("Phantom").axiom(levels=[u], type=PROP)
         # Too few levels on applied const (hits _infer_app_const_ast_buf)
         bad_few_app = Name.simple("badFewApp").definition(
-            type=NAT, value=idPoly.const([]).app(NAT, W_LitNat.int(0)),
+            type=NAT, value=idPoly.const([]).app(NAT, LitNat.int(0)),
         )
         # Too many levels on applied const
         bad_many_app = Name.simple("badManyApp").definition(
-            type=NAT, value=idPoly.const([u1, u1]).app(NAT, W_LitNat.int(0)),
+            type=NAT, value=idPoly.const([u1, u1]).app(NAT, LitNat.int(0)),
         )
         # Extra level on monomorphic constant
         bad_mono = Name.simple("badMono").axiom(type=NAT.name.const([u1]))
@@ -2327,7 +2327,7 @@ class TestIssue38UniverseLevelArity(object):
             bad_phantom_few, bad_phantom_many, bad_partial,
         ]:
             res = env.type_check_one(decl, measure=False)
-            assert isinstance(res.error, W_InvalidDeclaration), decl.name
+            assert isinstance(res.error, InvalidDeclaration), decl.name
             assert isinstance(res.error.inner, IncorrectLevelCount), decl.name
             # Rendering diagnostic must not crash on mismatched level counts.
             text = str(res.error)
@@ -2346,8 +2346,8 @@ class TestIssue38UniverseLevelArity(object):
         try:
             # `(fun _ : Nat => Bool.true.{0}) 0` must NOT evaluate to `Bool.true.{}`
             bad_expr = fun(x.binder(type=NAT))(
-                btrue.name.const([W_LEVEL_ZERO]),
-            ).app(W_LitNat.int(0))
+                btrue.name.const([LEVEL_ZERO]),
+            ).app(LitNat.int(0))
             h = tc.machine.store.import_term(bad_expr)
             assert eval_closed_scalar(tc.machine, h) == 0
         finally:
@@ -2356,7 +2356,7 @@ class TestIssue38UniverseLevelArity(object):
 
 class TestP0CrashFixes(object):
     def test_error_diagnostic_handles_none_expr(self):
-        err = W_InvalidRecursorRule(Environment.EMPTY, "bad rule", Name.simple("R"))
+        err = InvalidRecursorRule(Environment.EMPTY, "bad rule", Name.simple("R"))
         diag = err.as_diagnostic()
         assert "bad rule" in diag.format_with(FORMAT_PLAIN)
 
@@ -2364,8 +2364,8 @@ class TestP0CrashFixes(object):
         u = Name.simple("u")
         u_lvl = u.as_level_param()
         fv = x.binder(type=NAT).fvar()
-        expr = fv.app(W_Sort(u_lvl))
-        subst = expr.subst_levels({u: W_LEVEL_ZERO})
+        expr = fv.app(Sort(u_lvl))
+        subst = expr.subst_levels({u: LEVEL_ZERO})
         assert subst == fv.app(PROP)
 
     def test_inductive_cache_isolated_per_environment(self):

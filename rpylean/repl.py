@@ -108,9 +108,9 @@ def dump(env, _, __, stdoutw, ___):
 def check(env, args, _, stdoutw, stderrw):
     if not args:
         succeeded, result = True, env.type_check(env.all())
-        for w_error in result:
+        for error in result:
             succeeded = False
-            w_error.write_to(stderrw)
+            error.write_to(stderrw)
         if succeeded:
             stdoutw.write_plain(
                 "Checked %d declarations.\n" % len(env.declarations),
@@ -168,7 +168,7 @@ def reduce_decl(env, args, _, stdoutw, stderrw):
     declaration = _lookup_decl(env, args[0], stderrw)
     if declaration is None:
         return
-    if declaration.w_kind.get_delta_reduce_target() is None:
+    if declaration.kind.get_delta_reduce_target() is None:
         stderrw.write_plain(
             "%s has no reducible value.\n" % declaration.name.str(),
         )

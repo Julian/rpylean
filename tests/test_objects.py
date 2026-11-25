@@ -6,32 +6,32 @@ from rpylean.objects import (
     NAT_ZERO,
     PROP,
     TYPE,
-    W_LEVEL_ZERO,
+    LEVEL_ZERO,
     Binder,
     Name,
-    W_App,
-    W_Axiom,
-    W_BVar,
-    W_Const,
-    W_Constructor,
-    W_Declaration,
-    W_Definition,
-    W_ForAll,
-    W_Inductive,
-    W_Lambda,
-    W_Let,
-    W_LevelIMax,
-    W_LevelMax,
-    W_LevelParam,
-    W_LevelSucc,
-    W_LevelZero,
-    W_LitNat,
-    W_LitStr,
-    W_Opaque,
-    W_Proj,
-    W_Recursor,
-    W_Sort,
-    W_Theorem,
+    App,
+    Axiom,
+    BVar,
+    Const,
+    Constructor,
+    Declaration,
+    Definition,
+    ForAll,
+    Inductive,
+    Lambda,
+    Let,
+    LevelIMax,
+    LevelMax,
+    LevelParam,
+    LevelSucc,
+    LevelZero,
+    LitNat,
+    LitStr,
+    Opaque,
+    Proj,
+    Recursor,
+    Sort,
+    Theorem,
     forall,
     fun,
     names,
@@ -89,27 +89,27 @@ class TestName(object):
 
     def test_app(self):
         bar = Name.of(["foo", "bar"])
-        bvar = W_BVar(0)
-        assert bar.app(bvar) == W_App(bar.const(), bvar)
+        bvar = BVar(0)
+        assert bar.app(bvar) == App(bar.const(), bvar)
 
     def test_const_no_levels(self):
         bar = Name.of(["foo", "bar"])
-        assert bar.const() == W_Const(bar, [])
+        assert bar.const() == Const(bar, [])
 
     def test_const_with_levels(self):
         bar = Name.of(["foo", "bar"])
-        assert bar.const([u, v]) == W_Const(bar, [u, v])
+        assert bar.const([u, v]) == Const(bar, [u, v])
 
     def test_let(self):
         foo = Name.simple("foo")
         Nat = Name.simple("Nat")
         zero = Nat.child("zero")
-        bvar = W_BVar(0)
+        bvar = BVar(0)
         assert foo.let(
             type=Nat.const(),
             value=zero.const(),
             body=bvar,
-        ) == W_Let(
+        ) == Let(
             name=foo,
             type=Nat.const(),
             value=zero.const(),
@@ -117,7 +117,7 @@ class TestName(object):
         )
 
     def test_level(self):
-        assert Name.simple("foo").level() == W_LevelParam(Name.of(["foo"]))
+        assert Name.simple("foo").level() == LevelParam(Name.of(["foo"]))
 
     def test_definition(self):
         foo = Name.simple("foo")
@@ -126,39 +126,39 @@ class TestName(object):
         assert foo.definition(
             type=Nat.const(),
             value=zero.const(),
-        ) == W_Declaration(
+        ) == Declaration(
             name=foo,
             type=Nat.const(),
             levels=[],
-            w_kind=W_Definition(value=zero.const(), hint=1),
+            kind=Definition(value=zero.const(), hint=1),
         )
 
     def test_axiom(self):
         foo = Name.simple("foo")
-        assert foo.axiom(type=NAT) == W_Declaration(
+        assert foo.axiom(type=NAT) == Declaration(
             name=foo,
             type=NAT,
             levels=[],
-            w_kind=W_Axiom(),
+            kind=Axiom(),
         )
 
     def test_theorem(self):
         foo = Name.simple("foo")
         # FIXME: this theorem is not a Prop, but that's too annoying to make
         theorem = foo.theorem(type=NAT, value=NAT_ZERO)
-        assert theorem == W_Declaration(
+        assert theorem == Declaration(
             name=Name.simple("foo"),
             type=NAT,
             levels=[],
-            w_kind=W_Theorem(value=NAT_ZERO),
+            kind=Theorem(value=NAT_ZERO),
         )
 
     def test_inductive(self):
-        assert Empty.inductive(type=TYPE) == W_Declaration(
+        assert Empty.inductive(type=TYPE) == Declaration(
             name=Empty,
             type=TYPE,
             levels=[],
-            w_kind=W_Inductive(
+            kind=Inductive(
                 name=Empty,
                 all=[Empty],
                 constructors=[],
@@ -188,20 +188,20 @@ class TestName(object):
     def test_constructor(self):
         True_ = Name.simple("True")
         intro = True_.child("intro")
-        assert intro.constructor(type=True_.const()) == W_Declaration(
+        assert intro.constructor(type=True_.const()) == Declaration(
             name=intro,
             type=True_.const(),
             levels=[],
-            w_kind=W_Constructor(num_params=0, num_fields=0, induct=True_),
+            kind=Constructor(num_params=0, num_fields=0, induct=True_),
         )
 
     def test_recursor(self):
         rec = Empty.child("rec")
-        assert rec.recursor(type=Empty.const()) == W_Declaration(
+        assert rec.recursor(type=Empty.const()) == Declaration(
             name=rec,
             type=Empty.const(),
             levels=[],
-            w_kind=W_Recursor(
+            kind=Recursor(
                 all=[Empty],
                 rules=[],
                 num_motives=1,
@@ -216,18 +216,18 @@ class TestName(object):
         o = Name.simple("o")
         Nat = Name.simple("Nat")
         zero = Nat.child("zero")
-        assert o.opaque(type=Nat.const(), value=zero.const()) == W_Declaration(
+        assert o.opaque(type=Nat.const(), value=zero.const()) == Declaration(
             name=o,
             type=Nat.const(),
             levels=[],
-            w_kind=W_Opaque(value=zero.const()),
+            kind=Opaque(value=zero.const()),
         )
 
     def test_proj(self):
         Prod = Name.simple("Prod")
         mk = Prod.child("mk")
         expr = mk.app(NAT_ZERO, NAT_ZERO)
-        assert Prod.proj(0, expr) == W_Proj(Prod, 0, expr)
+        assert Prod.proj(0, expr) == Proj(Prod, 0, expr)
 
     def test_binder(self):
         Nat = Name.simple("Nat").const()
@@ -289,18 +289,18 @@ class TestBinder(object):
 class TestDeclaration(object):
     def test_const(self):
         decl = Name.simple("foo").axiom(type=NAT)
-        assert decl.const() == W_Const(Name.simple("foo"), [])
+        assert decl.const() == Const(Name.simple("foo"), [])
 
     def test_const_with_level_params_no_levels(self):
         decl = Name.simple("foo").axiom(type=NAT)
-        assert decl.const_with_level_params() == W_Const(Name.simple("foo"), [])
+        assert decl.const_with_level_params() == Const(Name.simple("foo"), [])
 
     def test_const_with_level_params_polymorphic(self):
         u, v = Name.simple("u"), Name.simple("v")
         decl = Name.simple("foo").axiom(type=u.level().sort(), levels=[u, v])
-        assert decl.const_with_level_params() == W_Const(
+        assert decl.const_with_level_params() == Const(
             Name.simple("foo"),
-            [W_LevelParam(u), W_LevelParam(v)],
+            [LevelParam(u), LevelParam(v)],
         )
 
 
@@ -308,30 +308,30 @@ class TestLevel(object):
     @pytest.mark.parametrize(
         "lhs, rhs, expected",
         [
-            (W_LEVEL_ZERO, W_LEVEL_ZERO, W_LEVEL_ZERO),
-            (W_LEVEL_ZERO, W_LEVEL_ZERO.succ(), W_LEVEL_ZERO.succ()),
+            (LEVEL_ZERO, LEVEL_ZERO, LEVEL_ZERO),
+            (LEVEL_ZERO, LEVEL_ZERO.succ(), LEVEL_ZERO.succ()),
             (
-                W_LEVEL_ZERO.succ(),
-                W_LEVEL_ZERO.succ().succ().succ(),
-                W_LEVEL_ZERO.succ().succ().succ(),
+                LEVEL_ZERO.succ(),
+                LEVEL_ZERO.succ().succ().succ(),
+                LEVEL_ZERO.succ().succ().succ(),
             ),
-            (W_LEVEL_ZERO.succ(), W_LEVEL_ZERO, W_LEVEL_ZERO.succ()),
+            (LEVEL_ZERO.succ(), LEVEL_ZERO, LEVEL_ZERO.succ()),
             (
-                W_LEVEL_ZERO.succ().succ(),
-                W_LEVEL_ZERO.succ(),
-                W_LEVEL_ZERO.succ().succ(),
+                LEVEL_ZERO.succ().succ(),
+                LEVEL_ZERO.succ(),
+                LEVEL_ZERO.succ().succ(),
             ),
             (u, u, u),
-            (u, v, W_LevelMax(u, v)),
-            (u.succ(), v, W_LevelMax(u.succ(), v)),
-            (u, v.succ(), W_LevelMax(u, v.succ())),
+            (u, v, LevelMax(u, v)),
+            (u.succ(), v, LevelMax(u.succ(), v)),
+            (u, v.succ(), LevelMax(u, v.succ())),
             (u.succ(), v.succ(), u.max(v).succ()),
             (u.succ(), u, u.succ()),
             (u, u.succ(), u.succ()),
             (u, u.max(v), u.max(v)),
             (v, u.max(v), u.max(v)),
             # `imax u v` is 0 when v is, so it cannot absorb u.
-            (u, u.imax(v), W_LevelMax(u, u.imax(v))),
+            (u, u.imax(v), LevelMax(u, u.imax(v))),
             (v, u.imax(v), u.imax(v)),
         ],
         ids=[
@@ -359,19 +359,19 @@ class TestLevel(object):
     @pytest.mark.parametrize(
         "lhs, rhs, expected",
         [
-            (W_LEVEL_ZERO, W_LEVEL_ZERO, W_LEVEL_ZERO),
+            (LEVEL_ZERO, LEVEL_ZERO, LEVEL_ZERO),
             # imax 1 0 = 0
-            (W_LEVEL_ZERO.succ(), W_LEVEL_ZERO, W_LEVEL_ZERO),
+            (LEVEL_ZERO.succ(), LEVEL_ZERO, LEVEL_ZERO),
             # in fact imax u 0 = 0 for any u
-            (u, W_LEVEL_ZERO, W_LEVEL_ZERO),
+            (u, LEVEL_ZERO, LEVEL_ZERO),
             # but imax 0 1 = 1
-            (W_LEVEL_ZERO, W_LEVEL_ZERO.succ(), W_LEVEL_ZERO.succ()),
+            (LEVEL_ZERO, LEVEL_ZERO.succ(), LEVEL_ZERO.succ()),
             # in fact imax 0 u = u for any u
-            (W_LEVEL_ZERO, u, u),
+            (LEVEL_ZERO, u, u),
             # and in fact imax 1 u = u for any u as well
-            (W_LEVEL_ZERO.succ(), u, u),
+            (LEVEL_ZERO.succ(), u, u),
             (u, u, u),
-            (u, v, W_LevelIMax(u, v)),
+            (u, v, LevelIMax(u, v)),
         ],
         ids=[
             "0_0",
@@ -390,13 +390,13 @@ class TestLevel(object):
     @pytest.mark.parametrize(
         "lhs, rhs",
         [
-            (W_LEVEL_ZERO, W_LEVEL_ZERO.succ()),
-            (W_LEVEL_ZERO.succ(), W_LEVEL_ZERO.succ().succ()),
+            (LEVEL_ZERO, LEVEL_ZERO.succ()),
+            (LEVEL_ZERO.succ(), LEVEL_ZERO.succ().succ()),
             (u, u.succ()),
             (u, u.succ().succ()),
-            (W_LEVEL_ZERO, u),
-            (W_LEVEL_ZERO, u.max(v)),
-            (W_LEVEL_ZERO, u.imax(v)),
+            (LEVEL_ZERO, u),
+            (LEVEL_ZERO, u.max(v)),
+            (LEVEL_ZERO, u.imax(v)),
             (u.max(v), u.succ().max(v.succ())),
             (u.imax(v), u.succ().imax(v.succ())),
         ],
@@ -419,9 +419,9 @@ class TestLevel(object):
     @pytest.mark.parametrize(
         "lhs, rhs",
         [
-            (W_LEVEL_ZERO, W_LEVEL_ZERO),
-            (W_LEVEL_ZERO.succ(), W_LEVEL_ZERO.succ()),
-            (W_LEVEL_ZERO.succ().succ(), W_LEVEL_ZERO.succ().succ()),
+            (LEVEL_ZERO, LEVEL_ZERO),
+            (LEVEL_ZERO.succ(), LEVEL_ZERO.succ()),
+            (LEVEL_ZERO.succ().succ(), LEVEL_ZERO.succ().succ()),
             (u, u),
             (u.succ(), u.succ()),
             (u.succ().succ(), u.succ().succ()),
@@ -453,8 +453,8 @@ class TestLevel(object):
         """(max 1 u) + 1 ≤ (max 1 u) + 1. Hash-consing collapses to identity."""
         u1 = Name.simple("u").level()
         u2 = Name.simple("u").level()
-        lhs = W_LEVEL_ZERO.succ().max(u1).succ()
-        rhs = W_LEVEL_ZERO.succ().max(u2).succ()
+        lhs = LEVEL_ZERO.succ().max(u1).succ()
+        rhs = LEVEL_ZERO.succ().max(u2).succ()
         assert lhs is rhs
         assert lhs.leq(rhs)
         assert rhs.leq(lhs)
@@ -474,17 +474,17 @@ class TestLevel(object):
         u1 = Name.simple("u").level()
         u2 = Name.simple("u").level()
         u3 = Name.simple("u").level()
-        inner1 = W_LEVEL_ZERO.succ().max(u1)
-        inner2 = W_LEVEL_ZERO.succ().max(u2)
-        lhs = W_LevelMax(inner1, inner2)
-        rhs = W_LEVEL_ZERO.succ().max(u3)
+        inner1 = LEVEL_ZERO.succ().max(u1)
+        inner2 = LEVEL_ZERO.succ().max(u2)
+        lhs = LevelMax(inner1, inner2)
+        rhs = LEVEL_ZERO.succ().max(u3)
         assert lhs.leq(rhs)
         assert rhs.leq(lhs)
         assert lhs.eq(rhs)
 
     def test_max_gt_zero(self):
         """0 ≤ max(u, v)"""
-        assert u.max(v).gt(W_LEVEL_ZERO, 0)
+        assert u.max(v).gt(LEVEL_ZERO, 0)
 
     def test_max_gt_param(self):
         """u ≤ max(u, v)"""
@@ -501,7 +501,7 @@ class TestLevel(object):
 
     def test_param_gt_zero(self):
         """0 ≤ u"""
-        assert u.gt(W_LEVEL_ZERO, 0)
+        assert u.gt(LEVEL_ZERO, 0)
 
     def test_param_gt_same(self):
         """u ≤ u with distinct objects"""
@@ -514,20 +514,20 @@ class TestLevel(object):
 
     def test_param_gt_zero_positive(self):
         """1 ≤ u is unknown"""
-        assert not u.gt(W_LEVEL_ZERO, 1)
+        assert not u.gt(LEVEL_ZERO, 1)
 
     def test_param_gt_zero_negative(self):
         """-1 ≤ u"""
-        assert u.gt(W_LEVEL_ZERO, -1)
+        assert u.gt(LEVEL_ZERO, -1)
 
     def test_succ(self):
-        assert u.succ() == W_LevelSucc(W_LevelParam(Name.of(["u"])))
+        assert u.succ() == LevelSucc(LevelParam(Name.of(["u"])))
 
     def test_succ_level_zero(self):
-        assert W_LEVEL_ZERO.succ() == W_LevelSucc(W_LEVEL_ZERO)
+        assert LEVEL_ZERO.succ() == LevelSucc(LEVEL_ZERO)
 
     def test_sort(self):
-        assert W_LEVEL_ZERO.sort() == W_Sort(W_LEVEL_ZERO) == PROP
+        assert LEVEL_ZERO.sort() == Sort(LEVEL_ZERO) == PROP
 
 
 class TestConst(object):
@@ -536,66 +536,66 @@ class TestConst(object):
         assert name.const().child("bar") == name.child("bar").const()
 
     def test_app(self):
-        bvar = W_BVar(0)
+        bvar = BVar(0)
         id = Name.simple("id").const()
-        assert id.app(bvar) == W_App(id, bvar)
+        assert id.app(bvar) == App(id, bvar)
 
     def test_app_multiarg(self):
-        b0, b1, b2 = W_BVar(0), W_BVar(1), W_BVar(2)
+        b0, b1, b2 = BVar(0), BVar(1), BVar(2)
         foo = Name.simple("foo").const()
-        assert foo.app(b0, b1, b2) == W_App(W_App(W_App(foo, b0), b1), b2)
+        assert foo.app(b0, b1, b2) == App(App(App(foo, b0), b1), b2)
 
 
 class TestLitNat(object):
     def test_char(self):
-        assert W_LitNat.char("o") == W_LitNat.int(111)
+        assert LitNat.char("o") == LitNat.int(111)
 
     def test_int(self):
-        assert W_LitNat.int(37) == W_LitNat(rbigint.fromint(37))
+        assert LitNat.int(37) == LitNat(rbigint.fromint(37))
 
 
 class TestLitStr(object):
     def test_subst_levels(self):
-        lit = W_LitStr("hi")
-        assert lit.subst_levels({Name.simple("u"): W_LEVEL_ZERO}) is lit
+        lit = LitStr("hi")
+        assert lit.subst_levels({Name.simple("u"): LEVEL_ZERO}) is lit
 
     def test_bind_fvar(self):
-        lit = W_LitStr("hi")
+        lit = LitStr("hi")
         fvar = x.binder(type=NAT).fvar()
         assert lit.bind_fvar(fvar, 0) is lit
 
     def test_incr_free_bvars(self):
-        lit = W_LitStr("hi")
+        lit = LitStr("hi")
         assert lit.incr_free_bvars(1, 0) is lit
 
 
 class TestForAll(object):
     def test_single(self):
         nat = x.binder(type=NAT)
-        assert forall(nat)(y.const()) == W_ForAll(binder=nat, body=y.const())
+        assert forall(nat)(y.const()) == ForAll(binder=nat, body=y.const())
 
     def test_multiple(self):
         P = Name.simple("P").const()
         x_nat = x.binder(type=NAT)
         y_type = y.binder(type=TYPE)
-        assert forall(x_nat, y_type)(P) == W_ForAll(
+        assert forall(x_nat, y_type)(P) == ForAll(
             binder=x_nat,
-            body=W_ForAll(binder=y_type, body=P),
+            body=ForAll(binder=y_type, body=P),
         )
 
 
 class TestFun(object):
     def test_single(self):
         nat = x.binder(type=NAT)
-        assert fun(nat)(y.const()) == W_Lambda(binder=nat, body=y.const())
+        assert fun(nat)(y.const()) == Lambda(binder=nat, body=y.const())
 
     def test_multiple(self):
         P = Name.simple("P").const()
         x_nat = x.binder(type=NAT)
         y_type = y.binder(type=TYPE)
-        assert fun(x_nat, y_type)(P) == W_Lambda(
+        assert fun(x_nat, y_type)(P) == Lambda(
             binder=x_nat,
-            body=W_Lambda(binder=y_type, body=P),
+            body=Lambda(binder=y_type, body=P),
         )
 
 
@@ -612,16 +612,16 @@ class TestLevelOrderSoundness(object):
 
     @staticmethod
     def _eval(level, assignment):
-        if isinstance(level, W_LevelZero):
+        if isinstance(level, LevelZero):
             return 0
-        if isinstance(level, W_LevelSucc):
+        if isinstance(level, LevelSucc):
             return TestLevelOrderSoundness._eval(level.parent, assignment) + 1
-        if isinstance(level, W_LevelMax):
+        if isinstance(level, LevelMax):
             return max(
                 TestLevelOrderSoundness._eval(level.lhs, assignment),
                 TestLevelOrderSoundness._eval(level.rhs, assignment),
             )
-        if isinstance(level, W_LevelIMax):
+        if isinstance(level, LevelIMax):
             rhs = TestLevelOrderSoundness._eval(level.rhs, assignment)
             if rhs == 0:
                 return 0
@@ -640,7 +640,7 @@ class TestLevelOrderSoundness(object):
         from rpylean.objects import level_max, level_imax
         kind = rng.randint(0, 4 if depth > 0 else 1)
         if kind == 0:
-            return W_LEVEL_ZERO
+            return LEVEL_ZERO
         if kind == 1:
             return Name.simple(rng.choice(self.PARAMS)).level()
         if kind == 2:

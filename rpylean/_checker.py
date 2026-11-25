@@ -252,7 +252,7 @@ class _StreamingChecker(_BaseChecker):
             if 0 < self.abort_at <= self.failures:
                 return True
         else:
-            decl.w_kind.drop_checked_value()
+            decl.kind.drop_checked_value()
         return False
 
     def _break_for(self, decl):
@@ -499,7 +499,7 @@ class _ParallelChecker(_BaseChecker):
                 and worker_errors is None and res.total_checked == n):
             self.n_checked += n
             for decl in batch:
-                decl.w_kind.drop_checked_value()
+                decl.kind.drop_checked_value()
         else:
             checked_in_batch = 0
             wrote_stdout = False
@@ -520,9 +520,9 @@ class _ParallelChecker(_BaseChecker):
                             aborted = True
                             break
                     elif worker_errors is None and res.total_checked == n:
-                        batch[i].w_kind.drop_checked_value()
+                        batch[i].kind.drop_checked_value()
                 elif worker_errors is None and res.total_checked == n:
-                    batch[i].w_kind.drop_checked_value()
+                    batch[i].kind.drop_checked_value()
             if wrote_stdout and flush_stdout:
                 self.stdoutw.flush()
             if worker_errors is None and res.total_checked == n:

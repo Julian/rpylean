@@ -5,17 +5,17 @@ AST import/export mixin and COW/non-COW import factory for `TermStore`.
 from rpython.rlib.objectmodel import always_inline, dont_inline
 from rpython.rlib.rstack import stack_almost_full
 
-from rpylean.exceptions import IncorrectLevelCount, W_DeepRecursion
+from rpylean.exceptions import IncorrectLevelCount, DeepRecursion
 from rpylean.objects import (
-    W_App,
-    W_BVar,
-    W_Const,
-    W_FVar,
-    W_ForAll,
-    W_Lambda,
-    W_Let,
-    W_Proj,
-    W_Sort,
+    App,
+    BVar,
+    Const,
+    FVar,
+    ForAll,
+    Lambda,
+    Let,
+    Proj,
+    Sort,
     _next_cache_gen,
     syntactic_eq,
 )
@@ -47,18 +47,18 @@ class _ImportMixin(object):
     """AST import/export and depth-generation caches for `TermStore`."""
 
     def sort_leaf(self, h):
-        """The `W_Sort` a leaf handle names, or ``None``."""
+        """The `Sort` a leaf handle names, or ``None``."""
         if not is_leaf(h):
             return None
         e = self.leaves[leaf_index(h)]
-        if isinstance(e, W_Sort):
+        if isinstance(e, Sort):
             return e
         return None
 
     # ---- boundary --------------------------------------------------------
 
     def node_of(self, h):
-        """The `W_Expr` the record ``h`` was imported from or exported
+        """The `Expr` the record ``h`` was imported from or exported
         to, or ``None``."""
         if not self._rec_node_dirty:
             return None
@@ -93,7 +93,7 @@ class _ImportMixin(object):
         self._import_spine_len = mark
 
     def import_term(self, e):
-        """The handle for the term ``e``, memoised intrusively on `W_Expr._cache`."""
+        """The handle for the term ``e``, memoised intrusively on `Expr._cache`."""
         gen = self._store_gen
         c = e._cache
         if (c >> 32) == gen:
@@ -109,7 +109,7 @@ class _ImportMixin(object):
 
     @dont_inline
     def _import_term_cow(self, e):
-        if e.__class__ is W_BVar:
+        if e.__class__ is BVar:
             return self._bvar_leaf_fast(e)
         gen = self._store_gen
         cow_p = self._cow_p
@@ -199,12 +199,12 @@ class _ImportMixin(object):
 
     def import_term_fvars(self, e, fvars, nf, fgen):
         """Import ``e`` while substituting outer telescope bound variables
-        ``BVar(k) -> fvars[nf - 1 - k]`` (all closed `W_FVar` leaves) directly
+        ``BVar(k) -> fvars[nf - 1 - k]`` (all closed `FVar` leaves) directly
         on the AST, avoiding allocating throwaway `BVar`-bearing records."""
         if nf == 0 or e.loose_bvar_range() == 0:
             return self.import_term(e)
-        if e.__class__ is W_BVar:
-            assert isinstance(e, W_BVar)
+        if e.__class__ is BVar:
+            assert isinstance(e, BVar)
             bid = e.id
             return fvars[nf - 1 - bid] if bid < nf else self.bvar(bid - nf)
         if self._cow_mode:
@@ -309,7 +309,7 @@ class _ImportMixin(object):
     def import_const_term(self, const, decl, target):
         """Import ``target`` (a declaration's type, body, or recursor rule)
         instantiated with ``const.levels`` directly into record handles,
-        avoiding intermediate `W_Expr` tree allocation."""
+        avoiding intermediate `Expr` tree allocation."""
         params = decl.levels
         n = len(params)
         clevels = const.levels
@@ -395,8 +395,8 @@ class _ImportMixin(object):
             raise IncorrectLevelCount(const.name, np, len(clevels))
         if m == 0 or target.loose_bvar_range() == 0:
             return self.import_const_term(const, decl, target)
-        if target.__class__ is W_BVar:
-            assert isinstance(target, W_BVar)
+        if target.__class__ is BVar:
+            assert isinstance(target, BVar)
             bid = target.id
             return self.spine_arg(arg_base + bid) if bid < m else self.bvar(bid - m)
         has_lp = False
@@ -435,19 +435,19 @@ class _ImportMixin(object):
             self._clear_cs_state()
 
     def export_term(self, h):
-        """The `W_Expr` for ``h``, memoised per record."""
+        """The `Expr` for ``h``, memoised per record."""
         if is_leaf(h):
             j = leaf_index(h)
             e = self.leaves[j]
             if e is _ANON_FVAR:
-                e = W_FVar(_ANON_BINDER)
+                e = FVar(_ANON_BINDER)
                 self.leaves[j] = e
             return e
         cached = self.node_of(h)
         if cached is not None:
             return cached
         if stack_almost_full():
-            raise W_DeepRecursion("export_term")
+            raise DeepRecursion("export_term")
         kind = self.kind(h)
         if kind == KIND_APP:
             args = []
@@ -467,7 +467,7 @@ class _ImportMixin(object):
             i = len(args) - 1
             while i >= 0:
                 app = args[i]
-                head = W_App(head, self.export_term(self.field_b(app)))
+                head = App(head, self.export_term(self.field_b(app)))
                 self.set_node(app, head)
                 i -= 1
             return head
@@ -477,18 +477,18 @@ class _ImportMixin(object):
             )
             body = self.export_term(self.field_b(h))
             if kind == KIND_LAMBDA:
-                e = W_Lambda(binder, body)
+                e = Lambda(binder, body)
             else:
-                e = W_ForAll(binder, body)
+                e = ForAll(binder, body)
         elif kind == KIND_PROJ:
-            e = W_Proj(
+            e = Proj(
                 self.name_of(h), self.proj_index(h),
                 self.export_term(self.field_a(h)),
             )
         else:
             assert kind == KIND_LET
             pair = self.field_b(h)
-            e = W_Let(
+            e = Let(
                 self.name_of(h),
                 self.export_term(self.field_a(h)),
                 self.export_term(self.field_a(pair)),
@@ -632,8 +632,8 @@ def _install_import_family(store_cls, cow):
             if h != 0:
                 return h
         cls = e.__class__
-        if cls is W_FVar:
-            assert isinstance(e, W_FVar)
+        if cls is FVar:
+            assert isinstance(e, FVar)
             uid_key = e._uid
             h = self._fvar_uid.get(uid_key, 0)
             if h == 0:
@@ -642,11 +642,11 @@ def _install_import_family(store_cls, cow):
             _p_put(self, e, gen, h)
             return h
         orig = e
-        if cls is W_Const:
-            assert isinstance(e, W_Const)
+        if cls is Const:
+            assert isinstance(e, Const)
             e = _canonical_const(e)
-        elif cls is W_Sort:
-            assert isinstance(e, W_Sort)
+        elif cls is Sort:
+            assert isinstance(e, Sort)
             e = _canonical_sort(e)
         if e is not orig:
             h = _p_get(self, e, gen)
@@ -677,7 +677,7 @@ def _install_import_family(store_cls, cow):
 
     @dont_inline
     def _import_const_levels(self, e, params, clevels, lgen):
-        assert isinstance(e, W_Const)
+        assert isinstance(e, Const)
         lvls = e.levels
         nlvls = len(lvls)
         np = len(params)
@@ -725,7 +725,7 @@ def _install_import_family(store_cls, cow):
 
     @dont_inline
     def _import_sort_levels(self, e, params, clevels, lgen):
-        assert isinstance(e, W_Sort)
+        assert isinstance(e, Sort)
         leaf_e = e
         lvl = e.level
         if lvl.has_param:
@@ -740,14 +740,14 @@ def _install_import_family(store_cls, cow):
 
     @always_inline
     def _import_closed_child(self, ch, sgen, nr, save_top):
-        """Fast inline import of a non-arg closed child (no `W_BVar` check
+        """Fast inline import of a non-arg closed child (no `BVar` check
         when `not cow`, matching the baseline non-COW fast paths)."""
-        if cow and ch.__class__ is W_BVar:
+        if cow and ch.__class__ is BVar:
             return self._bvar_leaf_fast(ch)
         h = _p_get(self, ch, sgen)
         if h != 0:
             return h
-        if ch.__class__ is W_Const:
+        if ch.__class__ is Const:
             return _leaf_miss(self, ch)
         if save_top >= 0:
             self._import_spine_len = save_top
@@ -755,17 +755,17 @@ def _install_import_family(store_cls, cow):
 
     @always_inline
     def _import_closed_arg(self, ch, sgen, nr, save_top):
-        """Fast inline import of a closed `W_App.arg` (with inline `W_BVar`
+        """Fast inline import of a closed `App.arg` (with inline `BVar`
         fast path)."""
-        if cow and ch.__class__ is W_BVar:
+        if cow and ch.__class__ is BVar:
             return self._bvar_leaf_fast(ch)
         h = _p_get(self, ch, sgen)
         if h != 0:
             return h
         ccls = ch.__class__
-        if not cow and ccls is W_BVar:
+        if not cow and ccls is BVar:
             return self._bvar_leaf_fast(ch)
-        if ccls is W_Const:
+        if ccls is Const:
             return _leaf_miss(self, ch)
         if save_top >= 0:
             self._import_spine_len = save_top
@@ -777,7 +777,7 @@ def _install_import_family(store_cls, cow):
         h = _p_get(self, ch, lgen)
         if h != 0:
             return h
-        if ch.__class__ is W_Const:
+        if ch.__class__ is Const:
             return _import_const_levels(self, ch, params, clevels, lgen)
         if save_top >= 0:
             self._import_spine_len = save_top
@@ -785,7 +785,7 @@ def _install_import_family(store_cls, cow):
 
     @always_inline
     def _import_bvar_cs(self, e, depth):
-        assert isinstance(e, W_BVar)
+        assert isinstance(e, BVar)
         rel = e.id - depth
         m = self._cs_m
         if rel < m:
@@ -797,7 +797,7 @@ def _install_import_family(store_cls, cow):
 
     @dont_inline
     def _import_let_rec(self, e, gen, nr):
-        assert isinstance(e, W_Let)
+        assert isinstance(e, Let)
         h = self.let(
             e.name,
             _import_rec(self, e.type, gen, nr),
@@ -810,30 +810,30 @@ def _install_import_family(store_cls, cow):
         return h
 
     def _import_rec(self, e, gen, rdepth):
-        if cow and e.__class__ is W_BVar:
+        if cow and e.__class__ is BVar:
             return self._bvar_leaf_fast(e)
         h = _p_get(self, e, gen)
         if h != 0:
             return h
         cls = e.__class__
-        if not cow and cls is W_BVar:
+        if not cow and cls is BVar:
             return self._bvar_leaf_fast(e)
-        if cls is W_Const:
+        if cls is Const:
             return _leaf_miss(self, e)
         if (rdepth & 31) == 31:
             _check_stack_store("import_term")
         nr = rdepth + 1
-        if cls is W_App:
-            assert isinstance(e, W_App)
+        if cls is App:
+            assert isinstance(e, App)
             fn = e.fn
-            if cow and fn.__class__ is W_BVar:
+            if cow and fn.__class__ is BVar:
                 fn_h = self._bvar_leaf_fast(fn)
             else:
                 fn_h = _p_get(self, fn, gen)
-                if fn_h == 0 and not isinstance(fn, W_App):
+                if fn_h == 0 and not isinstance(fn, App):
                     fn_h = (
                         _leaf_miss(self, fn)
-                        if fn.__class__ is W_Const
+                        if fn.__class__ is Const
                         else _import_rec(self, fn, gen, nr)
                     )
             if fn_h != 0:
@@ -855,7 +855,7 @@ def _install_import_family(store_cls, cow):
             cur = fn
             head = 0
             while True:
-                if not isinstance(cur, W_App):
+                if not isinstance(cur, App):
                     head = _import_closed_child(self, cur, gen, nr, top)
                     break
                 head = _p_get(self, cur, gen)
@@ -880,8 +880,8 @@ def _install_import_family(store_cls, cow):
                     self.set_node(head, app)
             self._import_spine_len = mark
             return head
-        if cls is W_Lambda or cls is W_ForAll:
-            assert isinstance(e, W_Lambda) or isinstance(e, W_ForAll)
+        if cls is Lambda or cls is ForAll:
+            assert isinstance(e, Lambda) or isinstance(e, ForAll)
             btype = e.type
             type_h = _p_get(self, btype, gen)
             if type_h == 0:
@@ -890,16 +890,16 @@ def _install_import_family(store_cls, cow):
             body_h = _p_get(self, ebody, gen)
             if body_h == 0:
                 body_h = _import_rec(self, ebody, gen, nr)
-            if cls is W_Lambda:
+            if cls is Lambda:
                 h = self.lam(e, type_h, body_h)
             else:
                 h = self.forall(e, type_h, body_h)
-        elif cls is W_Proj:
-            assert isinstance(e, W_Proj)
+        elif cls is Proj:
+            assert isinstance(e, Proj)
             h = self.proj(
                 e.struct_name, e.field_index, _import_rec(self, e.struct_expr, gen, nr),
             )
-        elif cls is W_Let:
+        elif cls is Let:
             return _import_let_rec(self, e, gen, nr)
         else:
             return _leaf_miss(self, e)
@@ -910,7 +910,7 @@ def _install_import_family(store_cls, cow):
 
     @dont_inline
     def _import_let_fvars(self, e, fvars, nf, depth, dgen, nr):
-        assert isinstance(e, W_Let)
+        assert isinstance(e, Let)
         sgen = self._store_gen
         et = e.type
         if et.loose_bvar_range() <= depth:
@@ -944,16 +944,16 @@ def _install_import_family(store_cls, cow):
     def _import_fvars_rec(self, e, fvars, nf, depth, dgen, rdepth):
         sgen = self._store_gen
         if e.loose_bvar_range() <= depth:
-            if cow and e.__class__ is W_BVar:
+            if cow and e.__class__ is BVar:
                 return self._bvar_leaf_fast(e)
             h = _p_get(self, e, sgen)
             if h != 0:
                 return h
-            if e.__class__ is W_Const:
+            if e.__class__ is Const:
                 return _leaf_miss(self, e)
             return _import_rec(self, e, sgen, rdepth)
-        if cow and e.__class__ is W_BVar:
-            assert isinstance(e, W_BVar)
+        if cow and e.__class__ is BVar:
+            assert isinstance(e, BVar)
             rel = e.id - depth
             return fvars[nf - 1 - rel] if rel < nf else self.bvar(e.id - nf)
         h = _fvar_get_full(self, e, depth, dgen)
@@ -963,25 +963,25 @@ def _install_import_family(store_cls, cow):
             _check_stack_store("import_term")
         cls = e.__class__
         nr = rdepth + 1
-        if not cow and cls is W_BVar:
-            assert isinstance(e, W_BVar)
+        if not cow and cls is BVar:
+            assert isinstance(e, BVar)
             rel = e.id - depth
             return fvars[nf - 1 - rel] if rel < nf else self.bvar(e.id - nf)
-        if cls is W_App:
-            assert isinstance(e, W_App)
+        if cls is App:
+            assert isinstance(e, App)
             fn = e.fn
             fn_h = 0
             if fn.loose_bvar_range() <= depth:
                 fn_h = _import_closed_child(self, fn, sgen, nr, -1)
-            elif cow and fn.__class__ is W_BVar:
-                assert isinstance(fn, W_BVar)
+            elif cow and fn.__class__ is BVar:
+                assert isinstance(fn, BVar)
                 rel = fn.id - depth
                 fn_h = fvars[nf - 1 - rel] if rel < nf else self.bvar(fn.id - nf)
             else:
                 fn_h = _fvar_get_fast(self, fn, dgen)
-                if fn_h == 0 and not isinstance(fn, W_App):
-                    if not cow and fn.__class__ is W_BVar:
-                        assert isinstance(fn, W_BVar)
+                if fn_h == 0 and not isinstance(fn, App):
+                    if not cow and fn.__class__ is BVar:
+                        assert isinstance(fn, BVar)
                         rel = fn.id - depth
                         fn_h = fvars[nf - 1 - rel] if rel < nf else self.bvar(fn.id - nf)
                     else:
@@ -990,8 +990,8 @@ def _install_import_family(store_cls, cow):
                 arg = e.arg
                 if arg.loose_bvar_range() <= depth:
                     arg_h = _import_closed_arg(self, arg, sgen, nr, -1)
-                elif arg.__class__ is W_BVar:
-                    assert isinstance(arg, W_BVar)
+                elif arg.__class__ is BVar:
+                    assert isinstance(arg, BVar)
                     rel = arg.id - depth
                     arg_h = fvars[nf - 1 - rel] if rel < nf else self.bvar(arg.id - nf)
                 else:
@@ -1016,17 +1016,17 @@ def _install_import_family(store_cls, cow):
                 if cur.loose_bvar_range() <= depth:
                     head = _import_closed_child(self, cur, sgen, nr, top)
                     break
-                if cow and cur.__class__ is W_BVar:
-                    assert isinstance(cur, W_BVar)
+                if cow and cur.__class__ is BVar:
+                    assert isinstance(cur, BVar)
                     rel = cur.id - depth
                     head = fvars[nf - 1 - rel] if rel < nf else self.bvar(cur.id - nf)
                     break
                 head = _fvar_get_full(self, cur, depth, dgen)
                 if head != 0:
                     break
-                if not isinstance(cur, W_App):
-                    if not cow and cur.__class__ is W_BVar:
-                        assert isinstance(cur, W_BVar)
+                if not isinstance(cur, App):
+                    if not cow and cur.__class__ is BVar:
+                        assert isinstance(cur, BVar)
                         rel = cur.id - depth
                         head = fvars[nf - 1 - rel] if rel < nf else self.bvar(cur.id - nf)
                     else:
@@ -1048,8 +1048,8 @@ def _install_import_family(store_cls, cow):
                 arg = app.arg
                 if arg.loose_bvar_range() <= depth:
                     arg_h = _import_closed_arg(self, arg, sgen, nr, top)
-                elif arg.__class__ is W_BVar:
-                    assert isinstance(arg, W_BVar)
+                elif arg.__class__ is BVar:
+                    assert isinstance(arg, BVar)
                     rel = arg.id - depth
                     arg_h = fvars[nf - 1 - rel] if rel < nf else self.bvar(arg.id - nf)
                 else:
@@ -1061,8 +1061,8 @@ def _install_import_family(store_cls, cow):
                 _fvar_put(self, app, depth, dgen, head)
             self._import_spine_len = mark
             return head
-        if cls is W_Lambda or cls is W_ForAll:
-            assert isinstance(e, W_Lambda) or isinstance(e, W_ForAll)
+        if cls is Lambda or cls is ForAll:
+            assert isinstance(e, Lambda) or isinstance(e, ForAll)
             btype = e.type
             if btype.loose_bvar_range() <= depth:
                 type_h = _p_get(self, btype, sgen)
@@ -1081,17 +1081,17 @@ def _install_import_family(store_cls, cow):
                 if cow and self._fvar_base_gen == 0 and ndgen > 0:
                     self._fvar_base_gen = ndgen
                 body_h = _import_fvars_rec(self, ebody, fvars, nf, ndepth, ndgen, nr)
-            if cls is W_Lambda:
+            if cls is Lambda:
                 h = self.lam(e, type_h, body_h)
             else:
                 h = self.forall(e, type_h, body_h)
-        elif cls is W_Proj:
-            assert isinstance(e, W_Proj)
+        elif cls is Proj:
+            assert isinstance(e, Proj)
             h = self.proj(
                 e.struct_name, e.field_index,
                 _import_fvars_rec(self, e.struct_expr, fvars, nf, depth, dgen, nr),
             )
-        elif cls is W_Let:
+        elif cls is Let:
             return _import_let_fvars(self, e, fvars, nf, depth, dgen, nr)
         else:
             return _leaf_miss(self, e)
@@ -1100,7 +1100,7 @@ def _install_import_family(store_cls, cow):
 
     @dont_inline
     def _import_let_levels(self, e, params, clevels, lgen, nr):
-        assert isinstance(e, W_Let)
+        assert isinstance(e, Let)
         h = self.let(
             e.name,
             _import_with_levels(self, e.type, params, clevels, lgen, nr),
@@ -1116,30 +1116,30 @@ def _install_import_family(store_cls, cow):
             h = _p_get(self, e, sgen)
             if h != 0:
                 return h
-            if e.__class__ is W_Const:
+            if e.__class__ is Const:
                 return _leaf_miss(self, e)
             return _import_rec(self, e, sgen, rdepth)
         h = _p_get(self, e, lgen)
         if h != 0:
             return h
         cls = e.__class__
-        if cls is W_Const:
+        if cls is Const:
             return _import_const_levels(self, e, params, clevels, lgen)
-        if cls is W_Sort:
+        if cls is Sort:
             return _import_sort_levels(self, e, params, clevels, lgen)
         if (rdepth & 31) == 31:
             _check_stack_store("import_term")
         nr = rdepth + 1
-        if cls is W_App:
-            assert isinstance(e, W_App)
+        if cls is App:
+            assert isinstance(e, App)
             fn = e.fn
             fn_h = 0
             if fn.has_level_param():
                 fn_h = _p_get(self, fn, lgen)
-                if fn_h == 0 and not isinstance(fn, W_App):
+                if fn_h == 0 and not isinstance(fn, App):
                     fn_h = (
                         _import_const_levels(self, fn, params, clevels, lgen)
-                        if fn.__class__ is W_Const
+                        if fn.__class__ is Const
                         else _import_with_levels(self, fn, params, clevels, lgen, nr)
                     )
             else:
@@ -1168,7 +1168,7 @@ def _install_import_family(store_cls, cow):
                 if not cur.has_level_param():
                     head = _import_closed_child(self, cur, sgen, nr, top)
                     break
-                if not isinstance(cur, W_App):
+                if not isinstance(cur, App):
                     head = _import_lp_child(self, cur, params, clevels, lgen, nr, top)
                     break
                 head = _p_get(self, cur, lgen)
@@ -1195,8 +1195,8 @@ def _install_import_family(store_cls, cow):
                 _p_put(self, app, lgen, head)
             self._import_spine_len = mark
             return head
-        if cls is W_Lambda or cls is W_ForAll:
-            assert isinstance(e, W_Lambda) or isinstance(e, W_ForAll)
+        if cls is Lambda or cls is ForAll:
+            assert isinstance(e, Lambda) or isinstance(e, ForAll)
             btype = e.type
             if btype.has_level_param():
                 type_h = _p_get(self, btype, lgen)
@@ -1215,17 +1215,17 @@ def _install_import_family(store_cls, cow):
                 body_h = _p_get(self, ebody, sgen)
                 if body_h == 0:
                     body_h = _import_rec(self, ebody, sgen, nr)
-            if cls is W_Lambda:
+            if cls is Lambda:
                 h = self.lam(e, type_h, body_h)
             else:
                 h = self.forall(e, type_h, body_h)
-        elif cls is W_Proj:
-            assert isinstance(e, W_Proj)
+        elif cls is Proj:
+            assert isinstance(e, Proj)
             h = self.proj(
                 e.struct_name, e.field_index,
                 _import_with_levels(self, e.struct_expr, params, clevels, lgen, nr),
             )
-        elif cls is W_Let:
+        elif cls is Let:
             return _import_let_levels(self, e, params, clevels, lgen, nr)
         else:
             h = _leaf_miss(self, e)
@@ -1244,7 +1244,7 @@ def _install_import_family(store_cls, cow):
             params = self._cs_params
             clevels = self._cs_clevels
             assert params is not None and clevels is not None
-            if ch.__class__ is W_Const:
+            if ch.__class__ is Const:
                 return _import_const_levels(self, ch, params, clevels, lgen)
             if save_top >= 0:
                 self._import_spine_len = save_top
@@ -1253,7 +1253,7 @@ def _install_import_family(store_cls, cow):
 
     @always_inline
     def _import_cs_closed_arg(self, ch, sgen, has_lp, nr, save_top):
-        """Fast inline import of a `W_App.arg` with `loose_bvar_range <= depth`
+        """Fast inline import of a `App.arg` with `loose_bvar_range <= depth`
         inside `_import_const_subst_rec`."""
         if has_lp and ch.has_level_param():
             lgen = self._cs_lgen
@@ -1263,7 +1263,7 @@ def _install_import_family(store_cls, cow):
             params = self._cs_params
             clevels = self._cs_clevels
             assert params is not None and clevels is not None
-            if ch.__class__ is W_Const:
+            if ch.__class__ is Const:
                 return _import_const_levels(self, ch, params, clevels, lgen)
             if save_top >= 0:
                 self._import_spine_len = save_top
@@ -1272,7 +1272,7 @@ def _install_import_family(store_cls, cow):
 
     @dont_inline
     def _import_let_cs(self, e, depth, dgen, nr):
-        assert isinstance(e, W_Let)
+        assert isinstance(e, Let)
         sgen = self._store_gen
         has_lp = self._cs_has_lp
         et = e.type
@@ -1301,7 +1301,7 @@ def _install_import_family(store_cls, cow):
         has_lp = self._cs_has_lp
         if e.loose_bvar_range() <= depth:
             return _import_cs_closed(self, e, sgen, has_lp, rdepth, -1)
-        if cow and e.__class__ is W_BVar:
+        if cow and e.__class__ is BVar:
             return _import_bvar_cs(self, e, depth)
         h = _cs_get_full(self, e, depth, dgen)
         if h != 0:
@@ -1310,20 +1310,20 @@ def _install_import_family(store_cls, cow):
             _check_stack_store("import_term")
         cls = e.__class__
         nr = rdepth + 1
-        if not cow and cls is W_BVar:
+        if not cow and cls is BVar:
             return _import_bvar_cs(self, e, depth)
-        if cls is W_App:
-            assert isinstance(e, W_App)
+        if cls is App:
+            assert isinstance(e, App)
             fn = e.fn
             fn_h = 0
             if fn.loose_bvar_range() <= depth:
                 fn_h = _import_cs_closed(self, fn, sgen, has_lp, nr, -1)
-            elif cow and fn.__class__ is W_BVar:
+            elif cow and fn.__class__ is BVar:
                 fn_h = _import_bvar_cs(self, fn, depth)
             else:
                 fn_h = _cs_get_fast(self, fn, dgen)
-                if fn_h == 0 and not isinstance(fn, W_App):
-                    if not cow and fn.__class__ is W_BVar:
+                if fn_h == 0 and not isinstance(fn, App):
+                    if not cow and fn.__class__ is BVar:
                         fn_h = _import_bvar_cs(self, fn, depth)
                     else:
                         fn_h = _import_const_subst_rec(self, fn, depth, dgen, nr)
@@ -1331,7 +1331,7 @@ def _install_import_family(store_cls, cow):
                 arg = e.arg
                 if arg.loose_bvar_range() <= depth:
                     arg_h = _import_cs_closed_arg(self, arg, sgen, has_lp, nr, -1)
-                elif arg.__class__ is W_BVar:
+                elif arg.__class__ is BVar:
                     arg_h = _import_bvar_cs(self, arg, depth)
                 else:
                     arg_h = _cs_get_fast(self, arg, dgen)
@@ -1355,14 +1355,14 @@ def _install_import_family(store_cls, cow):
                 if cur.loose_bvar_range() <= depth:
                     head = _import_cs_closed(self, cur, sgen, has_lp, nr, top)
                     break
-                if cow and cur.__class__ is W_BVar:
+                if cow and cur.__class__ is BVar:
                     head = _import_bvar_cs(self, cur, depth)
                     break
                 head = _cs_get_full(self, cur, depth, dgen)
                 if head != 0:
                     break
-                if not isinstance(cur, W_App):
-                    if not cow and cur.__class__ is W_BVar:
+                if not isinstance(cur, App):
+                    if not cow and cur.__class__ is BVar:
                         head = _import_bvar_cs(self, cur, depth)
                     else:
                         self._import_spine_len = top
@@ -1383,7 +1383,7 @@ def _install_import_family(store_cls, cow):
                 arg = app.arg
                 if arg.loose_bvar_range() <= depth:
                     arg_h = _import_cs_closed_arg(self, arg, sgen, has_lp, nr, top)
-                elif arg.__class__ is W_BVar:
+                elif arg.__class__ is BVar:
                     arg_h = _import_bvar_cs(self, arg, depth)
                 else:
                     arg_h = _cs_get_fast(self, arg, dgen)
@@ -1394,8 +1394,8 @@ def _install_import_family(store_cls, cow):
                 _cs_put(self, app, depth, dgen, head)
             self._import_spine_len = mark
             return head
-        if cls is W_Lambda or cls is W_ForAll:
-            assert isinstance(e, W_Lambda) or isinstance(e, W_ForAll)
+        if cls is Lambda or cls is ForAll:
+            assert isinstance(e, Lambda) or isinstance(e, ForAll)
             btype = e.type
             if btype.loose_bvar_range() <= depth:
                 type_h = _import_cs_closed(self, btype, sgen, has_lp, nr, -1)
@@ -1408,17 +1408,17 @@ def _install_import_family(store_cls, cow):
             else:
                 ndgen = self._cs_gen_for_depth(ndepth)
                 body_h = _import_const_subst_rec(self, ebody, ndepth, ndgen, nr)
-            if cls is W_Lambda:
+            if cls is Lambda:
                 h = self.lam(e, type_h, body_h)
             else:
                 h = self.forall(e, type_h, body_h)
-        elif cls is W_Proj:
-            assert isinstance(e, W_Proj)
+        elif cls is Proj:
+            assert isinstance(e, Proj)
             h = self.proj(
                 e.struct_name, e.field_index,
                 _import_const_subst_rec(self, e.struct_expr, depth, dgen, nr),
             )
-        elif cls is W_Let:
+        elif cls is Let:
             return _import_let_cs(self, e, depth, dgen, nr)
         else:
             return _leaf_miss(self, e)

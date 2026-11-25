@@ -175,7 +175,7 @@ def _error_diagnostic(declaration, name, expr, prefix, message, declarations):
     return Diagnostic(result, NO_SPAN, message)
 
 
-class W_Error(Exception):
+class KernelError(Exception):
     """
     An exception which might happen at (rpylean) runtime.
     """
@@ -206,7 +206,7 @@ class W_Error(Exception):
         return Diagnostic(tokens, NO_SPAN, message)
 
 
-class W_InvalidDeclaration(W_Error):
+class InvalidDeclaration(KernelError):
     """
     A type-checking error attributed to a specific declaration.
     """
@@ -231,7 +231,7 @@ class W_InvalidDeclaration(W_Error):
         writer.writeline_diagnostic(_render_budgeted(self))
 
 
-class UnknownDeclaration(W_Error):
+class UnknownDeclaration(KernelError):
     """
     A constant refers to a name that the environment does not declare.
     """
@@ -248,7 +248,7 @@ class UnknownDeclaration(W_Error):
         ]
 
 
-class LooseBoundVariable(W_Error):
+class LooseBoundVariable(KernelError):
     """
     An expression contains an unbound de Bruijn variable.
     """
@@ -264,7 +264,7 @@ class LooseBoundVariable(W_Error):
         ]
 
 
-class UndeclaredLevelParam(W_Error):
+class UndeclaredLevelParam(KernelError):
     """
     A declaration mentions a universe parameter not listed in its levelParams.
     """
@@ -281,7 +281,7 @@ class UndeclaredLevelParam(W_Error):
         ]
 
 
-class IncorrectLevelCount(W_Error):
+class IncorrectLevelCount(KernelError):
     """
     A constant is instantiated with the wrong number of universe levels.
     """
@@ -303,7 +303,7 @@ class IncorrectLevelCount(W_Error):
         ]
 
 
-class InvalidProjection(W_Error):
+class InvalidProjection(KernelError):
     """
     A projection expression is invalid.
     """
@@ -337,7 +337,7 @@ class InvalidProjection(W_Error):
                 return Diagnostic(tokens, span_holder[0], message)
             # Exact subexpression not found (e.g. nested lambdas);
             # fall back to marking the whole declaration value.
-            value = declaration.w_kind.get_delta_reduce_target()
+            value = declaration.kind.get_delta_reduce_target()
             if value is not None:
                 span_holder = [NO_SPAN]
                 tokens = decl_tokens(
@@ -347,7 +347,7 @@ class InvalidProjection(W_Error):
                 if span_holder[0] != NO_SPAN:
                     message = [MESSAGE.emit("\n")] + self.tokens()
                     return Diagnostic(tokens, span_holder[0], message)
-        return W_Error.diagnostic_in(self, declaration, declarations)
+        return KernelError.diagnostic_in(self, declaration, declarations)
 
     @staticmethod
     def not_a_structure(struct_name, field_index, num_constructors, expr):
@@ -486,7 +486,7 @@ class InvalidProjection(W_Error):
 
 # ---- Type-checking errors (returned/raised by declaration checking) --------
 
-class W_CheckError(W_Error):
+class CheckError(KernelError):
     """
     Base class for type-checking errors returned by declaration checking.
     """
@@ -510,7 +510,7 @@ class W_CheckError(W_Error):
         writer.writeline_diagnostic(_render_budgeted(self))
 
 
-class W_TypeError(W_CheckError):
+class TypeMismatch(CheckError):
     """
     A term does not type check.
     """
@@ -536,7 +536,7 @@ class W_TypeError(W_CheckError):
         )
 
 
-class W_InvalidConstructorResult(W_CheckError):
+class InvalidConstructorResult(CheckError):
     """
     A constructor's result type is not a valid application of its inductive.
     """
@@ -556,7 +556,7 @@ class W_InvalidConstructorResult(W_CheckError):
         )
 
 
-class W_InvalidQuotient(W_CheckError):
+class InvalidQuotient(CheckError):
     """
     A quotient declaration does not match Lean's fixed quotient signatures
     or prerequisites.
@@ -578,7 +578,7 @@ class W_InvalidQuotient(W_CheckError):
         )
 
 
-class W_ConstructorFieldCountMismatch(W_CheckError):
+class ConstructorFieldCountMismatch(CheckError):
     """
     A constructor's declared num_fields does not match its type's binders.
     """
@@ -607,7 +607,7 @@ class W_ConstructorFieldCountMismatch(W_CheckError):
         )
 
 
-class W_InvalidRecursorRule(W_CheckError):
+class InvalidRecursorRule(CheckError):
     """
     A recursor's rule doesn't match its inductive's structure: missing
     or extra rules, a rule whose `ctor` isn't a constructor of the
@@ -629,7 +629,7 @@ class W_InvalidRecursorRule(W_CheckError):
         )
 
 
-class W_InvalidInductive(W_CheckError):
+class InvalidInductive(CheckError):
     """
     An inductive block is one no recursor can be constructed for.
     """
@@ -649,7 +649,7 @@ class W_InvalidInductive(W_CheckError):
         )
 
 
-class W_NotYetDeclared(W_CheckError):
+class NotYetDeclared(CheckError):
     """
     A declaration uses a constant not declared before it: a later
     declaration, or itself.
@@ -672,7 +672,7 @@ class W_NotYetDeclared(W_CheckError):
         )
 
 
-class W_UnsafeReference(W_CheckError):
+class UnsafeReference(CheckError):
     """
     A declaration uses a constant less safe than itself: a safe one
     uses something partial or unsafe, or a partial one uses something
@@ -706,7 +706,7 @@ class W_UnsafeReference(W_CheckError):
         )
 
 
-class W_NonPositiveOccurrence(W_CheckError):
+class NonPositiveOccurrence(CheckError):
     """
     A constructor field type has the inductive in a non-positive position.
     """
@@ -732,7 +732,7 @@ class W_NonPositiveOccurrence(W_CheckError):
         )
 
 
-class W_NotASort(W_CheckError):
+class NotASort(CheckError):
     """
     An expression does not have a Sort (Type or Prop) as its type.
     """
@@ -756,7 +756,7 @@ class W_NotASort(W_CheckError):
         )
 
 
-class W_NotAProp(W_CheckError):
+class NotAProp(CheckError):
     """
     The type of a theorem is not a proposition (Sort 0).
     """
@@ -782,7 +782,7 @@ class W_NotAProp(W_CheckError):
         )
 
 
-class W_NotAFunction(W_CheckError):
+class NotAFunction(CheckError):
     """
     A non-function expression is being applied to an argument.
     """
@@ -805,7 +805,7 @@ class W_NotAFunction(W_CheckError):
         )
 
 
-class W_DeepRecursion(W_CheckError):
+class DeepRecursion(CheckError):
     """
     Checking the declaration nested deeper than the stack allows.
     """
@@ -827,7 +827,7 @@ class W_DeepRecursion(W_CheckError):
         return Diagnostic(tokens, NO_SPAN, message)
 
 
-class W_WallTimeError(W_CheckError):
+class WallTimeExceeded(CheckError):
     """
     The per-declaration wall-time limit was exceeded. Sampled from `def_eq`
     every 1024 calls, so the actual elapsed time at raise may overshoot the
@@ -853,7 +853,7 @@ class W_WallTimeError(W_CheckError):
         return Diagnostic(tokens, NO_SPAN, message)
 
 
-class W_MemoryError(W_CheckError):
+class MemoryExceeded(CheckError):
     """
     The per-declaration memory limit was exceeded — either the live heap or
     the declaration's growth of the process footprint high-water mark crossed
@@ -880,7 +880,7 @@ class W_MemoryError(W_CheckError):
         return Diagnostic(tokens, NO_SPAN, message)
 
 
-class W_UniverseTooHigh(W_CheckError):
+class UniverseTooHigh(CheckError):
     """
     A constructor field's type lives in a universe too high for the inductive.
     """

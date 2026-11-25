@@ -21,12 +21,12 @@ from rpython.rlib.objectmodel import always_inline, r_dict
 from rpylean._lookup import _decl_visible, find_decl, get_decl
 from rpylean.exceptions import (
     UnknownDeclaration,
-    W_ConstructorFieldCountMismatch,
-    W_InvalidConstructorResult,
-    W_InvalidInductive,
-    W_InvalidRecursorRule,
-    W_NonPositiveOccurrence,
-    W_UniverseTooHigh,
+    ConstructorFieldCountMismatch,
+    InvalidConstructorResult,
+    InvalidInductive,
+    InvalidRecursorRule,
+    NonPositiveOccurrence,
+    UniverseTooHigh,
 )
 from rpylean.objects import (
     Binder,
@@ -34,23 +34,23 @@ from rpylean.objects import (
     STAGE_ALL,
     STAGE_IND_ONLY,
     STAGE_PRE_BLOCK,
-    W_App,
-    W_BVar,
-    W_Const,
-    W_Constructor,
-    W_ForAll,
-    W_FVar,
-    W_FunBase,
-    W_Inductive,
-    W_Let,
-    W_Proj,
-    W_RecRule,
-    W_Sort,
-    W_LEVEL_ZERO,
+    App,
+    BVar,
+    Const,
+    Constructor,
+    ForAll,
+    FVar,
+    FunBase,
+    Inductive,
+    Let,
+    Proj,
+    RecRule,
+    Sort,
+    LEVEL_ZERO,
     _COW_FLAG,
-    _mk_w_bvar,
-    _mk_w_forall,
-    _mk_w_lambda,
+    _mk_bvar,
+    _mk_forall,
+    _mk_lambda,
     _next_cache_gen,
     name_dict,
     syntactic_eq,
@@ -65,18 +65,18 @@ _SEMI_OUT_PARAM = Name.simple("semiOutParam")
 
 def _consume_type_annotations(type):
     """``type`` without any `optParam`, `autoParam` or `outParam` at its head."""
-    while isinstance(type, W_App):
+    while isinstance(type, App):
         fn = type.fn
-        if isinstance(fn, W_App):
+        if isinstance(fn, App):
             head = fn.fn
-            if isinstance(head, W_Const) and (
+            if isinstance(head, Const) and (
                 head.name.syntactic_eq(_OPT_PARAM)
                 or head.name.syntactic_eq(_AUTO_PARAM)
             ):
                 type = fn.arg
                 continue
             return type
-        if isinstance(fn, W_Const) and (
+        if isinstance(fn, Const) and (
             fn.name.syntactic_eq(_OUT_PARAM)
             or fn.name.syntactic_eq(_SEMI_OUT_PARAM)
         ):
@@ -123,7 +123,7 @@ def _expr_pair_hash(a):
 
 
 class _DepthMemo(object):
-    """Intrusive `W_Expr._cache` memo keyed by `(expr, depth)`: avoids `r_dict`,
+    """Intrusive `Expr._cache` memo keyed by `(expr, depth)`: avoids `r_dict`,
     2-tuple keys, and GC identity-hash shadow allocations on the common
     single-depth path, falling back to `r_dict` only on multi-depth DAG
     collisions or cache-generation exhaustion."""
@@ -195,22 +195,22 @@ def _bind_fvars_prefix(expr, fvar_idx, limit, depth, dgen, memo):
     starting at ``depth`` (innermost `fvars[limit-1]` -> ``depth``)."""
     if limit <= 0 or not expr.has_fvar():
         return expr
-    if isinstance(expr, W_FVar):
+    if isinstance(expr, FVar):
         k = fvar_idx.get(expr.id, -1)
         if 0 <= k < limit:
-            return _mk_w_bvar(depth + limit - 1 - k)
+            return _mk_bvar(depth + limit - 1 - k)
         return expr
     cached = memo.get(expr, depth, dgen)
     if cached is not None:
         return cached
-    if isinstance(expr, W_App):
+    if isinstance(expr, App):
         new_fn = _bind_fvars_prefix(expr.fn, fvar_idx, limit, depth, dgen, memo)
         new_arg = _bind_fvars_prefix(expr.arg, fvar_idx, limit, depth, dgen, memo)
         if new_fn is expr.fn and new_arg is expr.arg:
             res = expr
         else:
             res = new_fn.app(new_arg)
-    elif isinstance(expr, W_FunBase):
+    elif isinstance(expr, FunBase):
         new_bt = _bind_fvars_prefix(expr.type, fvar_idx, limit, depth, dgen, memo)
         ndepth = depth + 1
         ndgen = memo.gen(ndepth)
@@ -221,7 +221,7 @@ def _bind_fvars_prefix(expr, fvar_idx, limit, depth, dgen, memo):
             res = expr
         else:
             res = expr._rebuild(new_bt, new_body)
-    elif isinstance(expr, W_Let):
+    elif isinstance(expr, Let):
         new_type = _bind_fvars_prefix(expr.type, fvar_idx, limit, depth, dgen, memo)
         new_val = _bind_fvars_prefix(expr.value, fvar_idx, limit, depth, dgen, memo)
         ndepth = depth + 1
@@ -235,7 +235,7 @@ def _bind_fvars_prefix(expr, fvar_idx, limit, depth, dgen, memo):
             res = expr
         else:
             res = expr.name.let(type=new_type, value=new_val, body=new_body)
-    elif isinstance(expr, W_Proj):
+    elif isinstance(expr, Proj):
         new_se = _bind_fvars_prefix(
             expr.struct_expr, fvar_idx, limit, depth, dgen, memo,
         )
@@ -249,18 +249,18 @@ def _bind_fvars_prefix(expr, fvar_idx, limit, depth, dgen, memo):
 def _inst_multi_dag_rec(expr, vals, nvals, all_closed, depth, dgen, memo):
     if expr.loose_bvar_range() <= depth:
         return expr
-    if isinstance(expr, W_BVar):
+    if isinstance(expr, BVar):
         rel = expr.id - depth
         if rel < nvals:
             sub = vals[nvals - 1 - rel]
             if depth > 0 and not all_closed and sub.loose_bvar_range() > 0:
                 return sub.incr_free_bvars(depth, 0)
             return sub
-        return _mk_w_bvar(expr.id - nvals)
+        return _mk_bvar(expr.id - nvals)
     cached = memo.get(expr, depth, dgen)
     if cached is not None:
         return cached
-    if isinstance(expr, W_App):
+    if isinstance(expr, App):
         new_fn = _inst_multi_dag_rec(
             expr.fn, vals, nvals, all_closed, depth, dgen, memo,
         )
@@ -271,7 +271,7 @@ def _inst_multi_dag_rec(expr, vals, nvals, all_closed, depth, dgen, memo):
             res = expr
         else:
             res = new_fn.app(new_arg)
-    elif isinstance(expr, W_FunBase):
+    elif isinstance(expr, FunBase):
         new_bt = _inst_multi_dag_rec(
             expr.type, vals, nvals, all_closed, depth, dgen, memo,
         )
@@ -284,7 +284,7 @@ def _inst_multi_dag_rec(expr, vals, nvals, all_closed, depth, dgen, memo):
             res = expr
         else:
             res = expr._rebuild(new_bt, new_body)
-    elif isinstance(expr, W_Let):
+    elif isinstance(expr, Let):
         new_type = _inst_multi_dag_rec(
             expr.type, vals, nvals, all_closed, depth, dgen, memo,
         )
@@ -302,7 +302,7 @@ def _inst_multi_dag_rec(expr, vals, nvals, all_closed, depth, dgen, memo):
             res = expr
         else:
             res = expr.name.let(type=new_type, value=new_val, body=new_body)
-    elif isinstance(expr, W_Proj):
+    elif isinstance(expr, Proj):
         new_se = _inst_multi_dag_rec(
             expr.struct_expr, vals, nvals, all_closed, depth, dgen, memo,
         )
@@ -319,10 +319,10 @@ def _instantiate_multi_dag(expr, vals):
     nvals = len(vals)
     if nvals == 0 or expr.loose_bvar_range() == 0:
         return expr
-    if isinstance(expr, W_BVar):
+    if isinstance(expr, BVar):
         if expr.id < nvals:
             return vals[nvals - 1 - expr.id]
-        return _mk_w_bvar(expr.id - nvals)
+        return _mk_bvar(expr.id - nvals)
     all_closed = True
     for v in vals:
         if v.loose_bvar_range() > 0:
@@ -347,14 +347,14 @@ def _mk_binders(fvars, body, is_pi):
     fvar_idx = {}
     for i in range(n):
         fvar = fvars[i]
-        assert isinstance(fvar, W_FVar)
+        assert isinstance(fvar, FVar)
         fvar_idx[fvar.id] = i
     memo = _DepthMemo()
     body = _bind_fvars_prefix(body, fvar_idx, n, 0, memo.base_gen, memo)
     i = n - 1
     while i >= 0:
         fvar = fvars[i]
-        assert isinstance(fvar, W_FVar)
+        assert isinstance(fvar, FVar)
         binder = fvar.binder
         if i > 0 and binder.type.has_fvar():
             memo.reset()
@@ -363,17 +363,13 @@ def _mk_binders(fvars, body, is_pi):
             )
             if new_type is not binder.type:
                 binder = binder.with_type(new_type)
-        body = _mk_w_forall(binder, body) if is_pi else _mk_w_lambda(binder, body)
+        body = _mk_forall(binder, body) if is_pi else _mk_lambda(binder, body)
         i -= 1
     return body
 
 
 def _mk_pi(fvars, body):
     return _mk_binders(fvars, body, True)
-
-
-def _mk_lambda(fvars, body):
-    return _mk_binders(fvars, body, False)
 
 
 def _level_substs(decl_levels, member_levels):
@@ -463,28 +459,28 @@ def _alpha_eq_memo(a, b, memo):
         else:
             keys_a.append(a)
             keys_b.append(b)
-        if isinstance(a, W_App):
-            assert isinstance(b, W_App)
+        if isinstance(a, App):
+            assert isinstance(b, App)
             if not _alpha_eq_memo(a.arg, b.arg, memo):
                 return False
             a = a.fn
             b = b.fn
-        elif isinstance(a, W_FunBase):
-            assert isinstance(b, W_FunBase)
+        elif isinstance(a, FunBase):
+            assert isinstance(b, FunBase)
             if not _alpha_eq_memo(a.type, b.type, memo):
                 return False
             a = a.body
             b = b.body
-        elif isinstance(a, W_Let):
-            assert isinstance(b, W_Let)
+        elif isinstance(a, Let):
+            assert isinstance(b, Let)
             if not _alpha_eq_memo(a.type, b.type, memo):
                 return False
             if not _alpha_eq_memo(a.value, b.value, memo):
                 return False
             a = a.body
             b = b.body
-        elif isinstance(a, W_Proj):
-            assert isinstance(b, W_Proj)
+        elif isinstance(a, Proj):
+            assert isinstance(b, Proj)
             if a.field_index != b.field_index:
                 return False
             if not a.struct_name.syntactic_eq(b.struct_name):
@@ -535,8 +531,8 @@ class _Member(object):
     ]
 
     def __init__(self, decl, levels, args, rec_name):
-        kind = decl.w_kind
-        assert isinstance(kind, W_Inductive)
+        kind = decl.kind
+        assert isinstance(kind, Inductive)
         self.decl = decl
         self.kind = kind
         self.name = decl.name
@@ -616,8 +612,8 @@ class _Block(object):
         self.tc = tc
         self.env = tc.env
         self.first = first
-        kind = first.w_kind
-        assert isinstance(kind, W_Inductive)
+        kind = first.kind
+        assert isinstance(kind, Inductive)
         self.first_kind = kind
         self.num_params = kind.num_params
         self.unsafe = first.is_unsafe()
@@ -626,13 +622,13 @@ class _Block(object):
         self.params = []
         self.members = []
         self.num_declared = 0
-        self.result_level = W_LEVEL_ZERO
+        self.result_level = LEVEL_ZERO
         self.elim_name = None
-        self.elim_level = W_LEVEL_ZERO
+        self.elim_level = LEVEL_ZERO
         self._occ_gen = 0 if _COW_FLAG.enabled else _next_cache_gen()
 
     def fail(self, summary):
-        return W_InvalidInductive(self.env, summary)
+        return InvalidInductive(self.env, summary)
 
     # -- the block's members ------------------------------------------
 
@@ -645,23 +641,23 @@ class _Block(object):
     def _has_occurrence_memo(self, expr, seen):
         if expr in seen:
             return False
-        if isinstance(expr, W_Const):
+        if isinstance(expr, Const):
             if self.is_declared_name(expr.name):
                 return True
-        elif isinstance(expr, W_App):
+        elif isinstance(expr, App):
             if (self._has_occurrence_memo(expr.fn, seen)
                     or self._has_occurrence_memo(expr.arg, seen)):
                 return True
-        elif isinstance(expr, W_FunBase):
+        elif isinstance(expr, FunBase):
             if (self._has_occurrence_memo(expr.type, seen)
                     or self._has_occurrence_memo(expr.body, seen)):
                 return True
-        elif isinstance(expr, W_Let):
+        elif isinstance(expr, Let):
             if (self._has_occurrence_memo(expr.type, seen)
                     or self._has_occurrence_memo(expr.value, seen)
                     or self._has_occurrence_memo(expr.body, seen)):
                 return True
-        elif isinstance(expr, W_Proj):
+        elif isinstance(expr, Proj):
             if self._has_occurrence_memo(expr.struct_expr, seen):
                 return True
         seen[expr] = True
@@ -672,25 +668,25 @@ class _Block(object):
         if (c >> 32) == gen and (c & _OCC_KNOWN) != 0:
             return (c & _OCC_TRUE) != 0
         found = False
-        if isinstance(expr, W_Const):
+        if isinstance(expr, Const):
             found = self.is_declared_name(expr.name)
-        elif isinstance(expr, W_App):
+        elif isinstance(expr, App):
             found = (
                 self._has_occurrence_gen(expr.fn, gen)
                 or self._has_occurrence_gen(expr.arg, gen)
             )
-        elif isinstance(expr, W_FunBase):
+        elif isinstance(expr, FunBase):
             found = (
                 self._has_occurrence_gen(expr.type, gen)
                 or self._has_occurrence_gen(expr.body, gen)
             )
-        elif isinstance(expr, W_Let):
+        elif isinstance(expr, Let):
             found = (
                 self._has_occurrence_gen(expr.type, gen)
                 or self._has_occurrence_gen(expr.value, gen)
                 or self._has_occurrence_gen(expr.body, gen)
             )
-        elif isinstance(expr, W_Proj):
+        elif isinstance(expr, Proj):
             found = self._has_occurrence_gen(expr.struct_expr, gen)
         old = expr._cache
         bits = (old & (_UNIFORM_SEEN | _NESTED_SEEN)) if (old >> 32) == gen else 0
@@ -713,8 +709,8 @@ class _Block(object):
             decl = get_decl(declarations, name)
             if not _decl_visible(self.first, decl):
                 raise self.fail("%s is not declared" % name.str())
-            kind = decl.w_kind
-            if not isinstance(kind, W_Inductive):
+            kind = decl.kind
+            if not isinstance(kind, Inductive):
                 raise self.fail("%s is not an inductive type" % name.str())
             if decl.safety != self.first.safety:
                 raise self.fail(
@@ -767,12 +763,12 @@ class _Block(object):
         cur = self.first.type
         pending = []
         for _ in range(self.num_params):
-            if not isinstance(cur, W_ForAll):
+            if not isinstance(cur, ForAll):
                 if pending:
                     cur = _instantiate_multi_dag(cur, pending)
                     del pending[:]
                 cur = cur.whnf(self.tc)
-            if not isinstance(cur, W_ForAll):
+            if not isinstance(cur, ForAll):
                 raise self.fail("the type has fewer binders than parameters")
             binder = cur.get_binder()
             if pending:
@@ -805,8 +801,8 @@ class _Block(object):
                 ctor_decl = get_decl(declarations, ctor_name)
                 if declared and not _decl_visible(self.first, ctor_decl):
                     raise self.fail("%s is not declared" % ctor_name.str())
-                ctor_kind = ctor_decl.w_kind
-                if not isinstance(ctor_kind, W_Constructor):
+                ctor_kind = ctor_decl.kind
+                if not isinstance(ctor_kind, Constructor):
                     raise self.fail(
                         "%s is not a constructor" % ctor_name.str(),
                     )
@@ -820,22 +816,22 @@ class _Block(object):
                         not ctor_kind.induct.is_anonymous()
                         and not ctor_kind.induct.syntactic_eq(member.name)
                     ):
-                        raise W_InvalidConstructorResult(
+                        raise InvalidConstructorResult(
                             self.env, ctor_decl.type,
                         )
                     if ctor_kind.num_params != self.num_params:
-                        raise W_InvalidConstructorResult(
+                        raise InvalidConstructorResult(
                             self.env, ctor_decl.type,
                         )
                     if len(ctor_decl.levels) != len(self.level_names):
-                        raise W_InvalidConstructorResult(
+                        raise InvalidConstructorResult(
                             self.env, ctor_decl.type,
                         )
                     for i in range(len(ctor_decl.levels)):
                         if not ctor_decl.levels[i].syntactic_eq(
                             self.level_names[i]
                         ):
-                            raise W_InvalidConstructorResult(
+                            raise InvalidConstructorResult(
                                 self.env, ctor_decl.type,
                             )
                 type = ctor_decl.type
@@ -844,7 +840,7 @@ class _Block(object):
                 nargs = len(member.args)
                 cur = type
                 peeled = 0
-                while peeled < nargs and isinstance(cur, W_ForAll):
+                while peeled < nargs and isinstance(cur, ForAll):
                     cur = cur.body
                     peeled += 1
                 if peeled == nargs:
@@ -858,9 +854,9 @@ class _Block(object):
                         if peeled > 0 else cur
                     )
                     for idx_a in range(peeled, nargs):
-                        if not isinstance(type, W_ForAll):
+                        if not isinstance(type, ForAll):
                             if declared:
-                                raise W_InvalidConstructorResult(
+                                raise InvalidConstructorResult(
                                     self.env, ctor_decl.type,
                                 )
                             raise self.fail(
@@ -904,9 +900,9 @@ class _Block(object):
         """
         if self._mark_seen(expr, _UNIFORM_SEEN, seen):
             return
-        if isinstance(expr, W_App) or isinstance(expr, W_Const):
+        if isinstance(expr, App) or isinstance(expr, Const):
             head, args = _args_of(expr)
-            if isinstance(head, W_Const) and self.is_declared_name(head.name):
+            if isinstance(head, Const) and self.is_declared_name(head.name):
                 ok = (
                     len(args) >= self.num_params
                     and _levels_eq(head.levels, self.levels)
@@ -917,46 +913,46 @@ class _Block(object):
                             ok = False
                             break
                 if not ok:
-                    raise W_InvalidConstructorResult(self.env, ctor_type)
+                    raise InvalidConstructorResult(self.env, ctor_type)
                 for i in range(self.num_params, len(args)):
                     self.check_uniform_occurrences(args[i], ctor_type, seen)
                 return
-            if not isinstance(head, W_Const):
+            if not isinstance(head, Const):
                 self.check_uniform_occurrences(head, ctor_type, seen)
             for each in args:
                 self.check_uniform_occurrences(each, ctor_type, seen)
-        elif isinstance(expr, W_FunBase):
+        elif isinstance(expr, FunBase):
             self.check_uniform_occurrences(expr.type, ctor_type, seen)
             self.check_uniform_occurrences(expr.body, ctor_type, seen)
-        elif isinstance(expr, W_Let):
+        elif isinstance(expr, Let):
             self.check_uniform_occurrences(expr.type, ctor_type, seen)
             self.check_uniform_occurrences(expr.value, ctor_type, seen)
             self.check_uniform_occurrences(expr.body, ctor_type, seen)
-        elif isinstance(expr, W_Proj):
+        elif isinstance(expr, Proj):
             self.check_uniform_occurrences(expr.struct_expr, ctor_type, seen)
 
     def find_nested(self, expr, seen):
         """Add a member for each container the block occurs nested in."""
         if self._mark_seen(expr, _NESTED_SEEN, seen):
             return
-        if isinstance(expr, W_App):
+        if isinstance(expr, App):
             if self.add_if_nested(expr):
                 return
             self.find_nested(expr.fn, seen)
             self.find_nested(expr.arg, seen)
-        elif isinstance(expr, W_FunBase):
+        elif isinstance(expr, FunBase):
             self.find_nested(expr.type, seen)
             self.find_nested(expr.body, seen)
-        elif isinstance(expr, W_Let):
+        elif isinstance(expr, Let):
             self.find_nested(expr.type, seen)
             self.find_nested(expr.value, seen)
             self.find_nested(expr.body, seen)
-        elif isinstance(expr, W_Proj):
+        elif isinstance(expr, Proj):
             self.find_nested(expr.struct_expr, seen)
 
     def add_if_nested(self, expr):
         head, args = _args_of(expr)
-        if not isinstance(head, W_Const):
+        if not isinstance(head, Const):
             return False
         if self.is_declared_name(head.name):
             return False
@@ -965,8 +961,8 @@ class _Block(object):
             return False
         if self.first.index >= 0 and decl.index >= self.first.index:
             return False
-        kind = decl.w_kind
-        if not isinstance(kind, W_Inductive):
+        kind = decl.kind
+        if not isinstance(kind, Inductive):
             return False
         num_params = kind.num_params
         if num_params > len(args):
@@ -996,7 +992,7 @@ class _Block(object):
         declarations = self.tc.declarations
         for name in kind.all:
             sibling = get_decl(declarations, name)
-            if not isinstance(sibling.w_kind, W_Inductive):
+            if not isinstance(sibling.kind, Inductive):
                 raise self.fail("%s is not an inductive type" % name.str())
             if len(sibling.levels) != len(head.levels):
                 raise self.fail(
@@ -1035,7 +1031,7 @@ class _Block(object):
         indices free of the types being declared, or -1.
         """
         head, args = _args_of(expr)
-        if not isinstance(head, W_Const):
+        if not isinstance(head, Const):
             return -1
         for i in range(len(self.members)):
             member = self.members[i]
@@ -1063,18 +1059,18 @@ class _Block(object):
             cur = type
             pending = []
             for arg in member.args:
-                if not isinstance(cur, W_ForAll):
+                if not isinstance(cur, ForAll):
                     if pending:
                         cur = _instantiate_multi_dag(cur, pending)
                         del pending[:]
                     cur = cur.whnf(self.tc)
-                if not isinstance(cur, W_ForAll):
+                if not isinstance(cur, ForAll):
                     raise self.fail(
                         "%s has fewer binders than parameters"
                         % member.name.str(),
                     )
                 if 0 < i < self.num_declared:
-                    assert isinstance(arg, W_FVar)
+                    assert isinstance(arg, FVar)
                     dom = (
                         _instantiate_multi_dag(cur.type, pending)
                         if pending else cur.type
@@ -1090,11 +1086,11 @@ class _Block(object):
                 cur = cur.body
             type = _instantiate_multi_dag(cur, pending) if pending else cur
             type = type.whnf(self.tc)
-            while isinstance(type, W_ForAll):
+            while isinstance(type, ForAll):
                 index = _local_for(type.get_binder())
                 member.indices.append(index)
                 type = _instantiate_dag(type.body, index).whnf(self.tc)
-            if not isinstance(type, W_Sort):
+            if not isinstance(type, Sort):
                 raise self.fail(
                     "%s is not a family of types" % member.name.str(),
                 )
@@ -1129,24 +1125,24 @@ class _Block(object):
             member = self.members[i]
             declared = i < self.num_declared
             for ctor in member.ctors:
-                ctor_kind = ctor.decl.w_kind
-                assert isinstance(ctor_kind, W_Constructor)
+                ctor_kind = ctor.decl.kind
+                assert isinstance(ctor_kind, Constructor)
                 orig = ctor.decl.type
                 if declared:
                     for _ in range(len(member.args)):
-                        assert isinstance(orig, W_ForAll)
+                        assert isinstance(orig, ForAll)
                         orig = orig.body
                 cur = ctor.type
                 fields = ctor.fields
                 number = 0
-                while isinstance(cur, W_ForAll):
+                while isinstance(cur, ForAll):
                     number += 1
                     field_type = (
                         _instantiate_multi_dag(cur.type, fields)
                         if fields else cur.type
                     )
                     orig_field_type = field_type
-                    if declared and isinstance(orig, W_ForAll):
+                    if declared and isinstance(orig, ForAll):
                         orig_field_type = orig.type
                         orig = orig.body
                     binder = cur.get_binder()
@@ -1163,14 +1159,14 @@ class _Block(object):
                     cur = cur.body
                 type = _instantiate_multi_dag(cur, fields) if fields else cur
                 if declared and len(ctor.fields) != ctor_kind.num_fields:
-                    raise W_ConstructorFieldCountMismatch(
+                    raise ConstructorFieldCountMismatch(
                         self.env, ctor.decl.type,
                         declared=ctor_kind.num_fields,
                         actual=len(ctor.fields),
                     )
                 if self.valid_app(type) != i:
                     if declared:
-                        raise W_InvalidConstructorResult(
+                        raise InvalidConstructorResult(
                             self.env, ctor.decl.type,
                         )
                     raise self.fail(
@@ -1185,9 +1181,9 @@ class _Block(object):
                         err = tc.ensure_sort(ctor.decl.type)
                         if err is not None:
                             raise err
-                        if not self.result_level.eq(W_LEVEL_ZERO):
+                        if not self.result_level.eq(LEVEL_ZERO):
                             for field in ctor.fields:
-                                assert isinstance(field, W_FVar)
+                                assert isinstance(field, FVar)
                                 f_sort = tc.infer_sort(field.binder.type)
                                 if f_sort is None:
                                     raise self.fail(
@@ -1195,7 +1191,7 @@ class _Block(object):
                                         % ctor.name.str(),
                                     )
                                 if not f_sort.level.leq(self.result_level):
-                                    raise W_UniverseTooHigh(
+                                    raise UniverseTooHigh(
                                         self.env, ctor.decl.type,
                                         field.binder.type,
                                         field_level=f_sort.level,
@@ -1222,10 +1218,10 @@ class _Block(object):
         xs = []
         type = type.whnf(tc)
         while self.has_occurrence(type):
-            if isinstance(type, W_ForAll):
+            if isinstance(type, ForAll):
                 if self.has_occurrence(type.type) and not self.unsafe:
                     if declared:
-                        raise W_NonPositiveOccurrence(
+                        raise NonPositiveOccurrence(
                             self.env, orig_field_type, field_number=number,
                         )
                     raise self.fail(
@@ -1243,13 +1239,13 @@ class _Block(object):
                 if declared:
                     head, _ = _args_of(type)
                     if (
-                        isinstance(head, W_Const)
+                        isinstance(head, Const)
                         and self.is_declared_name(head.name)
                     ):
-                        raise W_InvalidConstructorResult(
+                        raise InvalidConstructorResult(
                             self.env, ctor.decl.type,
                         )
-                    raise W_NonPositiveOccurrence(
+                    raise NonPositiveOccurrence(
                         self.env, orig_field_type, field_number=number,
                     )
                 raise self.fail(
@@ -1280,13 +1276,13 @@ class _Block(object):
         ctor = ctors[0]
         tc = self.tc
         for field in ctor.fields:
-            assert isinstance(field, W_FVar)
+            assert isinstance(field, FVar)
             sort = tc.infer_sort(field.binder.type)
             if sort is None:
                 raise self.fail(
                     "a field of %s is not a type" % ctor.name.str(),
                 )
-            if sort.level.eq(W_LEVEL_ZERO):
+            if sort.level.eq(LEVEL_ZERO):
                 continue
             found = False
             for each in ctor.result_indices:
@@ -1317,7 +1313,7 @@ class _Block(object):
     def is_k_target(self):
         if len(self.members) != 1:
             return False
-        if not self.result_level.eq(W_LEVEL_ZERO):
+        if not self.result_level.eq(LEVEL_ZERO):
             return False
         ctors = self.members[0].ctors
         return len(ctors) == 1 and len(ctors[0].fields) == 0
@@ -1387,10 +1383,10 @@ class _Block(object):
                     rec = _mk_app(rec, minors)
                     rec = _mk_app(rec, ctor.rec_indices[j])
                     rec = rec.app(_mk_app(ctor.rec_fields[j], xs))
-                    ihs.append(_mk_lambda(xs, rec))
+                    ihs.append(_mk_binders(xs, rec, False))
                 rhs = _mk_app(_mk_app(minors[minor_index], ctor.fields), ihs)
-                rhs = _mk_lambda(prefix_binders + ctor.fields, rhs)
-                rules.append(W_RecRule(ctor.name, len(ctor.fields), rhs))
+                rhs = _mk_binders(prefix_binders + ctor.fields, rhs, False)
+                rules.append(RecRule(ctor.name, len(ctor.fields), rhs))
                 minor_index += 1
 
             specs.append(RecursorSpec(
@@ -1410,7 +1406,7 @@ class _Block(object):
 def generate(first, tc):
     """
     The recursors of the block whose first type is the declaration
-    ``first``, or a `W_InvalidInductive` raised if it can have none.
+    ``first``, or a `InvalidInductive` raised if it can have none.
     """
     block = _Block(first, tc)
     block.collect_members()
@@ -1430,83 +1426,83 @@ def recursors_of(first, tc):
     return env._inductive_cache_specs
 
 
-def check_inductive(w_kind, type, tc):
-    """Type-check a `W_Inductive` declaration kind."""
-    if not w_kind.all:
-        return W_InvalidInductive(tc.env, "inductive block is empty")
+def check_inductive(kind, type, tc):
+    """Type-check a `Inductive` declaration kind."""
+    if not kind.all:
+        return InvalidInductive(tc.env, "inductive block is empty")
     in_block = False
-    for name in w_kind.all:
-        if name.syntactic_eq(w_kind.name):
+    for name in kind.all:
+        if name.syntactic_eq(kind.name):
             in_block = True
             break
     if not in_block:
-        return W_InvalidInductive(
+        return InvalidInductive(
             tc.env,
-            "%s is not listed in its own block" % w_kind.name.str(),
+            "%s is not listed in its own block" % kind.name.str(),
         )
-    first = find_decl(tc.declarations, w_kind.all[0])
+    first = find_decl(tc.declarations, kind.all[0])
     if first is None or not _decl_visible(tc.decl, first):
-        return W_InvalidInductive(
+        return InvalidInductive(
             tc.env,
-            "%s is not declared" % w_kind.all[0].str(),
+            "%s is not declared" % kind.all[0].str(),
         )
     recursors_of(first, tc)
     return None
 
 
-def check_constructor(w_kind, type, tc):
-    """Type-check a `W_Constructor` declaration kind."""
-    ind_decl = find_decl(tc.declarations, w_kind.induct)
+def check_constructor(kind, type, tc):
+    """Type-check a `Constructor` declaration kind."""
+    ind_decl = find_decl(tc.declarations, kind.induct)
     if ind_decl is None or not _decl_visible(tc.decl, ind_decl):
-        return W_InvalidConstructorResult(tc.env, type)
-    ind_kind = ind_decl.w_kind
-    if not isinstance(ind_kind, W_Inductive):
-        return W_InvalidConstructorResult(tc.env, type)
+        return InvalidConstructorResult(tc.env, type)
+    ind_kind = ind_decl.kind
+    if not isinstance(ind_kind, Inductive):
+        return InvalidConstructorResult(tc.env, type)
     for name in ind_kind.ctor_names:
         if name.syntactic_eq(tc.decl.name):
             return None
-    return W_InvalidConstructorResult(tc.env, type)
+    return InvalidConstructorResult(tc.env, type)
 
 
-def check_recursor(w_kind, type, tc):
-    """Type-check a `W_Recursor` declaration kind."""
+def check_recursor(kind, type, tc):
+    """Type-check a `Recursor` declaration kind."""
     env = tc.env
-    if not w_kind.all:
-        return W_InvalidRecursorRule(
+    if not kind.all:
+        return InvalidRecursorRule(
             env, "recursor targets no inductive types",
         )
     try:
-        first = get_decl(env.declarations, w_kind.all[0])
+        first = get_decl(env.declarations, kind.all[0])
     except UnknownDeclaration:
-        return W_InvalidRecursorRule(
+        return InvalidRecursorRule(
             env,
             "recursor refers to %s which is not declared"
-            % w_kind.all[0].str(),
+            % kind.all[0].str(),
         )
     if not _decl_visible(tc.decl, first):
-        return W_InvalidRecursorRule(
+        return InvalidRecursorRule(
             env,
             "recursor refers to %s which is not declared"
-            % w_kind.all[0].str(),
+            % kind.all[0].str(),
         )
-    first_kind = first.w_kind
-    if not isinstance(first_kind, W_Inductive):
-        return W_InvalidRecursorRule(
+    first_kind = first.kind
+    if not isinstance(first_kind, Inductive):
+        return InvalidRecursorRule(
             env,
             "recursor refers to %s which is not an inductive"
-            % w_kind.all[0].str(),
+            % kind.all[0].str(),
         )
     if tc.decl.safety != first.safety:
-        return W_InvalidRecursorRule(
+        return InvalidRecursorRule(
             env, "recursor and inductive differ in safety",
         )
-    if len(first_kind.all) != len(w_kind.all):
-        return W_InvalidRecursorRule(
+    if len(first_kind.all) != len(kind.all):
+        return InvalidRecursorRule(
             env, "recursor and inductive disagree on their block",
         )
-    for i in range(len(w_kind.all)):
-        if not w_kind.all[i].syntactic_eq(first_kind.all[i]):
-            return W_InvalidRecursorRule(
+    for i in range(len(kind.all)):
+        if not kind.all[i].syntactic_eq(first_kind.all[i]):
+            return InvalidRecursorRule(
                 env, "recursor and inductive disagree on their block",
             )
 
@@ -1516,10 +1512,10 @@ def check_recursor(w_kind, type, tc):
             spec = each
             break
     if spec is None:
-        return W_InvalidRecursorRule(
+        return InvalidRecursorRule(
             env,
             "recursor %s is not a name the kernel generates for %s"
-            % (tc.decl.name.str(), w_kind.all[0].str()),
+            % (tc.decl.name.str(), kind.all[0].str()),
         )
 
     levels = tc.decl.levels
@@ -1529,37 +1525,37 @@ def check_recursor(w_kind, type, tc):
     if spec.elim_name is not None:
         offset = 1
         if len(levels) != len(first.levels) + 1:
-            return W_InvalidRecursorRule(
+            return InvalidRecursorRule(
                 env,
                 "recursor does not take a universe to eliminate into",
             )
         elim = levels[0]
         for each in first.levels:
             if each.syntactic_eq(elim):
-                return W_InvalidRecursorRule(
+                return InvalidRecursorRule(
                     env, "recursor repeats a universe parameter",
                 )
         if not elim.syntactic_eq(spec.elim_name):
             substs = {spec.elim_name: elim.as_level_param()}
             expected_type = expected_type.subst_levels(substs)
     elif len(levels) != len(first.levels):
-        return W_InvalidRecursorRule(
+        return InvalidRecursorRule(
             env, "recursor may only eliminate into Prop",
         )
     for i in range(len(first.levels)):
         if not levels[i + offset].syntactic_eq(first.levels[i]):
-            return W_InvalidRecursorRule(
+            return InvalidRecursorRule(
                 env,
                 "recursor and inductive differ in universe parameters",
             )
 
     if (
-        w_kind.num_params != spec.num_params
-        or w_kind.num_indices != spec.num_indices
-        or w_kind.num_motives != spec.num_motives
-        or w_kind.num_minors != spec.num_minors
+        kind.num_params != spec.num_params
+        or kind.num_indices != spec.num_indices
+        or kind.num_motives != spec.num_motives
+        or kind.num_minors != spec.num_minors
     ):
-        return W_InvalidRecursorRule(
+        return InvalidRecursorRule(
             env,
             "recursor should have %d param(s), %d index(es), "
             "%d motive(s) and %d minor(s)" % (
@@ -1567,29 +1563,29 @@ def check_recursor(w_kind, type, tc):
                 spec.num_motives, spec.num_minors,
             ),
         )
-    if w_kind.k != spec.k:
-        return W_InvalidRecursorRule(
+    if kind.k != spec.k:
+        return InvalidRecursorRule(
             env, "recursor is wrong about supporting K-like reduction",
         )
     if not alpha_eq(type, expected_type):
         if tc.infer_sort(type) is None or not tc.def_eq(
             type, expected_type,
         ):
-            return W_InvalidRecursorRule(
+            return InvalidRecursorRule(
                 env,
                 "recursor type is not the one its inductive gives rise to",
             )
-    if len(w_kind.rules) != len(spec.rules):
-        return W_InvalidRecursorRule(
+    if len(kind.rules) != len(spec.rules):
+        return InvalidRecursorRule(
             env,
             "recursor has %d rule(s) but should have %d"
-            % (len(w_kind.rules), len(spec.rules)),
+            % (len(kind.rules), len(spec.rules)),
         )
-    for i in range(len(w_kind.rules)):
-        rule = w_kind.rules[i]
+    for i in range(len(kind.rules)):
+        rule = kind.rules[i]
         expected = spec.rules[i]
         if not rule.ctor_name.syntactic_eq(expected.ctor_name):
-            return W_InvalidRecursorRule(
+            return InvalidRecursorRule(
                 env,
                 "rule #%d is for %s but should be for %s" % (
                     i + 1,
@@ -1598,7 +1594,7 @@ def check_recursor(w_kind, type, tc):
                 ),
             )
         if rule.num_fields != expected.num_fields:
-            return W_InvalidRecursorRule(
+            return InvalidRecursorRule(
                 env,
                 "rule for %s claims %d fields but the ctor has %d" % (
                     rule.ctor_name.str(),
@@ -1614,7 +1610,7 @@ def check_recursor(w_kind, type, tc):
             if not tc.def_eq(rhs_type, rhs.infer(tc)) or not tc.def_eq(
                 rule.rhs, rhs,
             ):
-                return W_InvalidRecursorRule(
+                return InvalidRecursorRule(
                     env,
                     "rule for %s is not the one its inductive gives "
                     "rise to" % rule.ctor_name.str(),

@@ -11,7 +11,7 @@ Level.zero has id 0 reserved.
 The traversal strategy follows lean4export's `Export.lean`:
 
 * Walk each constant in two phases — first emit every transitive
-  `W_Const` reference it uses (`dump_deps`), then emit the constant
+  `Const` reference it uses (`dump_deps`), then emit the constant
   itself. This produces a dependency-ordered file.
 * When the constant is part of an inductive mutual block, emit the
   whole `{"inductive": {types, ctors, recs}}` record in place, after
@@ -42,29 +42,29 @@ from rpylean.objects import (
     Name,
     NumName,
     StrName,
-    W_App,
-    W_BVar,
-    W_Const,
-    W_Constructor,
-    W_Definition,
-    W_ForAll,
-    W_FunBase,
-    W_Inductive,
-    W_Lambda,
-    W_Let,
-    W_LevelIMax,
-    W_LevelMax,
-    W_LevelParam,
-    W_LevelSucc,
-    W_LevelZero,
-    W_LitNat,
-    W_LitStr,
-    W_Opaque,
-    W_Proj,
-    W_Quotient,
-    W_Recursor,
-    W_Sort,
-    W_Theorem,
+    App,
+    BVar,
+    Const,
+    Constructor,
+    Definition,
+    ForAll,
+    FunBase,
+    Inductive,
+    Lambda,
+    Let,
+    LevelIMax,
+    LevelMax,
+    LevelParam,
+    LevelSucc,
+    LevelZero,
+    LitNat,
+    LitStr,
+    Opaque,
+    Proj,
+    Quotient,
+    Recursor,
+    Sort,
+    Theorem,
     name_dict,
     syntactic_eq,
 )
@@ -72,7 +72,7 @@ from rpylean.parser import EXPORT_VERSION
 
 
 def _level_dict():
-    """A content-keyed `r_dict` mapping `W_Level` -> int (level id)."""
+    """A content-keyed `r_dict` mapping `Level` -> int (level id)."""
     def _eq(a, b):
         return syntactic_eq(a, b)
 
@@ -83,7 +83,7 @@ def _level_dict():
 
 
 def _expr_dict():
-    """A content-keyed `r_dict` mapping `W_Expr` -> int (expr id)."""
+    """A content-keyed `r_dict` mapping `Expr` -> int (expr id)."""
     def _eq(a, b):
         return syntactic_eq(a, b)
 
@@ -94,23 +94,23 @@ def _expr_dict():
 
 
 def _collect_consts_into(expr, out, seen):
-    """Append every `W_Const` name reachable from ``expr`` into ``out``,
+    """Append every `Const` name reachable from ``expr`` into ``out``,
     using ``seen`` (a name-keyed dict) to dedup."""
-    if isinstance(expr, W_Const):
+    if isinstance(expr, Const):
         if expr.name not in seen:
             seen[expr.name] = True
             out.append(expr.name)
-    elif isinstance(expr, W_App):
+    elif isinstance(expr, App):
         _collect_consts_into(expr.fn, out, seen)
         _collect_consts_into(expr.arg, out, seen)
-    elif isinstance(expr, W_FunBase):
+    elif isinstance(expr, FunBase):
         _collect_consts_into(expr.type, out, seen)
         _collect_consts_into(expr.body, out, seen)
-    elif isinstance(expr, W_Let):
+    elif isinstance(expr, Let):
         _collect_consts_into(expr.type, out, seen)
         _collect_consts_into(expr.value, out, seen)
         _collect_consts_into(expr.body, out, seen)
-    elif isinstance(expr, W_Proj):
+    elif isinstance(expr, Proj):
         _collect_consts_into(expr.struct_expr, out, seen)
 
 
@@ -194,15 +194,15 @@ class Exporter(object):
 
     def __init__(self, stream):
         self.stream = stream
-        self.decls = name_dict()                # name -> W_Declaration
+        self.decls = name_dict()                # name -> Declaration
         self._visited = name_dict()             # name -> True (emitted)
         self._names = name_dict()
         self._names[Name.ANONYMOUS] = 0
         self._next_name = 1
         self._next_level = 1
         self._next_expr = 0
-        self._level_ids = _level_dict()    # W_Level -> level_id
-        self._expr_ids = _expr_dict()      # W_Expr -> expr_id
+        self._level_ids = _level_dict()    # Level -> level_id
+        self._expr_ids = _expr_dict()      # Expr -> expr_id
         self._induct_for_ctor = name_dict()     # ctor_name -> induct_name
         self._ctors_of = name_dict()            # induct_name -> [ctor_name]
         self._recs_of = name_dict()             # induct_name -> [rec_name]
@@ -274,12 +274,12 @@ class Exporter(object):
             return
         self._indexed = True
         for name in self.decls:
-            kind = self.decls[name].w_kind
-            if isinstance(kind, W_Inductive):
+            kind = self.decls[name].kind
+            if isinstance(kind, Inductive):
                 self._ctors_of[name] = list(kind.ctor_names)
                 for cname in kind.ctor_names:
                     self._induct_for_ctor[cname] = name
-            elif isinstance(kind, W_Recursor):
+            elif isinstance(kind, Recursor):
                 for induct_name in kind.all:
                     if induct_name not in self.decls:
                         continue
@@ -294,36 +294,36 @@ class Exporter(object):
     def dump_constant(self, decl):
         if decl.name in self._visited:
             return
-        kind = decl.w_kind
-        if isinstance(kind, W_Definition):
+        kind = decl.kind
+        if isinstance(kind, Definition):
             self._begin_decl(decl)
             self.dump_deps(kind.value)
             self._emit_def(decl, kind.value, kind.hint)
-        elif isinstance(kind, W_Theorem):
+        elif isinstance(kind, Theorem):
             value = kind.value
             assert value is not None
             self._begin_decl(decl)
             self.dump_deps(value)
             self._emit_thm(decl, value)
-        elif isinstance(kind, W_Opaque):
+        elif isinstance(kind, Opaque):
             value = kind.value
             assert value is not None
             self._begin_decl(decl)
             self.dump_deps(value)
             self._emit_opaque(decl, value)
-        elif isinstance(kind, W_Quotient):
+        elif isinstance(kind, Quotient):
             self._begin_decl(decl)
             self._emit_quot(decl, kind.kind_str())
-        elif isinstance(kind, W_Inductive):
+        elif isinstance(kind, Inductive):
             self._dump_inductive(decl, kind)
-        elif isinstance(kind, W_Constructor):
+        elif isinstance(kind, Constructor):
             induct_name = self._induct_for_ctor.get(decl.name, None)
             if induct_name is not None and induct_name in self.decls:
                 self.dump_constant(self.decls[induct_name])
                 return
             self._begin_decl(decl)
             self._emit_axiom(decl)
-        elif isinstance(kind, W_Recursor):
+        elif isinstance(kind, Recursor):
             for ind in kind.all:
                 if ind in self.decls:
                     self.dump_constant(self.decls[ind])
@@ -355,8 +355,8 @@ class Exporter(object):
             self.dump_deps(cd.type)
         for rd in rec_decls:
             self.dump_deps(rd.type)
-            rkind = rd.w_kind
-            assert isinstance(rkind, W_Recursor)
+            rkind = rd.kind
+            assert isinstance(rkind, Recursor)
             for rule in rkind.rules:
                 self.dump_deps(rule.rhs)
         self._emit_inductive_block(decl, ctor_pairs, rec_decls)
@@ -392,26 +392,26 @@ class Exporter(object):
         return nid
 
     def level_id(self, level):
-        if isinstance(level, W_LevelZero):
+        if isinstance(level, LevelZero):
             return 0
         cached = self._level_ids.get(level, -1)
         if cached != -1:
             return cached
-        if isinstance(level, W_LevelSucc):
+        if isinstance(level, LevelSucc):
             parent = self.level_id(level.parent)
             lid = self._next_level_id()
             self.stream.write('{"il":%d,"succ":%d}\n' % (lid, parent))
-        elif isinstance(level, W_LevelMax):
+        elif isinstance(level, LevelMax):
             l = self.level_id(level.lhs)
             r = self.level_id(level.rhs)
             lid = self._next_level_id()
             self.stream.write('{"il":%d,"max":[%d,%d]}\n' % (lid, l, r))
-        elif isinstance(level, W_LevelIMax):
+        elif isinstance(level, LevelIMax):
             l = self.level_id(level.lhs)
             r = self.level_id(level.rhs)
             lid = self._next_level_id()
             self.stream.write('{"il":%d,"imax":[%d,%d]}\n' % (lid, l, r))
-        elif isinstance(level, W_LevelParam):
+        elif isinstance(level, LevelParam):
             nid = self.name_id(level.name)
             lid = self._next_level_id()
             self.stream.write('{"il":%d,"param":%d}\n' % (lid, nid))
@@ -424,14 +424,14 @@ class Exporter(object):
         cached = self._expr_ids.get(expr, -1)
         if cached != -1:
             return cached
-        if isinstance(expr, W_App):
+        if isinstance(expr, App):
             fn = self.expr_id(expr.fn)
             arg = self.expr_id(expr.arg)
             eid = self._next_expr_id()
             self.stream.write(
                 '{"app":{"arg":%d,"fn":%d},"ie":%d}\n' % (arg, fn, eid),
             )
-        elif isinstance(expr, W_Const):
+        elif isinstance(expr, Const):
             nid = self.name_id(expr.name)
             level_ids = [self.level_id(l) for l in expr.levels]
             eid = self._next_expr_id()
@@ -439,31 +439,31 @@ class Exporter(object):
             self.stream.write(
                 '{"const":{"name":%d,"us":%s},"ie":%d}\n' % (nid, us, eid),
             )
-        elif isinstance(expr, W_BVar):
+        elif isinstance(expr, BVar):
             eid = self._next_expr_id()
             self.stream.write('{"bvar":%d,"ie":%d}\n' % (expr.id, eid))
-        elif isinstance(expr, W_FunBase):
+        elif isinstance(expr, FunBase):
             bnid = self.name_id(expr.name)
             tid = self.expr_id(expr.type)
             bid = self.expr_id(expr.body)
             eid = self._next_expr_id()
             bi = _BINDER_INFO_NAMES[expr.binder_style()]
-            if isinstance(expr, W_Lambda):
+            if isinstance(expr, Lambda):
                 self.stream.write(
                     '{"ie":%d,"lam":{"binderInfo":"%s","body":%d,"name":%d,"type":%d}}\n'
                     % (eid, bi, bid, bnid, tid),
                 )
             else:
-                assert isinstance(expr, W_ForAll)
+                assert isinstance(expr, ForAll)
                 self.stream.write(
                     '{"forallE":{"binderInfo":"%s","body":%d,"name":%d,"type":%d},"ie":%d}\n'
                     % (bi, bid, bnid, tid, eid),
                 )
-        elif isinstance(expr, W_Sort):
+        elif isinstance(expr, Sort):
             lid = self.level_id(expr.level)
             eid = self._next_expr_id()
             self.stream.write('{"ie":%d,"sort":%d}\n' % (eid, lid))
-        elif isinstance(expr, W_Let):
+        elif isinstance(expr, Let):
             nid = self.name_id(expr.name)
             tid = self.expr_id(expr.type)
             vid = self.expr_id(expr.value)
@@ -473,7 +473,7 @@ class Exporter(object):
                 '{"ie":%d,"letE":{"body":%d,"name":%d,"nondep":false,'
                 '"type":%d,"value":%d}}\n' % (eid, bid, nid, tid, vid),
             )
-        elif isinstance(expr, W_Proj):
+        elif isinstance(expr, Proj):
             sid = self.expr_id(expr.struct_expr)
             tid = self.name_id(expr.struct_name)
             eid = self._next_expr_id()
@@ -481,13 +481,13 @@ class Exporter(object):
                 '{"ie":%d,"proj":{"idx":%d,"struct":%d,"typeName":%d}}\n'
                 % (eid, expr.field_index, sid, tid),
             )
-        elif isinstance(expr, W_LitNat):
+        elif isinstance(expr, LitNat):
             eid = self._next_expr_id()
             self.stream.write(
                 '{"ie":%d,"natVal":%s}\n'
                 % (eid, json_string(expr.val.str())),
             )
-        elif isinstance(expr, W_LitStr):
+        elif isinstance(expr, LitStr):
             eid = self._next_expr_id()
             self.stream.write(
                 '{"ie":%d,"strVal":%s}\n' % (eid, json_string(expr.val)),
@@ -532,8 +532,8 @@ class Exporter(object):
     def _emit_def(self, decl, value, hint):
         nid, levels_json, tid = self._decl_header(decl)
         vid = self.expr_id(value)
-        kind = decl.w_kind
-        assert isinstance(kind, W_Definition)
+        kind = decl.kind
+        assert isinstance(kind, Definition)
         if kind.all is None:
             all_ids = [nid]
         else:
@@ -573,8 +573,8 @@ class Exporter(object):
     # ---- inductive blocks ---------------------------------------------
 
     def _emit_inductive_block(self, ind_decl, ctor_pairs, rec_decls):
-        kind = ind_decl.w_kind
-        assert isinstance(kind, W_Inductive)
+        kind = ind_decl.kind
+        assert isinstance(kind, Inductive)
 
         type_records = []
         for n in kind.all:
@@ -602,8 +602,8 @@ class Exporter(object):
         return out
 
     def _inductive_val_json(self, decl):
-        kind = decl.w_kind
-        assert isinstance(kind, W_Inductive)
+        kind = decl.kind
+        assert isinstance(kind, Inductive)
         nid, levels_json, tid = self._decl_header(decl)
         all_ids = self._ids_list([self.name_id(n) for n in kind.all])
         ctor_ids = self._ids_list(self._ctor_names_for(decl.name))
@@ -620,8 +620,8 @@ class Exporter(object):
         )
 
     def _constructor_val_json(self, decl, induct_name):
-        kind = decl.w_kind
-        assert isinstance(kind, W_Constructor)
+        kind = decl.kind
+        assert isinstance(kind, Constructor)
         nid, levels_json, tid = self._decl_header(decl)
         induct_id = self.name_id(induct_name)
         return (
@@ -632,8 +632,8 @@ class Exporter(object):
         )
 
     def _recursor_val_json(self, decl):
-        kind = decl.w_kind
-        assert isinstance(kind, W_Recursor)
+        kind = decl.kind
+        assert isinstance(kind, Recursor)
         nid, levels_json, tid = self._decl_header(decl)
         all_ids = self._ids_list([self.name_id(n) for n in kind.all])
         rule_parts = []

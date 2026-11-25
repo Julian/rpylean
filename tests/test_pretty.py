@@ -18,16 +18,16 @@ from rpylean._tokens import (
 )
 from rpylean._pretty import name_with_levels, tokens as render_tokens
 from rpylean.objects import (
-    W_LEVEL_ZERO,
+    LEVEL_ZERO,
     NAT,
     NAT_ZERO,
     PROP,
     TYPE,
     Name,
-    W_BVar,
-    W_LevelSucc,
-    W_LitNat,
-    W_LitStr,
+    BVar,
+    LevelSucc,
+    LitNat,
+    LitStr,
     forall,
     fun,
     names,
@@ -38,7 +38,7 @@ u = Name.simple("u").level()
 v = Name.simple("v").level()
 
 a, f, x, y = names("a", "f", "x", "y")
-b0, b1, b2 = W_BVar(0), W_BVar(1), W_BVar(2)
+b0, b1, b2 = BVar(0), BVar(1), BVar(2)
 
 
 class TestName(object):
@@ -104,14 +104,14 @@ class TestNameWithLevels(object):
 @pytest.mark.parametrize(
     "level, expected",
     [
-        (W_LEVEL_ZERO, "Prop"),
-        (W_LEVEL_ZERO.succ(), "Type"),
-        (W_LEVEL_ZERO.succ().succ(), "Type 1"),
+        (LEVEL_ZERO, "Prop"),
+        (LEVEL_ZERO.succ(), "Type"),
+        (LEVEL_ZERO.succ().succ(), "Type 1"),
         (u, "Sort u"),
         (u.succ(), "Type u"),
         (u.succ().succ().succ(), "Type (u + 2)"),
-        (W_LEVEL_ZERO.succ().max(u), "Sort (max 1 u)"),
-        (u.max(W_LEVEL_ZERO.succ()), "Sort (max u 1)"),
+        (LEVEL_ZERO.succ().max(u), "Sort (max 1 u)"),
+        (u.max(LEVEL_ZERO.succ()), "Sort (max u 1)"),
         (u.max(v), "Sort (max u v)"),
         (u.max(u), "Sort u"),
         (u.max(u.succ()), "Type u"),
@@ -120,8 +120,8 @@ class TestNameWithLevels(object):
         (u.succ().max(v.succ()), "Type (max u v)"),
         (u.succ().max(v), "Sort (max (u + 1) v)"),
         (u.imax(v), "Sort (imax u v)"),
-        (u.imax(W_LEVEL_ZERO), "Prop"),
-        (W_LEVEL_ZERO.succ().imax(u), "Sort u"),
+        (u.imax(LEVEL_ZERO), "Prop"),
+        (LEVEL_ZERO.succ().imax(u), "Sort u"),
     ],
     ids=[
         "prop",
@@ -232,8 +232,8 @@ constants = {
             "(Nat → Nat) → Nat",
         ),
         (
-            Name.of(["x"]).binder(type=W_LEVEL_ZERO.sort()),
-            W_LEVEL_ZERO.sort(),
+            Name.of(["x"]).binder(type=LEVEL_ZERO.sort()),
+            LEVEL_ZERO.sort(),
             "Prop → Prop",
         ),
         (
@@ -395,7 +395,7 @@ def test_forall_prop_body_with_universe_polymorphic_id():
     """
     u_name = Name.simple("u")
     u_level = u_name.level()
-    u_succ = W_LevelSucc(u_level)
+    u_succ = LevelSucc(u_level)
     # id : {α : Sort u} → α → α  (with universe param u)
     id_name = Name.simple("id")
     sort_u = u_level.sort()
@@ -427,7 +427,7 @@ class TestAppImplicitSuppression(object):
             value=fun(a.implicit_binder(type=sort_u))(fun(h.binder(type=b0))(b0)),
             levels=[u_name],
         )
-        level_2 = W_LevelSucc(W_LevelSucc(W_LEVEL_ZERO))
+        level_2 = LevelSucc(LevelSucc(LEVEL_ZERO))
         expr = id_name.const(levels=[level_2]).app(TYPE, PROP)
         assert FORMAT_PLAIN(render_tokens(expr, {id_name: id_decl})) == "id Prop"
 
@@ -449,7 +449,7 @@ class TestConst(object):
         assert FORMAT_PLAIN(render_tokens(foo, {})) == "foo"
 
     def test_level_zero(self):
-        ofNat = Name.simple("ofNat").const(levels=[W_LEVEL_ZERO])
+        ofNat = Name.simple("ofNat").const(levels=[LEVEL_ZERO])
         assert FORMAT_PLAIN(render_tokens(ofNat, {})) == "ofNat"
 
     def test_tokens(self):
@@ -460,7 +460,7 @@ class TestConst(object):
         assert render_tokens(foo, {}) == [DECL_NAME.emit("foo")]
 
     def test_tokens_with_level_zero(self):
-        ofNat = Name.simple("ofNat").const(levels=[W_LEVEL_ZERO])
+        ofNat = Name.simple("ofNat").const(levels=[LEVEL_ZERO])
         assert render_tokens(ofNat, {}) == [DECL_NAME.emit("ofNat")]
 
 
@@ -633,12 +633,12 @@ class TestProj(object):
 
 
 def test_litnat():
-    nat = W_LitNat.long(1000000000000000)
+    nat = LitNat.long(1000000000000000)
     assert render_tokens(nat, {}) == [LITERAL.emit("1000000000000000")]
 
 
 def test_litstr():
-    hi = W_LitStr("hi")
+    hi = LitStr("hi")
     assert render_tokens(hi, {}) == [LITERAL.emit('"hi"')]
 
 
@@ -656,7 +656,7 @@ def test_litstr():
     ],
 )
 def test_litstr_escapes(input_str, expected):
-    assert FORMAT_PLAIN(render_tokens(W_LitStr(input_str), {})) == expected
+    assert FORMAT_PLAIN(render_tokens(LitStr(input_str), {})) == expected
 
 
 class TestLambda(object):
@@ -896,7 +896,7 @@ class TestLeanLayoutFidelity(object):
     def test_forall_merges_same_type_binders(self):
         R, C = self._forall_RaaaC()
         aaa, bbb, ccc = names("aaa", "bbb", "ccc")
-        body = R.const().app(W_BVar(2))
+        body = R.const().app(BVar(2))
         e = forall(aaa.binder(type=NAT))(
             forall(bbb.binder(type=NAT))(
                 forall(ccc.implicit_binder(type=NAT))(body),
@@ -909,7 +909,7 @@ class TestLeanLayoutFidelity(object):
     def test_forall_breaks_body_keeping_binders(self):
         R, C = self._forall_RaaaC()
         aaa, bbb, ccc = names("aaa", "bbb", "ccc")
-        body = R.const().app(W_BVar(2))
+        body = R.const().app(BVar(2))
         e = forall(aaa.binder(type=NAT))(
             forall(bbb.binder(type=NAT))(
                 forall(ccc.implicit_binder(type=NAT))(body),
@@ -934,7 +934,7 @@ class TestLeanLayoutFidelity(object):
         }
         aa, bb, cc, dd = names("aa", "bb", "cc", "dd")
         Bool = Bool_.const()
-        body = R.const().app(W_BVar(3))
+        body = R.const().app(BVar(3))
         e = forall(aa.binder(type=NAT))(
             forall(bb.binder(type=Bool))(
                 forall(cc.binder(type=NAT))(
@@ -953,7 +953,7 @@ class TestLeanLayoutFidelity(object):
         # group wraps after the `:`, exactly as Lean lays it out.
         R, C = self._forall_RaaaC()
         aaa = names("aaa")[0]
-        body = R.const().app(W_BVar(0))
+        body = R.const().app(BVar(0))
         e = forall(aaa.binder(type=NAT))(
             forall(aaa.binder(type=NAT))(
                 forall(aaa.binder(type=NAT))(
@@ -1015,13 +1015,13 @@ class TestApp(object):
 
 class TestBVar(object):
     def test_str_matches_lean_format(self):
-        assert W_BVar(0).str() == "#0"
+        assert BVar(0).str() == "#0"
 
     def test_str_higher_index(self):
-        assert W_BVar(42).str() == "#42"
+        assert BVar(42).str() == "#42"
 
     def test_tokens_match_str(self):
-        assert FORMAT_PLAIN(render_tokens(W_BVar(3), {})) == "#3"
+        assert FORMAT_PLAIN(render_tokens(BVar(3), {})) == "#3"
 
 
 class TestDiagnosticRenderBudget(object):
@@ -1032,26 +1032,26 @@ class TestDiagnosticRenderBudget(object):
         doubling tree of depth 50 would walk 2^50 nodes.
         """
         from rpylean.environment import Environment
-        from rpylean.exceptions import W_TypeError
+        from rpylean.exceptions import TypeMismatch
 
         axiom = a.axiom(type=NAT)
         expr = axiom.const()
         for _ in range(50):
             expr = expr.app(expr)
         env = Environment.having([axiom])
-        error = W_TypeError(
+        error = TypeMismatch(
             env, expr, expected_type=NAT, inferred_type=NAT,
         )
         assert "diagnostic truncated" in FORMAT_PLAIN(error.tokens())
 
     def test_small_diagnostics_render_in_full(self):
         from rpylean.environment import Environment
-        from rpylean.exceptions import W_TypeError
+        from rpylean.exceptions import TypeMismatch
 
         axiom = a.axiom(type=NAT)
         expr = axiom.const().app(axiom.const())
         env = Environment.having([axiom])
-        error = W_TypeError(
+        error = TypeMismatch(
             env, expr, expected_type=NAT, inferred_type=NAT,
         )
         rendered = FORMAT_PLAIN(error.tokens())

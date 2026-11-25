@@ -14,25 +14,25 @@ from rpython.rlib.objectmodel import always_inline, dont_inline, r_dict
 
 from rpylean._lookup import find_decl
 from rpylean.objects import (
-    W_App,
-    W_Axiom,
-    W_BVar,
-    W_Const,
-    W_Constructor,
-    W_Definition,
-    W_ForAll,
-    W_FunBase,
-    W_Inductive,
-    W_LEVEL_ZERO,
-    W_Lambda,
-    W_Let,
-    W_LevelParam,
-    W_LevelZero,
-    W_Opaque,
-    W_Proj,
-    W_Quotient,
-    W_Recursor,
-    W_Sort,
+    App,
+    Axiom,
+    BVar,
+    Const,
+    Constructor,
+    Definition,
+    ForAll,
+    FunBase,
+    Inductive,
+    LEVEL_ZERO,
+    Lambda,
+    Let,
+    LevelParam,
+    LevelZero,
+    Opaque,
+    Proj,
+    Quotient,
+    Recursor,
+    Sort,
     _COW_FLAG,
     _next_cache_gen,
 )
@@ -62,15 +62,15 @@ def _compute_simple_minor(
     cur = rule.rhs
     k = 0
     while k < expected:
-        if not isinstance(cur, W_Lambda):
+        if not isinstance(cur, Lambda):
             return -1
         cur = cur.body
         k += 1
     rev_args = []
-    while isinstance(cur, W_App):
+    while isinstance(cur, App):
         rev_args.append(cur.arg)
         cur = cur.fn
-    if not isinstance(cur, W_BVar):
+    if not isinstance(cur, BVar):
         return -1
     minor_bvar = cur.id
     if minor_bvar < nf or minor_bvar >= nf + num_minors:
@@ -81,7 +81,7 @@ def _compute_simple_minor(
     k = 0
     while k < nf:
         arg = rev_args[n_app - 1 - k]
-        if not isinstance(arg, W_BVar) or arg.id != nf - 1 - k:
+        if not isinstance(arg, BVar) or arg.id != nf - 1 - k:
             return -1
         k += 1
     sminor = (nf + num_minors - 1) - minor_bvar
@@ -96,10 +96,10 @@ def _compute_simple_minor(
     idx = n_app - nf - 1
     while idx >= 0:
         rarg = rev_args[idx]
-        if not isinstance(rarg, W_App):
+        if not isinstance(rarg, App):
             return -1
         rfield = rarg.arg
-        if not isinstance(rfield, W_BVar):
+        if not isinstance(rfield, BVar):
             return -1
         fbvar = rfield.id
         if fbvar < 0 or fbvar >= nf:
@@ -107,14 +107,14 @@ def _compute_simple_minor(
         rcur = rarg.fn
         t = 0
         while t < total:
-            if not isinstance(rcur, W_App):
+            if not isinstance(rcur, App):
                 return -1
             ra = rcur.arg
-            if not isinstance(ra, W_BVar) or ra.id != nf + t:
+            if not isinstance(ra, BVar) or ra.id != nf + t:
                 return -1
             rcur = rcur.fn
             t += 1
-        if not isinstance(rcur, W_Const):
+        if not isinstance(rcur, Const):
             return -1
         if rcur.name is not rec_decl.name:
             return -1
@@ -146,7 +146,7 @@ _PM_SORT_LEVEL = 3
 
 class _PropMaskPlanTable(object):
     """Runtime table of level-dependent `_PropMaskPlan`s indexed by
-    `(-_prop_mask) - 2` so `W_Declaration` avoids carrying an extra GC
+    `(-_prop_mask) - 2` so `Declaration` avoids carrying an extra GC
     pointer slot for the ~95% of declarations whose prop mask is
     level-independent.
 
@@ -186,7 +186,7 @@ _PM_BINDER_LVL = [None] * 62
 
 class _PropMaskPlan(object):
     """Level-parameter-dependent prop-argument bitmask plan for a
-    `W_Declaration`. Bits in `base_mask` (with `_PROP_MASK_DONE` set) are
+    `Declaration`. Bits in `base_mask` (with `_PROP_MASK_DONE` set) are
     unconditionally `Prop`; each entry `(bits[i], param_idxs[i], levels[i])`
     adds `1 << bits[i]` when the instantiated universe level normalizes to
     zero (`param_idxs[i] >= 0` indexes `e_levels` directly without
@@ -214,19 +214,19 @@ class _PropMaskPlan(object):
                 slvl = e_levels[pi]
             else:
                 slvl = lvls[i].subst_levels_lists(decl_levels, e_levels)
-            if (isinstance(slvl, W_LevelZero)
-                    or isinstance(slvl.normalize(), W_LevelZero)):
+            if (isinstance(slvl, LevelZero)
+                    or isinstance(slvl.normalize(), LevelZero)):
                 mask |= (1 << bits[i])
             i += 1
         return mask
 
 
 def _pm_level_sort_class(lvl):
-    if isinstance(lvl, W_LevelZero):
+    if isinstance(lvl, LevelZero):
         return _PM_SORT_PROP
     if lvl.is_not_zero():
         return _PM_SORT_NON_PROP
-    if isinstance(lvl.normalize(), W_LevelZero):
+    if isinstance(lvl.normalize(), LevelZero):
         return _PM_SORT_PROP
     return _PM_SORT_LEVEL
 
@@ -234,10 +234,10 @@ def _pm_level_sort_class(lvl):
 def _pm_decl_ret_sort(decl):
     cur = decl.type
     m = 0
-    while isinstance(cur, W_ForAll):
+    while isinstance(cur, ForAll):
         cur = cur.body
         m += 1
-    if isinstance(cur, W_Sort):
+    if isinstance(cur, Sort):
         return m, cur.level
     return -1, None
 
@@ -246,33 +246,33 @@ def _pm_unwrap_id_wrapper(e, declarations):
     """Unwrap transparent identity wrappers such as `outParam A`,
     `semiOutParam A`, `optParam A v`, and `autoParam A t`."""
     depth = 0
-    while isinstance(e, W_App) and depth < 4:
+    while isinstance(e, App) and depth < 4:
         fn = e.fn
-        if isinstance(fn, W_Const):
+        if isinstance(fn, Const):
             hd = find_decl(declarations, fn.name)
             if hd is not None:
-                wk = hd.w_kind
-                if isinstance(wk, W_Definition):
+                wk = hd.kind
+                if isinstance(wk, Definition):
                     val = wk.value
-                    if isinstance(val, W_Lambda):
+                    if isinstance(val, Lambda):
                         body = val.body
-                        if isinstance(body, W_BVar) and body.id == 0:
+                        if isinstance(body, BVar) and body.id == 0:
                             e = e.arg
                             depth += 1
                             continue
-        elif isinstance(fn, W_App):
+        elif isinstance(fn, App):
             fn2 = fn.fn
-            if isinstance(fn2, W_Const):
+            if isinstance(fn2, Const):
                 hd = find_decl(declarations, fn2.name)
                 if hd is not None:
-                    wk = hd.w_kind
-                    if isinstance(wk, W_Definition):
+                    wk = hd.kind
+                    if isinstance(wk, Definition):
                         val = wk.value
-                        if isinstance(val, W_Lambda):
+                        if isinstance(val, Lambda):
                             b1 = val.body
-                            if isinstance(b1, W_Lambda):
+                            if isinstance(b1, Lambda):
                                 b2 = b1.body
-                                if isinstance(b2, W_BVar) and b2.id == 1:
+                                if isinstance(b2, BVar) and b2.id == 1:
                                     e = fn.arg
                                     depth += 1
                                     continue
@@ -281,12 +281,12 @@ def _pm_unwrap_id_wrapper(e, declarations):
 
 
 def _pm_is_opaque_type_head(wk):
-    if (isinstance(wk, W_Inductive)
-            or isinstance(wk, W_Constructor)
-            or isinstance(wk, W_Axiom)
-            or isinstance(wk, W_Opaque)):
+    if (isinstance(wk, Inductive)
+            or isinstance(wk, Constructor)
+            or isinstance(wk, Axiom)
+            or isinstance(wk, Opaque)):
         return True
-    if isinstance(wk, W_Quotient) and wk.kind == W_Quotient.KIND_TYPE:
+    if isinstance(wk, Quotient) and wk.kind == Quotient.KIND_TYPE:
         return True
     return False
 
@@ -295,62 +295,62 @@ def _pm_const_tail_safe(const_e, nargs, declarations, depth, allow_set_alias=Fal
     hd = find_decl(declarations, const_e.name)
     if hd is None:
         return False
-    wk = hd.w_kind
+    wk = hd.kind
     if _pm_is_opaque_type_head(wk):
         return True
-    if depth <= 0 or not isinstance(wk, W_Definition):
+    if depth <= 0 or not isinstance(wk, Definition):
         return False
     val = wk.value
     m = 0
-    while isinstance(val, W_Lambda):
+    while isinstance(val, Lambda):
         val = val.body
         m += 1
     if nargs < m:
         return False
-    if isinstance(val, W_Sort):
+    if isinstance(val, Sort):
         return nargs == m
     vhead = val
     vnargs = 0
-    while isinstance(vhead, W_App):
+    while isinstance(vhead, App):
         vhead = vhead.fn
         vnargs += 1
-    if isinstance(vhead, W_Const):
+    if isinstance(vhead, Const):
         return _pm_const_tail_safe(
             vhead, vnargs + (nargs - m), declarations, depth - 1,
         )
     # Handle `Set`-like aliases (`def Set (α : Type u) := α → Prop`) whose
     # sole unfolded binder domain is guaranteed non-Prop and ends in a Sort.
     if (allow_set_alias and nargs == m
-            and isinstance(val, W_ForAll) and isinstance(val.body, W_Sort)):
+            and isinstance(val, ForAll) and isinstance(val.body, Sort)):
         vdom = val.type
-        if isinstance(vdom, W_BVar):
+        if isinstance(vdom, BVar):
             pidx = m - 1 - vdom.id
             if 0 <= pidx < m:
                 tcur = hd.type
                 ti = 0
-                while ti < pidx and isinstance(tcur, W_ForAll):
+                while ti < pidx and isinstance(tcur, ForAll):
                     tcur = tcur.body
                     ti += 1
-                if isinstance(tcur, W_ForAll):
+                if isinstance(tcur, ForAll):
                     pdom = _pm_unwrap_id_wrapper(tcur.type, declarations)
-                    if isinstance(pdom, W_Sort) and pdom.level.is_not_zero():
+                    if isinstance(pdom, Sort) and pdom.level.is_not_zero():
                         return True
     return False
 
 
 def _pm_tail_has_no_prop_args(cur, declarations, depth):
     """Whether ``cur`` (the trailing return type after all syntactic
-    `W_ForAll`s) cannot WHNF to a `W_ForAll` with any `Prop`-typed argument."""
-    if isinstance(cur, W_Sort):
+    `ForAll`s) cannot WHNF to a `ForAll` with any `Prop`-typed argument."""
+    if isinstance(cur, Sort):
         return True
     head = cur
     nargs = 0
-    while isinstance(head, W_App):
+    while isinstance(head, App):
         head = head.fn
         nargs += 1
-    if isinstance(head, W_BVar):
+    if isinstance(head, BVar):
         return True
-    if not isinstance(head, W_Const):
+    if not isinstance(head, Const):
         return False
     return _pm_const_tail_safe(head, nargs, declarations, depth, True)
 
@@ -371,14 +371,14 @@ def init_prop_mask(decl, declarations):
     lvl_dirty = False
     ok = True
     k = 0
-    while isinstance(cur, W_ForAll) and k < 62:
+    while isinstance(cur, ForAll) and k < 62:
         dom = _pm_unwrap_id_wrapper(cur.type, declarations)
         inner = dom
         p = 0
-        while isinstance(inner, W_ForAll):
+        while isinstance(inner, ForAll):
             inner = _pm_unwrap_id_wrapper(inner.body, declarations)
             p += 1
-        if isinstance(inner, W_Sort):
+        if isinstance(inner, Sort):
             sc = _pm_level_sort_class(inner.level)
             binder_arity[k] = p
             binder_sort[k] = sc
@@ -392,10 +392,10 @@ def init_prop_mask(decl, declarations):
             binder_sort[k] = _PM_SORT_UNKNOWN
             head = inner
             nargs = 0
-            while isinstance(head, W_App):
+            while isinstance(head, App):
                 head = head.fn
                 nargs += 1
-            if isinstance(head, W_BVar):
+            if isinstance(head, BVar):
                 bid = head.id
                 if bid >= p:
                     j = k - 1 - (bid - p)
@@ -408,7 +408,7 @@ def init_prop_mask(decl, declarations):
                 else:
                     ok = False
                     break
-            elif isinstance(head, W_Const):
+            elif isinstance(head, Const):
                 hd = find_decl(declarations, head.name)
                 if hd is None:
                     ok = False
@@ -443,7 +443,7 @@ def init_prop_mask(decl, declarations):
                 cond_pidxs = []
                 cond_lvls = []
             pidx = -1
-            if isinstance(lvl, W_LevelParam):
+            if isinstance(lvl, LevelParam):
                 dlevels = decl.levels
                 pi = 0
                 nl = len(dlevels)
@@ -454,7 +454,7 @@ def init_prop_mask(decl, declarations):
                     pi += 1
             cond_bits.append(k)
             cond_pidxs.append(pidx)
-            cond_lvls.append(W_LEVEL_ZERO if pidx >= 0 else lvl)
+            cond_lvls.append(LEVEL_ZERO if pidx >= 0 else lvl)
         cur = cur.body
         k += 1
     if lvl_dirty:
@@ -492,25 +492,25 @@ def _expr_has_bvar_lt(e, k, depth):
         return False
     if depth > 256:
         return True
-    if isinstance(e, W_BVar):
+    if isinstance(e, BVar):
         return depth <= e.id < depth + k
-    if isinstance(e, W_App):
+    if isinstance(e, App):
         return (
             _expr_has_bvar_lt(e.fn, k, depth)
             or _expr_has_bvar_lt(e.arg, k, depth)
         )
-    if isinstance(e, W_FunBase):
+    if isinstance(e, FunBase):
         return (
             _expr_has_bvar_lt(e.type, k, depth)
             or _expr_has_bvar_lt(e.body, k, depth + 1)
         )
-    if isinstance(e, W_Let):
+    if isinstance(e, Let):
         return (
             _expr_has_bvar_lt(e.type, k, depth)
             or _expr_has_bvar_lt(e.value, k, depth)
             or _expr_has_bvar_lt(e.body, k, depth + 1)
         )
-    if isinstance(e, W_Proj):
+    if isinstance(e, Proj):
         return _expr_has_bvar_lt(e.struct_expr, k, depth)
     return False
 
@@ -524,7 +524,7 @@ def _mask_key_hash(k):
 
 
 class _MaskMemo(object):
-    """Intrusive `W_Expr._cache` memo for `_expr_bvar_mask`: avoids Python
+    """Intrusive `Expr._cache` memo for `_expr_bvar_mask`: avoids Python
     dict / `(e, depth)` tuple / GC identity-hash shadow allocations on the
     99.9% single-depth path, falling back to a dict only on multi-depth
     DAG collisions, COW-parallel mode, or cache-generation exhaustion."""
@@ -552,13 +552,13 @@ class _MaskMemo(object):
 def _expr_bvar_mask(e, limit, depth, seen):
     """Bitmask of bound-variable indices ``b`` in ``[0, limit)`` occurring
     free in ``e`` at binder depth ``depth``. Memoized intrusively on
-    `W_Expr._cache` via ``seen`` so shared DAGs run in O(nodes) with zero
+    `Expr._cache` via ``seen`` so shared DAGs run in O(nodes) with zero
     GC shadow allocations."""
     if limit <= 0 or e.loose_bvar_range() <= depth:
         return 0
     if limit > 62 or depth > 128:
         return -1
-    if isinstance(e, W_BVar):
+    if isinstance(e, BVar):
         b = e.id - depth
         if 0 <= b < limit:
             return 1 << b
@@ -580,21 +580,21 @@ def _expr_bvar_mask(e, limit, depth, seen):
     total = len(seen.vals) + (len(seen.overflow) if seen.overflow is not None else 0)
     if total >= 4096:
         return -1
-    if isinstance(e, W_App):
+    if isinstance(e, App):
         m1 = _expr_bvar_mask(e.fn, limit, depth, seen)
         if m1 < 0:
             res = -1
         else:
             m2 = _expr_bvar_mask(e.arg, limit, depth, seen)
             res = -1 if m2 < 0 else (m1 | m2)
-    elif isinstance(e, W_FunBase):
+    elif isinstance(e, FunBase):
         m1 = _expr_bvar_mask(e.type, limit, depth, seen)
         if m1 < 0:
             res = -1
         else:
             m2 = _expr_bvar_mask(e.body, limit, depth + 1, seen)
             res = -1 if m2 < 0 else (m1 | m2)
-    elif isinstance(e, W_Let):
+    elif isinstance(e, Let):
         m1 = _expr_bvar_mask(e.type, limit, depth, seen)
         if m1 < 0:
             res = -1
@@ -605,7 +605,7 @@ def _expr_bvar_mask(e, limit, depth, seen):
             else:
                 m3 = _expr_bvar_mask(e.body, limit, depth + 1, seen)
                 res = -1 if m3 < 0 else (m1 | m2 | m3)
-    elif isinstance(e, W_Proj):
+    elif isinstance(e, Proj):
         res = _expr_bvar_mask(e.struct_expr, limit, depth, seen)
     else:
         res = 0
@@ -648,20 +648,20 @@ def _init_simple_proj(wk):
         return -1
     m = 0
     cur = target
-    while isinstance(cur, W_Lambda):
+    while isinstance(cur, Lambda):
         cur = cur.body
         m += 1
     if 0 < m < 1024:
-        if isinstance(cur, W_BVar):
+        if isinstance(cur, BVar):
             bid = cur.id
             if 0 <= bid < m:
                 v = (m << 10) | bid
                 wk._simple_proj = v
                 return v
-        elif isinstance(cur, W_Proj):
+        elif isinstance(cur, Proj):
             inner = cur.struct_expr
             fidx = cur.field_index
-            if isinstance(inner, W_BVar) and 0 <= fidx < 1024:
+            if isinstance(inner, BVar) and 0 <= fidx < 1024:
                 bid = inner.id
                 if 0 <= bid < m:
                     v = (1 << 30) | (fidx << 20) | (m << 10) | bid
@@ -704,11 +704,11 @@ _NO_PROJ_RULE = _ProjFieldRule(-1, -1, -1, 0, [], [])
 
 
 def _match_proj_wrapper(decl):
-    """If ``decl`` is a transparent `W_Definition` of the form
+    """If ``decl`` is a transparent `Definition` of the form
     `λ x_0 ... x_{m-1} => Proj(S, idx, BVar(b))` (with `0 <= b < m`),
     return `(m, b, S, idx)`; otherwise return `(-1, -1, None, -1)`."""
-    wk = decl.w_kind
-    if not isinstance(wk, W_Definition):
+    wk = decl.kind
+    if not isinstance(wk, Definition):
         return -1, -1, None, -1
     sp = simple_proj(wk)
     if sp >= 0 and (sp & (1 << 30)) != 0:
@@ -717,7 +717,7 @@ def _match_proj_wrapper(decl):
 
 
 def _peel_proj_chain(expr, declarations, allow_eta_short, max_depth):
-    """Walk ``expr`` outside-in peeling `W_Proj` nodes and saturated (or
+    """Walk ``expr`` outside-in peeling `Proj` nodes and saturated (or
     `DFunLike.coe`-style) projection-wrapper applications.
 
     Returns `(end_expr, eta_short, names_innermost, indices_innermost)` where
@@ -729,18 +729,18 @@ def _peel_proj_chain(expr, declarations, allow_eta_short, max_depth):
     steps = 0
     while steps < 16:
         steps += 1
-        if isinstance(cur, W_Proj):
+        if isinstance(cur, Proj):
             names_rev.append(cur.struct_name)
             indices_rev.append(cur.field_index)
             cur = cur.struct_expr
             continue
-        if isinstance(cur, W_App):
+        if isinstance(cur, App):
             rev_args = []
             node = cur
-            while isinstance(node, W_App):
+            while isinstance(node, App):
                 rev_args.append(node.arg)
                 node = node.fn
-            if not isinstance(node, W_Const):
+            if not isinstance(node, Const):
                 break
             g_decl = find_decl(declarations, node.name)
             if g_decl is None or len(node.levels) != len(g_decl.levels):
@@ -759,16 +759,16 @@ def _peel_proj_chain(expr, declarations, allow_eta_short, max_depth):
                 inst_ast = rev_args[1 + bg]
                 in_node = inst_ast
                 in_na = 0
-                while isinstance(in_node, W_App):
+                while isinstance(in_node, App):
                     in_node = in_node.fn
                     in_na += 1
-                if not isinstance(in_node, W_Const):
+                if not isinstance(in_node, Const):
                     break
                 h_decl = find_decl(declarations, in_node.name)
                 if h_decl is None or len(in_node.levels) != len(h_decl.levels):
                     break
-                h_wk = h_decl.w_kind
-                if not isinstance(h_wk, W_Definition):
+                h_wk = h_decl.kind
+                if not isinstance(h_wk, Definition):
                     break
                 h_cb = h_wk._ctor_body
                 if h_cb is None:
@@ -857,10 +857,10 @@ def pack_proj_chain_key(fidxs, pbase, ptop):
 def _app_nth_from_right(expr, steps):
     cur_app = expr
     while steps > 0:
-        assert isinstance(cur_app, W_App)
+        assert isinstance(cur_app, App)
         cur_app = cur_app.fn
         steps -= 1
-    assert isinstance(cur_app, W_App)
+    assert isinstance(cur_app, App)
     return cur_app.arg
 
 
@@ -878,7 +878,7 @@ def _expand_let_mask(em, cur_nlets, let_masks):
 
 
 class _CtorBody(object):
-    """Pre-stripped constructor body for a `W_Definition` of the form
+    """Pre-stripped constructor body for a `Definition` of the form
     `λ... => let... => Ctor p_0 ... p_{np-1} f_0 ...` (direct:
     ``delegate_const is None``) or a saturated wrapper
     `λ... => let... => Inner a_0 ... a_{k-1}` whose target ``Inner`` itself
@@ -910,8 +910,8 @@ class _CtorBody(object):
     def _inner_cb(self):
         inner_decl = self.delegate_decl
         assert inner_decl is not None
-        inner_kind = inner_decl.w_kind
-        assert isinstance(inner_kind, W_Definition)
+        inner_kind = inner_decl.kind
+        assert isinstance(inner_kind, Definition)
         inner_cb = inner_kind._ctor_body
         assert inner_cb is not None
         return inner_cb
@@ -946,7 +946,7 @@ class _CtorBody(object):
         raw = self.args[idx]
         k = 0
         cur = raw
-        while isinstance(cur, W_Lambda):
+        while isinstance(cur, Lambda):
             cur = cur.body
             k += 1
         # Case 1: direct projection chain (k == 0 or k == 1).
@@ -957,7 +957,7 @@ class _CtorBody(object):
             if len(names) > 0:
                 if eta_short:
                     return _ProjFieldRule(1, -1, 0, 1, names, indices)
-                if isinstance(end, W_BVar):
+                if isinstance(end, BVar):
                     bid = end.id
                     if k == 0 and 0 <= bid < self.m:
                         return _ProjFieldRule(0, bid, -1, 0, names, indices)
@@ -969,9 +969,9 @@ class _CtorBody(object):
         if k >= 1:
             base_expr = cur
             stripped = 0
-            while stripped < k and isinstance(base_expr, W_App):
+            while stripped < k and isinstance(base_expr, App):
                 arg = base_expr.arg
-                if not isinstance(arg, W_BVar) or arg.id != stripped:
+                if not isinstance(arg, BVar) or arg.id != stripped:
                     break
                 base_expr = base_expr.fn
                 stripped += 1
@@ -979,7 +979,7 @@ class _CtorBody(object):
                 end, eta_short, names, indices = _peel_proj_chain(
                     base_expr, declarations, False, max_depth,
                 )
-                if len(names) > 0 and not eta_short and isinstance(end, W_BVar):
+                if len(names) > 0 and not eta_short and isinstance(end, BVar):
                     bid = end.id
                     if k <= bid < k + self.m:
                         return _ProjFieldRule(
@@ -989,7 +989,7 @@ class _CtorBody(object):
                 end, eta_short, names, indices = _peel_proj_chain(
                     base_expr, declarations, False, max_depth,
                 )
-                if len(names) > 0 and not eta_short and isinstance(end, W_BVar):
+                if len(names) > 0 and not eta_short and isinstance(end, BVar):
                     if end.id == stripped:
                         return _ProjFieldRule(k, -1, 0, 1, names, indices)
         return None
@@ -1016,13 +1016,13 @@ class _CtorBody(object):
         return res
 
     def _resolve_let_bvar(self, expr):
-        """If ``expr`` is a `W_BVar` pointing (possibly through `let_vals`) to
+        """If ``expr`` is a `BVar` pointing (possibly through `let_vals`) to
         one of this `_CtorBody`'s ``m`` lambda arguments, return its lambda
         BVar index ``0 <= bid < self.m``; otherwise return ``-1``."""
         let_vals = self.let_vals
         cur_nlets = 0 if let_vals is None else len(let_vals)
         cur = expr
-        while isinstance(cur, W_BVar):
+        while isinstance(cur, BVar):
             bid = cur.id
             if cur_nlets <= bid < cur_nlets + self.m:
                 return bid - cur_nlets
@@ -1065,7 +1065,7 @@ class _CtorBody(object):
         let_vals = self.let_vals
         popped_extra = 0
         while True:
-            while cur_nlets > 0 and isinstance(expr, W_BVar):
+            while cur_nlets > 0 and isinstance(expr, BVar):
                 bid = expr.id
                 if 0 <= bid < cur_nlets:
                     assert let_vals is not None
@@ -1074,20 +1074,20 @@ class _CtorBody(object):
                     cur_nlets = li
                 else:
                     break
-            if rem <= pbase or not isinstance(expr, W_App):
+            if rem <= pbase or not isinstance(expr, App):
                 break
             node = expr
             n_app = 0
-            while isinstance(node, W_App):
+            while isinstance(node, App):
                 node = node.fn
                 n_app += 1
-            if not isinstance(node, W_Const):
+            if not isinstance(node, Const):
                 break
             c2_decl = find_decl(decls, node.name)
             if c2_decl is None or len(node.levels) != len(c2_decl.levels):
                 break
-            c2_kind = c2_decl.w_kind
-            if isinstance(c2_kind, W_Constructor):
+            c2_kind = c2_decl.kind
+            if isinstance(c2_kind, Constructor):
                 idx2 = c2_kind.num_params + fidxs[rem - 1]
                 if idx2 >= n_app:
                     break
@@ -1095,7 +1095,7 @@ class _CtorBody(object):
                 rem -= 1
                 popped_extra += 1
                 continue
-            if isinstance(c2_kind, W_Definition):
+            if isinstance(c2_kind, Definition):
                 sp = simple_proj(c2_kind)
                 if sp >= 0 and (sp & (1 << 30)) == 0:
                     sm = (sp >> 10) & 0x3FF
@@ -1131,7 +1131,7 @@ class _CtorBody(object):
         return expr, cur_nlets, popped_extra
 
     def _peel_bvar_id(self, raw_field, cur_nlets):
-        if isinstance(raw_field, W_BVar):
+        if isinstance(raw_field, BVar):
             bid = raw_field.id
             if cur_nlets <= bid < cur_nlets + self.m:
                 return bid - cur_nlets
@@ -1427,11 +1427,11 @@ def init_ctor_body(wk, declarations, max_depth=6):
         return _NO_CTOR_BODY
     cur = target
     m = 0
-    while isinstance(cur, W_Lambda):
+    while isinstance(cur, Lambda):
         cur = cur.body
         m += 1
     let_vals = None
-    while isinstance(cur, W_Let):
+    while isinstance(cur, Let):
         if let_vals is None:
             let_vals = []
         elif len(let_vals) >= 8:
@@ -1439,23 +1439,23 @@ def init_ctor_body(wk, declarations, max_depth=6):
             return _NO_CTOR_BODY
         let_vals.append(cur.value)
         cur = cur.body
-    if not isinstance(cur, W_App):
+    if not isinstance(cur, App):
         wk._ctor_body = _NO_CTOR_BODY
         return _NO_CTOR_BODY
     rev_args = []
     node = cur
-    while isinstance(node, W_App):
+    while isinstance(node, App):
         rev_args.append(node.arg)
         node = node.fn
-    if not isinstance(node, W_Const):
+    if not isinstance(node, Const):
         wk._ctor_body = _NO_CTOR_BODY
         return _NO_CTOR_BODY
     target_decl = find_decl(declarations, node.name)
     if target_decl is None or len(node.levels) != len(target_decl.levels):
         wk._ctor_body = _NO_CTOR_BODY
         return _NO_CTOR_BODY
-    target_kind = target_decl.w_kind
-    if isinstance(target_kind, W_Constructor):
+    target_kind = target_decl.kind
+    if isinstance(target_kind, Constructor):
         args = _reverse_args(rev_args)
         uses_lets = (
             _compute_uses_lets_masks(let_vals, args)
@@ -1465,7 +1465,7 @@ def init_ctor_body(wk, declarations, max_depth=6):
         cb = _CtorBody(m, target_kind.num_params, let_vals, args, uses_lets)
         wk._ctor_body = cb
         return cb
-    if max_depth > 0 and isinstance(target_kind, W_Definition):
+    if max_depth > 0 and isinstance(target_kind, Definition):
         # Install negative sentinel before recursing so self/mutual cycles
         # terminate immediately.
         wk._ctor_body = _NO_CTOR_BODY
@@ -1489,7 +1489,7 @@ def init_ctor_body(wk, declarations, max_depth=6):
 # ---- Fused casesOn / recOn / match_1 analysis ------------------------------
 
 class _CasesBody(object):
-    """Pre-analysed recursor-wrapper body for a `W_Definition` (such as
+    """Pre-analysed recursor-wrapper body for a `Definition` (such as
     `Foo.casesOn`, non-recursive `Foo.recOn`, or a single-scrutinee `match_1`
     wrapper) whose value peels via ``m`` leading lambdas to a fully-applied
     recursor `Rec ... major` (or another `_CasesBody`) with `major = BVar(major_bvar)`
@@ -1512,7 +1512,7 @@ _NO_CASES_BODY = _CasesBody(-1, 0, None, None)
 @dont_inline
 def init_cases_body(wk, declarations, max_depth=2):
     """Inspect `wk.value` once and cache a `_CasesBody` when it peels via
-    leading lambdas to a fully-applied `W_Recursor` (or another `_CasesBody`
+    leading lambdas to a fully-applied `Recursor` (or another `_CasesBody`
     definition) whose major premise is a lambda `BVar` and at least one
     constructor minor premise maps cleanly to a lambda `BVar` without using
     induction hypotheses."""
@@ -1522,27 +1522,27 @@ def init_cases_body(wk, declarations, max_depth=2):
         return _NO_CASES_BODY
     cur = target
     m = 0
-    while isinstance(cur, W_Lambda):
+    while isinstance(cur, Lambda):
         cur = cur.body
         m += 1
-    if m < 2 or not isinstance(cur, W_App):
+    if m < 2 or not isinstance(cur, App):
         wk._cases_body = _NO_CASES_BODY
         return _NO_CASES_BODY
     rev_args = []
     node = cur
-    while isinstance(node, W_App):
+    while isinstance(node, App):
         rev_args.append(node.arg)
         node = node.fn
-    if not isinstance(node, W_Const):
+    if not isinstance(node, Const):
         wk._cases_body = _NO_CASES_BODY
         return _NO_CASES_BODY
     target_decl = find_decl(declarations, node.name)
     if target_decl is None or len(node.levels) != len(target_decl.levels):
         wk._cases_body = _NO_CASES_BODY
         return _NO_CASES_BODY
-    target_kind = target_decl.w_kind
+    target_kind = target_decl.kind
     n_app = len(rev_args)
-    if isinstance(target_kind, W_Recursor):
+    if isinstance(target_kind, Recursor):
         skip = (
             target_kind.num_params
             + target_kind.num_motives
@@ -1553,7 +1553,7 @@ def init_cases_body(wk, declarations, max_depth=2):
             wk._cases_body = _NO_CASES_BODY
             return _NO_CASES_BODY
         major_arg = rev_args[0]
-        if not isinstance(major_arg, W_BVar):
+        if not isinstance(major_arg, BVar):
             wk._cases_body = _NO_CASES_BODY
             return _NO_CASES_BODY
         major_bvar = major_arg.id
@@ -1577,7 +1577,7 @@ def init_cases_body(wk, declarations, max_depth=2):
             marg = rev_args[n_app - 1 - pos]
             nf = rule.num_fields
             nr = 0 if rule._rec_fields is None else len(rule._rec_fields)
-            if nr == 0 and isinstance(marg, W_BVar):
+            if nr == 0 and isinstance(marg, BVar):
                 bid = marg.id
                 if 0 <= bid < m:
                     minor_bvars[sminor] = bid
@@ -1585,17 +1585,17 @@ def init_cases_body(wk, declarations, max_depth=2):
                 continue
             k = 0
             wcur = marg
-            while isinstance(wcur, W_Lambda):
+            while isinstance(wcur, Lambda):
                 wcur = wcur.body
                 k += 1
             if k == 0 or k != nf + nr:
                 continue
             wrev = []
             wnode = wcur
-            while isinstance(wnode, W_App):
+            while isinstance(wnode, App):
                 wrev.append(wnode.arg)
                 wnode = wnode.fn
-            if len(wrev) != nf or not isinstance(wnode, W_BVar):
+            if len(wrev) != nf or not isinstance(wnode, BVar):
                 continue
             hbid = wnode.id
             if hbid < k or hbid >= k + m:
@@ -1604,7 +1604,7 @@ def init_cases_body(wk, declarations, max_depth=2):
             i = 0
             while i < nf:
                 fa = wrev[nf - 1 - i]
-                if not isinstance(fa, W_BVar) or fa.id != k - 1 - i:
+                if not isinstance(fa, BVar) or fa.id != k - 1 - i:
                     ok = False
                     break
                 i += 1
@@ -1617,14 +1617,14 @@ def init_cases_body(wk, declarations, max_depth=2):
             return cb
         wk._cases_body = _NO_CASES_BODY
         return _NO_CASES_BODY
-    if max_depth > 0 and isinstance(target_kind, W_Definition):
+    if max_depth > 0 and isinstance(target_kind, Definition):
         wk._cases_body = _NO_CASES_BODY
         inner = target_kind._cases_body
         if inner is None:
             inner = init_cases_body(target_kind, declarations, max_depth - 1)
         if inner.m >= 0 and n_app == inner.m:
             major_arg = rev_args[inner.major_bvar]
-            if isinstance(major_arg, W_BVar):
+            if isinstance(major_arg, BVar):
                 outer_major = major_arg.id
                 if 0 <= outer_major < m:
                     in_minors = inner.minor_bvars
@@ -1637,7 +1637,7 @@ def init_cases_body(wk, declarations, max_depth=2):
                         imb = in_minors[r]
                         if imb >= 0:
                             ma = rev_args[imb]
-                            if isinstance(ma, W_BVar):
+                            if isinstance(ma, BVar):
                                 ob = ma.id
                                 if 0 <= ob < m:
                                     out_minors[r] = ob
@@ -1665,19 +1665,19 @@ def init_proj_cache(ind, struct_decl, ctor_decl):
         rcur = struct_decl.type
         k = 0
         while k < np:
-            if not isinstance(rcur, W_ForAll):
+            if not isinstance(rcur, ForAll):
                 rcur = None
                 break
             rcur = rcur.body
             k += 1
-        if isinstance(rcur, W_Sort):
+        if isinstance(rcur, Sort):
             rsort = rcur
     ind._proj_result_sort = rsort
     cur = ctor_decl.type
     ok = True
     k = 0
     while k < np:
-        if not isinstance(cur, W_ForAll):
+        if not isinstance(cur, ForAll):
             ok = False
             break
         cur = cur.body
@@ -1686,7 +1686,7 @@ def init_proj_cache(ind, struct_decl, ctor_decl):
     uses = []
     if ok:
         fi = 0
-        while isinstance(cur, W_ForAll):
+        while isinstance(cur, ForAll):
             ft = cur.type
             fields.append(ft)
             uses.append(_expr_has_bvar_lt(ft, fi, 0))

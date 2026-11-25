@@ -364,7 +364,7 @@ class FFI(object):
             n = self._name_mk_string(n, self._make_string(piece))
         return n
 
-    def _build_w_name(self, name):
+    def _build_lean_name(self, name):
         """
         Build a Lean.Name mirroring an rpylean `Name`, preserving
         str/num component kinds — `_build_name`'s dotted-string split
@@ -470,12 +470,12 @@ class FFI(object):
         component so numeric parts survive the round trip.
         """
         _lean.inc(env)
-        return self._env_find(env, self._build_w_name(name),
+        return self._env_find(env, self._build_lean_name(name),
                               rffi.cast(rffi.UCHAR, 0))
 
     def read_constant_named(self, env, name):
         """
-        Look up ``name`` in ``env`` and walk it into a `W_Declaration`,
+        Look up ``name`` in ``env`` and walk it into a `Declaration`,
         returning ``None`` when absent. Releases the Lean `Option` box.
         """
         opt = self.find_constant_named(env, name)

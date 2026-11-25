@@ -195,7 +195,7 @@ class ExportVersionError(ExportError):
 #: Write-only placeholder handed back by `EnvironmentBuilder.ref_expr` during
 #: the counting pre-pass (`start_scan`), where sub-expressions are built only
 #: to tally references and immediately discarded.
-_SCAN_SCAFFOLD = objects._mk_w_bvar(0)
+_SCAN_SCAFFOLD = objects._mk_bvar(0)
 
 
 @specialize.call_location()
@@ -243,7 +243,7 @@ class EnvironmentBuilder(object):
     ]
 
     def __init__(self, levels=None, exprs=None, names=[], env=None):
-        self.levels = [objects.W_LEVEL_ZERO] if levels is None else levels
+        self.levels = [objects.LEVEL_ZERO] if levels is None else levels
         self.exprs = [] if exprs is None else exprs
         self.names = [objects.Name.ANONYMOUS] + names
         self.declarations = []
@@ -338,20 +338,20 @@ class EnvironmentBuilder(object):
     def register_name(self, nidx, name):
         _register_at(self.names, nidx, name, objects.Name.ANONYMOUS)
 
-    def register_expr(self, eidx, w_expr):
+    def register_expr(self, eidx, expr):
         if self._scanning:
             self._refcount.set_zero(eidx)
             return
         exprs = self.exprs
         if eidx >= 0 and eidx < len(exprs):
-            exprs[eidx] = w_expr
+            exprs[eidx] = expr
         elif eidx == len(exprs):
-            exprs.append(w_expr)
+            exprs.append(expr)
         else:
-            _register_at(exprs, eidx, w_expr, objects.PROP)
+            _register_at(exprs, eidx, expr, objects.PROP)
 
     def register_level(self, uidx, level):
-        _register_at(self.levels, uidx, level, objects.W_LEVEL_ZERO)
+        _register_at(self.levels, uidx, level, objects.LEVEL_ZERO)
 
     def register_quotient(self, name, type, levels, kind):
         # Allowed: Quot, Quot.mk, Quot.ind, Quot.lift (all `Name.str` chains
@@ -942,16 +942,16 @@ def _ref_expr_rc(exprs, rc_data, eidx):
 
 
 @dont_inline
-def _reg_expr_slow(builder, eidx, w_expr):
-    builder.register_expr(eidx, w_expr)
+def _reg_expr_slow(builder, eidx, expr):
+    builder.register_expr(eidx, expr)
 
 
 @always_inline
-def _reg_expr_rc(builder, exprs, eidx, w_expr):
+def _reg_expr_rc(builder, exprs, eidx, expr):
     if eidx >= 0 and eidx < len(exprs):
-        exprs[eidx] = w_expr
+        exprs[eidx] = expr
     else:
-        _reg_expr_slow(builder, eidx, w_expr)
+        _reg_expr_slow(builder, eidx, expr)
 
 
 @always_inline
@@ -1103,7 +1103,7 @@ def _parse_compact_ie_leaf(line, q, end, dw, eidx, builder):
                 if np >= 0:
                     assert s >= 0 and q >= s
                     builder.register_expr(
-                        eidx, objects._mk_w_litstr(_slice_buf(line, s, q)),
+                        eidx, objects._mk_litstr(_slice_buf(line, s, q)),
                     )
                     return np << 1
         return -1
@@ -1135,7 +1135,7 @@ def _parse_compact_ie_leaf(line, q, end, dw, eidx, builder):
                 np = _at_eol_pos(line, q2 + 2, end)
                 if np >= 0:
                     builder.register_expr(
-                        eidx, objects._mk_w_litnat(rbigint.fromint(val)),
+                        eidx, objects._mk_litnat(rbigint.fromint(val)),
                     )
                     return np << 1
     return -1
@@ -1222,19 +1222,19 @@ def _make_compact_rare(prescan):
                     if np >= 0:
                         name = target.names[nidx]
                         if nlev == 0:
-                            w_const = name.const_empty()
+                            const = name.const_empty()
                         elif nlev == 1:
-                            w_const = objects._mk_w_const1(
+                            const = objects._mk_const1(
                                 name, target.levels[l0],
                             )
                         elif nlev == 2:
-                            w_const = objects._mk_w_const2(
+                            const = objects._mk_const2(
                                 name, target.levels[l0], target.levels[l1],
                             )
                         else:
                             assert levels is not None
-                            w_const = name.const(levels)
-                        target.register_expr(eidx, w_const)
+                            const = name.const(levels)
+                        target.register_expr(eidx, const)
                         return np << 1
             return -1
         if w0 == _W8_THM_0:
@@ -1298,7 +1298,7 @@ def _make_compact_rare(prescan):
                                     return np
                                 target.register_expr(
                                     eidx,
-                                    objects.W_Let(
+                                    objects.Let(
                                         target.names[name_idx],
                                         _ref_expr_fast(target, type_eidx),
                                         _ref_expr_fast(target, value_eidx),
@@ -1497,7 +1497,7 @@ def _make_compact_rare(prescan):
                         if prescan:
                             target.ensure(eidx)
                             return np
-                        target.register_expr(eidx, objects._mk_w_bvar(bidx))
+                        target.register_expr(eidx, objects._mk_bvar(bidx))
                         return np << 1
             return -1
         return -1
@@ -1582,7 +1582,7 @@ def _make_chunk_fast(mode):
                                 elif is_rc:
                                     _reg_expr_rc(
                                         target, exprs, eidx,
-                                        objects.W_App(
+                                        objects.App(
                                             _ref_expr_rc(exprs, rc_data, fn_eidx),
                                             _ref_expr_rc(exprs, rc_data, arg_eidx),
                                         ),
@@ -1590,7 +1590,7 @@ def _make_chunk_fast(mode):
                                 else:
                                     target.register_expr(
                                         eidx,
-                                        objects.W_App(
+                                        objects.App(
                                             _ref_expr_fast(target, fn_eidx),
                                             _ref_expr_fast(target, arg_eidx),
                                         ),
@@ -1627,7 +1627,7 @@ def _make_chunk_fast(mode):
                                 elif is_rc:
                                     _reg_expr_rc(
                                         target, exprs, eidx,
-                                        objects._mk_w_lambda_flat(
+                                        objects._mk_lambda_flat(
                                             names[name_idx],
                                             bcode,
                                             _ref_expr_rc(exprs, rc_data, type_eidx),
@@ -1637,7 +1637,7 @@ def _make_chunk_fast(mode):
                                 else:
                                     target.register_expr(
                                         eidx,
-                                        objects._mk_w_lambda_flat(
+                                        objects._mk_lambda_flat(
                                             target.names[name_idx],
                                             bcode,
                                             _ref_expr_fast(target, type_eidx),
@@ -1690,7 +1690,7 @@ def _make_chunk_fast(mode):
                                 elif is_rc:
                                     _reg_expr_rc(
                                         target, exprs, eidx,
-                                        objects._mk_w_forall_flat(
+                                        objects._mk_forall_flat(
                                             names[name_idx],
                                             bcode,
                                             _ref_expr_rc(exprs, rc_data, type_eidx),
@@ -1700,7 +1700,7 @@ def _make_chunk_fast(mode):
                                 else:
                                     target.register_expr(
                                         eidx,
-                                        objects._mk_w_forall_flat(
+                                        objects._mk_forall_flat(
                                             target.names[name_idx],
                                             bcode,
                                             _ref_expr_fast(target, type_eidx),
@@ -1908,27 +1908,27 @@ def _parse_expr_ie_first(cursor, builder):
     eidx = cursor.read_int()
     cursor.expect(',')
     disc = cursor.read_key()
-    w_expr = _read_expr_value(cursor, builder, disc)
+    expr = _read_expr_value(cursor, builder, disc)
     cursor.expect('}')
-    builder.register_expr(eidx, w_expr)
+    builder.register_expr(eidx, expr)
 
 
 def _parse_expr_disc_first(cursor, builder, disc):
     """Parse expression lines whose first key is the discriminator."""
-    w_expr = _read_expr_value(cursor, builder, disc)
+    expr = _read_expr_value(cursor, builder, disc)
     cursor.expect(',')
     cursor.expect_key("ie")
     eidx = cursor.read_int()
     cursor.expect('}')
-    builder.register_expr(eidx, w_expr)
+    builder.register_expr(eidx, expr)
 
 
 def _read_expr_value(cursor, builder, disc):
     """Read the value of an expression's discriminator and return its
-    fully-resolved ``W_Expr``. The cursor is positioned just after the
+    fully-resolved ``Expr``. The cursor is positioned just after the
     ``:`` following the discriminator key."""
     if disc == "bvar":
-        return objects._mk_w_bvar(cursor.read_int())
+        return objects._mk_bvar(cursor.read_int())
     if disc == "sort":
         return builder.levels[cursor.read_int()].sort()
     if disc == "app":
@@ -1944,9 +1944,9 @@ def _read_expr_value(cursor, builder, disc):
     if disc == "natVal":
         nat = rbigint.fromstr(cursor.read_string())
         assert nat.int_ge(0)
-        return objects._mk_w_litnat(nat)
+        return objects._mk_litnat(nat)
     if disc == "strVal":
-        return objects._mk_w_litstr(cursor.read_string())
+        return objects._mk_litstr(cursor.read_string())
     if disc == "proj":
         return _read_proj(cursor, builder)
     if disc == "mdata":
@@ -2015,10 +2015,10 @@ def _read_binder_expr(cursor, builder, is_lam):
             btype = builder.ref_expr(type_eidx)
             body = builder.ref_expr(body_eidx)
             if is_lam:
-                return objects._mk_w_lambda_flat(
+                return objects._mk_lambda_flat(
                     builder.names[name_idx], bcode, btype, body,
                 )
-            return objects._mk_w_forall_flat(
+            return objects._mk_forall_flat(
                 builder.names[name_idx], bcode, btype, body,
             )
         cursor.expect(',')
@@ -2179,7 +2179,7 @@ def _parse_simple_decl(cursor, builder, decl_kind):
         ):
             is_unsafe = cursor.read_bool()
         elif key == "kind" and decl_kind == "quot":
-            quot_kind = objects.W_Quotient.kind_from_str(cursor.read_string())
+            quot_kind = objects.Quotient.kind_from_str(cursor.read_string())
         elif key == "all" and decl_kind == "def":
             all_idxs = cursor.read_int_array()
         elif key == "hints" and decl_kind == "def":
@@ -2473,7 +2473,7 @@ def _register_recursor(builder, rec, block=-1):
         type=builder.ref_expr(rec.type_idx),
         all=[builder.names[i] for i in rec.ind_name_idxs],
         rules=[
-            objects.W_RecRule(
+            objects.RecRule(
                 ctor_name=builder.names[r.ctor_nidx],
                 num_fields=r.num_fields,
                 rhs=builder.ref_expr(r.rhs_eidx),

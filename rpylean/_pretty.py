@@ -22,29 +22,29 @@ from rpylean._tokens import (
 from rpylean.objects import (
     Binder,
     Name,
-    W_App,
-    W_Axiom,
-    W_BVar,
-    W_Const,
-    W_Constructor,
-    W_Declaration,
-    W_Definition,
-    W_Expr,
-    W_FVar,
-    W_ForAll,
-    W_FunBase,
-    W_Inductive,
-    W_LEVEL_ZERO,
-    W_Lambda,
-    W_Let,
-    W_LitNat,
-    W_LitStr,
-    W_Opaque,
-    W_Proj,
-    W_Quotient,
-    W_Recursor,
-    W_Sort,
-    W_Theorem,
+    App,
+    Axiom,
+    BVar,
+    Const,
+    Constructor,
+    Declaration,
+    Definition,
+    Expr,
+    FVar,
+    ForAll,
+    FunBase,
+    Inductive,
+    LEVEL_ZERO,
+    Lambda,
+    Let,
+    LitNat,
+    LitStr,
+    Opaque,
+    Proj,
+    Quotient,
+    Recursor,
+    Sort,
+    Theorem,
     syntactic_eq,
 )
 
@@ -72,7 +72,7 @@ class _Marker(object):
         mark = self.mark
         if mark is expr:
             return True
-        if isinstance(mark, W_FVar) and isinstance(expr, W_FVar):
+        if isinstance(mark, FVar) and isinstance(expr, FVar):
             return mark.id == expr.id
         return False
 
@@ -80,8 +80,8 @@ class _Marker(object):
         if self.matches(expr):
             return True
         mark = self.mark
-        if (isinstance(mark, W_FVar)
-                and isinstance(expr, W_BVar)
+        if (isinstance(mark, FVar)
+                and isinstance(expr, BVar)
                 and bvar_env is not None
                 and expr.id < len(bvar_env)):
             binder = bvar_env[len(bvar_env) - 1 - expr.id]
@@ -206,22 +206,22 @@ def _uses_bvar0(expr, depth):
         return False
     if depth > 256:
         return True
-    if isinstance(expr, W_BVar):
+    if isinstance(expr, BVar):
         return expr.id == depth
-    if isinstance(expr, W_App):
+    if isinstance(expr, App):
         return _uses_bvar0(expr.fn, depth) or _uses_bvar0(expr.arg, depth)
-    if isinstance(expr, W_FunBase):
+    if isinstance(expr, FunBase):
         return (
             _uses_bvar0(expr.type, depth)
             or _uses_bvar0(expr.body, depth + 1)
         )
-    if isinstance(expr, W_Let):
+    if isinstance(expr, Let):
         return (
             _uses_bvar0(expr.type, depth)
             or _uses_bvar0(expr.value, depth)
             or _uses_bvar0(expr.body, depth + 1)
         )
-    if isinstance(expr, W_Proj):
+    if isinstance(expr, Proj):
         return _uses_bvar0(expr.struct_expr, depth)
     return False
 
@@ -233,34 +233,34 @@ def _shifted_syntactic_eq(e1, shift, e2, depth):
         return syntactic_eq(e1, e2)
     if e1.__class__ is not e2.__class__:
         return False
-    if isinstance(e1, W_BVar):
-        assert isinstance(e2, W_BVar)
+    if isinstance(e1, BVar):
+        assert isinstance(e2, BVar)
         eid = e1.id + shift if e1.id >= depth else e1.id
         return eid == e2.id
-    if isinstance(e1, W_App):
-        assert isinstance(e2, W_App)
+    if isinstance(e1, App):
+        assert isinstance(e2, App)
         return (
             _shifted_syntactic_eq(e1.fn, shift, e2.fn, depth)
             and _shifted_syntactic_eq(e1.arg, shift, e2.arg, depth)
         )
-    if isinstance(e1, W_FunBase):
-        assert isinstance(e2, W_FunBase)
+    if isinstance(e1, FunBase):
+        assert isinstance(e2, FunBase)
         return (
             e1.binder_style() == e2.binder_style()
             and syntactic_eq(e1.name, e2.name)
             and _shifted_syntactic_eq(e1.type, shift, e2.type, depth)
             and _shifted_syntactic_eq(e1.body, shift, e2.body, depth + 1)
         )
-    if isinstance(e1, W_Let):
-        assert isinstance(e2, W_Let)
+    if isinstance(e1, Let):
+        assert isinstance(e2, Let)
         return (
             syntactic_eq(e1.name, e2.name)
             and _shifted_syntactic_eq(e1.type, shift, e2.type, depth)
             and _shifted_syntactic_eq(e1.value, shift, e2.value, depth)
             and _shifted_syntactic_eq(e1.body, shift, e2.body, depth + 1)
         )
-    if isinstance(e1, W_Proj):
-        assert isinstance(e2, W_Proj)
+    if isinstance(e1, Proj):
+        assert isinstance(e2, Proj)
         return (
             e1.struct_name.syntactic_eq(e2.struct_name)
             and e1.field_index == e2.field_index
@@ -296,12 +296,12 @@ def _is_prop_type(expr, constants, init_env):
     while stack and steps < 256:
         steps += 1
         current, env = stack.pop()
-        if isinstance(current, W_Sort):
-            if current.level.eq(W_LEVEL_ZERO):
+        if isinstance(current, Sort):
+            if current.level.eq(LEVEL_ZERO):
                 return True
-        elif isinstance(current, W_FVar):
+        elif isinstance(current, FVar):
             stack.append((current.binder.type, None))
-        elif isinstance(current, W_BVar):
+        elif isinstance(current, BVar):
             bid = current.id
             cur_env = env
             while bid > 0 and cur_env is not None:
@@ -309,21 +309,21 @@ def _is_prop_type(expr, constants, init_env):
                 bid -= 1
             if cur_env is not None:
                 stack.append((cur_env.expr, cur_env.expr_env))
-        elif isinstance(current, W_ForAll):
+        elif isinstance(current, ForAll):
             # imax(sort_of(A), sort_of(B)) = 0 whenever sort_of(B) = 0,
             # so ∀ (x : A), B is Prop iff B is Prop.
             next_env = _PropEnv(current.type, env, env)
             stack.append((current.body, next_env))
-        elif isinstance(current, W_Const):
+        elif isinstance(current, Const):
             decl = constants.get(current.name, None)
             if decl is not None:
                 stack.append((decl.type, None))
-        elif isinstance(current, W_App):
+        elif isinstance(current, App):
             head, args = current.unapp()
-            if isinstance(head, W_Const):
+            if isinstance(head, Const):
                 decl = constants.get(head.name, None)
                 if decl is not None:
-                    val = decl.w_kind.get_delta_reduce_target()
+                    val = decl.kind.get_delta_reduce_target()
                     if val is not None:
                         if decl.levels and len(head.levels) == len(decl.levels):
                             substs = {}
@@ -332,7 +332,7 @@ def _is_prop_type(expr, constants, init_env):
                             val = val.subst_levels(substs)
                         val_env = None
                         j = len(args) - 1
-                        while j >= 0 and isinstance(val, W_Lambda):
+                        while j >= 0 and isinstance(val, Lambda):
                             val_env = _PropEnv(args[j], env, val_env)
                             val = val.body
                             j -= 1
@@ -341,7 +341,7 @@ def _is_prop_type(expr, constants, init_env):
                         decl_type = decl.type
                         dt_env = None
                         j = len(args) - 1
-                        while j >= 0 and isinstance(decl_type, W_ForAll):
+                        while j >= 0 and isinstance(decl_type, ForAll):
                             dt_env = _PropEnv(args[j], env, dt_env)
                             decl_type = decl_type.body
                             j -= 1
@@ -350,7 +350,7 @@ def _is_prop_type(expr, constants, init_env):
 
 
 def _forall_is_quantifier(fa, constants, prop_env):
-    """Whether ``fa`` (a ``W_ForAll``) renders as a ``∀`` quantifier rather
+    """Whether ``fa`` (a ``ForAll``) renders as a ``∀`` quantifier rather
     than an arrow, returning ``(is_forall, body_prop_env)``."""
     body_env = _PropEnv(fa.type, prop_env, prop_env)
     rhs_is_prop = _is_prop_type(fa.body, constants, body_env)
@@ -430,7 +430,7 @@ def _format_forall(fa, constants, marker, bvar_env):
         binders = [fa.get_binder()]
         cur = fa.body
         cur_prop_env = next_prop_env
-        while isinstance(cur, W_ForAll):
+        while isinstance(cur, ForAll):
             next_is_forall, cur_prop_env = _forall_is_quantifier(
                 cur, constants, cur_prop_env,
             )
@@ -453,7 +453,7 @@ def _format_forall(fa, constants, marker, bvar_env):
 
     used = _uses_bvar0(fa.body, 0)
     if fa.is_default_binder() and not used:
-        wrap = isinstance(fa.type, W_ForAll)
+        wrap = isinstance(fa.type, ForAll)
         inner = _sub_expr(marker, fa.type, constants, bvar_env)
         if wrap:
             lhs = _format.concat([
@@ -488,7 +488,7 @@ def _format_lambda_parts(lam, constants, marker, bvar_env):
     binders = []
     binder_used = []
     current = lam
-    while isinstance(current, W_Lambda):
+    while isinstance(current, Lambda):
         binders.append(current.get_binder())
         binder_used.append(_uses_bvar0(current.body, 0))
         current = current.body
@@ -587,10 +587,10 @@ def _format_proj(expr, constants, marker, bvar_env):
     decl = constants.get(expr.struct_name, None)
     field_name = None
     if decl is not None:
-        field_name = decl.w_kind.field_name(expr.field_index)
+        field_name = decl.kind.field_name(expr.field_index)
     if field_name is None:
         field_name = "%d" % expr.field_index
-    needs_parens = isinstance(expr.struct_expr, W_App)
+    needs_parens = isinstance(expr.struct_expr, App)
     if mark_whole:
         marker.found = True
         inner = _sub_expr(_NO_MARK, expr.struct_expr, constants, bvar_env)
@@ -620,10 +620,10 @@ def _app_explicit_mask(decl_type, args):
     bound = []
     cur = decl_type
     for j in range(n - 1, -1, -1):
-        if isinstance(cur, W_BVar) and cur.id < len(bound):
+        if isinstance(cur, BVar) and cur.id < len(bound):
             cur = bound[len(bound) - 1 - cur.id]
             bound = []
-        if isinstance(cur, W_ForAll):
+        if isinstance(cur, ForAll):
             mask.append(cur.is_default_binder())
             bound.append(args[j])
             cur = cur.body
@@ -639,7 +639,7 @@ def _format_app(expr, constants, marker, bvar_env):
     current, args = expr.unapp()
     explicit_mask = None
     head_fmt = None
-    if isinstance(current, W_Const):
+    if isinstance(current, Const):
         decl = constants.get(current.name, None)
         if decl is not None:
             explicit_mask = _app_explicit_mask(decl.type, args)
@@ -647,7 +647,7 @@ def _format_app(expr, constants, marker, bvar_env):
                 head_fmt = _format.text(DECL_NAME, current.name.str())
 
     if head_fmt is None:
-        wrap_fn = isinstance(current, W_Lambda)
+        wrap_fn = isinstance(current, Lambda)
         inner = _sub_expr(marker, current, constants, bvar_env)
         if wrap_fn:
             head_fmt = _format.concat([
@@ -666,15 +666,15 @@ def _format_app(expr, constants, marker, bvar_env):
             mask_idx = n - 1 - idx
             if not explicit_mask[mask_idx]:
                 continue
-        if idx == 0 and isinstance(arg, W_Lambda):
+        if idx == 0 and isinstance(arg, Lambda):
             parts.append(_format.append(
                 _format.LINE,
                 _format_lambda_splice(arg, constants, marker, bvar_env),
             ))
             continue
         needs_parens = (
-            (idx == 0 and (isinstance(arg, W_App) or isinstance(arg, W_ForAll)))
-            or (idx > 0 and (isinstance(arg, W_FunBase) or isinstance(arg, W_App)))
+            (idx == 0 and (isinstance(arg, App) or isinstance(arg, ForAll)))
+            or (idx > 0 and (isinstance(arg, FunBase) or isinstance(arg, App)))
         )
         arg_fmt = _sub_expr(marker, arg, constants, bvar_env)
         if needs_parens:
@@ -689,32 +689,32 @@ def _format_app(expr, constants, marker, bvar_env):
 
 
 def format_expr(expr, constants, marker, bvar_env=None):
-    """Build a ``Format`` document for any `W_Expr`."""
-    if isinstance(expr, W_App):
+    """Build a ``Format`` document for any `Expr`."""
+    if isinstance(expr, App):
         return _format_app(expr, constants, marker, bvar_env)
-    if isinstance(expr, W_Const):
+    if isinstance(expr, Const):
         return name_with_levels_format(expr.name, [])
-    if isinstance(expr, W_BVar):
+    if isinstance(expr, BVar):
         env_len = 0 if bvar_env is None else len(bvar_env)
         if expr.id < env_len:
             b = bvar_env[env_len - 1 - expr.id]
             return _format.text(BINDER_NAME, b.name.user_name().str())
         return _format.text(BINDER_NAME, "#%d" % (expr.id - env_len))
-    if isinstance(expr, W_FVar):
+    if isinstance(expr, FVar):
         return _format.text(BINDER_NAME, expr.str())
-    if isinstance(expr, W_ForAll):
+    if isinstance(expr, ForAll):
         return _format_forall(expr, constants, marker, bvar_env)
-    if isinstance(expr, W_Lambda):
+    if isinstance(expr, Lambda):
         return _format_lambda(expr, constants, marker, bvar_env)
-    if isinstance(expr, W_Sort):
+    if isinstance(expr, Sort):
         return _format.text(SORT, expr.str())
-    if isinstance(expr, W_Let):
+    if isinstance(expr, Let):
         return _format_let(expr, constants, marker, bvar_env)
-    if isinstance(expr, W_Proj):
+    if isinstance(expr, Proj):
         return _format_proj(expr, constants, marker, bvar_env)
-    if isinstance(expr, W_LitNat):
+    if isinstance(expr, LitNat):
         return _format.text(LITERAL, expr.str())
-    if isinstance(expr, W_LitStr):
+    if isinstance(expr, LitStr):
         return _format.text(LITERAL, expr.str())
     return _format.text(PLAIN, expr.str())
 
@@ -766,32 +766,32 @@ def _constructor_format(ctor_decl, inductive, constants, marker):
 
 
 def format_decl(decl, constants, marker):
-    """Build a ``Format`` document for any `W_Declaration`."""
-    wk = decl.w_kind
-    if isinstance(wk, W_Definition):
+    """Build a ``Format`` document for any `Declaration`."""
+    wk = decl.kind
+    if isinstance(wk, Definition):
         return _decl_with_value_format(
             "def", decl.name, decl.levels, decl.type, wk.value,
             constants, marker,
         )
-    if isinstance(wk, W_Theorem):
+    if isinstance(wk, Theorem):
         value = wk.value
         assert value is not None
         return _decl_with_value_format(
             "theorem", decl.name, decl.levels, decl.type, value,
             constants, marker,
         )
-    if isinstance(wk, W_Opaque):
+    if isinstance(wk, Opaque):
         value = wk.value
         assert value is not None
         return _decl_with_value_format(
             "def", decl.name, decl.levels, decl.type, value,
             constants, marker,
         )
-    if isinstance(wk, W_Axiom) or isinstance(wk, W_Quotient):
+    if isinstance(wk, Axiom) or isinstance(wk, Quotient):
         return _decl_signature_format(
             "axiom", decl.name, decl.levels, decl.type, constants, marker,
         )
-    if isinstance(wk, W_Inductive):
+    if isinstance(wk, Inductive):
         parts = [_decl_signature_format(
             "inductive", decl.name, decl.levels, decl.type, constants, marker,
         )]
@@ -799,11 +799,11 @@ def format_decl(decl, constants, marker):
             parts.append(_format.text(PLAIN, "\n"))
             parts.append(_constructor_format(each, wk, constants, marker))
         return _format.concat(parts)
-    if isinstance(wk, W_Constructor):
+    if isinstance(wk, Constructor):
         return _decl_signature_format(
             "constructor", decl.name, decl.levels, decl.type, constants, marker,
         )
-    if isinstance(wk, W_Recursor):
+    if isinstance(wk, Recursor):
         return _decl_signature_format(
             "recursor", decl.name, decl.levels, decl.type, constants, marker,
         )
@@ -836,9 +836,9 @@ def decl_tokens(decl, constants, mark=None, span_holder=None):
 
 def tokens(obj, constants, mark=None, span_holder=None):
     """Generic entry point for tests / interactive callers."""
-    if isinstance(obj, W_Expr):
+    if isinstance(obj, Expr):
         return expr_tokens(obj, constants, mark=mark, span_holder=span_holder)
-    if isinstance(obj, W_Declaration):
+    if isinstance(obj, Declaration):
         return decl_tokens(obj, constants, mark=mark, span_holder=span_holder)
     if isinstance(obj, Name):
         return name_tokens(obj, constants, mark=mark, span_holder=span_holder)

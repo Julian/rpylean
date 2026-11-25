@@ -40,23 +40,23 @@ from rpylean.objects import (
     NAT_OP_SUB as OP_SUB,
     NAT_OP_XOR as OP_XOR,
     NAT_ZERO,
-    W_App,
-    W_BVar,
-    W_Const,
-    W_Constructor,
-    W_Definition,
-    W_Lambda,
-    W_Let,
-    W_LitNat,
-    W_LitStr,
-    W_Proj,
-    W_Recursor,
+    App,
+    BVar,
+    Const,
+    Constructor,
+    Definition,
+    Lambda,
+    Let,
+    LitNat,
+    LitStr,
+    Proj,
+    Recursor,
     _BOOL_FALSE,
     _BOOL_TRUE,
     _CANON_BIT,
     _NAT_REC_NAME,
     _NAT_SUCC_NAME,
-    _mk_w_litnat,
+    _mk_litnat,
     nat_op_bigint,
     nat_op_id,
     syntactic_eq,
@@ -980,12 +980,12 @@ class CodeCache(object):
         if node is not None:
             return node
         name = const.name
-        if name.syntactic_eq(W_App._QUOT_LIFT):
+        if name.syntactic_eq(App._QUOT_LIFT):
             if len(const.levels) != 2:
                 raise _EvalBail()
             self._consts[const] = _C_QUOT_LIFT
             return _C_QUOT_LIFT
-        if name.syntactic_eq(W_App._QUOT_MK):
+        if name.syntactic_eq(App._QUOT_MK):
             if len(const.levels) != 1:
                 raise _EvalBail()
             node = CCtor(
@@ -1004,8 +1004,8 @@ class CodeCache(object):
             return _C_OPAQUE
         if len(decl.levels) != len(const.levels):
             raise _EvalBail()
-        kind = decl.w_kind
-        if isinstance(kind, W_Constructor):
+        kind = decl.kind
+        if isinstance(kind, Constructor):
             tag_kind = CTOR_NORMAL
             if name.syntactic_eq(_BOOL_TRUE.name):
                 tag_kind = CTOR_BOOL_TRUE
@@ -1025,7 +1025,7 @@ class CodeCache(object):
             )
             self._consts[const] = node
             return node
-        if isinstance(kind, W_Recursor):
+        if isinstance(kind, Recursor):
             level_subst = None
             if decl.levels:
                 level_subst = {}
@@ -1044,8 +1044,8 @@ class CodeCache(object):
                 if cdecl is None:
                     is_simple = False
                 else:
-                    ckind = cdecl.w_kind
-                    if not isinstance(ckind, W_Constructor):
+                    ckind = cdecl.kind
+                    if not isinstance(ckind, Constructor):
                         is_simple = False
                     elif (ckind.cidx != i
                             or self._intern_id(self._induct_ids, ckind.induct) != ind_id):
@@ -1078,7 +1078,7 @@ class CodeCache(object):
                 del self._consts[const]
                 raise
             return node
-        if isinstance(kind, W_Definition):
+        if isinstance(kind, Definition):
             target = kind.get_delta_reduce_target()
             if target is not None:
                 op_id = nat_op_id(name)
@@ -1090,17 +1090,17 @@ class CodeCache(object):
 
     def _compile_leaf(self, e, level_subst):
         cls = e.__class__
-        if cls is W_BVar:
-            assert isinstance(e, W_BVar)
+        if cls is BVar:
+            assert isinstance(e, BVar)
             return _mk_bvar(e.id)
-        if cls is W_LitNat:
-            assert isinstance(e, W_LitNat)
+        if cls is LitNat:
+            assert isinstance(e, LitNat)
             return CVal(mk_const_nat_from_bigint(e.val))
-        if cls is W_LitStr:
-            assert isinstance(e, W_LitStr)
+        if cls is LitStr:
+            assert isinstance(e, LitStr)
             return CVal(self.litstr_val(e))
-        if cls is W_Const:
-            assert isinstance(e, W_Const)
+        if cls is Const:
+            assert isinstance(e, Const)
             c = _subst_const_levels(e, level_subst)
             node = self.const_node(c)
             if isinstance(node, CCtor) and node.singleton_val is not None:
@@ -1114,8 +1114,8 @@ class CodeCache(object):
             return def_node.body
         decl = def_node.decl
         const = def_node.const
-        kind = decl.w_kind
-        assert isinstance(kind, W_Definition)
+        kind = decl.kind
+        assert isinstance(kind, Definition)
         target = kind.get_delta_reduce_target()
         assert target is not None
         level_subst = None
@@ -1132,7 +1132,7 @@ class CodeCache(object):
 
     @jit.dont_look_inside
     def compile_wexpr(self, expr, level_subst):
-        """Iteratively compile a `W_Expr` DAG into immutable `CodeNode`s."""
+        """Iteratively compile a `Expr` DAG into immutable `CodeNode`s."""
         memo = r_dict(_expr_is, _expr_id_hash)
         return self._compile_wexpr_iter(expr, level_subst, memo)
 
@@ -1149,11 +1149,11 @@ class CodeCache(object):
                 continue
             if st == 0:
                 cls = e.__class__
-                if cls is W_App:
+                if cls is App:
                     # Flatten the entire spine iteratively.
                     cur = e
                     rev_args = []
-                    while isinstance(cur, W_App):
+                    while isinstance(cur, App):
                         rev_args.append(cur.arg)
                         cur = cur.fn
                     stack_expr.append(e)
@@ -1165,15 +1165,15 @@ class CodeCache(object):
                         if a not in memo:
                             stack_expr.append(a)
                             stack_state.append(0)
-                elif cls is W_Lambda:
-                    assert isinstance(e, W_Lambda)
+                elif cls is Lambda:
+                    assert isinstance(e, Lambda)
                     stack_expr.append(e)
                     stack_state.append(1)
                     if e.body not in memo:
                         stack_expr.append(e.body)
                         stack_state.append(0)
-                elif cls is W_Let:
-                    assert isinstance(e, W_Let)
+                elif cls is Let:
+                    assert isinstance(e, Let)
                     stack_expr.append(e)
                     stack_state.append(1)
                     if e.value not in memo:
@@ -1182,8 +1182,8 @@ class CodeCache(object):
                     if e.body not in memo:
                         stack_expr.append(e.body)
                         stack_state.append(0)
-                elif cls is W_Proj:
-                    assert isinstance(e, W_Proj)
+                elif cls is Proj:
+                    assert isinstance(e, Proj)
                     stack_expr.append(e)
                     stack_state.append(1)
                     if e.struct_expr not in memo:
@@ -1193,10 +1193,10 @@ class CodeCache(object):
                     memo[e] = self._compile_leaf(e, level_subst)
             else:
                 cls = e.__class__
-                if cls is W_App:
+                if cls is App:
                     cur = e
                     rev_args = []
-                    while isinstance(cur, W_App):
+                    while isinstance(cur, App):
                         rev_args.append(cur.arg)
                         cur = cur.fn
                     fn_node = memo[cur]
@@ -1220,17 +1220,17 @@ class CodeCache(object):
                         memo[e] = _wrap_closed(
                             node, e.loose_bvar_range() == 0 and not e.has_fvar(),
                         )
-                elif cls is W_Lambda:
-                    assert isinstance(e, W_Lambda)
+                elif cls is Lambda:
+                    assert isinstance(e, Lambda)
                     memo[e] = CLam(memo[e.body])
-                elif cls is W_Let:
-                    assert isinstance(e, W_Let)
+                elif cls is Let:
+                    assert isinstance(e, Let)
                     node = CLet(memo[e.value], memo[e.body])
                     memo[e] = _wrap_closed(
                         node, e.loose_bvar_range() == 0 and not e.has_fvar(),
                     )
-                elif cls is W_Proj:
-                    assert isinstance(e, W_Proj)
+                elif cls is Proj:
+                    assert isinstance(e, Proj)
                     node = CProj(memo[e.struct_expr], e.field_index)
                     memo[e] = _wrap_closed(
                         node, e.loose_bvar_range() == 0 and not e.has_fvar(),
@@ -2235,9 +2235,9 @@ def eval_closed_scalar(machine, h):
     except _EvalBail:
         return 0
     if isinstance(val, VSmallNat):
-        return machine.store.leaf_for(_mk_w_litnat(rbigint.fromint(val.n)))
+        return machine.store.leaf_for(_mk_litnat(rbigint.fromint(val.n)))
     if isinstance(val, VBigNat):
-        return machine.store.leaf_for(_mk_w_litnat(val.big))
+        return machine.store.leaf_for(_mk_litnat(val.big))
     if isinstance(val, VCtor):
         tk = val.ctor_node.tag_kind
         if tk == CTOR_BOOL_TRUE:

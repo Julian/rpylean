@@ -115,7 +115,7 @@ def _decl_visible(current, target):
 
 def constructor_decls(ind, declarations):
     """
-    The constructor `W_Declaration`s of `ind`, in `ctor_names` order.
+    The constructor `Declaration`s of `ind`, in `ctor_names` order.
 
     `ind.constructors` is complete whenever the parser registered this
     inductive (blocks register types and ctors together), but the FFI walk

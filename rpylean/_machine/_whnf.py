@@ -18,18 +18,18 @@ from rpylean._tracer import (
 )
 from rpylean.objects import (
     NAT_ZERO,
-    W_App,
-    W_BVar,
-    W_Const,
-    W_Constructor,
-    W_Definition,
-    W_Inductive,
-    W_Lambda,
-    W_Proj,
-    W_Recursor,
+    App,
+    BVar,
+    Const,
+    Constructor,
+    Definition,
+    Inductive,
+    Lambda,
+    Proj,
+    Recursor,
     _NAT_REC_NAME,
     _NAT_SUCC_NAME,
-    _mk_w_litnat,
+    _mk_litnat,
     nat_binop_value,
 )
 
@@ -216,11 +216,11 @@ class _WhnfMixin(object):
                 if (flags & _LF_RECURSOR) != 0:
                     j = leaf_index(head)
                     const = store.leaves[j]
-                    assert isinstance(const, W_Const)
+                    assert isinstance(const, Const)
                     decl = store.leaf_decl[j]
                     assert decl is not None
-                    dkind = decl.w_kind
-                    assert isinstance(dkind, W_Recursor)
+                    dkind = decl.kind
+                    assert isinstance(dkind, Recursor)
                     mark = store._spine_top
                     store.unapp_push(h)
                     try:
@@ -366,7 +366,7 @@ class _WhnfMixin(object):
         if (self._leaf_flags(h) & _LF_DELTA) == 0:
             return 0
         const = store.leaves[leaf_index(h)]
-        assert isinstance(const, W_Const)
+        assert isinstance(const, Const)
         return self._delta_value(h, const)
 
     @dont_inline
@@ -378,7 +378,7 @@ class _WhnfMixin(object):
             return 0
         j = leaf_index(head)
         const = store.leaves[j]
-        assert isinstance(const, W_Const)
+        assert isinstance(const, Const)
         if self.tc.tracer.recording and self.tc.tracer.writes:
             val = self._delta_value(head, const)
             if val == 0:
@@ -484,14 +484,14 @@ class _WhnfMixin(object):
             decl = self._leaf_decl(head, const)
             if decl is None:
                 return 0
-        dkind = decl.w_kind
-        assert isinstance(dkind, W_Definition)
+        dkind = decl.kind
+        assert isinstance(dkind, Definition)
         cases = dkind._cases_body
         assert cases is not None and cases.m >= 0
         rec_decl = cases.rec_decl
         assert rec_decl is not None
-        rec = rec_decl.w_kind
-        assert isinstance(rec, W_Recursor)
+        rec = rec_decl.kind
+        assert isinstance(rec, Recursor)
         minor_bvars = cases.minor_bvars
         assert minor_bvars is not None
         mark = store._spine_top
@@ -521,7 +521,7 @@ class _WhnfMixin(object):
                     if is_zero:
                         return self._apply_minor_extra(minor, mark, extra)
                     pred = store.leaf_for(
-                        _mk_w_litnat(lit.val.sub(rbigint.fromint(1))),
+                        _mk_litnat(lit.val.sub(rbigint.fromint(1))),
                     )
                     return self._apply_minor_one(minor, pred, mark, extra)
                 major = store.import_term(lit.one_step_constructor())
@@ -537,7 +537,7 @@ class _WhnfMixin(object):
                     return 0
                 cj = leaf_index(ctor_head)
                 ctor = store.leaves[cj]
-                assert isinstance(ctor, W_Const)
+                assert isinstance(ctor, Const)
                 rule = rec.rule_for_ctor(ctor.name)
                 if rule is None:
                     return 0
@@ -549,8 +549,8 @@ class _WhnfMixin(object):
                     return 0
                 ctor_decl = store.leaf_decl[cj]
                 assert ctor_decl is not None
-                ctor_kind = ctor_decl.w_kind
-                assert isinstance(ctor_kind, W_Constructor)
+                ctor_kind = ctor_decl.kind
+                assert isinstance(ctor_kind, Constructor)
                 nf = rule.num_fields
                 lo = n_ctor - (ctor_kind.num_params + nf)
                 hi = n_ctor - 1 - ctor_kind.num_params
@@ -595,13 +595,13 @@ class _WhnfMixin(object):
         (`_DB_PROJ_TAG`) lambda body, or return 0 if neither matches."""
         if m <= 0:
             return 0
-        if isinstance(cur, W_BVar):
+        if isinstance(cur, BVar):
             bid = cur.id
             if 0 <= bid < m and m < (1 << 28):
                 return _DB_BVAR_TAG | (m << 32) | bid
-        elif isinstance(cur, W_Proj) and m < 256:
+        elif isinstance(cur, Proj) and m < 256:
             inner = cur.struct_expr
-            if isinstance(inner, W_BVar):
+            if isinstance(inner, BVar):
                 bid = inner.id
                 if 0 <= bid < m:
                     store = self.store
@@ -630,16 +630,16 @@ class _WhnfMixin(object):
             packed = self._delta_body(head, const, j)
         else:
             decl = self._leaf_decl(head, const)
-            if decl is None or not isinstance(decl.w_kind, W_Definition):
+            if decl is None or not isinstance(decl.kind, Definition):
                 store.leaf_delta_body[j] = -1
                 return 0
-            target = decl.w_kind.get_delta_reduce_target()
+            target = decl.kind.get_delta_reduce_target()
             if target is None:
                 store.leaf_delta_body[j] = -1
                 return 0
             m = 0
             cur = target
-            while isinstance(cur, W_Lambda):
+            while isinstance(cur, Lambda):
                 cur = cur.body
                 m += 1
             fast_packed = self._encode_fast_delta(m, cur)
@@ -650,10 +650,10 @@ class _WhnfMixin(object):
                 return self._unfold_fast(
                     h, head, const, fast_packed, fast_packed >> _DB_TAG_SHIFT,
                 )
-            if (m >= 2 and isinstance(cur, W_App)
+            if (m >= 2 and isinstance(cur, App)
                     and (_s32(store.leaf_head_kind[j]) & _LF_CASES) == 0):
-                dkind = decl.w_kind
-                assert isinstance(dkind, W_Definition)
+                dkind = decl.kind
+                assert isinstance(dkind, Definition)
                 cases = dkind._cases_body
                 if cases is None:
                     cases = init_cases_body(dkind, self.tc.declarations)
@@ -670,7 +670,7 @@ class _WhnfMixin(object):
                     if self.tc.tracer.recording:
                         self.tc.tracer.delta(const.name)
                         self.tc.tracer.beta()
-                    assert isinstance(target, W_Lambda)
+                    assert isinstance(target, Lambda)
                     cur1 = cur if m == 1 else target.body
                     sm = store._spine_top
                     store.spine_push(store.field_b(h))
@@ -705,7 +705,7 @@ class _WhnfMixin(object):
                     cur_n = target
                     k = 0
                     while k < n:
-                        assert isinstance(cur_n, W_Lambda)
+                        assert isinstance(cur_n, Lambda)
                         cur_n = cur_n.body
                         k += 1
                     return store.import_const_subst_buf(const, decl, cur_n, mark, n)
@@ -753,7 +753,7 @@ class _WhnfMixin(object):
 
     @dont_inline
     def _delta_body(self, head, const, j):
-        """Peel leading `W_Lambda` binders from a definition's value before
+        """Peel leading `Lambda` binders from a definition's value before
         importing so fully-applied delta unfolds never import discarded binder
         domain types, and encode argument-picker / projection wrappers directly."""
         store = self.store
@@ -768,10 +768,10 @@ class _WhnfMixin(object):
             store.leaf_delta_body[j] = packed
             return packed
         decl = self._leaf_decl(head, const)
-        if decl is None or not isinstance(decl.w_kind, W_Definition):
+        if decl is None or not isinstance(decl.kind, Definition):
             store.leaf_delta_body[j] = -1
             return -1
-        target = decl.w_kind.get_delta_reduce_target()
+        target = decl.kind.get_delta_reduce_target()
         if target is None:
             store.leaf_delta_body[j] = -1
             return -1
@@ -779,7 +779,7 @@ class _WhnfMixin(object):
             self.tc.tracer.delta(const.name)
         m = 0
         cur = target
-        while isinstance(cur, W_Lambda):
+        while isinstance(cur, Lambda):
             cur = cur.body
             m += 1
         fast_packed = self._encode_fast_delta(m, cur)
@@ -801,8 +801,8 @@ class _WhnfMixin(object):
             return cached if cached > 0 else 0
         decl = self._leaf_decl(head, const)
         val = 0
-        if decl is not None and isinstance(decl.w_kind, W_Definition):
-            target = decl.w_kind.get_delta_reduce_target()
+        if decl is not None and isinstance(decl.kind, Definition):
+            target = decl.kind.get_delta_reduce_target()
             if target is not None:
                 if self.tc.tracer.recording and store.leaf_delta_body[j] == 0:
                     self.tc.tracer.delta(const.name)
@@ -859,7 +859,7 @@ class _WhnfMixin(object):
             if lit is not None:
                 if lit.val.eq(rbigint.fromint(0)):
                     return 0
-                return store.leaf_for(_mk_w_litnat(lit.val.sub(rbigint.fromint(1))))
+                return store.leaf_for(_mk_litnat(lit.val.sub(rbigint.fromint(1))))
             return 0
         if store.kind(h) == KIND_APP:
             if (self._leaf_flags(store.field_a(h)) & _LF_NAT_SUCC) != 0:
@@ -878,7 +878,7 @@ class _WhnfMixin(object):
             mk_const = store.const_leaf(mk_head)
             if mk_const is None or (store._spine_top - mk_mark) != 3:
                 return 0
-            if not mk_const.name.syntactic_eq(W_App._QUOT_MK):
+            if not mk_const.name.syntactic_eq(App._QUOT_MK):
                 return 0
             a = store.spine_arg(mk_mark)
         finally:
@@ -912,7 +912,7 @@ class _WhnfMixin(object):
                         return self._beta_spine_buf(zero_case, mark, major_idx)
                     return store.apply_buf_rev(zero_case, mark, major_idx - 1)
                 pred = store.leaf_for(
-                    _mk_w_litnat(lit.val.sub(rbigint.fromint(1))),
+                    _mk_litnat(lit.val.sub(rbigint.fromint(1))),
                 )
                 rec_prefix = store.field_a(h)
                 step = major_idx
@@ -963,14 +963,14 @@ class _WhnfMixin(object):
                 return 0
             cj = leaf_index(ctor_head)
             ctor = store.leaves[cj]
-            assert isinstance(ctor, W_Const)
+            assert isinstance(ctor, Const)
             rule = rec.rule_for_ctor(ctor.name)
             if rule is None:
                 return 0
             ctor_decl = store.leaf_decl[cj]
             assert ctor_decl is not None
-            ctor_kind = ctor_decl.w_kind
-            assert isinstance(ctor_kind, W_Constructor)
+            ctor_kind = ctor_decl.kind
+            assert isinstance(ctor_kind, Constructor)
 
             total = rec.num_params + rec.num_motives + rec.num_minors
             assert total >= 0
@@ -1116,7 +1116,7 @@ class _WhnfMixin(object):
             decl = get_decl(self.tc.declarations, const.name)
         k = 0
         cur = rule.rhs
-        while k < max_strip and isinstance(cur, W_Lambda):
+        while k < max_strip and isinstance(cur, Lambda):
             cur = cur.body
             k += 1
         body_h = self.store.import_const_term(const, decl, cur)
@@ -1144,15 +1144,15 @@ class _WhnfMixin(object):
             if tracer.recording:
                 tracer.klike(KLIKE_BAIL_MUTUAL)
             return 0
-        ind_kind = get_decl(tc.declarations, rec.all[0]).w_kind
-        assert isinstance(ind_kind, W_Inductive)
+        ind_kind = get_decl(tc.declarations, rec.all[0]).kind
+        assert isinstance(ind_kind, Inductive)
         if len(ind_kind.ctor_names) != 1:
             if tracer.recording:
                 tracer.klike(KLIKE_BAIL_CTORS)
             return 0
         ctor_decl = get_decl(tc.declarations, ind_kind.ctor_names[0])
-        ctor_kind = ctor_decl.w_kind
-        assert isinstance(ctor_kind, W_Constructor)
+        ctor_kind = ctor_decl.kind
+        assert isinstance(ctor_kind, Constructor)
         ctor = store.leaf_for(ctor_decl.name.const(old_const.levels))
         i = n - 1
         stop = n - 1 - ctor_kind.num_params
@@ -1182,15 +1182,15 @@ class _WhnfMixin(object):
         ind_decl = find_decl(tc.declarations, induct_name)
         if ind_decl is None:
             return 0
-        ind = ind_decl.w_kind
-        if not isinstance(ind, W_Inductive):
+        ind = ind_decl.kind
+        if not isinstance(ind, Inductive):
             return 0
         if not ind.is_non_recursive_structure():
             return 0
         head_const = store.const_leaf(store.head(major))
         if head_const is not None:
             head_decl = find_decl(tc.declarations, head_const.name)
-            if head_decl is not None and head_decl.w_kind.is_constructor():
+            if head_decl is not None and head_decl.kind.is_constructor():
                 return 0
         e_type = self.whnf(self.infer(major, False))
         type_head, type_args = store.unapp(e_type)
@@ -1200,8 +1200,8 @@ class _WhnfMixin(object):
         if not type_const.name.syntactic_eq(induct_name):
             return 0
         ctor_decl = constructor_decls(ind, tc.declarations)[0]
-        ctor_kind = ctor_decl.w_kind
-        assert isinstance(ctor_kind, W_Constructor)
+        ctor_kind = ctor_decl.kind
+        assert isinstance(ctor_kind, Constructor)
         num_params = ctor_kind.num_params
         n = len(type_args)
         if n < num_params:
@@ -1255,7 +1255,7 @@ def _install_nat_reducers(machine_cls):
             if (self._leaf_flags(head) & _LF_NAT_BINOP) == 0:
                 return 0
             const = store.leaves[leaf_index(head)]
-            assert isinstance(const, W_Const)
+            assert isinstance(const, Const)
             if eval_args:
                 v1 = self._nat_value(self._whnf_nat_arg(store.field_b(fn)))
             else:

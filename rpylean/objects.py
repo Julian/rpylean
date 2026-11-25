@@ -145,9 +145,9 @@ def name_dict():
 #     one ``dict.get``, and a few ``is``-checks — every step
 #     constant-foldable when the components are promoted.
 #
-# Two primitive-keyed exceptions: ``W_BVar`` (small ``int`` index ─
-# preallocated array fast path) and ``W_LitStr`` (``str`` value ─
-# native ``dict[str, ...]``). ``W_LitNat`` mixes both: a preallocated
+# Two primitive-keyed exceptions: ``BVar`` (small ``int`` index ─
+# preallocated array fast path) and ``LitStr`` (``str`` value ─
+# native ``dict[str, ...]``). ``LitNat`` mixes both: a preallocated
 # array for the small-nat fast path, plus a string-keyed dict for big
 # nats.
 
@@ -160,10 +160,10 @@ _HASH_MASK = 0x7FFFFFFF
 
 # The `* 1000003 ^` mixing step is CPython's tuple-hash primitive,
 # inlined here so we can combine already-precomputed `_hash` slots
-# from W_Expr / W_Level / Name fields without allocating a tuple per
+# from Expr / Level / Name fields without allocating a tuple per
 # call (which `compute_hash((a, b))` would). Keep `_HASH_MASK` applied
 # only at the boundary of the public `_mixN` helpers; intermediate
-# accumulators in loops (see `_mk_w_const`) skip the mask to preserve
+# accumulators in loops (see `_mk_const`) skip the mask to preserve
 # entropy across steps.
 
 def _mix1(a):
@@ -176,61 +176,61 @@ def _mix2(a, b):
 
 # ---- Primitive-keyed tables ---------------------------------------------
 
-_W_BVAR_PREALLOC = 1024
-_W_BVAR_ARRAY = [None] * _W_BVAR_PREALLOC  # type: list  # filled lazily
-_W_BVAR_BIG = {}  # int -> W_BVar (idx >= _W_BVAR_PREALLOC)
+_BVAR_PREALLOC = 1024
+_BVAR_ARRAY = [None] * _BVAR_PREALLOC  # type: list  # filled lazily
+_BVAR_BIG = {}  # int -> BVar (idx >= _BVAR_PREALLOC)
 
 
-def _mk_w_bvar(idx):
-    if 0 <= idx < _W_BVAR_PREALLOC:
-        existing = _W_BVAR_ARRAY[idx]
+def _mk_bvar(idx):
+    if 0 <= idx < _BVAR_PREALLOC:
+        existing = _BVAR_ARRAY[idx]
         if existing is not None:
             return existing
-        e = W_BVar(idx)
-        _W_BVAR_ARRAY[idx] = e
+        e = BVar(idx)
+        _BVAR_ARRAY[idx] = e
         return e
-    existing = _W_BVAR_BIG.get(idx, None)
+    existing = _BVAR_BIG.get(idx, None)
     if existing is not None:
         return existing
-    e = W_BVar(idx)
-    _W_BVAR_BIG[idx] = e
+    e = BVar(idx)
+    _BVAR_BIG[idx] = e
     return e
 
 
-_W_LITSTR_TABLE = {}  # str -> W_LitStr
+_LITSTR_TABLE = {}  # str -> LitStr
 
 
-def _mk_w_litstr(val):
-    existing = _W_LITSTR_TABLE.get(val, None)
+def _mk_litstr(val):
+    existing = _LITSTR_TABLE.get(val, None)
     if existing is not None:
         return existing
-    e = W_LitStr(val)
-    _W_LITSTR_TABLE[val] = e
+    e = LitStr(val)
+    _LITSTR_TABLE[val] = e
     return e
 
 
-_W_LITNAT_PREALLOC = 1024
-_W_LITNAT_ARRAY = [None] * _W_LITNAT_PREALLOC  # filled lazily
-_W_LITNAT_BIG = {}  # str(val) -> W_LitNat (big nats only)
+_LITNAT_PREALLOC = 1024
+_LITNAT_ARRAY = [None] * _LITNAT_PREALLOC  # filled lazily
+_LITNAT_BIG = {}  # str(val) -> LitNat (big nats only)
 
 
-def _mk_w_litnat(val):
+def _mk_litnat(val):
     # Small fast path: nats that fit in a native int are pre-arrayed.
-    if val.int_le(_W_LITNAT_PREALLOC - 1):
+    if val.int_le(_LITNAT_PREALLOC - 1):
         i = val.toint()
         if i >= 0:
-            existing = _W_LITNAT_ARRAY[i]
+            existing = _LITNAT_ARRAY[i]
             if existing is not None:
                 return existing
-            e = W_LitNat(val)
-            _W_LITNAT_ARRAY[i] = e
+            e = LitNat(val)
+            _LITNAT_ARRAY[i] = e
             return e
     key = val.str()
-    existing = _W_LITNAT_BIG.get(key, None)
+    existing = _LITNAT_BIG.get(key, None)
     if existing is not None:
         return existing
-    e = W_LitNat(val)
-    _W_LITNAT_BIG[key] = e
+    e = LitNat(val)
+    _LITNAT_BIG[key] = e
     return e
 
 
@@ -289,8 +289,8 @@ class _NumNameTable(_OpenNameTable):
 
 _STR_NAME_TABLE = _StrNameTable(1 << 12)
 _NUM_NAME_TABLE = _NumNameTable(1 << 12)
-_EMPTY_LEVELS = []         # shared empty list[W_Level] for monomorphic W_Const
-_EMPTY_LEVEL_NAMES = []    # shared empty list[Name] for monomorphic W_Declaration
+_EMPTY_LEVELS = []         # shared empty list[Level] for monomorphic Const
+_EMPTY_LEVEL_NAMES = []    # shared empty list[Name] for monomorphic Declaration
 # The expression tables map each content hash to a single node — on a
 # collision the newest node simply takes the slot. Losing the displaced
 # node only costs sharing (a future structurally-equal request allocates
@@ -303,21 +303,21 @@ _EMPTY_LEVEL_NAMES = []    # shared empty list[Name] for monomorphic W_Declarati
 _CONST_CACHE_SIZE = 1 << 16
 _CONST_CACHE_MASK = _CONST_CACHE_SIZE - 1
 _CONST_CACHE = [None] * _CONST_CACHE_SIZE
-_INTERN_W_SORT = {}        # int -> list[W_Sort]
-_INTERN_LEVEL_SUCC = {}    # int -> list[W_LevelSucc]
-_INTERN_LEVEL_MAX = {}     # int -> list[W_LevelMax]
-_INTERN_LEVEL_IMAX = {}    # int -> list[W_LevelIMax]
-_INTERN_LEVEL_PARAM = {}   # int -> list[W_LevelParam]
+_INTERN_SORT = {}        # int -> list[Sort]
+_INTERN_LEVEL_SUCC = {}    # int -> list[LevelSucc]
+_INTERN_LEVEL_MAX = {}     # int -> list[LevelMax]
+_INTERN_LEVEL_IMAX = {}    # int -> list[LevelIMax]
+_INTERN_LEVEL_PARAM = {}   # int -> list[LevelParam]
 # NOT hash-consed (see comments by their `_mk_*` factories):
-#   * W_App / W_Proj / W_Let — `lean4export` already DAG-shares parsed terms
+#   * App / Proj / Let — `lean4export` already DAG-shares parsed terms
 #     by `ie` index and `TermStore` hash-conses them per declaration; keeping
 #     strong refs in global dicts pinned dead theorem proofs across Mathlib.
-#   * W_Lambda / W_ForAll — their binders can't be interned (below).
+#   * Lambda / ForAll — their binders can't be interned (below).
 #   * Binder — `_fvar` is *per-binding-position* mutable state that
 #     interning would silently share across distinct positions.
 
 
-# A process-global monotonic id stamped on every `W_Expr` at
+# A process-global monotonic id stamped on every `Expr` at
 # construction: a cheap, stable per-node integer for identity-keyed
 # tables (the machine's import memo), where the GC's identity hash would
 # force a shadow object and an address lookup per node. Two
@@ -449,17 +449,17 @@ def _sort_levels(levels):
 
 
 def _mk_level_succ(parent):
-    assert isinstance(parent, W_Level)
+    assert isinstance(parent, Level)
     h = _mix1(parent.hash())
     bucket = _INTERN_LEVEL_SUCC.get(h, None)
     if bucket is None:
-        e = W_LevelSucc(parent)
+        e = LevelSucc(parent)
         _INTERN_LEVEL_SUCC[h] = [e]
         return e
     for existing in bucket:
         if existing.parent is parent:
             return existing
-    e = W_LevelSucc(parent)
+    e = LevelSucc(parent)
     bucket.append(e)
     return e
 
@@ -479,35 +479,35 @@ def level_imax(lhs, rhs):
 
 
 def _mk_level_max(lhs, rhs):
-    assert isinstance(lhs, W_Level)
-    assert isinstance(rhs, W_Level)
+    assert isinstance(lhs, Level)
+    assert isinstance(rhs, Level)
     h = _mix2(lhs.hash(), rhs.hash())
     bucket = _INTERN_LEVEL_MAX.get(h, None)
     if bucket is None:
-        e = W_LevelMax(lhs, rhs)
+        e = LevelMax(lhs, rhs)
         _INTERN_LEVEL_MAX[h] = [e]
         return e
     for existing in bucket:
         if existing.lhs is lhs and existing.rhs is rhs:
             return existing
-    e = W_LevelMax(lhs, rhs)
+    e = LevelMax(lhs, rhs)
     bucket.append(e)
     return e
 
 
 def _mk_level_imax(lhs, rhs):
-    assert isinstance(lhs, W_Level)
-    assert isinstance(rhs, W_Level)
+    assert isinstance(lhs, Level)
+    assert isinstance(rhs, Level)
     h = _mix2(lhs.hash(), rhs.hash())
     bucket = _INTERN_LEVEL_IMAX.get(h, None)
     if bucket is None:
-        e = W_LevelIMax(lhs, rhs)
+        e = LevelIMax(lhs, rhs)
         _INTERN_LEVEL_IMAX[h] = [e]
         return e
     for existing in bucket:
         if existing.lhs is lhs and existing.rhs is rhs:
             return existing
-    e = W_LevelIMax(lhs, rhs)
+    e = LevelIMax(lhs, rhs)
     bucket.append(e)
     return e
 
@@ -517,38 +517,38 @@ def _mk_level_param(name):
     h = _mix1(name.hash())
     bucket = _INTERN_LEVEL_PARAM.get(h, None)
     if bucket is None:
-        e = W_LevelParam(name)
+        e = LevelParam(name)
         _INTERN_LEVEL_PARAM[h] = [e]
         return e
     for existing in bucket:
         if existing.name is name:
             return existing
-    e = W_LevelParam(name)
+    e = LevelParam(name)
     bucket.append(e)
     return e
 
 
-def _mk_w_sort(level):
-    assert isinstance(level, W_Level)
+def _mk_sort(level):
+    assert isinstance(level, Level)
     h = _mix1(level.hash())
-    bucket = _INTERN_W_SORT.get(h, None)
+    bucket = _INTERN_SORT.get(h, None)
     if bucket is None:
-        e = W_Sort(level)
-        _INTERN_W_SORT[h] = [e]
+        e = Sort(level)
+        _INTERN_SORT[h] = [e]
         return e
     for existing in bucket:
         if existing.level is level:
             return existing
-    e = W_Sort(level)
+    e = Sort(level)
     bucket.append(e)
     return e
 
 
-def _mk_w_const(name, levels):
+def _mk_const(name, levels):
     assert isinstance(name, Name)
     h = name.hash()
     for lvl in levels:
-        assert isinstance(lvl, W_Level)
+        assert isinstance(lvl, Level)
         h = (h * 1000003) ^ lvl.hash()
     slot = (h ^ (h >> 16)) & _CONST_CACHE_MASK
     existing = _CONST_CACHE[slot]
@@ -562,14 +562,14 @@ def _mk_w_const(name, levels):
                     break
             if match:
                 return existing
-    e = W_Const(name=name, levels=levels)
+    e = Const(name=name, levels=levels)
     _CONST_CACHE[slot] = e
     return e
 
 
-def _mk_w_const1(name, l0):
+def _mk_const1(name, l0):
     assert isinstance(name, Name)
-    assert isinstance(l0, W_Level)
+    assert isinstance(l0, Level)
     h = (name.hash() * 1000003) ^ l0.hash()
     slot = (h ^ (h >> 16)) & _CONST_CACHE_MASK
     existing = _CONST_CACHE[slot]
@@ -577,15 +577,15 @@ def _mk_w_const1(name, l0):
         el = existing.levels
         if len(el) == 1 and el[0] is l0:
             return existing
-    e = W_Const(name=name, levels=[l0])
+    e = Const(name=name, levels=[l0])
     _CONST_CACHE[slot] = e
     return e
 
 
-def _mk_w_const2(name, l0, l1):
+def _mk_const2(name, l0, l1):
     assert isinstance(name, Name)
-    assert isinstance(l0, W_Level)
-    assert isinstance(l1, W_Level)
+    assert isinstance(l0, Level)
+    assert isinstance(l1, Level)
     h = (((name.hash() * 1000003) ^ l0.hash()) * 1000003) ^ l1.hash()
     slot = (h ^ (h >> 16)) & _CONST_CACHE_MASK
     existing = _CONST_CACHE[slot]
@@ -593,7 +593,7 @@ def _mk_w_const2(name, l0, l1):
         el = existing.levels
         if len(el) == 2 and el[0] is l0 and el[1] is l1:
             return existing
-    e = W_Const(name=name, levels=[l0, l1])
+    e = Const(name=name, levels=[l0, l1])
     _CONST_CACHE[slot] = e
     return e
 
@@ -604,7 +604,7 @@ def _mk_w_const2(name, l0, l1):
 
 # Binders are NOT hash-consed. Each `Binder` instance carries a
 # mutable `_fvar` slot used by `binder.fvar()` to hand out a stable
-# `W_FVar` for that *binding occurrence*. Interning would collapse two
+# `FVar` for that *binding occurrence*. Interning would collapse two
 # distinct binding positions that happen to share `(name, type)` into
 # one instance, so both positions would receive the *same* FVar — the
 # type-checker uses FVar identity to distinguish enclosing binders, so
@@ -627,58 +627,58 @@ def _mk_binder_strict_implicit(name, type):
     return Binder(name, type, style=_BINDER_STRICT_IMPLICIT)
 
 
-# W_App is hash-consed via `_INTERN_W_APP`. Its fields (`fn`, `arg`)
-# are themselves W_Exprs, mostly drawn from already-interned classes
-# (`W_Const`, `W_Sort`, `W_Proj`, …) or from other interned W_Apps,
+# App is hash-consed via `_INTERN_APP`. Its fields (`fn`, `arg`)
+# are themselves Exprs, mostly drawn from already-interned classes
+# (`Const`, `Sort`, `Proj`, …) or from other interned Apps,
 # so identity-keyed bucket lookup finds duplicates reliably during
 # reduction (the case `assemble*`-family `init.ndjson` decls hit).
 #
-# W_Lambda / W_ForAll have no intern table: their binders carry a
+# Lambda / ForAll have no intern table: their binders carry a
 # mutable `_fvar` slot used by `binder.fvar()` to hand out a stable
 # FVar for that *binding occurrence*, so binders themselves can't be
 # interned (see the comment by `_mk_binder_default`).
 
 def _mk_app(fn, arg):
-    """Allocate a `W_App(fn, arg)`."""
-    assert isinstance(fn, W_Expr)
-    assert isinstance(arg, W_Expr)
-    return W_App(fn, arg)
+    """Allocate a `App(fn, arg)`."""
+    assert isinstance(fn, Expr)
+    assert isinstance(arg, Expr)
+    return App(fn, arg)
 
 
-def _mk_w_lambda(binder, body):
-    return W_Lambda(binder, body)
+def _mk_lambda(binder, body):
+    return Lambda(binder, body)
 
 
-def _mk_w_forall(binder, body):
-    return W_ForAll(binder, body)
+def _mk_forall(binder, body):
+    return ForAll(binder, body)
 
 
 @always_inline
-def _mk_w_lambda_flat(name, style, btype, body):
-    e = instantiate(W_Lambda)
+def _mk_lambda_flat(name, style, btype, body):
+    e = instantiate(Lambda)
     e._init_flat(name, btype, body, style, None)
     return e
 
 
 @always_inline
-def _mk_w_forall_flat(name, style, btype, body):
-    e = instantiate(W_ForAll)
+def _mk_forall_flat(name, style, btype, body):
+    e = instantiate(ForAll)
     e._init_flat(name, btype, body, style, None)
     return e
 
 
-def _mk_w_proj(struct_name, field_index, struct_expr):
+def _mk_proj(struct_name, field_index, struct_expr):
     assert isinstance(struct_name, Name)
-    assert isinstance(struct_expr, W_Expr)
-    return W_Proj(struct_name, field_index, struct_expr)
+    assert isinstance(struct_expr, Expr)
+    return Proj(struct_name, field_index, struct_expr)
 
 
-def _mk_w_let(name, type, value, body):
+def _mk_let(name, type, value, body):
     assert isinstance(name, Name)
-    assert isinstance(type, W_Expr)
-    assert isinstance(value, W_Expr)
-    assert isinstance(body, W_Expr)
-    return W_Let(name=name, type=type, value=value, body=body)
+    assert isinstance(type, Expr)
+    assert isinstance(value, Expr)
+    assert isinstance(body, Expr)
+    return Let(name=name, type=type, value=value, body=body)
 
 
 class Name(_Item):
@@ -900,7 +900,7 @@ class Name(_Item):
         """Construct the cached universe-monomorphic constant for this name."""
         c = self._empty_const
         if c is None:
-            c = W_Const(name=self, levels=_EMPTY_LEVELS)
+            c = Const(name=self, levels=_EMPTY_LEVELS)
             self._empty_const = c
         return c
 
@@ -911,17 +911,17 @@ class Name(_Item):
         """
         if levels is None or len(levels) == 0:
             return self.const_empty()
-        return _mk_w_const(self, levels)
+        return _mk_const(self, levels)
 
-    def declaration(self, type, w_kind, levels=None, safety=SAFETY_SAFE):
+    def declaration(self, type, kind, levels=None, safety=SAFETY_SAFE):
         """
         Make a declaration with this name.
         """
-        return W_Declaration(
+        return Declaration(
             name=self,
             type=type,
             levels=_EMPTY_LEVEL_NAMES if (levels is None or len(levels) == 0) else levels,
-            w_kind=w_kind,
+            kind=kind,
             safety=safety,
         )
 
@@ -930,14 +930,14 @@ class Name(_Item):
         """
         Make a constructor declaration with this name.
         """
-        constructor = W_Constructor(
+        constructor = Constructor(
             num_params=num_params,
             num_fields=num_fields,
             cidx=cidx,
             induct=self.parent if induct is None else induct,
         )
         return self.declaration(
-            type=type, w_kind=constructor, levels=levels,
+            type=type, kind=constructor, levels=levels,
             safety=_safety_of(is_unsafe),
         )
 
@@ -963,7 +963,7 @@ class Name(_Item):
         to ``[self]`` for a non-mutual inductive. Matches Lean's
         ``InductiveVal.all``.
         """
-        inductive = W_Inductive(
+        inductive = Inductive(
             name=self,
             all=[self] if all is None else all,
             constructors=[] if constructors is None else constructors,
@@ -976,7 +976,7 @@ class Name(_Item):
             ctor_names=ctor_names,
         )
         return self.declaration(
-            type=type, w_kind=inductive, levels=levels,
+            type=type, kind=inductive, levels=levels,
             safety=_safety_of(is_unsafe),
         )
 
@@ -1003,40 +1003,40 @@ class Name(_Item):
         ``all`` lists the members of the definition's mutual block when
         it has one (`DefinitionVal.all`).
         """
-        definition = W_Definition(value=value, hint=hint, all=all)
-        return self.declaration(type=type, w_kind=definition, levels=levels,
+        definition = Definition(value=value, hint=hint, all=all)
+        return self.declaration(type=type, kind=definition, levels=levels,
                                 safety=safety)
 
     def opaque(self, type, value, levels=None, is_unsafe=False):
         """
         Make an opaque declaration with this name.
         """
-        opaque = W_Opaque(value=value)
-        return self.declaration(type=type, w_kind=opaque, levels=levels,
+        opaque = Opaque(value=value)
+        return self.declaration(type=type, kind=opaque, levels=levels,
                                 safety=_safety_of(is_unsafe))
 
     def axiom(self, type, levels=None, is_unsafe=False):
         """
         Make an axiom with this name.
         """
-        return self.declaration(type=type, w_kind=W_Axiom(), levels=levels,
+        return self.declaration(type=type, kind=Axiom(), levels=levels,
                                 safety=_safety_of(is_unsafe))
 
     def quotient(self, type, kind, levels=None):
         """
         Make a Quot kernel-axiom declaration with this name.
-        ``kind`` is one of the ``W_Quotient.KIND_*`` constants
+        ``kind`` is one of the ``Quotient.KIND_*`` constants
         (type/ctor/lift/ind).
         """
-        return self.declaration(type=type, w_kind=W_Quotient(kind=kind),
+        return self.declaration(type=type, kind=Quotient(kind=kind),
                                 levels=levels)
 
     def theorem(self, type, value, levels=None):
         """
         Make a theorem with this name.
         """
-        theorem = W_Theorem(value=value)
-        return self.declaration(type=type, w_kind=theorem, levels=levels)
+        theorem = Theorem(value=value)
+        return self.declaration(type=type, kind=theorem, levels=levels)
 
     def recursor(
         self,
@@ -1061,7 +1061,7 @@ class Name(_Item):
         """
         if all is None:
             all = [self.parent]
-        recursor = W_Recursor(
+        recursor = Recursor(
             all=all,
             rules=[] if rules is None else rules,
             k=k,
@@ -1071,7 +1071,7 @@ class Name(_Item):
             num_minors=num_minors,
         )
         return self.declaration(
-            type=type, w_kind=recursor, levels=levels,
+            type=type, kind=recursor, levels=levels,
             safety=_safety_of(is_unsafe),
         )
 
@@ -1079,27 +1079,27 @@ class Name(_Item):
         """
         Construct a let expression with this name.
         """
-        return _mk_w_let(self, type, value, body)
+        return _mk_let(self, type, value, body)
 
     def proj(self, field_index, struct_expr):
         """
         Construct a projection with this name.
         """
-        return _mk_w_proj(self, field_index, struct_expr)
+        return _mk_proj(self, field_index, struct_expr)
 
 
     def as_level_param(self):
         """
-        Return this name's `W_LevelParam`. Cached: every reader
+        Return this name's `LevelParam`. Cached: every reader
         (the FFI walker's `read_level` for `Lean.Level.param`, the
         exporter's pre-emit, tests, etc.) sees the same instance,
         so `compute_unique_id`-based dedup in the exporter works
         without a separate name-keyed cache.
 
         Spelled `as_level_param` rather than `level` because the
-        latter would shadow `W_Sort.level` in RPython's annotator
+        latter would shadow `Sort.level` in RPython's annotator
         (both are read as `.level`; the union of an instancemethod
-        PBC and `W_Level` is then unanalysable).
+        PBC and `Level` is then unanalysable).
         """
         if self._level_cache is None:
             self._level_cache = _mk_level_param(self)
@@ -1291,7 +1291,7 @@ class Binder(_Item):
         #: Packs `(position << 2) | style`: the binding position this binder
         #: stands at (shared by `with_type`, carried as its fvar's id) plus
         #: its 2-bit binder style (`_BINDER_*`).
-        self._pos_style = (next(W_FVar._counter) << 2) | style
+        self._pos_style = (next(FVar._counter) << 2) | style
         self._fvar = None
 
     def style(self):
@@ -1338,7 +1338,7 @@ class Binder(_Item):
         """
         fvar = self._fvar
         if fvar is None:
-            fvar = W_FVar(self, self._pos_style >> 2)
+            fvar = FVar(self, self._pos_style >> 2)
             self._fvar = fvar
         return fvar
 
@@ -1397,7 +1397,7 @@ def leq(fn):
 
 
 # Based on https://github.com/gebner/trepplein/blob/c704ffe81941779dacf9efa20a75bf22832f98a9/src/main/scala/trepplein/level.scala#L100
-class W_Level(_Item):
+class Level(_Item):
     _attrs_ = ['_hash', '_normal', '_sort_cache', '_succ_cache', 'has_param']
     _immutable_fields_ = ['_hash', 'has_param']
 
@@ -1408,7 +1408,7 @@ class W_Level(_Item):
     _succ_cache = None
 
     def check_params(self, allowed):
-        """Return the first `W_LevelParam` name not in ``allowed``, or None."""
+        """Return the first `LevelParam` name not in ``allowed``, or None."""
         return None
 
     @elidable
@@ -1510,7 +1510,7 @@ class W_Level(_Item):
         """
         s = self._sort_cache
         if s is None:
-            s = _mk_w_sort(self)
+            s = _mk_sort(self)
             self._sort_cache = s
         return s
 
@@ -1548,9 +1548,9 @@ class W_Level(_Item):
         """
         if self is other:
             return self
-        if isinstance(other, W_LevelZero):
+        if isinstance(other, LevelZero):
             return self
-        if isinstance(other, W_LevelMax):
+        if isinstance(other, LevelMax):
             if syntactic_eq(other.lhs, self) or syntactic_eq(other.rhs, self):
                 return other
         if other.leq(self):
@@ -1566,16 +1566,16 @@ class W_Level(_Item):
         if self is other:
             return self
 
-        if isinstance(other, W_LevelZero):
-            return W_LEVEL_ZERO
-        if syntactic_eq(self, W_LEVEL_ZERO.succ()):
+        if isinstance(other, LevelZero):
+            return LEVEL_ZERO
+        if syntactic_eq(self, LEVEL_ZERO.succ()):
             return other
         if other.is_not_zero():
             return self.max(other)
         return _mk_level_imax(self, other)
 
 
-class W_LevelZero(W_Level):
+class LevelZero(Level):
     _attrs_ = []
 
     def __init__(self):
@@ -1590,12 +1590,12 @@ class W_LevelZero(W_Level):
     def leq(self, other, balance):
         if balance >= 0:
             return True
-        if isinstance(other, W_LevelParam):
+        if isinstance(other, LevelParam):
             return balance >= 0
         return other.gt(self, -balance)
 
     def gt(self, other, balance):
-        if isinstance(other, W_LevelZero):
+        if isinstance(other, LevelZero):
             return balance <= 0
         return False
 
@@ -1618,10 +1618,10 @@ class W_LevelZero(W_Level):
         return other
 
 
-W_LEVEL_ZERO = W_LevelZero()
+LEVEL_ZERO = LevelZero()
 
 
-class W_LevelSucc(W_Level):
+class LevelSucc(Level):
     _attrs_ = ['parent']
     _immutable_fields_ = ['parent']
 
@@ -1630,8 +1630,8 @@ class W_LevelSucc(W_Level):
         self.has_param = parent.has_param
         self._hash = ((parent.hash() * 1000003) ^ 0x53C7) & 0xFFFFFFFF
         if (parent._normal is parent
-                and not isinstance(parent, W_LevelMax)
-                and not isinstance(parent, W_LevelIMax)):
+                and not isinstance(parent, LevelMax)
+                and not isinstance(parent, LevelIMax)):
             self._normal = self
 
     def check_params(self, allowed):
@@ -1689,20 +1689,20 @@ class W_LevelSucc(W_Level):
         return new_parent.succ()
 
     def syntactic_eq(self, other):
-        assert isinstance(other, W_LevelSucc)
+        assert isinstance(other, LevelSucc)
         return syntactic_eq(self.parent, other.parent)
 
     def max(self, other):
         if self is other:
             return self
-        if isinstance(other, W_LevelSucc):
+        if isinstance(other, LevelSucc):
             return self.parent.max(other.parent).succ()
         if syntactic_eq(self.parent, other):
             return self
-        return W_Level.max(self, other)
+        return Level.max(self, other)
 
 
-class W_LevelMax(W_Level):
+class LevelMax(Level):
     _attrs_ = ['lhs', 'rhs']
     _immutable_fields_ = ['lhs', 'rhs']
 
@@ -1737,7 +1737,7 @@ class W_LevelMax(W_Level):
         return 2
 
     def norm_lt_same_kind(self, other):
-        assert isinstance(other, W_LevelMax)
+        assert isinstance(other, LevelMax)
         if not syntactic_eq(self.lhs, other.lhs):
             return self.lhs.norm_lt(other.lhs)
         return self.rhs.norm_lt(other.rhs)
@@ -1760,8 +1760,8 @@ class W_LevelMax(W_Level):
         # >= k; keep the largest explicit one only when nothing does.
         i = 0
         n = len(args)
-        if isinstance(args[i].to_offset()[0], W_LevelZero):
-            while i + 1 < n and isinstance(args[i + 1].to_offset()[0], W_LevelZero):
+        if isinstance(args[i].to_offset()[0], LevelZero):
+            while i + 1 < n and isinstance(args[i + 1].to_offset()[0], LevelZero):
                 i += 1
             explicit = args[i].to_offset()[1]
             j = i + 1
@@ -1830,11 +1830,11 @@ class W_LevelMax(W_Level):
         return new_lhs.max(new_rhs)
 
     def syntactic_eq(self, other):
-        assert isinstance(other, W_LevelMax)
+        assert isinstance(other, LevelMax)
         return syntactic_eq(self.lhs, other.lhs) and syntactic_eq(self.rhs, other.rhs)
 
 
-class W_LevelIMax(W_Level):
+class LevelIMax(Level):
     _attrs_ = ['lhs', 'rhs']
     _immutable_fields_ = ['lhs', 'rhs']
 
@@ -1860,7 +1860,7 @@ class W_LevelIMax(W_Level):
     def leq(self, other, balance):
         # A max on the right may contain this imax outright; look
         # there before decomposing the imax, which loses information.
-        if isinstance(other, W_LevelMax):
+        if isinstance(other, LevelMax):
             if self.leq(other.lhs, balance) or self.leq(other.rhs, balance):
                 return True
         return self.rhs.imax_leq(self, other, balance)
@@ -1872,7 +1872,7 @@ class W_LevelIMax(W_Level):
         return 3
 
     def norm_lt_same_kind(self, other):
-        assert isinstance(other, W_LevelIMax)
+        assert isinstance(other, LevelIMax)
         if not syntactic_eq(self.lhs, other.lhs):
             return self.lhs.norm_lt(other.lhs)
         return self.rhs.norm_lt(other.rhs)
@@ -1882,7 +1882,7 @@ class W_LevelIMax(W_Level):
 
     def normalize_at(self, k):
         result = self.lhs.normalize().imax(self.rhs.normalize())
-        if not isinstance(result, W_LevelIMax):
+        if not isinstance(result, LevelIMax):
             # The imax turned into a max (or a side) that the flattening
             # and sorting of normal forms still has to reach.
             result = result.normalize()
@@ -1910,11 +1910,11 @@ class W_LevelIMax(W_Level):
         return new_lhs.imax(new_rhs)
 
     def syntactic_eq(self, other):
-        assert isinstance(other, W_LevelIMax)
+        assert isinstance(other, LevelIMax)
         return syntactic_eq(self.lhs, other.lhs) and syntactic_eq(self.rhs, other.rhs)
 
 
-class W_LevelParam(W_Level):
+class LevelParam(Level):
     _attrs_ = ['name']
     _immutable_fields_ = ['name']
 
@@ -1935,20 +1935,20 @@ class W_LevelParam(W_Level):
 
     @leq
     def leq(self, other, balance):
-        if isinstance(other, W_LevelZero):
+        if isinstance(other, LevelZero):
             return False
 
-        if isinstance(other, W_LevelParam):
+        if isinstance(other, LevelParam):
             return balance >= 0 and syntactic_eq(self.name, other.name)
-        if isinstance(other, W_LevelMax):
+        if isinstance(other, LevelMax):
             return self.leq(other.lhs, balance) or self.leq(other.rhs, balance)
 
         return other.gt(self, -balance)
 
     def gt(self, other, balance):
-        if isinstance(other, W_LevelZero):
+        if isinstance(other, LevelZero):
             return balance <= 0
-        if isinstance(other, W_LevelParam):
+        if isinstance(other, LevelParam):
             return balance <= 0 and syntactic_eq(self.name, other.name)
         return False
 
@@ -1956,7 +1956,7 @@ class W_LevelParam(W_Level):
         return self.name.str(), 0
 
     def syntactic_eq(self, other):
-        assert isinstance(other, W_LevelParam)
+        assert isinstance(other, LevelParam)
         return syntactic_eq(self.name, other.name)
 
     def is_named(self, name):
@@ -1981,12 +1981,12 @@ class W_LevelParam(W_Level):
         return 4
 
     def norm_lt_same_kind(self, other):
-        assert isinstance(other, W_LevelParam)
+        assert isinstance(other, LevelParam)
         return self.name.str() < other.name.str()
 
     def imax_leq(self, imax, other, balance):
         """Check imax ≤ other by case-splitting on this param."""
-        subst_zero = {self.name: W_LEVEL_ZERO}
+        subst_zero = {self.name: LEVEL_ZERO}
         subst_succ = {self.name: self.succ()}
         return (
             imax.subst_levels(subst_zero).leq(
@@ -1999,7 +1999,7 @@ class W_LevelParam(W_Level):
 
     def imax_gt(self, imax, other, balance):
         """Check other ≤ imax by case-splitting on this param."""
-        subst_zero = {self.name: W_LEVEL_ZERO}
+        subst_zero = {self.name: LEVEL_ZERO}
         subst_succ = {self.name: self.succ()}
         # `gt` carries its offset on the other side from `leq`.
         return (
@@ -2019,14 +2019,14 @@ _LOOSE_MASK = 0x03FFFFFF
 _NON_STYLE_UPPER_MASK = (_LOOSE_MASK << 33) | (1 << 32) | _LP_BIT
 
 
-class W_Expr(_Item):
+class Expr(_Item):
     # Five per-node immutable scalars are packed into one `_packed` word:
     #
     #   bits  0-31 : the content `hash()` (already masked to 32 bits)
     #   bit     32 : `has_fvar` (does any free variable occur)
     #   bits 33-58 : `loose_bvar_range` (largest loose de-Bruijn index + 1)
-    #   bit     59 : `_CANON_BIT` (on `W_Const`/`W_Sort`: levels already normal)
-    #   bits 60-61 : `binder_style` (0..3 on `W_FunBase`, 0 elsewhere)
+    #   bit     59 : `_CANON_BIT` (on `Const`/`Sort`: levels already normal)
+    #   bits 60-61 : `binder_style` (0..3 on `FunBase`, 0 elsewhere)
     #   bit     62 : `has_level_param` (does any universe level param occur)
     #
     # Each was its own machine word before (`_hash`, plus a `_bvar_fvar`
@@ -2057,12 +2057,12 @@ class W_Expr(_Item):
 
     @always_inline
     def has_fvar(self):
-        """Whether any free variable (`W_FVar`) occurs in this term."""
+        """Whether any free variable (`FVar`) occurs in this term."""
         return ((self._packed >> 32) & 1) != 0
 
     @always_inline
     def has_level_param(self):
-        """Whether any universe level parameter (`W_LevelParam`) occurs."""
+        """Whether any universe level parameter (`LevelParam`) occurs."""
         return (self._packed & _LP_BIT) != 0
 
 
@@ -2082,7 +2082,7 @@ class W_Expr(_Item):
         For ``f a b c``, returns ``f``. For non-applications, returns self.
         """
         expr = self
-        while isinstance(expr, W_App):
+        while isinstance(expr, App):
             expr = expr.fn
         return expr
 
@@ -2099,7 +2099,7 @@ class W_Expr(_Item):
         # profiles consistently put `unapp` near the top).
         args = newlist_hint(4)
         expr = self
-        while isinstance(expr, W_App):
+        while isinstance(expr, App):
             args.append(expr.arg)
             expr = expr.fn
         return expr, args
@@ -2130,7 +2130,7 @@ class W_Expr(_Item):
         """The name of the ``index``-th binder, or None."""
         expr = self
         i = 0
-        while isinstance(expr, W_ForAll):
+        while isinstance(expr, ForAll):
             if i == index:
                 return expr.name.user_name().str()
             i += 1
@@ -2138,7 +2138,7 @@ class W_Expr(_Item):
         return None
 
 
-class W_BVar(W_Expr):
+class BVar(Expr):
     _attrs_ = ['id']
     _immutable_fields_ = ['id']
 
@@ -2154,23 +2154,23 @@ class W_BVar(W_Expr):
         return "#%s" % (self.id,)
 
     def syntactic_eq(self, other):
-        assert isinstance(other, W_BVar)
+        assert isinstance(other, BVar)
         return self.id == other.id
 
     def instantiate(self, expr, depth=0):
         if self.id == depth:
             return expr.incr_free_bvars(depth, 0)
         elif self.id > depth:
-            return _mk_w_bvar(self.id - 1)
+            return _mk_bvar(self.id - 1)
         return self
 
     def incr_free_bvars(self, count, depth):
         if self.id >= depth:
-            return _mk_w_bvar(self.id + count)
+            return _mk_bvar(self.id + count)
         return self
 
 
-class W_FVar(W_Expr):
+class FVar(Expr):
     """An FVar which refers to its binder by identity."""
 
     _attrs_ = ['id', 'binder', '_uid']
@@ -2199,13 +2199,13 @@ class W_FVar(W_Expr):
 
 
     def syntactic_eq(self, other):
-        assert isinstance(other, W_FVar)
+        assert isinstance(other, FVar)
         return self.id == other.id and syntactic_eq(self.binder, other.binder)
 
 
     def bind_fvar(self, fvar, depth):
         if self.id == fvar.id:
-            return _mk_w_bvar(depth)
+            return _mk_bvar(depth)
         return self
 
 
@@ -2260,7 +2260,7 @@ def _utf8_codepoints(s):
     return out
 
 
-class W_LitStr(W_Expr):
+class LitStr(Expr):
     _attrs_ = ['val']
     _immutable_fields_ = ['val']
 
@@ -2293,22 +2293,22 @@ class W_LitStr(W_Expr):
 
     def build_str_expr(self):
         Char = Name.simple("Char").const()
-        cons = Name.from_str("List.cons").const([W_LEVEL_ZERO]).app(Char)
-        expr = Name.from_str("List.nil").const([W_LEVEL_ZERO]).app(Char)
+        cons = Name.from_str("List.cons").const([LEVEL_ZERO]).app(Char)
+        expr = Name.from_str("List.nil").const([LEVEL_ZERO]).app(Char)
         char_of_nat = Name.from_str("Char.ofNat")
         codepoints = _utf8_codepoints(self.val)
         for i in range(len(codepoints) - 1, -1, -1):
-            char_expr = char_of_nat.app(W_LitNat.int(codepoints[i]))
+            char_expr = char_of_nat.app(LitNat.int(codepoints[i]))
             expr = cons.app(char_expr).app(expr)
         return Name.from_str("String.ofList").app(expr)
 
 
     def syntactic_eq(self, other):
-        assert isinstance(other, W_LitStr)
+        assert isinstance(other, LitStr)
         return self.val == other.val
 
 
-class W_Sort(W_Expr):
+class Sort(Expr):
     _attrs_ = ['level']
     _immutable_fields_ = ['level']
 
@@ -2352,15 +2352,15 @@ class W_Sort(W_Expr):
         return new_level.sort()
 
     def syntactic_eq(self, other):
-        assert isinstance(other, W_Sort)
+        assert isinstance(other, Sort)
         return syntactic_eq(self.level, other.level)
 
 
-PROP = W_LEVEL_ZERO.sort()
-TYPE = W_LEVEL_ZERO.succ().sort()
+PROP = LEVEL_ZERO.sort()
+TYPE = LEVEL_ZERO.succ().sort()
 
 
-class W_Const(W_Expr):
+class Const(Expr):
     _attrs_ = ['name', 'levels']
     _immutable_fields_ = ['name', 'levels']
 
@@ -2370,7 +2370,7 @@ class W_Const(W_Expr):
         canon = _CANON_BIT
         h = name.hash()
         for each in levels:
-            assert isinstance(each, W_Level), "%s is not a W_Level" % (each,)
+            assert isinstance(each, Level), "%s is not a Level" % (each,)
             if each.has_param:
                 lp = _LP_BIT
             if each._normal is not each:
@@ -2396,7 +2396,7 @@ class W_Const(W_Expr):
         Whether this is the same constant as ``other`` at definitionally
         equal universe levels.
         """
-        assert isinstance(other, W_Const)
+        assert isinstance(other, Const)
         if not self.name.syntactic_eq(other.name):
             return False
         if len(self.levels) != len(other.levels):
@@ -2418,7 +2418,7 @@ class W_Const(W_Expr):
         return "%s.{%s}" % (pretty, ", ".join(strs))
 
     def syntactic_eq(self, other):
-        assert isinstance(other, W_Const)
+        assert isinstance(other, Const)
         if not self.name.syntactic_eq(other.name) or len(self.levels) != len(
             other.levels
         ):
@@ -2477,7 +2477,7 @@ _BIG_ZERO = rbigint.fromint(0)
 _REDUCE_POW_MAX_EXP = rbigint.fromint(1 << 24)
 
 
-class W_LitNat(W_Expr):
+class LitNat(Expr):
     _attrs_ = ['val']
     _immutable_fields_ = ['val']
 
@@ -2491,35 +2491,35 @@ class W_LitNat(W_Expr):
 
     @staticmethod
     def char(char):
-        return _mk_w_litnat(rbigint.fromint(ord(char)))
+        return _mk_litnat(rbigint.fromint(ord(char)))
 
     @staticmethod
     def int(i):
-        return _mk_w_litnat(rbigint.fromint(i))
+        return _mk_litnat(rbigint.fromint(i))
 
     @staticmethod
     def long(i):
-        return _mk_w_litnat(rbigint.fromlong(i))
+        return _mk_litnat(rbigint.fromlong(i))
 
 
     def str(self):
         return self.val.str()
 
     def syntactic_eq(self, other):
-        assert isinstance(other, W_LitNat)
+        assert isinstance(other, LitNat)
         return self.val.eq(other.val)
 
     def one_step_constructor(self):
         """
         Expose one Nat constructor: ``Nat.zero`` if the value is zero,
-        otherwise ``Nat.succ (W_LitNat (val - 1))``.
+        otherwise ``Nat.succ (LitNat (val - 1))``.
 
         Used by iota reduction so the inductive step sees a concrete
         constructor without materialising the full Nat.succ chain.
         """
         if self.val.eq(rbigint.fromint(0)):
             return NAT_ZERO
-        return NAT_SUCC.app(_mk_w_litnat(self.val.sub(rbigint.fromint(1))))
+        return NAT_SUCC.app(_mk_litnat(self.val.sub(rbigint.fromint(1))))
 
 
 
@@ -2632,7 +2632,7 @@ def nat_op_bigint(op_id, v1, v2):
 def nat_binop_value(name, v1, v2):
     """
     The native result of the binary Nat op ``name`` on the literal
-    values ``v1`` and ``v2``: a ``W_LitNat``, a ``Bool`` constant for
+    values ``v1`` and ``v2``: a ``LitNat``, a ``Bool`` constant for
     the predicates, or ``None`` when the op declines (a power with an
     exponent past the cap).
     """
@@ -2644,10 +2644,10 @@ def nat_binop_value(name, v1, v2):
     res = nat_op_bigint(op_id, v1, v2)
     if res is None:
         return None
-    return _mk_w_litnat(res)
+    return _mk_litnat(res)
 
 
-class W_Proj(W_Expr):
+class Proj(Expr):
     _attrs_ = ['struct_name', 'field_index', 'struct_expr']
     _immutable_fields_ = ['struct_name', 'field_index', 'struct_expr']
 
@@ -2695,7 +2695,7 @@ class W_Proj(W_Expr):
 
 
     def syntactic_eq(self, other):
-        assert isinstance(other, W_Proj)
+        assert isinstance(other, Proj)
         return (
             self.struct_name.syntactic_eq(other.struct_name)
             and self.field_index == other.field_index
@@ -2703,8 +2703,8 @@ class W_Proj(W_Expr):
         )
 
 
-# Used to abstract over W_ForAll and W_Lambda (which are often handled the same way)
-class W_FunBase(W_Expr):
+# Used to abstract over ForAll and Lambda (which are often handled the same way)
+class FunBase(Expr):
     _attrs_ = ['name', 'type', 'body', '_binder']
     _immutable_fields_ = ['name', 'type', 'body']
 
@@ -2778,7 +2778,7 @@ class W_FunBase(W_Expr):
         raise NotImplementedError
 
     def syntactic_eq(self, other):
-        assert isinstance(other, W_FunBase)
+        assert isinstance(other, FunBase)
         return (
             self.binder_style() == other.binder_style()
             and syntactic_eq(self.name, other.name)
@@ -2822,7 +2822,7 @@ class W_FunBase(W_Expr):
         return self._rebuild(new_type, new_body)
 
 
-class W_ForAll(W_FunBase):
+class ForAll(FunBase):
     _attrs_ = []
 
     _hash_tag = 0xF0A1
@@ -2831,10 +2831,10 @@ class W_ForAll(W_FunBase):
         b = self._binder
         if b is not None:
             new_b = b if new_type is self.type else b.with_type(new_type)
-            return _mk_w_forall(new_b, new_body)
-        return _mk_w_forall_flat(self.name, self.binder_style(), new_type, new_body)
+            return _mk_forall(new_b, new_body)
+        return _mk_forall_flat(self.name, self.binder_style(), new_type, new_body)
 
-class W_Lambda(W_FunBase):
+class Lambda(FunBase):
     _attrs_ = []
 
     _hash_tag = 0x1A3B
@@ -2843,10 +2843,10 @@ class W_Lambda(W_FunBase):
         b = self._binder
         if b is not None:
             new_b = b if new_type is self.type else b.with_type(new_type)
-            return _mk_w_lambda(new_b, new_body)
-        return _mk_w_lambda_flat(self.name, self.binder_style(), new_type, new_body)
+            return _mk_lambda(new_b, new_body)
+        return _mk_lambda_flat(self.name, self.binder_style(), new_type, new_body)
 
-class W_Let(W_Expr):
+class Let(Expr):
     _attrs_ = ['name', 'type', 'value', 'body']
     _immutable_fields_ = ['name', 'type', 'value', 'body']
 
@@ -2905,7 +2905,7 @@ class W_Let(W_Expr):
         )
 
     def syntactic_eq(self, other):
-        assert isinstance(other, W_Let)
+        assert isinstance(other, Let)
         return (
             syntactic_eq(self.name, other.name)
             and syntactic_eq(self.type, other.type)
@@ -2929,7 +2929,7 @@ class W_Let(W_Expr):
         )
 
 
-class W_App(W_Expr):
+class App(Expr):
     _attrs_ = ['fn', 'arg']
     _immutable_fields_ = ['fn', 'arg']
 
@@ -2950,14 +2950,14 @@ class W_App(W_Expr):
     def __repr__(self):
         current, args = self.unapp()
         args.reverse()
-        return "<W_App fn={!r} args={!r}>".format(current, args)
+        return "<App fn={!r} args={!r}>".format(current, args)
 
 
     def syntactic_eq(self, other):
-        # Iterative spine walk to avoid stack overflow on deep W_App trees
+        # Iterative spine walk to avoid stack overflow on deep App trees
         lhs = self
         rhs = other
-        while isinstance(lhs, W_App) and isinstance(rhs, W_App):
+        while isinstance(lhs, App) and isinstance(rhs, App):
             if not syntactic_eq(lhs.arg, rhs.arg):
                 return False
             lhs = lhs.fn
@@ -3002,7 +3002,7 @@ class W_App(W_Expr):
         return new_fn.app(new_arg)
 
 
-class W_RecRule(_Item):
+class RecRule(_Item):
     _attrs_ = ['ctor_name', 'num_fields', 'rhs', '_simple_minor', '_rec_fields']
     _immutable_fields_ = ['ctor_name', 'num_fields', 'rhs']
 
@@ -3026,17 +3026,17 @@ STAGE_ALL = 0
 STAGE_PRE_BLOCK = 1
 STAGE_IND_ONLY = 2
 
-class W_Declaration(_Item):
+class Declaration(_Item):
     _attrs_ = [
-        'name', 'type', 'w_kind', 'levels', 'safety', 'index', 'group',
+        'name', 'type', 'kind', 'levels', 'safety', 'index', 'group',
         '_prop_mask',
     ]
-    _immutable_fields_ = ['name', 'type', 'w_kind', 'levels', 'safety']
+    _immutable_fields_ = ['name', 'type', 'kind', 'levels', 'safety']
 
-    def __init__(self, name, type, w_kind, levels, safety=SAFETY_SAFE):
+    def __init__(self, name, type, kind, levels, safety=SAFETY_SAFE):
         self.name = name
         self.type = type
-        self.w_kind = w_kind
+        self.kind = kind
         for each in levels:
             assert isinstance(each, Name), "%s is not a level name" % (each,)
         self.levels = levels
@@ -3067,7 +3067,7 @@ class W_Declaration(_Item):
         return (
             self.name == other.name
             and self.type == other.type
-            and self.w_kind == other.w_kind
+            and self.kind == other.kind
             and self.levels == other.levels
             and self.safety == other.safety
         )
@@ -3080,7 +3080,7 @@ class W_Declaration(_Item):
         The name identifying this declaration's block, or ``None`` when
         it may only use what precedes it.
         """
-        return self.w_kind.group_key(self.name, self.safety)
+        return self.kind.group_key(self.name, self.safety)
 
     def const(self, levels=None):
         """
@@ -3092,27 +3092,27 @@ class W_Declaration(_Item):
         """
         Create a constant referring to this declaration at its level params.
 
-        The returned const carries one ``W_LevelParam`` per declared level
+        The returned const carries one ``LevelParam`` per declared level
         parameter, so substituting the declaration's value through this const
         leaves the value unchanged (the identity reference to this decl).
         """
         levels = []
         for param in self.levels:
             # Narrow the type for RPython's annotator: other classes (e.g.
-            # W_Sort) also expose a ``.level`` member, and without this the
+            # Sort) also expose a ``.level`` member, and without this the
             # loop variable would unify to a wider type than Name.
             assert isinstance(param, Name)
             levels.append(param.as_level_param())
         return self.name.const(levels=levels)
 
 
-class W_DeclarationKind(_Item):
+class DeclarationKind(_Item):
     _attrs_ = []
 
     def group_key(self, name, safety):
         """
         The name identifying the block a declaration of this kind with
-        the given name and safety belongs to (see `W_Declaration.group`),
+        the given name and safety belongs to (see `Declaration.group`),
         or ``None`` when it belongs to none.
         """
         return None
@@ -3128,12 +3128,12 @@ class W_DeclarationKind(_Item):
         has been type-checked, so its (often large) sub-tree can be
         reclaimed mid-run. No-op by default; only kinds that are never
         delta-unfolded — whose value the checker therefore never touches
-        again — override it (see ``W_Theorem``). A no-op for definitions,
+        again — override it (see ``Theorem``). A no-op for definitions,
         whose value must survive for delta-reduction.
         """
 
     def is_constructor(self):
-        """Polymorphic predicate: `W_Constructor` overrides to True."""
+        """Polymorphic predicate: `Constructor` overrides to True."""
         return False
 
     def allows_warm_cache(self):
@@ -3152,7 +3152,7 @@ HINT_OPAQUE = -2
 HINT_ABBREV = -1
 
 
-class W_Definition(W_DeclarationKind):
+class Definition(DeclarationKind):
     _attrs_ = [
         'value', 'hint', 'all', '_ctor_body', '_cases_body',
         '_simple_proj', '_simple_proj_name',
@@ -3187,12 +3187,12 @@ class W_Definition(W_DeclarationKind):
         return True
 
 
-class W_Opaque(W_DeclarationKind):
+class Opaque(DeclarationKind):
     """
     An Opaque definition.
 
     Like a definition with hint 'opaque', except the kernel will never unfold
-    it — so just like `W_Theorem`, its value is dead once checked and can be
+    it — so just like `Theorem`, its value is dead once checked and can be
     dropped via `drop_checked_value`.
     """
 
@@ -3209,7 +3209,7 @@ class W_Opaque(W_DeclarationKind):
         return True
 
 
-class W_Theorem(W_DeclarationKind):
+class Theorem(DeclarationKind):
     # `value` is `None` once `drop_checked_value` has run: a theorem is
     # never delta-unfolded, so nothing reads its proof term after its own
     # check, and `None` (impossible for a real expr) is a value the reader
@@ -3234,11 +3234,11 @@ class W_Theorem(W_DeclarationKind):
         return True
 
 
-class W_Axiom(W_DeclarationKind):
+class Axiom(DeclarationKind):
     _attrs_ = []
 
 
-class W_Quotient(W_DeclarationKind):
+class Quotient(DeclarationKind):
     """
     A Quot kernel axiom. Lean's `Quot`, `Quot.mk`, `Quot.lift`, `Quot.ind`
     are kernel-builtin constants; the kernel treats them specially for
@@ -3260,31 +3260,31 @@ class W_Quotient(W_DeclarationKind):
         self.kind = kind
 
     def kind_str(self):
-        if self.kind == W_Quotient.KIND_TYPE:
+        if self.kind == Quotient.KIND_TYPE:
             return "type"
-        if self.kind == W_Quotient.KIND_CTOR:
+        if self.kind == Quotient.KIND_CTOR:
             return "ctor"
-        if self.kind == W_Quotient.KIND_LIFT:
+        if self.kind == Quotient.KIND_LIFT:
             return "lift"
-        if self.kind == W_Quotient.KIND_IND:
+        if self.kind == Quotient.KIND_IND:
             return "ind"
         raise ValueError("unknown quot kind: %d" % self.kind)
 
     @staticmethod
     def kind_from_str(s):
         if s == "type":
-            return W_Quotient.KIND_TYPE
+            return Quotient.KIND_TYPE
         if s == "ctor":
-            return W_Quotient.KIND_CTOR
+            return Quotient.KIND_CTOR
         if s == "lift":
-            return W_Quotient.KIND_LIFT
+            return Quotient.KIND_LIFT
         if s == "ind":
-            return W_Quotient.KIND_IND
+            return Quotient.KIND_IND
         raise ValueError("unknown quot kind: %s" % s)
 
 
 class _CowFlag(object):
-    """Process-wide toggle disabling intrusive `W_Expr._cache` writes during
+    """Process-wide toggle disabling intrusive `Expr._cache` writes during
     multi-process fork checking so workers never dirty shared parent pages."""
 
     _attrs_ = ['enabled']
@@ -3296,7 +3296,7 @@ class _CowFlag(object):
 _COW_FLAG = _CowFlag()
 
 
-class W_Inductive(W_DeclarationKind):
+class Inductive(DeclarationKind):
     _attrs_ = [
         'name', 'all', 'constructors', 'recursors',
         'num_nested', 'num_params', 'num_indices',
@@ -3347,7 +3347,7 @@ class W_Inductive(W_DeclarationKind):
         #: stored on Lean's `InductiveVal.ctors`. This is authoritative
         #: for "what constructors does this inductive have, in what
         #: order?". `self.constructors` is the same set but as walked
-        #: `W_Declaration`s (and is sometimes empty for the FFI walker
+        #: `Declaration`s (and is sometimes empty for the FFI walker
         #: path, since ctors arrive as separate `each_constant` items).
         if ctor_names is None:
             ctor_names = [c.name for c in constructors]
@@ -3375,7 +3375,7 @@ class W_Inductive(W_DeclarationKind):
         return self.constructors[0].type.binder_name(self.num_params + index)
 
 
-class W_Constructor(W_DeclarationKind):
+class Constructor(DeclarationKind):
     _attrs_ = ['induct', 'num_params', 'num_fields', 'cidx']
     _immutable_fields_ = ['induct', 'num_params', 'num_fields', 'cidx']
 
@@ -3391,7 +3391,7 @@ class W_Constructor(W_DeclarationKind):
         return True
 
 
-class W_Recursor(W_DeclarationKind):
+class Recursor(DeclarationKind):
     _attrs_ = [
         'k', 'num_params', 'num_indices', 'num_motives', 'num_minors',
         '_rules_by_ctor', 'all', 'rules',
@@ -3419,7 +3419,7 @@ class W_Recursor(W_DeclarationKind):
         self.num_indices = num_indices
         self.num_motives = num_motives
         self.num_minors = num_minors
-        # Lazy {ctor_name → W_RecRule} index, populated on first
+        # Lazy {ctor_name → RecRule} index, populated on first
         # `rule_for_ctor` call so iota lookup is O(1) instead of a
         # linear scan over `rules`.
         self._rules_by_ctor = None
@@ -3450,13 +3450,13 @@ class W_Recursor(W_DeclarationKind):
         )
         t = rec_type
         for _ in range(n):
-            if not isinstance(t, W_ForAll):
+            if not isinstance(t, ForAll):
                 return None
             t = t.body
-        if not isinstance(t, W_ForAll):
+        if not isinstance(t, ForAll):
             return None
         head = t.type.head()
-        if not isinstance(head, W_Const):
+        if not isinstance(head, Const):
             return None
         return head.name
 
@@ -3494,16 +3494,16 @@ class Telescope(object):
 
     @unroll_safe
     def forall(self, body):
-        forall = _mk_w_forall(self._binders[-1], body)
+        forall = _mk_forall(self._binders[-1], body)
         for binder in reversed(self._binders[:-1]):
-            forall = _mk_w_forall(binder, forall)
+            forall = _mk_forall(binder, forall)
         return forall
 
     @unroll_safe
     def fun(self, body):
-        fun = _mk_w_lambda(self._binders[-1], body)
+        fun = _mk_lambda(self._binders[-1], body)
         for binder in reversed(self._binders[:-1]):
-            fun = _mk_w_lambda(binder, fun)
+            fun = _mk_lambda(binder, fun)
         return fun
 
 

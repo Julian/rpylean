@@ -200,7 +200,7 @@ def test_level_dependent_prop_mask_distinct_plans_and_parallel(tmpdir):
     """Regression test for RPython flowspace constant-folding `len()` on a
     prebuilt module-level `_PROP_MASK_PLANS` list:
       1. Checking a 2-level decl before a 1-level decl must not read past
-         the 1-level `W_Const.levels` array (previously SIGSEGV).
+         the 1-level `Const.levels` array (previously SIGSEGV).
       2. Checking a 1-level decl (`G.{u} : Sort u -> Type -> u -> Prop`)
          before a 2-level decl (`H.{u,v} : Sort u -> Sort v -> v -> Prop`)
          must NOT let `H.{0, 1}` inherit `G`'s plan (which checked `levels[0]`,

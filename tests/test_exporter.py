@@ -17,10 +17,10 @@ from rpylean.objects import (
     TYPE,
     Binder,
     Name,
-    W_BVar,
-    W_ForAll,
-    W_Lambda,
-    W_RecRule,
+    BVar,
+    ForAll,
+    Lambda,
+    RecRule,
 )
 
 
@@ -88,7 +88,7 @@ class TestDumpAll(object):
         op = Name.simple("O").opaque(type=TYPE, value=ax.const())
         thm = Name.simple("T").theorem(
             type=PROP,
-            value=W_Lambda(Binder.default(Name.simple("p"), PROP), W_BVar(0)),
+            value=Lambda(Binder.default(Name.simple("p"), PROP), BVar(0)),
             levels=[u],
         )
 
@@ -102,10 +102,10 @@ class TestDumpAll(object):
             Name.simple("O"),
             Name.simple("T"),
         ])
-        assert env.declarations[Name.simple("D")].w_kind.hint == HINT_ABBREV
-        assert env.declarations[Name.simple("R")].w_kind.hint == 7
+        assert env.declarations[Name.simple("D")].kind.hint == HINT_ABBREV
+        assert env.declarations[Name.simple("R")].kind.hint == 7
         assert env.declarations[Name.simple("R")].safety == SAFETY_PARTIAL
-        assert env.declarations[Name.simple("O")].w_kind.value is not None
+        assert env.declarations[Name.simple("O")].kind.value is not None
 
     def test_inductive_unsafe_flag_preserved(self):
         """Inductives, constructors, and recursors must emit their actual `isUnsafe` flag."""
@@ -119,7 +119,7 @@ class TestDumpAll(object):
         )
         rec = rec_name.recursor(
             type=TYPE,
-            rules=[W_RecRule(ctor_name=mk_name, num_fields=0, rhs=PROP)],
+            rules=[RecRule(ctor_name=mk_name, num_fields=0, rhs=PROP)],
             num_motives=1, num_params=0, num_indices=0, num_minors=1,
             k=True, all=[unit_name], is_unsafe=True,
         )
@@ -152,32 +152,32 @@ class TestDumpAll(object):
             induct=unit_name,
         )
         # motive : MyUnit -> Sort u
-        motive_ty = W_ForAll(
+        motive_ty = ForAll(
             Binder.default(Name.simple("t"), unit_name.const()), u_sort,
         )
         # minor : motive MyUnit.mk
-        minor_ty = W_BVar(0).app(mk_name.const())
+        minor_ty = BVar(0).app(mk_name.const())
         # rec : (motive : MyUnit -> Sort u) -> motive MyUnit.mk -> (t : MyUnit) -> motive t
-        rec_ty = W_ForAll(
+        rec_ty = ForAll(
             Binder.implicit(motive_var, motive_ty),
-            W_ForAll(
+            ForAll(
                 Binder.default(Name.simple("mk"), minor_ty),
-                W_ForAll(
+                ForAll(
                     Binder.default(Name.simple("t"), unit_name.const()),
-                    W_BVar(2).app(W_BVar(0)),
+                    BVar(2).app(BVar(0)),
                 ),
             ),
         )
-        rec_rhs = W_Lambda(
+        rec_rhs = Lambda(
             Binder.implicit(motive_var, motive_ty),
-            W_Lambda(
+            Lambda(
                 Binder.default(Name.simple("mk"), minor_ty),
-                W_BVar(0),
+                BVar(0),
             ),
         )
         rec = rec_name.recursor(
             type=rec_ty,
-            rules=[W_RecRule(ctor_name=mk_name, num_fields=0, rhs=rec_rhs)],
+            rules=[RecRule(ctor_name=mk_name, num_fields=0, rhs=rec_rhs)],
             num_motives=1, num_params=0, num_indices=0, num_minors=1,
             k=False, all=[unit_name], levels=[u],
         )

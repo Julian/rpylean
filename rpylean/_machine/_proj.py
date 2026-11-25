@@ -11,11 +11,11 @@ from rpylean._analyses import (
     simple_proj,
 )
 from rpylean.objects import (
-    W_BVar,
-    W_Const,
-    W_Constructor,
-    W_Definition,
-    W_LitStr,
+    BVar,
+    Const,
+    Constructor,
+    Definition,
+    LitStr,
 )
 
 from rpylean._machine._ll import (
@@ -129,8 +129,8 @@ class _ProjMixin(object):
         store = self.store
         decl = store.leaf_decl[leaf_index(head)]
         assert decl is not None
-        kind = decl.w_kind
-        assert isinstance(kind, W_Constructor)
+        kind = decl.kind
+        assert isinstance(kind, Constructor)
         mark = store._spine_top
         store.unapp_push(struct)
         try:
@@ -152,7 +152,7 @@ class _ProjMixin(object):
         let_vals = cb.let_vals
         nlets = 0 if let_vals is None else (len(let_vals) if cur_nlets < 0 else cur_nlets)
         if nlets == 0:
-            if isinstance(raw_field, W_BVar):
+            if isinstance(raw_field, BVar):
                 bid = raw_field.id
                 if 0 <= bid < m:
                     return store.spine_arg(arg_base + bid)
@@ -183,7 +183,7 @@ class _ProjMixin(object):
                 return store.instantiate(fh, store.spine_arg(arg_base), 0)
             return store.instantiate_multi_buf(fh, arg_base, m, 0)
         assert let_vals is not None
-        if isinstance(raw_field, W_BVar):
+        if isinstance(raw_field, BVar):
             bid = raw_field.id
             if nlets <= bid < nlets + m:
                 return store.spine_arg(arg_base + (bid - nlets))
@@ -248,12 +248,12 @@ class _ProjMixin(object):
                 break
             j = leaf_index(head)
             const = store.leaves[j]
-            assert isinstance(const, W_Const)
+            assert isinstance(const, Const)
             decl = self._leaf_decl(head, const)
             if decl is None or len(const.levels) != len(decl.levels):
                 break
-            wk = decl.w_kind
-            if not isinstance(wk, W_Definition):
+            wk = decl.kind
+            if not isinstance(wk, Definition):
                 break
             cb = wk._ctor_body
             if cb is None:
@@ -370,8 +370,8 @@ class _ProjMixin(object):
         decls = self.tc.declarations
         inner_decl = cb.delegate_decl
         assert inner_decl is not None
-        inner_kind = inner_decl.w_kind
-        assert isinstance(inner_kind, W_Definition)
+        inner_kind = inner_decl.kind
+        assert isinstance(inner_kind, Definition)
         inner_cb = inner_kind._ctor_body
         assert inner_cb is not None
         inner_m = inner_cb.m
@@ -431,7 +431,7 @@ class _ProjMixin(object):
             self._proj_field_cache.set(dkey, inner_head)
         inner_j = leaf_index(inner_head)
         inner_const = store.leaves[inner_j]
-        assert isinstance(inner_const, W_Const)
+        assert isinstance(inner_const, Const)
         save_top = store._spine_top
         try:
             let_vals = cb.let_vals
@@ -475,7 +475,7 @@ class _ProjMixin(object):
                     bid += 1
                     continue
                 arg_ast = args[inner_m - 1 - bid]
-                if isinstance(arg_ast, W_BVar):
+                if isinstance(arg_ast, BVar):
                     obid = arg_ast.id
                     if 0 <= obid < env_total:
                         ah = store.spine_arg(env_base + obid)
@@ -515,7 +515,7 @@ class _ProjMixin(object):
 
     def _try_lazy_ctor_proj(self, cur, head, pbase, ptop):
         """When ``cur`` is an application (or nullary leaf) of a `_LF_DELTA`
-        `W_Definition` ``head`` whose stripped body is a constructor application
+        `Definition` ``head`` whose stripped body is a constructor application
         (directly or via delegating `_CtorBody` wrappers), peel pending
         projection layers on the AST and import/instantiate only the final
         projected field and the arguments it actually depends on."""
@@ -524,16 +524,16 @@ class _ProjMixin(object):
         fidx = fidxs[ptop - 1]
         j = leaf_index(head)
         const = store.leaves[j]
-        assert isinstance(const, W_Const)
+        assert isinstance(const, Const)
         decl = self._leaf_decl(head, const)
         if decl is None or len(const.levels) != len(decl.levels):
             return 0
-        w_kind = decl.w_kind
-        if not isinstance(w_kind, W_Definition):
+        kind = decl.kind
+        if not isinstance(kind, Definition):
             return 0
-        cb = w_kind._ctor_body
+        cb = kind._ctor_body
         if cb is None:
-            cb = init_ctor_body(w_kind, self.tc.declarations)
+            cb = init_ctor_body(kind, self.tc.declarations)
         m = cb.m
         if m < 0:
             return 0
@@ -591,7 +591,7 @@ class _ProjMixin(object):
         lit = None
         if is_leaf(struct):
             e = store.leaf(struct)
-            if isinstance(e, W_LitStr):
+            if isinstance(e, LitStr):
                 lit = e
         if lit is not None:
             struct = self.whnf(store.import_term(lit.build_str_expr()))
@@ -609,12 +609,12 @@ class _ProjMixin(object):
         projection-wrapper definition, returning the packed tag word or 0."""
         store = self.store
         const = store.leaves[ch_j]
-        assert isinstance(const, W_Const)
+        assert isinstance(const, Const)
         decl = self._leaf_decl(ch, const)
         if decl is None or len(const.levels) != len(decl.levels):
             return 0
-        wk = decl.w_kind
-        if not isinstance(wk, W_Definition):
+        wk = decl.kind
+        if not isinstance(wk, Definition):
             return 0
         sp = simple_proj(wk)
         if sp < 0:
@@ -799,7 +799,7 @@ class _ProjMixin(object):
                             cur = unfolded
                             continue
                     e = store.leaf(cur)
-                    if isinstance(e, W_LitStr):
+                    if isinstance(e, LitStr):
                         cur = self.whnf(store.import_term(e.build_str_expr()))
                         continue
                 if ptop == pbase + 1:
