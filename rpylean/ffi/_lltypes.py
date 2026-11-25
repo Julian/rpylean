@@ -48,9 +48,10 @@ walk and points at its Lean source.
 """
 from __future__ import print_function
 
-from rpython.rlib.rarithmetic import intmask
+from rpython.rlib.rarithmetic import intmask, r_uint
 from rpython.rtyper.lltypesystem.lltype import FuncType, Ptr, Struct, Void
 from rpython.rtyper.lltypesystem import rffi, lltype
+from rpython.translator.tool.cbuild import ExternalCompilationInfo
 
 
 Object = Ptr(Struct('lean_object'))
@@ -84,7 +85,7 @@ ARRAY_HDR_SIZE = 8 + 8 + 8       # header + m_size + m_capacity
 
 
 def box(n):
-    return rffi.cast(Object, (n << 1) | 1)
+    return rffi.cast(Object, (r_uint(n) << 1) | r_uint(1))
 
 
 def io_mk_world():
@@ -180,27 +181,43 @@ def array_get(o, i):
 
 
 def string_cstr(o):
-    """Read a Lean string's UTF-8 bytes as a Python str."""
-    return rffi.charp2str(rffi.cast(
-        rffi.CCHARP,
-        rffi.ptradd(rffi.cast(rffi.CCHARP, o), STRING_HDR_SIZE),
-    ))
+    """Read a Lean string's UTF-8 bytes as a Python str (NUL-safe)."""
+    n = array_size(o)
+    if n <= 1:
+        return ""
+    return rffi.charpsize2str(
+        rffi.cast(
+            rffi.CCHARP,
+            rffi.ptradd(rffi.cast(rffi.CCHARP, o), STRING_HDR_SIZE),
+        ),
+        n - 1,
+    )
 
 
-def inc(o):
-    """Increment a heap object's refcount (lean.h's `lean_inc_ref` for st-refs).
+# Atomic MT refcount increment mirroring `lean_inc_ref_n` in lean.h
+# (Lean encodes MT refcounts as negative integers and increments via relaxed
+# atomic decrement of `m_rc`, and does not export a `lean_inc_ref_cold` symbol).
+_inc_mt_eci = ExternalCompilationInfo(
+    post_include_bits=[
+        "RPY_EXTERN void rpylean_lean_inc_mt(void *o);",
+    ],
+    separate_module_sources=["""
+RPY_EXTERN void rpylean_lean_inc_mt(void *o) {
+    __atomic_fetch_sub((int *)o, 1, __ATOMIC_RELAXED);
+}
+"""],
+)
+_c_inc_mt = rffi.llexternal(
+    "rpylean_lean_inc_mt", [rffi.VOIDP], lltype.Void,
+    compilation_info=_inc_mt_eci, _nowrapper=True,
+)
 
-    Lean's @[export]'d functions consume their arguments by default. When
-    we want to keep a borrowed reference alive across such a call, we must
-    bump m_rc before passing it. Persistent objects (`m_rc == 0`) are
-    immortal and left untouched.
-    """
-    p = rffi.cast(rffi.INTP, o)
-    rc = rffi.cast(lltype.Signed, p[0])
-    if rc > 0:
-        p[0] = rffi.cast(rffi.INT, rc + 1)
+
+def inc_mt(o):
+    """Atomically increment the refcount of a multi-threaded Lean object (`m_rc < 0`)."""
+    _c_inc_mt(rffi.cast(rffi.VOIDP, o))
 
 
-# Function pointer type for `lean_dec_ref_cold`, the cold-path runtime
-# entry called by inline `lean_dec_ref` when an object's rc reaches 0.
+# Function pointer types for cold-path refcount helpers and big-nat parsing.
 dec_ref_cold = Ptr(FuncType([Object], Void))
+cstr_to_nat = Ptr(FuncType([rffi.CCHARP], Object))

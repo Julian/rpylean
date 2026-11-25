@@ -3,15 +3,46 @@
 
 from __future__ import print_function
 
+import os
 import subprocess
 import sys
 
-import py
+
+def git(*argv):
+    cmd = ["git"]
+    cmd.extend(argv)
+    return subprocess.check_output(cmd, stderr=subprocess.PIPE)
+
+
+try:
+    result = git("describe", "--always", "HEAD")
+    git_version = result.decode("utf-8").strip()
+    if git("status", "--porcelain"):
+        git_version += "+dirty"
+except (subprocess.CalledProcessError, OSError):
+    git_version = "unknown"
+
+
+# Write `rpylean/_version.py` *before* importing `rpylean.*`, so that
+# `rpylean.exporter` / `rpylean.cli` embed the current build's version
+# rather than the previous build's stale `_version.py`.
+VERSION_TEMPLATE = """\
+# Auto-generated during translation - do not edit manually
+__version__ = "%s"
+"""
+VERSION_FILE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "rpylean", "_version.py",
+)
+with open(VERSION_FILE, "wb") as _vf:
+    _vf.write((VERSION_TEMPLATE % (git_version,)).encode("utf-8"))
+print(
+    "Updated %s with version: %s" % (VERSION_FILE, git_version,),
+    file=sys.stderr,
+)
 
 from rpylean import _stack
 from rpylean._eval import configure_jit_defaults
 from rpylean.cli import cli
-import rpylean
 
 
 # Floor the GC nursery to 32 MB.
@@ -48,34 +79,6 @@ def _floored_estimate_best_nursery_size():
 
 
 _gc_env.estimate_best_nursery_size = _floored_estimate_best_nursery_size
-
-
-def git(*argv):
-    cmd = ["git"]
-    cmd.extend(argv)
-    return subprocess.check_output(cmd, stderr=subprocess.PIPE)
-
-
-try:
-    result = git("describe", "--always", "HEAD")
-except (subprocess.CalledProcessError, OSError):
-    git_version = "unknown"
-else:
-    git_version = result.decode("utf-8").strip()
-    if git("status", "--porcelain"):
-        git_version += "+dirty"
-
-
-VERSION_TEMPLATE = """\
-# Auto-generated during translation - do not edit manually
-__version__ = "%s"
-"""
-VERSION_FILE = py.path.local(rpylean.__file__).dirpath().join("_version.py")
-VERSION_FILE.write_binary(VERSION_TEMPLATE % (git_version,))
-print(
-    "Updated %s with version: %s" % (VERSION_FILE, git_version,),
-    file=sys.stderr,
-)
 
 
 #: How much of the stack the machine may use before a check reports

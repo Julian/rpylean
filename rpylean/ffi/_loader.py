@@ -131,7 +131,8 @@ class FFI(object):
         '_name_mk_numeral',
         '_array_empty', '_array_push',
         '_init_sp', '_import_modules',
-        '_env_find', '_env_constants', '_options_empty', '_dec_ref_cold',
+        '_env_find', '_env_constants', '_options_empty',
+        '_dec_ref_cold', '_cstr_to_nat',
         'lean_version', 'lean_githash',
     ]
 
@@ -141,11 +142,23 @@ class FFI(object):
         Talk to a Lean interpreter via FFI.
         """
         lib = join(prefix, "lib/lean")
+        init_shared = dlopen(join(lib, library("Init_shared")), RTLD_LAZY)
+        try:
+            leanshared = dlopen(join(lib, library("leanshared")), RTLD_LAZY)
+        except Exception:
+            dlclose(init_shared)
+            raise
+        try:
+            leanshared_1 = dlopen(join(lib, library("leanshared_1")), RTLD_LAZY)
+        except Exception:
+            dlclose(leanshared)
+            dlclose(init_shared)
+            raise
         return FFI(
             prefix=prefix,
-            Init_shared=dlopen(join(lib, library("Init_shared")), RTLD_LAZY),
-            leanshared=dlopen(join(lib, library("leanshared")), RTLD_LAZY),
-            leanshared_1=dlopen(join(lib, library("leanshared_1")), RTLD_LAZY),
+            Init_shared=init_shared,
+            leanshared=leanshared,
+            leanshared_1=leanshared_1,
             close=True,
         )
 
@@ -169,6 +182,8 @@ class FFI(object):
                   dlsym(S, "lean_initialize_runtime_module"))()
         self._dec_ref_cold = rffi.cast(_lean.dec_ref_cold,
                                        dlsym(S, "lean_dec_ref_cold"))
+        self._cstr_to_nat = rffi.cast(_lean.cstr_to_nat,
+                                      dlsym(S, "lean_cstr_to_nat"))
 
         # Module init: Init and Lean must be initialised before importModules.
         # Each `initialize_<M>(builtin, world)` returns Except IO.Error Unit.
@@ -224,6 +239,7 @@ class FFI(object):
         return self
 
     def __exit__(self, *args):
+        _runtime.reset_walk_caches()
         if self._close:
             dlclose(self.Init_shared)
             dlclose(self.leanshared)
@@ -273,47 +289,51 @@ class FFI(object):
         will have `Nat` and `Nat.succ`, so we use them as the canary.
         """
         opt = self.find_constant(env, "Nat")
-        if _lean.obj_tag(opt) == 0:
-            raise FFIError("deep self-test: Nat not found in imported env")
-        ci = _lean.ctor_get(opt, 0)
-        if _lean.ptr_tag(ci) != 5:
-            raise FFIError("deep self-test: Nat ConstantInfo tag should be 5 "
-                           "(inductInfo)")
-        # ConstantInfo.inductInfo wraps an InductiveVal whose field 0 is
-        # `toConstantVal`. ConstantVal's first field is `name`.
-        cval = _lean.ctor_get(_lean.ctor_get(ci, 0), 0)
-        nat_name = _lean.ctor_get(cval, 0)
-        if _lean.is_scalar(nat_name) or _lean.ptr_tag(nat_name) != 1:
-            raise FFIError("deep self-test: Nat ConstantVal.name should be "
-                           "Name.str")
-        if _lean.string_cstr(_lean.ctor_get(nat_name, 1)) != "Nat":
-            raise FFIError("deep self-test: ConstantVal.name field 1 should "
-                           "be the suffix string \"Nat\"")
-        self.release(opt)
+        try:
+            if _lean.obj_tag(opt) == 0:
+                raise FFIError("deep self-test: Nat not found in imported env")
+            ci = _lean.ctor_get(opt, 0)
+            if _lean.ptr_tag(ci) != 5:
+                raise FFIError("deep self-test: Nat ConstantInfo tag should be 5 "
+                               "(inductInfo)")
+            # ConstantInfo.inductInfo wraps an InductiveVal whose field 0 is
+            # `toConstantVal`. ConstantVal's first field is `name`.
+            cval = _lean.ctor_get(_lean.ctor_get(ci, 0), 0)
+            nat_name = _lean.ctor_get(cval, 0)
+            if _lean.is_scalar(nat_name) or _lean.ptr_tag(nat_name) != 1:
+                raise FFIError("deep self-test: Nat ConstantVal.name should be "
+                               "Name.str")
+            if _lean.string_cstr(_lean.ctor_get(nat_name, 1)) != "Nat":
+                raise FFIError("deep self-test: ConstantVal.name field 1 should "
+                               "be the suffix string \"Nat\"")
+        finally:
+            self.release(opt)
 
         # `Nat.succ`'s type is `Nat → Nat`, i.e. a forallE Expr. Verify
         # the binder name is readable at slot 0 and the body is a Const
         # at slot 2 (Lean.Expr.forallE field order, modulo the cached
         # data scalar that doesn't move object slots).
         opt = self.find_constant(env, "Nat.succ")
-        if _lean.obj_tag(opt) == 0:
-            raise FFIError("deep self-test: Nat.succ not found")
-        ci = _lean.ctor_get(opt, 0)
-        cval = _lean.ctor_get(_lean.ctor_get(ci, 0), 0)
-        type_expr = _lean.ctor_get(cval, 2)  # ConstantVal.type
-        if _lean.is_scalar(type_expr) or _lean.ptr_tag(type_expr) != 7:
-            raise FFIError("deep self-test: Nat.succ.type should be forallE "
-                           "(tag 7)")
-        # binder name (slot 0) is a Name; body (slot 2) is a Const with
-        # name = `Nat`.
-        binder_name = _lean.ctor_get(type_expr, 0)
-        if _lean.is_scalar(binder_name) and _lean.unbox(binder_name) != 0:
-            raise FFIError("deep self-test: forallE.binderName slot looks wrong")
-        body = _lean.ctor_get(type_expr, 2)
-        if _lean.is_scalar(body) or _lean.ptr_tag(body) != 4:
-            raise FFIError("deep self-test: Nat.succ.type body should be a "
-                           "Const (tag 4)")
-        self.release(opt)
+        try:
+            if _lean.obj_tag(opt) == 0:
+                raise FFIError("deep self-test: Nat.succ not found")
+            ci = _lean.ctor_get(opt, 0)
+            cval = _lean.ctor_get(_lean.ctor_get(ci, 0), 0)
+            type_expr = _lean.ctor_get(cval, 2)  # ConstantVal.type
+            if _lean.is_scalar(type_expr) or _lean.ptr_tag(type_expr) != 7:
+                raise FFIError("deep self-test: Nat.succ.type should be forallE "
+                               "(tag 7)")
+            # binder name (slot 0) is a Name; body (slot 2) is a Const with
+            # name = `Nat`.
+            binder_name = _lean.ctor_get(type_expr, 0)
+            if _lean.is_scalar(binder_name) and _lean.unbox(binder_name) != 0:
+                raise FFIError("deep self-test: forallE.binderName slot looks wrong")
+            body = _lean.ctor_get(type_expr, 2)
+            if _lean.is_scalar(body) or _lean.ptr_tag(body) != 4:
+                raise FFIError("deep self-test: Nat.succ.type body should be a "
+                               "Const (tag 4)")
+        finally:
+            self.release(opt)
 
     def _make_string(self, s):
         with rffi.scoped_str2charp(s) as buf:
@@ -383,7 +403,13 @@ class FFI(object):
                 n = self._name_mk_string(n, self._make_string(part.suffix))
             else:
                 assert isinstance(part, NumName)
-                n = self._name_mk_numeral(n, _lean.box(part.idx_int()))
+                small = part._small_idx
+                if small >= 0 and small < (1 << 62):
+                    nat_obj = _lean.box(small)
+                else:
+                    with rffi.scoped_str2charp(part.idx_str()) as buf:
+                        nat_obj = self._cstr_to_nat(buf)
+                n = self._name_mk_numeral(n, nat_obj)
         return n
 
     def _build_import(self, module_name):
@@ -398,6 +424,8 @@ class FFI(object):
         _lean.ctor_set_byte(imp, 1, 0, 0)  # importAll  = false
         _lean.ctor_set_byte(imp, 1, 1, 1)  # isExported = true
         _lean.ctor_set_byte(imp, 1, 2, 0)  # isMeta     = false
+        for pad in range(3, 8):
+            _lean.ctor_set_byte(imp, 1, pad, 0)
         return imp
 
     # ---- public API -----------------------------------------------------
@@ -439,16 +467,19 @@ class FFI(object):
                     + _lean.string_cstr(_lean.ctor_get(err, 0))
                 )
             else:
-                msg = "import failed (IO.Error tag=%d)" % _lean.ptr_tag(err)
+                msg = "import failed (IO.Error tag=%d)" % _lean.obj_tag(err)
             self.release(result)
             raise FFIError(msg)
         env = _lean.ctor_get(result, 0)
-        if not _lean.is_scalar(env):
-            _lean.inc(env)
+        self.inc(env)
         self.release(result)
         if not self._deep_self_test_done:
+            try:
+                self._deep_self_test(env)
+            except Exception:
+                self.release(env)
+                raise
             self._deep_self_test_done = True
-            self._deep_self_test(env)
         return env
 
     def find_constant(self, env, dotted_name):
@@ -460,7 +491,7 @@ class FFI(object):
         `find?` consumes its env argument; this method `inc`s env so the
         caller can continue using it.
         """
-        _lean.inc(env)
+        self.inc(env)
         return self._env_find(env, self._build_name(dotted_name),
                               rffi.cast(rffi.UCHAR, 0))
 
@@ -469,7 +500,7 @@ class FFI(object):
         `find_constant` for an rpylean `Name`, built component-by-
         component so numeric parts survive the round trip.
         """
-        _lean.inc(env)
+        self.inc(env)
         return self._env_find(env, self._build_lean_name(name),
                               rffi.cast(rffi.UCHAR, 0))
 
@@ -486,11 +517,27 @@ class FFI(object):
         finally:
             self.release(opt)
 
+    def inc(self, o):
+        """Increment a strong reference to a Lean object (ST and MT safe).
+
+        Mirrors `lean_inc_ref` in lean.h: skip scalars and persistent
+        objects (`m_rc == 0`), bump ST objects (`m_rc > 0`) inline, and
+        atomically decrement MT objects (`m_rc < 0`) via `_lean.inc_mt`.
+        """
+        if _lean.is_scalar(o):
+            return
+        p = rffi.cast(rffi.INTP, o)
+        rc = rffi.cast(lltype.Signed, p[0])
+        if rc > 0:
+            p[0] = rffi.cast(rffi.INT, rc + 1)
+        elif rc != 0:
+            _lean.inc_mt(o)
+
     def release(self, o):
         """Drop one strong reference to a Lean object.
 
         Mirrors the inline `lean_dec_ref` from lean.h: skip scalars,
-        decrement m_rc, hand off to `lean_dec_ref_cold` when rc reaches 0.
+        decrement m_rc, hand off to `lean_dec_ref_cold` when rc == 1 or MT.
         """
         if _lean.is_scalar(o):
             return
@@ -499,8 +546,7 @@ class FFI(object):
         if rc > 1:
             p[0] = rffi.cast(rffi.INT, rc - 1)
         elif rc != 0:
-            # rc == 1: object becomes unreachable; let Lean's runtime
-            # free it (and any non-shared children) via the cold path.
+            # rc == 1 (ST) or rc < 0 (MT): let Lean's runtime handle it.
             self._dec_ref_cold(o)
 
     def each_constant(self, env, callback):
@@ -514,7 +560,7 @@ class FFI(object):
         constants (everything we want after `importModules`); `map2 :
         PHashMap` is for locally-added constants and is empty post-import.
         """
-        _lean.inc(env)
+        self.inc(env)
         smap = self._env_constants(env)
         try:
             # SMap: ctor_get(0) = map1 (Std.HashMap) — Lean inlines the
@@ -538,4 +584,10 @@ class FFI(object):
 class FFIError(Exception):
     """An error raised by the FFI when Lean returns a failure."""
 
-    _attrs_ = []
+    _attrs_ = ['msg']
+
+    def __init__(self, msg):
+        self.msg = msg
+
+    def __str__(self):
+        return self.msg

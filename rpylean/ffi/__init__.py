@@ -11,11 +11,12 @@ Public surface:
 `rpylean.objects` declarations.
 """
 from rpylean.ffi._loader import FFI, FFIError, detect_prefix
-from rpylean.ffi._runtime import read_constant_info
+from rpylean.ffi._runtime import read_constant_info, read_name
 
 __all__ = [
     "FFI",
     "FFIError",
     "detect_prefix",
     "read_constant_info",
+    "read_name",
 ]

@@ -9,6 +9,7 @@ import errno
 import os
 
 from rpython.rlib.rarithmetic import intmask
+from rpython.rlib.rdynload import DLOpenError
 from rpython.rlib.streamio import fdopen_as_stream, open_file_as_stream
 
 from rpylean import _format, _gcstats, _progress, parser
@@ -21,7 +22,7 @@ from rpylean._tokens import writer_from_arg
 from rpylean.environment import Environment
 from rpylean.exceptions import ExportError
 from rpylean.exporter import Exporter
-from rpylean.ffi import FFI, detect_prefix, read_constant_info
+from rpylean.ffi import FFI, FFIError, detect_prefix, read_constant_info, read_name
 from rpylean.objects import Name, name_dict
 from rpylean.parser import EnvironmentBuilder, from_export
 
@@ -436,25 +437,32 @@ def ffi_check(self, args, stdin, stdout, stderr):
     collector = _FFICollector(env, checker)
     bytes_at_start = _gcstats.bytes_allocated()
     try:
-        with FFI.from_prefix(prefix) as ffi_obj:
-            env_obj = ffi_obj.import_modules(modules)
-            set_resolver(_FFIResolver(ffi_obj, env_obj, env))
-            try:
-                if run.filter_names is not None:
-                    # Fast path: look up each filtered name individually
-                    # rather than walking the entire SMap.
-                    for fname in run.filter_names:
-                        decl = ffi_obj.read_constant_named(env_obj, fname)
-                        if decl is None:
-                            stderr.write("%s: not found\n" % fname.str())
-                            continue
-                        if collector._handle(decl):
-                            break
-                else:
-                    ffi_obj.each_constant(env_obj, collector)
-            finally:
-                set_resolver(None)
-                ffi_obj.release(env_obj)
+        try:
+            with FFI.from_prefix(prefix) as ffi_obj:
+                env_obj = ffi_obj.import_modules(modules)
+                set_resolver(_FFIResolver(ffi_obj, env_obj, env))
+                try:
+                    if run.filter_names is not None:
+                        # Fast path: look up each filtered name individually
+                        # rather than walking the entire SMap.
+                        for fname in run.filter_names:
+                            decl = ffi_obj.read_constant_named(env_obj, fname)
+                            if decl is None:
+                                stderr.write("%s: not found\n" % fname.str())
+                                continue
+                            if collector._handle(decl):
+                                break
+                    else:
+                        ffi_obj.each_constant(env_obj, collector)
+                finally:
+                    set_resolver(None)
+                    ffi_obj.release(env_obj)
+        except DLOpenError as err:
+            stderr.write("error: failed to load Lean libraries: %s\n" % (err.msg,))
+            return 1
+        except FFIError as err:
+            stderr.write("error: %s\n" % (err.msg,))
+            return 1
     finally:
         run.summarize(checker, tracer, bytes_at_start)
     stderr.write("checked in %fs\n" % (time() - start,))
@@ -474,10 +482,19 @@ def ffi_repl(self, args, stdin, stdout, stderr):
 
     env = Environment(declarations=name_dict())
     collector = _FFILoader(env)
-    with FFI.from_prefix(prefix) as ffi_obj:
-        env_obj = ffi_obj.import_modules(modules)
-        ffi_obj.each_constant(env_obj, collector)
-        ffi_obj.release(env_obj)
+    try:
+        with FFI.from_prefix(prefix) as ffi_obj:
+            env_obj = ffi_obj.import_modules(modules)
+            try:
+                ffi_obj.each_constant(env_obj, collector)
+            finally:
+                ffi_obj.release(env_obj)
+    except DLOpenError as err:
+        stderr.write("error: failed to load Lean libraries: %s\n" % (err.msg,))
+        return 1
+    except FFIError as err:
+        stderr.write("error: %s\n" % (err.msg,))
+        return 1
     return _run_repl(env, args, stdin, stdout, stderr)
 
 
@@ -504,12 +521,21 @@ def ffi_export(self, args, stdin, stdout, stderr):
                         for each in args.options["filter"].split(",")]
 
     exporter = Exporter(stdout)
-    with FFI.from_prefix(prefix) as ffi_obj:
-        exporter.set_lean_meta(ffi_obj.lean_version, ffi_obj.lean_githash)
-        env_obj = ffi_obj.import_modules(modules)
-        collector = _ExportCollector(exporter)
-        ffi_obj.each_constant(env_obj, collector)
-        ffi_obj.release(env_obj)
+    try:
+        with FFI.from_prefix(prefix) as ffi_obj:
+            exporter.set_lean_meta(ffi_obj.lean_version, ffi_obj.lean_githash)
+            env_obj = ffi_obj.import_modules(modules)
+            try:
+                collector = _ExportCollector(exporter)
+                ffi_obj.each_constant(env_obj, collector)
+            finally:
+                ffi_obj.release(env_obj)
+    except DLOpenError as err:
+        stderr.write("error: failed to load Lean libraries: %s\n" % (err.msg,))
+        return 1
+    except FFIError as err:
+        stderr.write("error: %s\n" % (err.msg,))
+        return 1
     _emit_export(exporter, filter_names)
     return 0
 
@@ -560,6 +586,13 @@ class _FFICollector(_FFICollectorBase):
     def __init__(self, env, checker):
         self.env = env
         self.checker = checker
+
+    def on_constant(self, name_obj, ci_obj):
+        name = read_name(name_obj)
+        existing = self.env.declarations.get(name, None)
+        if existing is not None:
+            return self.checker.on_declaration(existing)
+        return self._handle(read_constant_info(ci_obj))
 
     def _handle(self, decl):
         declarations = self.env.declarations

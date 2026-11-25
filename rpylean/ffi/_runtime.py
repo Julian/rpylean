@@ -92,6 +92,8 @@ from rpylean.objects import (
     _mk_lambda_flat,
     _mk_litnat,
     _mk_litstr,
+    level_imax,
+    level_max,
 )
 
 
@@ -136,6 +138,13 @@ def reset_walk_caches():
 
 def _ptr_key(o):
     return rffi.cast(lltype.Signed, o)
+
+
+def read_nat_int(o):
+    """Decode a small Lean.Nat into a machine int without allocating an rbigint."""
+    if _lean.is_scalar(o):
+        return intmask(_lean.unbox(o))
+    return _read_mpz(o).toint()
 
 
 def read_nat(o):
@@ -230,12 +239,16 @@ def _read_level_uncached(o):
         return LEVEL_ZERO
     if tag == 1:  # succ
         return read_level(_lean.ctor_get(o, 0)).succ()
-    if tag == 2:  # max
-        return read_level(_lean.ctor_get(o, 0)).max(
-            read_level(_lean.ctor_get(o, 1)))
-    if tag == 3:  # imax
-        return read_level(_lean.ctor_get(o, 0)).imax(
-            read_level(_lean.ctor_get(o, 1)))
+    if tag == 2:  # max (preserve raw shape for export fidelity)
+        return level_max(
+            read_level(_lean.ctor_get(o, 0)),
+            read_level(_lean.ctor_get(o, 1)),
+        )
+    if tag == 3:  # imax (preserve raw shape for export fidelity)
+        return level_imax(
+            read_level(_lean.ctor_get(o, 0)),
+            read_level(_lean.ctor_get(o, 1)),
+        )
     if tag == 4:  # param
         return read_name(_lean.ctor_get(o, 0)).as_level_param()
     raise RuntimeError("read_level: unexpected tag")
@@ -290,7 +303,7 @@ def read_expr(o):
 def _read_expr_uncached(o):
     tag = _lean.ptr_tag(o)
     if tag == 0:  # bvar(deBruijnIndex)
-        return _mk_bvar(read_nat(_lean.ctor_get(o, 0)).toint())
+        return _mk_bvar(read_nat_int(_lean.ctor_get(o, 0)))
     if tag == 3:  # sort(u)
         return read_level(_lean.ctor_get(o, 0)).sort()
     if tag == 4:  # const(name, us : List Level)
@@ -319,15 +332,16 @@ def _read_expr_uncached(o):
         ltag = _lean.ptr_tag(lit)
         if ltag == 0:  # natVal
             return _mk_litnat(read_nat(_lean.ctor_get(lit, 0)))
-        # strVal
-        return _mk_litstr(_lean.string_cstr(_lean.ctor_get(lit, 0)))
+        if ltag == 1:  # strVal
+            return _mk_litstr(_lean.string_cstr(_lean.ctor_get(lit, 0)))
+        raise RuntimeError("read_expr: unexpected literal tag")
     if tag == 10:  # mdata: drop the metadata, walk the inner expr
         return read_expr(_lean.ctor_get(o, 1))
     if tag == 11:  # proj(typeName, idx, struct)
         struct_name = read_name(_lean.ctor_get(o, 0))
-        idx = read_nat(_lean.ctor_get(o, 1))
+        idx = read_nat_int(_lean.ctor_get(o, 1))
         struct = read_expr(_lean.ctor_get(o, 2))
-        return struct_name.proj(idx.toint(), struct)
+        return struct_name.proj(idx, struct)
     raise RuntimeError("read_expr: unexpected tag")
 
 
@@ -341,6 +355,8 @@ def _read_hints(o):
         if u == 1:
             return HINT_ABBREV
         return HINT_OPAQUE
+    if _lean.ptr_tag(o) != 2:
+        raise RuntimeError("_read_hints: unexpected tag")
     # tag 2 = regular(_ : UInt32). The UInt32 lives in the ctor's scalar
     # area at offset 0 (no obj fields, no `data` prefix on non-Expr ctors).
     return _lean.ctor_get_uint32(o, 0, 0)
@@ -385,7 +401,10 @@ def read_constant_info(ci):
         # DefinitionVal: obj field 3 = `all`; scalar byte 0 = safety
         # enum (0=unsafe, 1=safe, 2=partial). 4 obj fields preceding.
         all_names = _read_name_list(_lean.ctor_get(val, 3))
-        safety = _SAFETY_FROM_LEAN[_lean.ctor_get_byte(val, 4, 0)]
+        safety_byte = _lean.ctor_get_byte(val, 4, 0)
+        if safety_byte < 0 or safety_byte >= len(_SAFETY_FROM_LEAN):
+            raise RuntimeError("read_constant_info: unexpected safety byte")
+        safety = _SAFETY_FROM_LEAN[safety_byte]
         return name.definition(
             type=type_expr, value=value, hint=hint, levels=levels,
             safety=safety, all=all_names if len(all_names) > 1 else None,
@@ -411,9 +430,9 @@ def read_constant_info(ci):
         # source-declaration order. Authoritative for "what ctors does
         # this inductive have, in what order?".
         ctor_names = _read_name_list(_lean.ctor_get(val, 4))
-        num_params = read_nat(_lean.ctor_get(val, 1)).toint()
-        num_indices = read_nat(_lean.ctor_get(val, 2)).toint()
-        num_nested = read_nat(_lean.ctor_get(val, 5)).toint()
+        num_params = read_nat_int(_lean.ctor_get(val, 1))
+        num_indices = read_nat_int(_lean.ctor_get(val, 2))
+        num_nested = read_nat_int(_lean.ctor_get(val, 5))
         is_rec = _lean.ctor_get_byte(val, 6, 0) != 0
         is_unsafe = _lean.ctor_get_byte(val, 6, 1) != 0
         is_reflexive = _lean.ctor_get_byte(val, 6, 2) != 0
@@ -437,9 +456,9 @@ def read_constant_info(ci):
         #   4: numFields : Nat
         # + scalar byte 0 = isUnsafe (5 obj fields).
         induct = read_name(_lean.ctor_get(val, 1))
-        cidx = read_nat(_lean.ctor_get(val, 2)).toint()
-        num_params = read_nat(_lean.ctor_get(val, 3)).toint()
-        num_fields = read_nat(_lean.ctor_get(val, 4)).toint()
+        cidx = read_nat_int(_lean.ctor_get(val, 2))
+        num_params = read_nat_int(_lean.ctor_get(val, 3))
+        num_fields = read_nat_int(_lean.ctor_get(val, 4))
         is_unsafe = _lean.ctor_get_byte(val, 5, 0) != 0
         return name.constructor(
             type=type_expr,
@@ -452,10 +471,10 @@ def read_constant_info(ci):
         )
     if tag == 7:  # recInfo
         all_names = _read_name_list(_lean.ctor_get(val, 1))
-        num_params = read_nat(_lean.ctor_get(val, 2)).toint()
-        num_indices = read_nat(_lean.ctor_get(val, 3)).toint()
-        num_motives = read_nat(_lean.ctor_get(val, 4)).toint()
-        num_minors = read_nat(_lean.ctor_get(val, 5)).toint()
+        num_params = read_nat_int(_lean.ctor_get(val, 2))
+        num_indices = read_nat_int(_lean.ctor_get(val, 3))
+        num_motives = read_nat_int(_lean.ctor_get(val, 4))
+        num_minors = read_nat_int(_lean.ctor_get(val, 5))
         # Read the rules list inline (specialised per call location like
         # _read_name_list, but easier to inline given it's the only caller).
         rules_obj = _lean.ctor_get(val, 6)
@@ -464,7 +483,7 @@ def read_constant_info(ci):
             rule = _lean.ctor_get(rules_obj, 0)
             rules.append(RecRule(
                 ctor_name=read_name(_lean.ctor_get(rule, 0)),
-                num_fields=read_nat(_lean.ctor_get(rule, 1)).toint(),
+                num_fields=read_nat_int(_lean.ctor_get(rule, 1)),
                 rhs=read_expr(_lean.ctor_get(rule, 2)),
             ))
             rules_obj = _lean.ctor_get(rules_obj, 1)

@@ -594,3 +594,80 @@ def test_streaming_prescan_with_saturated_and_dead_exprs():
 
     rc.free()
     expected._refcount.free()
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        # Out-of-bounds level/name/expr references
+        '{"ie":0,"sort":999}',
+        '{"il":1,"succ":999}',
+        '{"in":1,"str":{"pre":999,"str":"P"}}',
+        '{"ie":0,"const":{"levels":[],"name":999}}',
+        '{"ie":0,"app":{"arg":0,"fn":0}}',
+        '{"ie":0,"app":{"arg":999,"fn":0}}',
+        # Negative table indices (must not wrap or overwrite index 0)
+        '{"in":-1,"str":{"pre":0,"str":"P"}}',
+        '{"il":-1,"succ":0}',
+        '{"ie":-1,"sort":0}',
+        '{"ie":0,"sort":-1}',
+        # Negative or >= 2^26-1 BVar indices
+        '{"bvar":-1,"ie":0}',
+        '{"bvar":67108863,"ie":0}',
+        '{"bvar":67108864,"ie":0}',
+        # Malformed unicode escape
+        '{"ie":0,"strVal":"\\u-001"}',
+        # 64-bit integer overflow (must not wrap to 0)
+        '{"ie":0,"sort":18446744073709551616}',
+        '{"ie":18446744073709551616,"sort":0}',
+        # Invalid natVal literals
+        '{"ie":0,"natVal":"-1"}',
+        '{"ie":0,"natVal":"abc"}',
+        '{"ie":0,"natVal":""}',
+        # Negative proj field index
+        '{"ie":0,"sort":0}\n{"ie":1,"proj":{"idx":-1,"struct":0,"type":0}}',
+        # Invalid quotient kind
+        '{"in":1,"str":{"pre":0,"str":"Q"}}\n{"ie":0,"sort":0}\n{"quot":{"kind":"bogus","levelParams":[],"name":1,"type":0}}',
+        # Negative regular hint height
+        '{"in":1,"str":{"pre":0,"str":"d"}}\n{"ie":0,"sort":0}\n{"def":{"all":[1],"hints":{"regular":-1},"levelParams":[],"name":1,"safety":"safe","type":0,"value":0}}',
+        # Negative inductive counts
+        '{"in":1,"str":{"pre":0,"str":"I"}}\n{"ie":0,"sort":0}\n{"inductive":{"ctors":[],"recs":[],"types":[{"all":[1],"ctors":[],"isNested":false,"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":-1,"numNested":0,"numParams":0,"type":0}]}}',
+        # Negative Name.num index
+        '{"in":1,"num":{"i":-1,"pre":0}}',
+    ],
+)
+def test_malformed_export_lines_raise_malformed_line(line):
+    from rpylean.exceptions import MalformedLine
+
+    # Test both plain parse and prescan + refcount parse paths
+    for with_rc in (False, True):
+        builder = EnvironmentBuilder()
+        if with_rc:
+            try:
+                rc = parser.prescan_refcounts(StringIO(line + "\n"))
+            except MalformedLine:
+                continue
+            builder.set_refcount(rc)
+        try:
+            with pytest.raises(MalformedLine):
+                builder.consume(StringIO(line + "\n"))
+        finally:
+            if with_rc:
+                rc.free()
+
+
+def test_parse_huge_name_num_bigint():
+    huge = "123456789012345678901234567890"
+    line = '{"in":1,"num":{"i":%s,"pre":0}}\n' % huge
+    builder = EnvironmentBuilder()
+    builder.consume(StringIO(line))
+    assert builder.names[1].str() == huge
+
+
+def test_read_uint_overflow_returns_minus_one():
+    val, _ = parser._read_uint("18446744073709551616", 0, 20)
+    assert val == -1
+    val, _ = parser._read_uint("9223372036854775808", 0, 19)
+    assert val == -1
+    val, pos = parser._read_uint("9223372036854775807", 0, 19)
+    assert val == 9223372036854775807 and pos == 19

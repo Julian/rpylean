@@ -35,6 +35,30 @@ from rpylean.exceptions import (
 
 _RC_U8_ARRAY = rffi.CArray(rffi.UCHAR)
 _RC_SAT = 255
+_MAX_DIV10 = sys.maxint // 10
+_MAX_MOD10 = sys.maxint % 10
+_MAX_CAP = sys.maxint >> 1
+
+
+@dont_inline
+def _bad_index(what, idx):
+    return MalformedLine("invalid %s index %d" % (what, idx))
+
+
+@always_inline
+def _get_name(names, idx):
+    if idx < 0 or idx >= len(names):
+        raise _bad_index("name", idx)
+    assert idx >= 0
+    return names[idx]
+
+
+@always_inline
+def _get_level(levels, idx):
+    if idx < 0 or idx >= len(levels):
+        raise _bad_index("level", idx)
+    assert idx >= 0
+    return levels[idx]
 
 
 class RefCountTable(object):
@@ -57,6 +81,8 @@ class RefCountTable(object):
 
     @dont_inline
     def _grow(self, min_cap):
+        if min_cap < 0 or min_cap > _MAX_CAP:
+            raise MalformedLine("expr index out of range")
         cap = self.cap
         while cap < min_cap:
             cap *= 2
@@ -130,13 +156,16 @@ class RefCountTable(object):
 
     @always_inline
     def dec(self, idx):
+        if idx < 0 or idx >= self.length:
+            raise _bad_index("expr", idx)
         c = rffi.cast(lltype.Signed, self.data[idx])
-        if c == _RC_SAT:
-            return _RC_SAT
-        assert c > 0
-        c -= 1
-        self.data[idx] = rffi.cast(rffi.UCHAR, c)
-        return c
+        if r_uint(c - 1) < r_uint(_RC_SAT - 1):
+            c -= 1
+            self.data[idx] = rffi.cast(rffi.UCHAR, c)
+            return c
+        if c == 0:
+            raise _bad_index("expr", idx)
+        return _RC_SAT
 
     def free(self):
         if not self._freed:
@@ -200,6 +229,8 @@ _SCAN_SCAFFOLD = objects._mk_bvar(0)
 
 @specialize.call_location()
 def _register_at(table, idx, value, placeholder):
+    if idx < 0:
+        raise _bad_index("table", idx)
     n = len(table)
     if idx == n:
         table.append(value)
@@ -242,10 +273,13 @@ class EnvironmentBuilder(object):
         '_refcount', '_scanning', 'ordered',
     ]
 
-    def __init__(self, levels=None, exprs=None, names=[], env=None):
+    def __init__(self, levels=None, exprs=None, names=None, env=None):
         self.levels = [objects.LEVEL_ZERO] if levels is None else levels
         self.exprs = [] if exprs is None else exprs
-        self.names = [objects.Name.ANONYMOUS] + names
+        self.names = (
+            [objects.Name.ANONYMOUS] if names is None
+            else [objects.Name.ANONYMOUS] + names
+        )
         self.declarations = []
         self.env = (
             Environment(declarations=objects.name_dict())
@@ -270,8 +304,13 @@ class EnvironmentBuilder(object):
         """Attach pre-scanned reference counts and pre-size the expr/name pools."""
         self._refcount = counts
         n = counts.length
-        if not self.exprs and n > 0:
+        cur_len = len(self.exprs)
+        if cur_len == 0 and n > 0:
             self.exprs = [None] * n
+        elif cur_len < n:
+            self.exprs.extend([None] * (n - cur_len))
+        elif cur_len > n:
+            counts.ensure(cur_len - 1)
         if len(self.names) == 1 and n > 16384:
             nhint = n >> 4
             names = newlist_hint(nhint if nhint >= 1024 else 1024)
@@ -289,16 +328,26 @@ class EnvironmentBuilder(object):
         """
         counts = self._refcount
         if counts is None:
-            e = self.exprs[eidx]
-            assert e is not None
+            exprs = self.exprs
+            if eidx < 0 or eidx >= len(exprs):
+                raise _bad_index("expr", eidx)
+            assert eidx >= 0
+            e = exprs[eidx]
+            if e is None:
+                raise _bad_index("expr", eidx)
             return e
         if self._scanning:
             counts.bump(eidx)
             return _SCAN_SCAFFOLD
-        e = self.exprs[eidx]
-        assert e is not None
+        exprs = self.exprs
+        if eidx < 0 or eidx >= len(exprs):
+            raise _bad_index("expr", eidx)
+        assert eidx >= 0
+        e = exprs[eidx]
+        if e is None:
+            raise _bad_index("expr", eidx)
         if counts.dec(eidx) == 0:
-            self.exprs[eidx] = None
+            exprs[eidx] = None
         return e
 
     def __eq__(self, other):
@@ -342,13 +391,19 @@ class EnvironmentBuilder(object):
         if self._scanning:
             self._refcount.set_zero(eidx)
             return
+        if eidx < 0:
+            raise _bad_index("expr", eidx)
         exprs = self.exprs
-        if eidx >= 0 and eidx < len(exprs):
+        if eidx < len(exprs):
             exprs[eidx] = expr
+        elif self._refcount is not None:
+            # In RC mode, `len(exprs) == self._refcount.length` is invariant:
+            # any index past `counts.length` was never referenced in prescan.
+            return
         elif eidx == len(exprs):
             exprs.append(expr)
         else:
-            _register_at(exprs, eidx, expr, objects.PROP)
+            _register_at(exprs, eidx, expr, None)
 
     def register_level(self, uidx, level):
         _register_at(self.levels, uidx, level, objects.LEVEL_ZERO)
@@ -689,6 +744,8 @@ def _read_uint_tail_val(line, p, end):
         d = _load_u8(line, p) - 48
         if r_uint(d) > r_uint(9):
             break
+        if val > _MAX_DIV10 or (val == _MAX_DIV10 and d > _MAX_MOD10):
+            return -1
         val = val * 10 + d
         p += 1
     return val
@@ -917,7 +974,7 @@ def _read_level_names(line, q, end, builder):
         lidx, q = _read_uint(line, q, end)
         if lidx < 0 or q >= end:
             return None, q
-        levels.append(builder.names[lidx])
+        levels.append(_get_name(builder.names, lidx))
         ch = _load_u8(line, q)
         if ch == 93:
             return levels, q + 1
@@ -927,17 +984,22 @@ def _read_level_names(line, q, end, builder):
 
 
 @always_inline
-def _ref_expr_rc(exprs, rc_data, eidx):
+def _ref_expr_rc(exprs, exprs_len, rc_data, eidx):
+    # Caller invariant (maintained by `set_refcount` and `register_expr`):
+    # `exprs_len == len(exprs) <= counts.length` and `eidx >= 0`.
+    if eidx < 0 or eidx >= exprs_len:
+        raise _bad_index("expr", eidx)
     assert eidx >= 0
     e = exprs[eidx]
-    assert e is not None
-    c = rffi.cast(lltype.Signed, rc_data[eidx])
-    if c != _RC_SAT:
-        c -= 1
-        assert c >= 0
+    if e is None:
+        raise _bad_index("expr", eidx)
+    c = rffi.cast(lltype.Signed, rc_data[eidx]) - 1
+    if r_uint(c) < r_uint(_RC_SAT - 1):
         rc_data[eidx] = rffi.cast(rffi.UCHAR, c)
         if c == 0:
             exprs[eidx] = None
+    elif c < 0:
+        raise _bad_index("expr", eidx)
     return e
 
 
@@ -947,27 +1009,11 @@ def _reg_expr_slow(builder, eidx, expr):
 
 
 @always_inline
-def _reg_expr_rc(builder, exprs, eidx, expr):
-    if eidx >= 0 and eidx < len(exprs):
+def _reg_expr_rc(builder, exprs, exprs_len, eidx, expr):
+    if eidx >= 0 and eidx < exprs_len:
         exprs[eidx] = expr
     else:
         _reg_expr_slow(builder, eidx, expr)
-
-
-@always_inline
-def _ref_expr_fast(builder, eidx):
-    counts = builder._refcount
-    if counts is None:
-        e = builder.exprs[eidx]
-        assert e is not None
-        return e
-    if builder._scanning:
-        return builder.ref_expr(eidx)
-    e = builder.exprs[eidx]
-    assert e is not None
-    if counts.dec(eidx) == 0:
-        builder.exprs[eidx] = None
-    return e
 
 
 @always_inline
@@ -1032,7 +1078,10 @@ def _parse_compact_in(line, pos, end, builder):
                 if np >= 0:
                     assert s >= 0 and q >= s
                     builder.register_name(
-                        nidx, builder.names[pre].child(_slice_buf(line, s, q)),
+                        nidx,
+                        _get_name(builder.names, pre).child(
+                            _slice_buf(line, s, q),
+                        ),
                     )
                     return np << 1
     elif dw == _W8_IN_NUM_0 and _load_u32(line, q + 8) == _W4_IN_NUM_1:
@@ -1045,7 +1094,8 @@ def _parse_compact_in(line, pos, end, builder):
                 np = _at_eol_pos(line, q + 2, end)
                 if np >= 0:
                     builder.register_name(
-                        nidx, builder.names[pre].num_child_int(id_val),
+                        nidx,
+                        _get_name(builder.names, pre).num_child_int(id_val),
                     )
                     return np << 1
     return -1
@@ -1063,7 +1113,9 @@ def _parse_compact_il(line, pos, end, builder):
         if parent >= 0 and q < end and _load_u8(line, q) == 125:
             np = _at_eol_pos(line, q + 1, end)
             if np >= 0:
-                builder.register_level(uidx, builder.levels[parent].succ())
+                builder.register_level(
+                    uidx, _get_level(builder.levels, parent).succ(),
+                )
                 return np << 1
     elif dw == _W8_PARAM_0 and q + 9 <= end and _load_u8(line, q + 8) == 58:
         nidx, q = _read_uint(line, q + 9, end)
@@ -1071,21 +1123,29 @@ def _parse_compact_il(line, pos, end, builder):
             np = _at_eol_pos(line, q + 1, end)
             if np >= 0:
                 builder.register_level(
-                    uidx, builder.names[nidx].as_level_param(),
+                    uidx, _get_name(builder.names, nidx).as_level_param(),
                 )
                 return np << 1
     elif dw == _W8_MAX:
         lhs, rhs, np = _match_pair_close_eol(line, q + 8, end)
         if np >= 0:
             builder.register_level(
-                uidx, objects.level_max(builder.levels[lhs], builder.levels[rhs]),
+                uidx,
+                objects.level_max(
+                    _get_level(builder.levels, lhs),
+                    _get_level(builder.levels, rhs),
+                ),
             )
             return np << 1
     elif dw == _W8_IMAX_0 and q + 9 <= end and _load_u8(line, q + 8) == 91:
         lhs, rhs, np = _match_pair_close_eol(line, q + 9, end)
         if np >= 0:
             builder.register_level(
-                uidx, objects.level_imax(builder.levels[lhs], builder.levels[rhs]),
+                uidx,
+                objects.level_imax(
+                    _get_level(builder.levels, lhs),
+                    _get_level(builder.levels, rhs),
+                ),
             )
             return np << 1
     return -1
@@ -1113,7 +1173,9 @@ def _parse_compact_ie_leaf(line, q, end, dw, eidx, builder):
         if lidx >= 0 and q < end and _load_u8(line, q) == 125:
             np = _at_eol_pos(line, q + 1, end)
             if np >= 0:
-                builder.register_expr(eidx, builder.levels[lidx].sort())
+                builder.register_expr(
+                    eidx, _get_level(builder.levels, lidx).sort(),
+                )
                 return np << 1
         return -1
     if dw == _W8_NATV_0:
@@ -1201,12 +1263,15 @@ def _make_compact_rare(prescan):
                             elif ch == 44:
                                 nlev = 3
                                 q += 1
-                                levels = [target.levels[l0], target.levels[l1]]
+                                levels = [
+                                    _get_level(target.levels, l0),
+                                    _get_level(target.levels, l1),
+                                ]
                                 while True:
                                     lidx, q = _read_uint(line, q, end)
                                     if lidx < 0 or q >= end:
                                         return -1
-                                    levels.append(target.levels[lidx])
+                                    levels.append(_get_level(target.levels, lidx))
                                     ch = _load_u8(line, q)
                                     if ch == 93:
                                         q += 1
@@ -1220,16 +1285,18 @@ def _make_compact_rare(prescan):
                             return -1
                     eidx, np = _match_close_ie_eol(line, q, end)
                     if np >= 0:
-                        name = target.names[nidx]
+                        name = _get_name(target.names, nidx)
                         if nlev == 0:
                             const = name.const_empty()
                         elif nlev == 1:
                             const = objects._mk_const1(
-                                name, target.levels[l0],
+                                name, _get_level(target.levels, l0),
                             )
                         elif nlev == 2:
                             const = objects._mk_const2(
-                                name, target.levels[l0], target.levels[l1],
+                                name,
+                                _get_level(target.levels, l0),
+                                _get_level(target.levels, l1),
                             )
                         else:
                             assert levels is not None
@@ -1259,10 +1326,10 @@ def _make_compact_rare(prescan):
                                 target.bump(type_eidx)
                                 target.bump(value_eidx)
                                 return np
-                            decl = target.names[name_idx].theorem(
+                            decl = _get_name(target.names, name_idx).theorem(
                                 levels=levels,
-                                type=_ref_expr_fast(target, type_eidx),
-                                value=_ref_expr_fast(target, value_eidx),
+                                type=target.ref_expr(type_eidx),
+                                value=target.ref_expr(value_eidx),
                             )
                             target.register_declaration(decl)
                             return (np << 1) | 1
@@ -1299,10 +1366,10 @@ def _make_compact_rare(prescan):
                                 target.register_expr(
                                     eidx,
                                     objects.Let(
-                                        target.names[name_idx],
-                                        _ref_expr_fast(target, type_eidx),
-                                        _ref_expr_fast(target, value_eidx),
-                                        _ref_expr_fast(target, body_eidx),
+                                        _get_name(target.names, name_idx),
+                                        target.ref_expr(type_eidx),
+                                        target.ref_expr(value_eidx),
+                                        target.ref_expr(body_eidx),
                                     ),
                                 )
                                 return np << 1
@@ -1336,9 +1403,9 @@ def _make_compact_rare(prescan):
                                         return np
                                     target.register_expr(
                                         eidx,
-                                        target.names[tname_idx].proj(
+                                        _get_name(target.names, tname_idx).proj(
                                             idx,
-                                            _ref_expr_fast(target, struct_eidx),
+                                            target.ref_expr(struct_eidx),
                                         ),
                                     )
                                     return np << 1
@@ -1373,13 +1440,13 @@ def _make_compact_rare(prescan):
                     if ch == 93:
                         q += 1
                     elif ch == 44:
-                        all_names = [target.names[a0]]
+                        all_names = [_get_name(target.names, a0)]
                         q += 1
                         while True:
                             ak, q = _read_uint(line, q, end)
                             if ak < 0 or q >= end:
                                 return -1
-                            all_names.append(target.names[ak])
+                            all_names.append(_get_name(target.names, ak))
                             ch = _load_u8(line, q)
                             if ch == 93:
                                 q += 1
@@ -1424,10 +1491,10 @@ def _make_compact_rare(prescan):
                 target.bump(type_eidx)
                 target.bump(value_eidx)
                 return np
-            decl = target.names[name_idx].definition(
+            decl = _get_name(target.names, name_idx).definition(
                 levels=levels,
-                type=_ref_expr_fast(target, type_eidx),
-                value=_ref_expr_fast(target, value_eidx),
+                type=target.ref_expr(type_eidx),
+                value=target.ref_expr(value_eidx),
                 hint=hint,
                 safety=safety,
                 all=all_names,
@@ -1473,10 +1540,10 @@ def _make_compact_rare(prescan):
                                         target.bump(type_eidx)
                                         target.bump(value_eidx)
                                         return np
-                                    decl = target.names[name_idx].opaque(
+                                    decl = _get_name(target.names, name_idx).opaque(
                                         levels=levels,
-                                        type=_ref_expr_fast(target, type_eidx),
-                                        value=_ref_expr_fast(target, value_eidx),
+                                        type=target.ref_expr(type_eidx),
+                                        value=target.ref_expr(value_eidx),
                                         is_unsafe=is_unsafe,
                                     )
                                     target.register_declaration(decl)
@@ -1487,7 +1554,7 @@ def _make_compact_rare(prescan):
         if w0 == _W8_BVAR_0:
             # {"bvar":B,"ie":E}
             bidx, q = _read_uint(line, pos + 8, end)
-            if (bidx >= 0 and q + 6 <= end
+            if (0 <= bidx < objects._LOOSE_MASK and q + 6 <= end
                     and _load_u32(line, q) == _W4_BVAR_IE0
                     and _load_u16(line, q + 4) == _W2_COLON):
                 eidx, q = _read_uint(line, q + 6, end)
@@ -1555,6 +1622,7 @@ def _make_chunk_fast(mode):
             assert counts is not None
             rc_data = counts.data
             exprs = target.exprs
+            exprs_len = len(exprs)
             names = target.names
         if is_prescan:
             rc_data = target.data
@@ -1581,18 +1649,18 @@ def _make_chunk_fast(mode):
                                     )
                                 elif is_rc:
                                     _reg_expr_rc(
-                                        target, exprs, eidx,
+                                        target, exprs, exprs_len, eidx,
                                         objects.App(
-                                            _ref_expr_rc(exprs, rc_data, fn_eidx),
-                                            _ref_expr_rc(exprs, rc_data, arg_eidx),
+                                            _ref_expr_rc(exprs, exprs_len, rc_data, fn_eidx),
+                                            _ref_expr_rc(exprs, exprs_len, rc_data, arg_eidx),
                                         ),
                                     )
                                 else:
                                     target.register_expr(
                                         eidx,
                                         objects.App(
-                                            _ref_expr_fast(target, fn_eidx),
-                                            _ref_expr_fast(target, arg_eidx),
+                                            target.ref_expr(fn_eidx),
+                                            target.ref_expr(arg_eidx),
                                         ),
                                     )
                                 pos = np
@@ -1626,22 +1694,22 @@ def _make_chunk_fast(mode):
                                     )
                                 elif is_rc:
                                     _reg_expr_rc(
-                                        target, exprs, eidx,
+                                        target, exprs, exprs_len, eidx,
                                         objects._mk_lambda_flat(
-                                            names[name_idx],
+                                            _get_name(names, name_idx),
                                             bcode,
-                                            _ref_expr_rc(exprs, rc_data, type_eidx),
-                                            _ref_expr_rc(exprs, rc_data, body_eidx),
+                                            _ref_expr_rc(exprs, exprs_len, rc_data, type_eidx),
+                                            _ref_expr_rc(exprs, exprs_len, rc_data, body_eidx),
                                         ),
                                     )
                                 else:
                                     target.register_expr(
                                         eidx,
                                         objects._mk_lambda_flat(
-                                            target.names[name_idx],
+                                            _get_name(target.names, name_idx),
                                             bcode,
-                                            _ref_expr_fast(target, type_eidx),
-                                            _ref_expr_fast(target, body_eidx),
+                                            target.ref_expr(type_eidx),
+                                            target.ref_expr(body_eidx),
                                         ),
                                     )
                                 pos = np
@@ -1689,22 +1757,22 @@ def _make_chunk_fast(mode):
                                     )
                                 elif is_rc:
                                     _reg_expr_rc(
-                                        target, exprs, eidx,
+                                        target, exprs, exprs_len, eidx,
                                         objects._mk_forall_flat(
-                                            names[name_idx],
+                                            _get_name(names, name_idx),
                                             bcode,
-                                            _ref_expr_rc(exprs, rc_data, type_eidx),
-                                            _ref_expr_rc(exprs, rc_data, body_eidx),
+                                            _ref_expr_rc(exprs, exprs_len, rc_data, type_eidx),
+                                            _ref_expr_rc(exprs, exprs_len, rc_data, body_eidx),
                                         ),
                                     )
                                 else:
                                     target.register_expr(
                                         eidx,
                                         objects._mk_forall_flat(
-                                            target.names[name_idx],
+                                            _get_name(target.names, name_idx),
                                             bcode,
-                                            _ref_expr_fast(target, type_eidx),
-                                            _ref_expr_fast(target, body_eidx),
+                                            target.ref_expr(type_eidx),
+                                            target.ref_expr(body_eidx),
                                         ),
                                     )
                                 pos = np
@@ -1819,16 +1887,16 @@ def _parse_name(cursor, builder):
     if second_key == "str":
         parent_nidx, part = _parse_name_str_inner(cursor)
         cursor.expect('}')
-        parent = builder.names[parent_nidx]
+        parent = _get_name(builder.names, parent_nidx)
         builder.register_name(nidx, parent.child(part))
     elif second_key == "num":
-        parent_nidx, id_val = _parse_name_num_inner(cursor)
+        parent_nidx, id_small, id_big = _parse_name_num_inner(cursor)
         cursor.expect('}')
-        parent = builder.names[parent_nidx]
-        if id_val >= 0:
-            builder.register_name(nidx, parent.num_child_int(id_val))
+        parent = _get_name(builder.names, parent_nidx)
+        if id_big is None:
+            builder.register_name(nidx, parent.num_child_int(id_small))
         else:
-            builder.register_name(nidx, parent.num_child(rbigint.fromint(id_val)))
+            builder.register_name(nidx, parent.num_child(id_big))
     else:
         raise MalformedLine("unknown name discriminator: %s" % second_key)
 
@@ -1840,7 +1908,7 @@ def _parse_name_str_inner(cursor):
     while True:
         key = cursor.read_key()
         if key == "pre":
-            parent_nidx = cursor.read_int()
+            parent_nidx = cursor.read_uint()
         elif key == "str":
             part = cursor.read_string()
         else:
@@ -1853,17 +1921,18 @@ def _parse_name_str_inner(cursor):
 def _parse_name_num_inner(cursor):
     cursor.expect('{')
     parent_nidx = 0
-    id_val = 0
+    id_small = 0
+    id_big = None
     while True:
         key = cursor.read_key()
         if key == "pre":
-            parent_nidx = cursor.read_int()
+            parent_nidx = cursor.read_uint()
         elif key == "i":
-            id_val = cursor.read_int()
+            id_small, id_big = cursor.read_nat_bigint()
         else:
             raise MalformedLine("unexpected key %s in name num" % key)
         if cursor.maybe('}'):
-            return parent_nidx, id_val
+            return parent_nidx, id_small, id_big
         cursor.expect(',')
 
 
@@ -1871,22 +1940,22 @@ def _parse_name_num_inner(cursor):
 
 def _parse_universe(cursor, builder):
     """Parse `{"il":N,"<succ|max|imax|param>":...}` after `"il":`."""
-    uidx = cursor.read_int()
+    uidx = cursor.read_uint()
     cursor.expect(',')
     disc = cursor.read_key()
     if disc == "succ":
-        parent = cursor.read_int()
+        parent = cursor.read_uint()
         cursor.expect('}')
-        builder.register_level(uidx, builder.levels[parent].succ())
+        builder.register_level(uidx, _get_level(builder.levels, parent).succ())
     elif disc == "max" or disc == "imax":
         cursor.expect('[')
-        lhs = cursor.read_int()
+        lhs = cursor.read_uint()
         cursor.expect(',')
-        rhs = cursor.read_int()
+        rhs = cursor.read_uint()
         cursor.expect(']')
         cursor.expect('}')
-        left = builder.levels[lhs]
-        right = builder.levels[rhs]
+        left = _get_level(builder.levels, lhs)
+        right = _get_level(builder.levels, rhs)
         level = (
             objects.level_max(left, right)
             if disc == "max"
@@ -1894,9 +1963,11 @@ def _parse_universe(cursor, builder):
         )
         builder.register_level(uidx, level)
     elif disc == "param":
-        nidx = cursor.read_int()
+        nidx = cursor.read_uint()
         cursor.expect('}')
-        builder.register_level(uidx, builder.names[nidx].as_level_param())
+        builder.register_level(
+            uidx, _get_name(builder.names, nidx).as_level_param(),
+        )
     else:
         raise MalformedLine("unknown universe discriminator: %s" % disc)
 
@@ -1905,7 +1976,7 @@ def _parse_universe(cursor, builder):
 
 def _parse_expr_ie_first(cursor, builder):
     """Parse expression lines whose first key is ``"ie"``."""
-    eidx = cursor.read_int()
+    eidx = cursor.read_uint()
     cursor.expect(',')
     disc = cursor.read_key()
     expr = _read_expr_value(cursor, builder, disc)
@@ -1918,7 +1989,7 @@ def _parse_expr_disc_first(cursor, builder, disc):
     expr = _read_expr_value(cursor, builder, disc)
     cursor.expect(',')
     cursor.expect_key("ie")
-    eidx = cursor.read_int()
+    eidx = cursor.read_uint()
     cursor.expect('}')
     builder.register_expr(eidx, expr)
 
@@ -1928,9 +1999,12 @@ def _read_expr_value(cursor, builder, disc):
     fully-resolved ``Expr``. The cursor is positioned just after the
     ``:`` following the discriminator key."""
     if disc == "bvar":
-        return objects._mk_bvar(cursor.read_int())
+        bidx = cursor.read_uint()
+        if bidx >= objects._LOOSE_MASK:
+            raise MalformedLine("bvar index out of range: %d" % bidx)
+        return objects._mk_bvar(bidx)
     if disc == "sort":
-        return builder.levels[cursor.read_int()].sort()
+        return _get_level(builder.levels, cursor.read_uint()).sort()
     if disc == "app":
         return _read_app(cursor, builder)
     if disc == "const":
@@ -1942,9 +2016,14 @@ def _read_expr_value(cursor, builder, disc):
     if disc == "letE":
         return _read_let(cursor, builder)
     if disc == "natVal":
-        nat = rbigint.fromstr(cursor.read_string())
-        assert nat.int_ge(0)
-        return objects._mk_litnat(nat)
+        raw = cursor.read_string()
+        if not raw:
+            raise MalformedLine("empty natVal")
+        for i in range(len(raw)):
+            c = raw[i]
+            if c < '0' or c > '9':
+                raise MalformedLine("invalid natVal: %s" % raw)
+        return objects._mk_litnat(rbigint.fromstr(raw))
     if disc == "strVal":
         return objects._mk_litstr(cursor.read_string())
     if disc == "proj":
@@ -1986,8 +2065,8 @@ def _read_const(cursor, builder):
         if cursor.maybe('}'):
             if level_idxs is None:
                 level_idxs = []
-            return builder.names[nidx].const(
-                [builder.levels[i] for i in level_idxs],
+            return _get_name(builder.names, nidx).const(
+                [_get_level(builder.levels, i) for i in level_idxs],
             )
         cursor.expect(',')
 
@@ -2014,13 +2093,10 @@ def _read_binder_expr(cursor, builder, is_lam):
             bcode = _binder_style_code(binder_info)
             btype = builder.ref_expr(type_eidx)
             body = builder.ref_expr(body_eidx)
+            bname = _get_name(builder.names, name_idx)
             if is_lam:
-                return objects._mk_lambda_flat(
-                    builder.names[name_idx], bcode, btype, body,
-                )
-            return objects._mk_forall_flat(
-                builder.names[name_idx], bcode, btype, body,
-            )
+                return objects._mk_lambda_flat(bname, bcode, btype, body)
+            return objects._mk_forall_flat(bname, bcode, btype, body)
         cursor.expect(',')
 
 
@@ -2057,7 +2133,7 @@ def _read_let(cursor, builder):
         else:
             raise MalformedLine("unexpected key %s in letE" % key)
         if cursor.maybe('}'):
-            return builder.names[name_idx].let(
+            return _get_name(builder.names, name_idx).let(
                 type=builder.ref_expr(type_eidx),
                 value=builder.ref_expr(value_eidx),
                 body=builder.ref_expr(body_eidx),
@@ -2073,7 +2149,7 @@ def _read_proj(cursor, builder):
     while True:
         key = cursor.read_key()
         if key == "idx":
-            idx = cursor.read_int()
+            idx = cursor.read_uint()
         elif key == "struct":
             struct_eidx = cursor.read_int()
         elif key == "typeName":
@@ -2081,7 +2157,7 @@ def _read_proj(cursor, builder):
         else:
             raise MalformedLine("unexpected key %s in proj" % key)
         if cursor.maybe('}'):
-            return builder.names[type_name_idx].proj(
+            return _get_name(builder.names, type_name_idx).proj(
                 idx, builder.ref_expr(struct_eidx),
             )
         cursor.expect(',')
@@ -2179,7 +2255,11 @@ def _parse_simple_decl(cursor, builder, decl_kind):
         ):
             is_unsafe = cursor.read_bool()
         elif key == "kind" and decl_kind == "quot":
-            quot_kind = objects.Quotient.kind_from_str(cursor.read_string())
+            raw_kind = cursor.read_string()
+            try:
+                quot_kind = objects.Quotient.kind_from_str(raw_kind)
+            except ValueError:
+                raise MalformedLine("unknown quotient kind: %s" % raw_kind)
         elif key == "all" and decl_kind == "def":
             all_idxs = cursor.read_int_array()
         elif key == "hints" and decl_kind == "def":
@@ -2190,10 +2270,11 @@ def _parse_simple_decl(cursor, builder, decl_kind):
             _skip_value(cursor)
         if cursor.maybe('}'):
             cursor.expect('}')
+            names = builder.names
             level_names = (
-                [builder.names[i] for i in levels] if levels is not None else []
+                [_get_name(names, i) for i in levels] if levels is not None else []
             )
-            name = builder.names[name_idx]
+            name = _get_name(names, name_idx)
             type_expr = builder.ref_expr(type_eidx)
             if decl_kind == "axiom":
                 decl = name.axiom(
@@ -2220,7 +2301,7 @@ def _parse_simple_decl(cursor, builder, decl_kind):
             else:
                 all_names = None
                 if all_idxs is not None and len(all_idxs) > 1:
-                    all_names = [builder.names[i] for i in all_idxs]
+                    all_names = [_get_name(names, i) for i in all_idxs]
                 decl = name.definition(
                     levels=level_names,
                     type=type_expr,
@@ -2258,7 +2339,7 @@ def _parse_def_hint(cursor):
         raise MalformedLine("unknown def hint: %s" % raw)
     cursor.expect('{')
     cursor.expect_key("regular")
-    n = cursor.read_int()
+    n = cursor.read_uint()
     cursor.expect('}')
     return n
 
@@ -2381,12 +2462,13 @@ def _parse_inductive(cursor, builder):
     # checks both names up front. Without the `.rec` check an export
     # can park a foreign declaration at the recursor's name and present
     # its "real" recursor under some other name.
+    names = builder.names
     for type_data in types:
-        name = builder.names[type_data.nidx]
+        name = _get_name(names, type_data.nidx)
         builder.check_name(name)
         builder.check_name(name.child("rec"))
     if types:
-        first_name = builder.names[types[0].nidx]
+        first_name = _get_name(names, types[0].nidx)
         num_nested = types[0].num_nested
         if num_nested > 0:
             for k in range(1, num_nested + 1):
@@ -2402,28 +2484,29 @@ def _parse_inductive(cursor, builder):
 def _register_inductive_block(
     builder, types, ctor_records, rec_records, block,
 ):
+    names = builder.names
     for type_data in types:
         if type_data.is_reflexive:
-            name = builder.names[type_data.nidx]
+            name = _get_name(names, type_data.nidx)
             for rec in rec_records:
                 if rec.k:
-                    raise ReflexiveKError(name, builder.names[rec.nidx])
+                    raise ReflexiveKError(name, _get_name(names, rec.nidx))
 
     allowed_by_ind = objects.name_dict()
     ctors_by_ind = objects.name_dict()
     recs_by_ind = objects.name_dict()
     for type_data in types:
-        name = builder.names[type_data.nidx]
+        name = _get_name(names, type_data.nidx)
         allowed = objects.name_dict()
         for ci in type_data.ctor_nidxs:
-            allowed[builder.names[ci]] = True
+            allowed[_get_name(names, ci)] = True
         allowed_by_ind[name] = allowed
         ctors_by_ind[name] = []
         recs_by_ind[name] = []
 
     for ctor in ctor_records:
         decl = _register_constructor(builder, ctor, block)
-        induct_name = builder.names[ctor.induct_nidx]
+        induct_name = _get_name(names, ctor.induct_nidx)
         allowed = allowed_by_ind.get(induct_name, None)
         if allowed is not None and decl.name in allowed:
             ctors_by_ind[induct_name].append(decl)
@@ -2432,20 +2515,20 @@ def _register_inductive_block(
         decl = _register_recursor(builder, rec, block)
         matched = False
         for ind_nidx in rec.ind_name_idxs:
-            bucket = recs_by_ind.get(builder.names[ind_nidx], None)
+            bucket = recs_by_ind.get(_get_name(names, ind_nidx), None)
             if bucket is not None:
                 bucket.append(decl)
                 matched = True
         if not matched and len(types) == 1:
-            recs_by_ind[builder.names[types[0].nidx]].append(decl)
+            recs_by_ind[_get_name(names, types[0].nidx)].append(decl)
 
     for type_data in types:
-        name = builder.names[type_data.nidx]
-        ctor_names = [builder.names[i] for i in type_data.ctor_nidxs]
+        name = _get_name(names, type_data.nidx)
+        ctor_names = [_get_name(names, i) for i in type_data.ctor_nidxs]
         inductive = name.inductive(
-            levels=[builder.names[i] for i in type_data.levels],
+            levels=[_get_name(names, i) for i in type_data.levels],
             type=builder.ref_expr(type_data.type_idx),
-            all=[builder.names[i] for i in type_data.name_idxs],
+            all=[_get_name(names, i) for i in type_data.name_idxs],
             constructors=ctors_by_ind[name],
             recursors=recs_by_ind[name],
             num_nested=type_data.num_nested,
@@ -2460,27 +2543,29 @@ def _register_inductive_block(
 
 
 def _register_constructor(builder, ctor, block):
-    decl = builder.names[ctor.nidx].constructor(
-        levels=[builder.names[i] for i in ctor.levels],
+    names = builder.names
+    decl = _get_name(names, ctor.nidx).constructor(
+        levels=[_get_name(names, i) for i in ctor.levels],
         type=builder.ref_expr(ctor.type_idx),
         num_params=ctor.num_params,
         num_fields=ctor.num_fields,
         cidx=ctor.cidx,
         is_unsafe=ctor.is_unsafe,
-        induct=builder.names[ctor.induct_nidx],
+        induct=_get_name(names, ctor.induct_nidx),
     )
     builder.register_declaration(decl, group=block)
     return decl
 
 
 def _register_recursor(builder, rec, block=-1):
-    decl = builder.names[rec.nidx].recursor(
-        levels=[builder.names[i] for i in rec.levels],
+    names = builder.names
+    decl = _get_name(names, rec.nidx).recursor(
+        levels=[_get_name(names, i) for i in rec.levels],
         type=builder.ref_expr(rec.type_idx),
-        all=[builder.names[i] for i in rec.ind_name_idxs],
+        all=[_get_name(names, i) for i in rec.ind_name_idxs],
         rules=[
             objects.RecRule(
-                ctor_name=builder.names[r.ctor_nidx],
+                ctor_name=_get_name(names, r.ctor_nidx),
                 num_fields=r.num_fields,
                 rhs=builder.ref_expr(r.rhs_eidx),
             ) for r in rec.rules
@@ -2527,15 +2612,15 @@ def _parse_inductive_type(cursor):
         elif key == "levelParams":
             type_data.levels = cursor.read_int_array()
         elif key == "name":
-            type_data.nidx = cursor.read_int()
+            type_data.nidx = cursor.read_uint()
         elif key == "numIndices":
-            type_data.num_indices = cursor.read_int()
+            type_data.num_indices = cursor.read_uint()
         elif key == "numNested":
-            type_data.num_nested = cursor.read_int()
+            type_data.num_nested = cursor.read_uint()
         elif key == "numParams":
-            type_data.num_params = cursor.read_int()
+            type_data.num_params = cursor.read_uint()
         elif key == "type":
-            type_data.type_idx = cursor.read_int()
+            type_data.type_idx = cursor.read_uint()
         else:
             _skip_value(cursor)
         if cursor.maybe('}'):
@@ -2549,21 +2634,21 @@ def _parse_constructor(cursor):
     while True:
         key = cursor.read_key()
         if key == "cidx":
-            ctor.cidx = cursor.read_int()
+            ctor.cidx = cursor.read_uint()
         elif key == "induct":
-            ctor.induct_nidx = cursor.read_int()
+            ctor.induct_nidx = cursor.read_uint()
         elif key == "isUnsafe":
             ctor.is_unsafe = cursor.read_bool()
         elif key == "levelParams":
             ctor.levels = cursor.read_int_array()
         elif key == "name":
-            ctor.nidx = cursor.read_int()
+            ctor.nidx = cursor.read_uint()
         elif key == "numFields":
-            ctor.num_fields = cursor.read_int()
+            ctor.num_fields = cursor.read_uint()
         elif key == "numParams":
-            ctor.num_params = cursor.read_int()
+            ctor.num_params = cursor.read_uint()
         elif key == "type":
-            ctor.type_idx = cursor.read_int()
+            ctor.type_idx = cursor.read_uint()
         else:
             _skip_value(cursor)
         if cursor.maybe('}'):
@@ -2587,19 +2672,19 @@ def _parse_recursor_record(cursor):
         elif key == "levelParams":
             rec.levels = cursor.read_int_array()
         elif key == "name":
-            rec.nidx = cursor.read_int()
+            rec.nidx = cursor.read_uint()
         elif key == "numIndices":
-            rec.num_indices = cursor.read_int()
+            rec.num_indices = cursor.read_uint()
         elif key == "numMinors":
-            rec.num_minors = cursor.read_int()
+            rec.num_minors = cursor.read_uint()
         elif key == "numMotives":
-            rec.num_motives = cursor.read_int()
+            rec.num_motives = cursor.read_uint()
         elif key == "numParams":
-            rec.num_params = cursor.read_int()
+            rec.num_params = cursor.read_uint()
         elif key == "rules":
             rec.rules = _read_array(cursor, _parse_rec_rule)
         elif key == "type":
-            rec.type_idx = cursor.read_int()
+            rec.type_idx = cursor.read_uint()
         else:
             _skip_value(cursor)
         if cursor.maybe('}'):
@@ -2615,11 +2700,11 @@ def _parse_rec_rule(cursor):
     while True:
         key = cursor.read_key()
         if key == "ctor":
-            ctor = cursor.read_int()
+            ctor = cursor.read_uint()
         elif key == "nfields":
-            nfields = cursor.read_int()
+            nfields = cursor.read_uint()
         elif key == "rhs":
-            rhs = cursor.read_int()
+            rhs = cursor.read_uint()
         else:
             _skip_value(cursor)
         if cursor.maybe('}'):
@@ -3026,6 +3111,8 @@ def _make_stream_driver(prescan):
                         assert chunk is not None
                         got = len(chunk)
                         if rem + got > cap:
+                            if rem + got > _MAX_CAP:
+                                raise MalformedLine("line buffer overflow")
                             new_cap = cap * 2
                             while new_cap < rem + got:
                                 new_cap *= 2

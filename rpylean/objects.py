@@ -2143,6 +2143,8 @@ class BVar(Expr):
     _immutable_fields_ = ['id']
 
     def __init__(self, id):
+        if id < 0 or id >= _LOOSE_MASK:
+            raise ValueError("BVar index out of range")
         self.id = id
         bf = (id + 1) << 1
         self._packed = (((id * 1000003) ^ 0xB7A8) & 0xFFFFFFFF) | (bf << 32)

@@ -83,7 +83,7 @@ class _Marker(object):
         if (isinstance(mark, FVar)
                 and isinstance(expr, BVar)
                 and bvar_env is not None
-                and expr.id < len(bvar_env)):
+                and 0 <= expr.id < len(bvar_env)):
             binder = bvar_env[len(bvar_env) - 1 - expr.id]
             return mark.id == (binder._pos_style >> 2)
         return False
@@ -620,7 +620,7 @@ def _app_explicit_mask(decl_type, args):
     bound = []
     cur = decl_type
     for j in range(n - 1, -1, -1):
-        if isinstance(cur, BVar) and cur.id < len(bound):
+        if isinstance(cur, BVar) and 0 <= cur.id < len(bound):
             cur = bound[len(bound) - 1 - cur.id]
             bound = []
         if isinstance(cur, ForAll):
@@ -696,7 +696,7 @@ def format_expr(expr, constants, marker, bvar_env=None):
         return name_with_levels_format(expr.name, [])
     if isinstance(expr, BVar):
         env_len = 0 if bvar_env is None else len(bvar_env)
-        if expr.id < env_len:
+        if 0 <= expr.id < env_len:
             b = bvar_env[env_len - 1 - expr.id]
             return _format.text(BINDER_NAME, b.name.user_name().str())
         return _format.text(BINDER_NAME, "#%d" % (expr.id - env_len))

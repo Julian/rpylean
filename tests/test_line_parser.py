@@ -197,3 +197,56 @@ def test_skip_number_malformed():
         c = LineCursor(raw)
         with pytest.raises(MalformedLine):
             c.skip_number()
+
+
+def test_read_string_bad_unicode_escape_and_desync():
+    # Negative hex sign in \u-001 used to crash RPython's unicode helper
+    for raw in (r'"\u-001"', r'"\u+001"', r'"\u00 1"', r'"\u12"', r'"\u12"'):
+        c = LineCursor(raw)
+        with pytest.raises(MalformedLine):
+            c.read_string()
+
+    # skip_string must not jump past closing quote on truncated \u escape
+    c = LineCursor(r'"\u12","after"')
+    c.skip_string()
+    assert c.line[c.pos] == ","
+    c.expect(",")
+    assert c.read_string() == "after"
+
+
+def test_read_int_and_uint_overflow():
+    import sys
+
+    c = LineCursor(str(sys.maxint))
+    assert c.read_int() == sys.maxint
+
+    c = LineCursor(str(-sys.maxint - 1))
+    assert c.read_int() == -sys.maxint - 1
+
+    # 2^64 and maxint + 1 must raise MalformedLine, never wrap
+    for raw in (str(sys.maxint + 1), "18446744073709551616", str(-sys.maxint - 2)):
+        c = LineCursor(raw)
+        with pytest.raises(MalformedLine):
+            c.read_int()
+
+    c = LineCursor("-1")
+    with pytest.raises(MalformedLine):
+        c.read_uint()
+
+    c = LineCursor("18446744073709551616")
+    with pytest.raises(MalformedLine):
+        c.read_uint()
+
+
+def test_read_nat_bigint():
+    c = LineCursor("42")
+    small, big = c.read_nat_bigint()
+    assert small == 42 and big is None
+
+    c = LineCursor("123456789012345678901234567890")
+    small, big = c.read_nat_bigint()
+    assert small == -1 and big.str() == "123456789012345678901234567890"
+
+    c = LineCursor("-5")
+    with pytest.raises(MalformedLine):
+        c.read_nat_bigint()

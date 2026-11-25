@@ -1,23 +1,25 @@
 """
-Direct byte-level parser for lean4export NDJSON lines.
+Direct byte-level cursor for lean4export NDJSON lines.
 
-The base JSON parser allocates a tree of JsonObject/JsonInt/JsonString/JsonArray
-nodes per line, plus a dict and list per nested object/array. For Init.ndjson
-that's tens of millions of short-lived allocations dominated by GC. Since each
-line follows one of a small set of known schemas, we walk the bytes directly
-and build only the final ``Node`` (skipping the intermediate JSON tree).
-
-Lean4export emits keys in alphabetical order within each object, but for
-robustness we don't rely on that — every reader scans for its key by name.
+Walks raw line bytes without allocating an intermediate JSON AST,
+feeding `rpylean.parser` directly. Keys are matched by name so
+non-alphabetical inputs parse identically.
 """
 
 from __future__ import print_function
 
+import sys
+
 from rpython.rlib.objectmodel import always_inline
+from rpython.rlib.rbigint import rbigint
 from rpython.rlib.rstring import StringBuilder
 from rpython.rlib.rutf8 import unichr_as_utf8_append
 
 from rpylean.exceptions import MalformedLine
+
+_MAX_DIV10 = sys.maxint // 10
+_MAX_MOD10 = sys.maxint % 10
+_MIN_LAST_DIGIT = _MAX_MOD10 + 1  # |sys.minint| == sys.maxint + 1 (two's complement)
 
 
 class LineCursor(object):
@@ -70,10 +72,7 @@ class LineCursor(object):
                 self.pos = i + 1
                 return
             if c == '\\':
-                if i + 1 < n and line[i + 1] == 'u':
-                    i += 6
-                else:
-                    i += 2
+                i += 2
             else:
                 i += 1
         raise MalformedLine("unterminated string at pos %d" % self.pos)
@@ -153,9 +152,9 @@ class LineCursor(object):
         line = self.line
         n = self.length
         i = self.pos
-        sign = 1
+        neg = False
         if i < n and line[i] == '-':
-            sign = -1
+            neg = True
             i += 1
         if i >= n or line[i] < '0' or line[i] > '9':
             raise MalformedLine("expected int at pos %d in %s" % (self.pos, line))
@@ -165,10 +164,53 @@ class LineCursor(object):
             c = line[i]
             if c < '0' or c > '9':
                 break
-            val = val * 10 + ord(c) - zero
+            d = ord(c) - zero
+            if val > _MAX_DIV10 or (val == _MAX_DIV10 and d > _MAX_MOD10):
+                if neg and val == _MAX_DIV10 and d == _MIN_LAST_DIGIT:
+                    if i + 1 >= n or line[i + 1] < '0' or line[i + 1] > '9':
+                        self.pos = i + 1
+                        return -sys.maxint - 1
+                raise MalformedLine("integer overflow at pos %d" % self.pos)
+            val = val * 10 + d
             i += 1
         self.pos = i
-        return sign * val
+        return -val if neg else val
+
+    def read_uint(self):
+        val = self.read_int()
+        if val < 0:
+            raise MalformedLine("expected non-negative int at pos %d" % self.pos)
+        return val
+
+    def read_nat_bigint(self):
+        """Parse an arbitrarily large non-negative integer as ``(small, big)``.
+        When it fits in a non-negative machine int, returns ``(val, None)``;
+        otherwise returns ``(-1, rbigint)``."""
+        self.skip_ws()
+        line = self.line
+        n = self.length
+        i = self.pos
+        if i >= n or line[i] < '0' or line[i] > '9':
+            raise MalformedLine("expected non-negative int at pos %d" % self.pos)
+        start = i
+        val = 0
+        overflow = False
+        zero = ord('0')
+        while i < n:
+            c = line[i]
+            if c < '0' or c > '9':
+                break
+            if not overflow:
+                d = ord(c) - zero
+                if val > _MAX_DIV10 or (val == _MAX_DIV10 and d > _MAX_MOD10):
+                    overflow = True
+                else:
+                    val = val * 10 + d
+            i += 1
+        self.pos = i
+        if not overflow:
+            return val, None
+        return -1, rbigint.fromstr(line[start:i])
 
     def skip_number(self):
         """Advance past a JSON number (integer or floating-point)."""
@@ -216,10 +258,7 @@ class LineCursor(object):
                 return _decode_escapes(line, start, i)
             if c == '\\':
                 has_escape = True
-                if i + 1 < n and line[i + 1] == 'u':
-                    i += 6
-                else:
-                    i += 2
+                i += 2
             else:
                 i += 1
         raise MalformedLine("unterminated string at pos %d" % start)
@@ -284,6 +323,23 @@ class LineCursor(object):
         raise MalformedLine("expected bool at pos %d" % self.pos)
 
 
+def _parse_hex4(line, start):
+    """Parse exactly 4 ASCII hex digits; reject signs, spaces, and prefixes."""
+    code = 0
+    for k in range(4):
+        c = ord(line[start + k])
+        if 48 <= c <= 57:        # '0'..'9'
+            d = c - 48
+        elif 65 <= c <= 70:      # 'A'..'F'
+            d = c - 55
+        elif 97 <= c <= 102:     # 'a'..'f'
+            d = c - 87
+        else:
+            raise MalformedLine("bad \\u escape")
+        code = (code << 4) | d
+    return code
+
+
 def _decode_escapes(line, start, end):
     builder = StringBuilder(end - start)
     i = start
@@ -291,6 +347,8 @@ def _decode_escapes(line, start, end):
         c = line[i]
         if c == '\\':
             i += 1
+            if i >= end:
+                raise MalformedLine("truncated escape")
             ec = line[i]
             if ec == '"':
                 builder.append('"')
@@ -311,20 +369,14 @@ def _decode_escapes(line, start, end):
             elif ec == 'u':
                 if i + 5 > end:
                     raise MalformedLine("truncated \\u escape")
-                try:
-                    code = int(line[i + 1:i + 5], 16)
-                except ValueError:
-                    raise MalformedLine("bad \\u escape")
+                code = _parse_hex4(line, i + 1)
                 if (
                     0xD800 <= code <= 0xDBFF
                     and i + 11 <= end
                     and line[i + 5] == '\\'
                     and line[i + 6] == 'u'
                 ):
-                    try:
-                        low = int(line[i + 7:i + 11], 16)
-                    except ValueError:
-                        raise MalformedLine("bad \\u escape")
+                    low = _parse_hex4(line, i + 7)
                     if 0xDC00 <= low <= 0xDFFF:
                         code = (
                             0x10000

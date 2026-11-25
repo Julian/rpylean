@@ -722,3 +722,16 @@ class TestNameInterning(object):
         for i in range(0, 5000, 17):
             assert base.child("k_%d" % i) is str_names[i]
             assert base.num_child_int(i) is num_names[i]
+
+
+def test_bvar_bounds():
+    from rpylean.objects import BVar, _LOOSE_MASK
+
+    assert BVar(0).loose_bvar_range() == 1
+    assert BVar(_LOOSE_MASK - 1).loose_bvar_range() == _LOOSE_MASK
+    with pytest.raises(ValueError):
+        BVar(-1)
+    with pytest.raises(ValueError):
+        BVar(_LOOSE_MASK)
+    with pytest.raises(ValueError):
+        BVar(_LOOSE_MASK + 100)
