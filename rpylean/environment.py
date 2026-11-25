@@ -47,7 +47,6 @@ from rpylean.objects import (
     W_Opaque,
     W_Quotient,
     W_Recursor,
-    W_Sort,
     W_Theorem,
     _mk_app,
     _mk_w_bvar,
@@ -132,9 +131,9 @@ def _check_eq_for_quot(tc):
 
 
 def _check_quotient(w_kind, type, tc):
-    type_type = type.infer(tc)
-    if not isinstance(type_type.whnf(tc), W_Sort):
-        return W_NotASort(tc, type, inferred_type=type_type, name=None)
+    err = tc.ensure_sort(type)
+    if err is not None:
+        return err
     decl = tc.decl
     if decl is None:
         return None
@@ -307,11 +306,7 @@ def check_declaration(decl, tc):
             assert value is not None
             error = tc.machine.check_value(decl.type, value, False)
         elif isinstance(wk, W_Axiom):
-            type_type = decl.type.infer(tc)
-            if not isinstance(type_type.whnf(tc), W_Sort):
-                error = W_NotASort(tc, decl.type, inferred_type=type_type, name=None)
-            else:
-                error = None
+            error = tc.ensure_sort(decl.type)
         elif isinstance(wk, W_Quotient):
             error = _check_quotient(wk, decl.type, tc)
         elif isinstance(wk, W_Inductive):
@@ -517,6 +512,27 @@ class TypeChecker(object):
         return machine.export(
             machine.infer(machine.store.import_term(expr), True),
         )
+
+    def infer_sort(self, expr):
+        """Infer the type of ``expr`` and WHNF it inside the machine without an
+        intermediate export/import round-trip, returning its `W_Sort` or ``None``."""
+        machine = self.machine
+        store = machine.store
+        t = machine.infer(store.import_term(expr), True)
+        s = store.sort_leaf(t)
+        if s is not None:
+            return s
+        return store.sort_leaf(machine.whnf(t))
+
+    def ensure_sort(self, expr):
+        """Verify ``expr`` has a `W_Sort` type, returning ``None`` on success
+        or a `W_NotASort` error without an intermediate export/import round-trip."""
+        machine = self.machine
+        store = machine.store
+        t = machine.infer(store.import_term(expr), True)
+        if store.sort_leaf(t) is not None or store.sort_leaf(machine.whnf(t)) is not None:
+            return None
+        return W_NotASort(self, expr, inferred_type=machine.export(t), name=None)
 
     def def_eq(self, expr1, expr2):
         """Whether ``expr1`` and ``expr2`` are definitionally equal."""

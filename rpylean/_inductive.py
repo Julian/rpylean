@@ -16,7 +16,7 @@ constructors. Members found this way get the recursors `T.rec_1`,
 `T.rec_2`, … in order of discovery.
 """
 
-from rpython.rlib.objectmodel import r_dict
+from rpython.rlib.objectmodel import always_inline, r_dict
 
 from rpylean._lookup import _decl_visible, find_decl, get_decl
 from rpylean.exceptions import (
@@ -26,7 +26,6 @@ from rpylean.exceptions import (
     W_InvalidInductive,
     W_InvalidRecursorRule,
     W_NonPositiveOccurrence,
-    W_NotASort,
     W_UniverseTooHigh,
 )
 from rpylean.objects import (
@@ -43,7 +42,6 @@ from rpylean.objects import (
     W_FVar,
     W_FunBase,
     W_Inductive,
-    W_Lambda,
     W_Let,
     W_Proj,
     W_RecRule,
@@ -165,6 +163,32 @@ class _DepthMemo(object):
             ov = self.overflow = r_dict(_expr_depth_eq, _expr_depth_hash)
         ov[(expr, depth)] = res
 
+    @always_inline
+    def get(self, expr, depth, dgen):
+        if dgen > 0:
+            c = expr._cache
+            cg = c >> 32
+            if cg == dgen:
+                return self.results[c & 0xFFFFFFFF]
+            if cg >= self.base_gen and self.overflow is not None:
+                return self.overflow.get((expr, depth), None)
+        elif self.overflow is not None:
+            return self.overflow.get((expr, depth), None)
+        return None
+
+    @always_inline
+    def put(self, expr, depth, dgen, res):
+        if dgen > 0:
+            cg = expr._cache >> 32
+            if cg < self.base_gen:
+                idx = len(self.results)
+                self.results.append(res)
+                expr._cache = (dgen << 32) | idx
+            elif cg != dgen:
+                self.put_overflow(expr, depth, res)
+        else:
+            self.put_overflow(expr, depth, res)
+
 
 def _bind_fvars_prefix(expr, fvar_idx, limit, depth, dgen, memo):
     """DAG-memoized substitution of `fvars[0..limit-1]` with de Bruijn indices
@@ -176,19 +200,9 @@ def _bind_fvars_prefix(expr, fvar_idx, limit, depth, dgen, memo):
         if 0 <= k < limit:
             return _mk_w_bvar(depth + limit - 1 - k)
         return expr
-    if dgen > 0:
-        c = expr._cache
-        cg = c >> 32
-        if cg == dgen:
-            return memo.results[c & 0xFFFFFFFF]
-        if cg >= memo.base_gen and memo.overflow is not None:
-            cached = memo.overflow.get((expr, depth), None)
-            if cached is not None:
-                return cached
-    elif memo.overflow is not None:
-        cached = memo.overflow.get((expr, depth), None)
-        if cached is not None:
-            return cached
+    cached = memo.get(expr, depth, dgen)
+    if cached is not None:
+        return cached
     if isinstance(expr, W_App):
         new_fn = _bind_fvars_prefix(expr.fn, fvar_idx, limit, depth, dgen, memo)
         new_arg = _bind_fvars_prefix(expr.arg, fvar_idx, limit, depth, dgen, memo)
@@ -196,18 +210,7 @@ def _bind_fvars_prefix(expr, fvar_idx, limit, depth, dgen, memo):
             res = expr
         else:
             res = new_fn.app(new_arg)
-    elif isinstance(expr, W_ForAll):
-        new_bt = _bind_fvars_prefix(expr.type, fvar_idx, limit, depth, dgen, memo)
-        ndepth = depth + 1
-        ndgen = memo.gen(ndepth)
-        new_body = _bind_fvars_prefix(
-            expr.body, fvar_idx, limit, ndepth, ndgen, memo,
-        )
-        if new_bt is expr.type and new_body is expr.body:
-            res = expr
-        else:
-            res = expr._rebuild(new_bt, new_body)
-    elif isinstance(expr, W_Lambda):
+    elif isinstance(expr, W_FunBase):
         new_bt = _bind_fvars_prefix(expr.type, fvar_idx, limit, depth, dgen, memo)
         ndepth = depth + 1
         ndgen = memo.gen(ndepth)
@@ -239,16 +242,7 @@ def _bind_fvars_prefix(expr, fvar_idx, limit, depth, dgen, memo):
         res = expr if new_se is expr.struct_expr else expr.with_expr(new_se)
     else:
         res = expr
-    if dgen > 0:
-        cg = expr._cache >> 32
-        if cg < memo.base_gen:
-            idx = len(memo.results)
-            memo.results.append(res)
-            expr._cache = (dgen << 32) | idx
-        elif cg != dgen:
-            memo.put_overflow(expr, depth, res)
-    else:
-        memo.put_overflow(expr, depth, res)
+    memo.put(expr, depth, dgen, res)
     return res
 
 
@@ -263,19 +257,9 @@ def _inst_multi_dag_rec(expr, vals, nvals, all_closed, depth, dgen, memo):
                 return sub.incr_free_bvars(depth, 0)
             return sub
         return _mk_w_bvar(expr.id - nvals)
-    if dgen > 0:
-        c = expr._cache
-        cg = c >> 32
-        if cg == dgen:
-            return memo.results[c & 0xFFFFFFFF]
-        if cg >= memo.base_gen and memo.overflow is not None:
-            cached = memo.overflow.get((expr, depth), None)
-            if cached is not None:
-                return cached
-    elif memo.overflow is not None:
-        cached = memo.overflow.get((expr, depth), None)
-        if cached is not None:
-            return cached
+    cached = memo.get(expr, depth, dgen)
+    if cached is not None:
+        return cached
     if isinstance(expr, W_App):
         new_fn = _inst_multi_dag_rec(
             expr.fn, vals, nvals, all_closed, depth, dgen, memo,
@@ -287,20 +271,7 @@ def _inst_multi_dag_rec(expr, vals, nvals, all_closed, depth, dgen, memo):
             res = expr
         else:
             res = new_fn.app(new_arg)
-    elif isinstance(expr, W_ForAll):
-        new_bt = _inst_multi_dag_rec(
-            expr.type, vals, nvals, all_closed, depth, dgen, memo,
-        )
-        ndepth = depth + 1
-        ndgen = memo.gen(ndepth)
-        new_body = _inst_multi_dag_rec(
-            expr.body, vals, nvals, all_closed, ndepth, ndgen, memo,
-        )
-        if new_bt is expr.type and new_body is expr.body:
-            res = expr
-        else:
-            res = expr._rebuild(new_bt, new_body)
-    elif isinstance(expr, W_Lambda):
+    elif isinstance(expr, W_FunBase):
         new_bt = _inst_multi_dag_rec(
             expr.type, vals, nvals, all_closed, depth, dgen, memo,
         )
@@ -338,16 +309,7 @@ def _inst_multi_dag_rec(expr, vals, nvals, all_closed, depth, dgen, memo):
         res = expr if new_se is expr.struct_expr else expr.with_expr(new_se)
     else:
         res = expr
-    if dgen > 0:
-        cg = expr._cache >> 32
-        if cg < memo.base_gen:
-            idx = len(memo.results)
-            memo.results.append(res)
-            expr._cache = (dgen << 32) | idx
-        elif cg != dgen:
-            memo.put_overflow(expr, depth, res)
-    else:
-        memo.put_overflow(expr, depth, res)
+    memo.put(expr, depth, dgen, res)
     return res
 
 
@@ -378,7 +340,7 @@ def _instantiate_dag(expr, val):
     return _instantiate_multi_dag(expr, [val])
 
 
-def _mk_pi(fvars, body):
+def _mk_binders(fvars, body, is_pi):
     n = len(fvars)
     if n == 0:
         return body
@@ -401,37 +363,24 @@ def _mk_pi(fvars, body):
             )
             if new_type is not binder.type:
                 binder = binder.with_type(new_type)
-        body = _mk_w_forall(binder, body)
+        body = _mk_w_forall(binder, body) if is_pi else _mk_w_lambda(binder, body)
         i -= 1
     return body
+
+
+def _mk_pi(fvars, body):
+    return _mk_binders(fvars, body, True)
 
 
 def _mk_lambda(fvars, body):
-    n = len(fvars)
-    if n == 0:
-        return body
-    fvar_idx = {}
-    for i in range(n):
-        fvar = fvars[i]
-        assert isinstance(fvar, W_FVar)
-        fvar_idx[fvar.id] = i
-    memo = _DepthMemo()
-    body = _bind_fvars_prefix(body, fvar_idx, n, 0, memo.base_gen, memo)
-    i = n - 1
-    while i >= 0:
-        fvar = fvars[i]
-        assert isinstance(fvar, W_FVar)
-        binder = fvar.binder
-        if i > 0 and binder.type.has_fvar():
-            memo.reset()
-            new_type = _bind_fvars_prefix(
-                binder.type, fvar_idx, i, 0, memo.base_gen, memo,
-            )
-            if new_type is not binder.type:
-                binder = binder.with_type(new_type)
-        body = _mk_w_lambda(binder, body)
-        i -= 1
-    return body
+    return _mk_binders(fvars, body, False)
+
+
+def _level_substs(decl_levels, member_levels):
+    substs = {}
+    for i in range(len(decl_levels)):
+        substs[decl_levels[i]] = member_levels[i]
+    return substs
 
 
 def _mk_app(fn, args):
@@ -808,11 +757,9 @@ class _Block(object):
                         "the type of an inductive may not mention the "
                         "types being declared",
                     )
-                inferred = decl_type.infer(tc)
-                if not isinstance(inferred.whnf(tc), W_Sort):
-                    raise W_NotASort(
-                        tc, decl_type, inferred_type=inferred,
-                    )
+                err = tc.ensure_sort(decl_type)
+                if err is not None:
+                    raise err
         finally:
             tc.allowed_levels = prev_levels
             tc.stage = STAGE_ALL
@@ -843,12 +790,10 @@ class _Block(object):
         while qhead < len(self.members):
             member = self.members[qhead]
             declared = qhead < self.num_declared
-            substs = None
-            if not declared:
-                substs = {}
-                names = member.decl.levels
-                for i in range(len(names)):
-                    substs[names[i]] = member.levels[i]
+            substs = (
+                None if declared
+                else _level_substs(member.decl.levels, member.levels)
+            )
             seen_ctors = name_dict()
             for ctor_name in member.kind.ctor_names:
                 if declared:
@@ -936,24 +881,29 @@ class _Block(object):
                 member.ctors.append(_Ctor(ctor_decl, member.levels, type))
             qhead += 1
 
+    def _mark_seen(self, expr, bit, seen):
+        if seen is None:
+            gen = self._occ_gen
+            c = expr._cache
+            if (c >> 32) == gen:
+                if (c & bit) != 0:
+                    return True
+                expr._cache = c | bit
+            else:
+                expr._cache = (gen << 32) | bit
+            return False
+        if expr in seen:
+            return True
+        seen[expr] = True
+        return False
+
     def check_uniform_occurrences(self, expr, ctor_type, seen):
         """
         Every occurrence of a type being declared must be applied to
         the block's universe levels and parameters.
         """
-        if seen is None:
-            gen = self._occ_gen
-            c = expr._cache
-            if (c >> 32) == gen:
-                if (c & _UNIFORM_SEEN) != 0:
-                    return
-                expr._cache = c | _UNIFORM_SEEN
-            else:
-                expr._cache = (gen << 32) | _UNIFORM_SEEN
-        else:
-            if expr in seen:
-                return
-            seen[expr] = True
+        if self._mark_seen(expr, _UNIFORM_SEEN, seen):
+            return
         if isinstance(expr, W_App) or isinstance(expr, W_Const):
             head, args = _args_of(expr)
             if isinstance(head, W_Const) and self.is_declared_name(head.name):
@@ -987,19 +937,8 @@ class _Block(object):
 
     def find_nested(self, expr, seen):
         """Add a member for each container the block occurs nested in."""
-        if seen is None:
-            gen = self._occ_gen
-            c = expr._cache
-            if (c >> 32) == gen:
-                if (c & _NESTED_SEEN) != 0:
-                    return
-                expr._cache = c | _NESTED_SEEN
-            else:
-                expr._cache = (gen << 32) | _NESTED_SEEN
-        else:
-            if expr in seen:
-                return
-            seen[expr] = True
+        if self._mark_seen(expr, _NESTED_SEEN, seen):
+            return
         if isinstance(expr, W_App):
             if self.add_if_nested(expr):
                 return
@@ -1118,11 +1057,9 @@ class _Block(object):
             member = self.members[i]
             type = member.decl.type
             if i >= self.num_declared:
-                substs = {}
-                names = member.decl.levels
-                for j in range(len(names)):
-                    substs[names[j]] = member.levels[j]
-                type = type.subst_levels(substs)
+                type = type.subst_levels(
+                    _level_substs(member.decl.levels, member.levels),
+                )
             cur = type
             pending = []
             for arg in member.args:
@@ -1245,17 +1182,14 @@ class _Block(object):
                     prev_levels = tc.allowed_levels
                     tc.allowed_levels = self.level_names
                     try:
-                        inferred = ctor.decl.type.infer(tc)
-                        if not isinstance(inferred.whnf(tc), W_Sort):
-                            raise W_NotASort(
-                                tc, ctor.decl.type,
-                                inferred_type=inferred,
-                            )
+                        err = tc.ensure_sort(ctor.decl.type)
+                        if err is not None:
+                            raise err
                         if not self.result_level.eq(W_LEVEL_ZERO):
                             for field in ctor.fields:
                                 assert isinstance(field, W_FVar)
-                                f_sort = field.binder.type.infer(tc).whnf(tc)
-                                if not isinstance(f_sort, W_Sort):
+                                f_sort = tc.infer_sort(field.binder.type)
+                                if f_sort is None:
                                     raise self.fail(
                                         "a field of %s is not a type"
                                         % ctor.name.str(),
@@ -1347,8 +1281,8 @@ class _Block(object):
         tc = self.tc
         for field in ctor.fields:
             assert isinstance(field, W_FVar)
-            sort = field.binder.type.infer(tc).whnf(tc)
-            if not isinstance(sort, W_Sort):
+            sort = tc.infer_sort(field.binder.type)
+            if sort is None:
                 raise self.fail(
                     "a field of %s is not a type" % ctor.name.str(),
                 )
@@ -1638,8 +1572,7 @@ def check_recursor(w_kind, type, tc):
             env, "recursor is wrong about supporting K-like reduction",
         )
     if not alpha_eq(type, expected_type):
-        sort = type.infer(tc).whnf(tc)
-        if not isinstance(sort, W_Sort) or not tc.def_eq(
+        if tc.infer_sort(type) is None or not tc.def_eq(
             type, expected_type,
         ):
             return W_InvalidRecursorRule(
