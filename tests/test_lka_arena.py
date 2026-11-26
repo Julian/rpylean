@@ -51,7 +51,7 @@ def test_arena_outcome(case):
         # Loading itself failed — that's also a reject.
         assert outcome != "accept"
         return
-    errors = list(environment.type_check(environment.all()))
+    errors = list(environment.type_check())
     if outcome == "accept":
         assert not errors, "expected accept but got %d errors" % len(errors)
     elif outcome == "reject":

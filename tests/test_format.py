@@ -2,13 +2,11 @@
 The Wadler-style ``Format`` document algebra and its renderer.
 """
 
+import pytest
+
 from rpylean import _format
+from rpylean._format import pretty
 from rpylean._tokens import FORMAT_PLAIN, NO_SPAN, PLAIN, KEYWORD, PUNCT
-
-
-def pretty(f, width=_format.DEFAULT_WIDTH):
-    tokens, _span = _format.render(f, width)
-    return FORMAT_PLAIN(tokens)
 
 
 def t(s, token=PLAIN):
@@ -143,3 +141,22 @@ class TestTagSpans(object):
         tokens, _ = _format.render(t("\n"), width=80)
         for _tag, text in tokens:
             assert text != ""
+
+
+class TestUsingWidth(object):
+    def test_nested_width_restores_previous(self):
+        original = _format.get_render_width()
+        with _format.using_width(40):
+            assert _format.get_render_width() == 40
+            with _format.using_width(15):
+                assert _format.get_render_width() == 15
+            assert _format.get_render_width() == 40
+        assert _format.get_render_width() == original
+
+    def test_restores_width_on_exception(self):
+        original = _format.get_render_width()
+        with pytest.raises(RuntimeError):
+            with _format.using_width(25):
+                assert _format.get_render_width() == 25
+                raise RuntimeError("boom")
+        assert _format.get_render_width() == original

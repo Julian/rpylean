@@ -110,6 +110,9 @@ class Diagnostic(object):
         self.span = span
         self.message = message
 
+    def __str__(self):
+        return self.format_with(FORMAT_PLAIN)
+
     def format_with(self, formatter):
         """
         Render this diagnostic into a string using the given formatter.
@@ -262,7 +265,7 @@ class _TokenWriterBase(object):
 
     _attrs_ = ['formatter']
 
-    def __init__(self, formatter):
+    def __init__(self, formatter=FORMAT_PLAIN):
         self.formatter = formatter
 
     def _write_raw(self, string):
@@ -298,7 +301,7 @@ class TokenWriter(_TokenWriterBase):
 
     _attrs_ = ['stream']
 
-    def __init__(self, stream, formatter):
+    def __init__(self, stream, formatter=FORMAT_PLAIN):
         _TokenWriterBase.__init__(self, formatter)
         self.stream = stream
 
@@ -315,7 +318,7 @@ class BufferTokenWriter(_TokenWriterBase):
 
     _attrs_ = ['_buf']
 
-    def __init__(self, formatter):
+    def __init__(self, formatter=FORMAT_PLAIN):
         _TokenWriterBase.__init__(self, formatter)
         self._buf = StringBuilder()
 

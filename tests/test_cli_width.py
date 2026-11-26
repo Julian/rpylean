@@ -28,13 +28,13 @@ def teardown_function(function):
 
 def test_explicit_width_wins():
     cli.apply_width("42", _FakeStream(isatty=True))
-    assert _format.RENDER_WIDTH.width == 42
+    assert _format.get_render_width() == 42
 
 
 def test_non_tty_falls_back_to_default():
     _format.set_render_width(7)
     cli.apply_width(None, _FakeStream(isatty=False))
-    assert _format.RENDER_WIDTH.width == _format.DEFAULT_WIDTH
+    assert _format.get_render_width() == _format.DEFAULT_WIDTH
 
 
 def test_invalid_width_is_rejected():

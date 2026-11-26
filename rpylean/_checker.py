@@ -655,7 +655,7 @@ class _CheckRun(object):
 
         ``abort_at`` is the failure count at which to stop (0 means unlimited).
         """
-        env = Environment(declarations=name_dict())
+        env = Environment()
         if self.max_wall_time > 0.0:
             env.max_wall_time = self.max_wall_time
         if self.max_memory > 0:

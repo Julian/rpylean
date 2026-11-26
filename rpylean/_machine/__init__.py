@@ -19,6 +19,8 @@ from rpylean.exceptions import (
     TypeMismatch,
 )
 from rpylean.objects import (
+    BOOL_FALSE,
+    BOOL_TRUE,
     NAT,
     NAT_ZERO,
     PROP,
@@ -35,8 +37,6 @@ from rpylean.objects import (
     Lambda,
     Quotient,
     Recursor,
-    _BOOL_FALSE,
-    _BOOL_TRUE,
     _NAT_SUCC_NAME,
     _next_cache_gen,
     is_nat_binop,
@@ -195,8 +195,8 @@ class Machine(object):
         """Start over on everything the garbage collector looks after."""
         store = self.store
         self.h_prop = store.leaf_for(PROP)
-        self.h_true = store.leaf_for(_BOOL_TRUE)
-        self.h_false = store.leaf_for(_BOOL_FALSE)
+        self.h_true = store.leaf_for(BOOL_TRUE)
+        self.h_false = store.leaf_for(BOOL_FALSE)
         self.h_nat = store.leaf_for(NAT)
         self.h_nat_zero = store.leaf_for(NAT_ZERO)
         self.h_string = store.leaf_for(STRING)

@@ -18,7 +18,8 @@ from textwrap import dedent
 
 from rpython.rlib import rposix, streamio
 from rpython.rlib.objectmodel import (
-    always_inline, dont_inline, newlist_hint, specialize, we_are_translated,
+    always_inline, dont_inline, newlist_hint, not_rpython, specialize,
+    we_are_translated,
 )
 from rpython.rlib.rarithmetic import intmask, r_uint
 from rpython.rlib.rbigint import rbigint
@@ -31,6 +32,7 @@ from rpylean.environment import Environment
 from rpylean.exceptions import (
     ExportError, MalformedLine, ReflexiveKError, UnknownQuotient,
 )
+from rpylean.exporter import EXPORT_VERSION
 
 
 _RC_U8_ARRAY = rffi.CArray(rffi.UCHAR)
@@ -172,6 +174,12 @@ class RefCountTable(object):
             lltype.free(self.data, flavor='raw')
             self._freed = True
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.free()
+
     def __eq__(self, other):
         if not isinstance(other, RefCountTable):
             return NotImplemented
@@ -191,8 +199,6 @@ class RefCountTable(object):
             return NotImplemented
         return not (self == other)
 
-
-EXPORT_VERSION = "3.1.0"
 
 
 class ExportVersionError(ExportError):
@@ -450,6 +456,15 @@ def from_export(export):
     """
     validate_export_metadata(export)
     return EnvironmentBuilder().consume(export).finish()
+
+
+@not_rpython
+def from_export_str(text):
+    """
+    Parse a complete lean4export NDJSON string (including its metadata
+    header) into an ``Environment``.
+    """
+    return from_export(StringIO(text))
 
 
 def from_str(text):

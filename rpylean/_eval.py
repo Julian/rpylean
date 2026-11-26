@@ -26,6 +26,8 @@ from rpython.rlib.rbigint import rbigint
 
 from rpylean._lookup import find_decl
 from rpylean.objects import (
+    BOOL_FALSE,
+    BOOL_TRUE,
     NAT_OP_ADD as OP_ADD,
     NAT_OP_BEQ as OP_BEQ,
     NAT_OP_BLE as OP_BLE,
@@ -54,8 +56,6 @@ from rpylean.objects import (
     Proj,
     Quotient,
     Recursor,
-    _BOOL_FALSE,
-    _BOOL_TRUE,
     _CANON_BIT,
     _NAT_REC_NAME,
     _NAT_SUCC_NAME,
@@ -967,11 +967,11 @@ class CodeCache(object):
 
     def _refresh_bools(self):
         if self.v_true is None:
-            node = self.const_node(_BOOL_TRUE)
+            node = self.const_node(BOOL_TRUE)
             if isinstance(node, CCtor) and node.singleton_val is not None:
                 self.v_true = node.singleton_val
         if self.v_false is None:
-            node = self.const_node(_BOOL_FALSE)
+            node = self.const_node(BOOL_FALSE)
             if isinstance(node, CCtor) and node.singleton_val is not None:
                 self.v_false = node.singleton_val
 
@@ -1022,9 +1022,9 @@ class CodeCache(object):
             tag_kind = CTOR_NORMAL
             if kind.num_params == 0 and not decl.levels:
                 if kind.num_fields == 0:
-                    if name.syntactic_eq(_BOOL_TRUE.name):
+                    if name.syntactic_eq(BOOL_TRUE.name):
                         tag_kind = CTOR_BOOL_TRUE
-                    elif name.syntactic_eq(_BOOL_FALSE.name):
+                    elif name.syntactic_eq(BOOL_FALSE.name):
                         tag_kind = CTOR_BOOL_FALSE
                     elif name.syntactic_eq(NAT_ZERO.name):
                         tag_kind = CTOR_NAT_ZERO

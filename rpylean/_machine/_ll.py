@@ -681,6 +681,12 @@ class _RawOpenTable(object):
             self.size = 0
             self._dirty_count = 0
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.free()
+
 
 class IntMap(_RawOpenTable):
     """
@@ -1056,6 +1062,12 @@ class PairMap(object):
             _free_words(self.vals)
             self.mask = -1
             self.size = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.free()
 
 
 class SubstMemo(IntMap):

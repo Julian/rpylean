@@ -9,6 +9,7 @@ from rpylean.environment import Environment
 from rpylean.exceptions import ReflexiveKError, UnknownQuotient
 from rpylean.parser import EnvironmentBuilder, from_str
 from rpylean.objects import (
+    LEVEL_ONE,
     LEVEL_ZERO,
     TYPE,
     Name,
@@ -58,12 +59,12 @@ def test_dump_level():
     ) == EnvironmentBuilder(
         levels=[
             LEVEL_ZERO,
-            LEVEL_ZERO.succ(),
-            LEVEL_ZERO.succ().succ(),
+            LEVEL_ONE,
+            LEVEL_ONE.succ(),
             l1.level(),
-            LEVEL_ZERO.succ().succ().max(l1.level()),
+            LEVEL_ONE.succ().max(l1.level()),
             Name.simple("l2").level(),
-            LEVEL_ZERO.succ().succ().max(l1.level()).imax(l2.level()),
+            LEVEL_ONE.succ().max(l1.level()).imax(l2.level()),
         ],
         names=[l1, l2],
     )
@@ -92,7 +93,7 @@ def test_dump_expr_lambda():
         ],
         levels=[
             LEVEL_ZERO,
-            LEVEL_ZERO.succ(),
+            LEVEL_ONE,
         ],
         names=[Name.simple("A"), Name.simple("a")],
     )
@@ -422,7 +423,7 @@ def test_dump_constant_list():
         num_params=1,
         is_recursive=True,
     )
-    assert env == Environment.having([List, nil, cons, rec])
+    assert env == Environment.having([List])
 
 
 def test_dump_opaque():

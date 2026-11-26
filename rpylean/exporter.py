@@ -30,7 +30,7 @@ env and produces the same diagnostics as `rpylean ffi check Init`.
 """
 from __future__ import print_function
 
-from rpython.rlib.objectmodel import compute_identity_hash, r_dict
+from rpython.rlib.objectmodel import compute_identity_hash, not_rpython, r_dict, specialize
 
 from rpylean.objects import (
     HINT_ABBREV,
@@ -68,7 +68,8 @@ from rpylean.objects import (
     name_dict,
     syntactic_eq,
 )
-from rpylean.parser import EXPORT_VERSION
+
+EXPORT_VERSION = "3.1.0"
 
 
 def _level_dict():
@@ -208,7 +209,7 @@ class Exporter(object):
 
     _attrs_ = [
         'stream',
-        'decls', '_visited', '_names',
+        'decls', '_order', '_visited', '_names',
         '_next_name', '_next_level', '_next_expr',
         '_level_ids', '_expr_ids',
         '_induct_for_ctor', '_ctors_of', '_recs_of',
@@ -218,6 +219,7 @@ class Exporter(object):
     def __init__(self, stream):
         self.stream = stream
         self.decls = name_dict()                # name -> Declaration
+        self._order = []                        # registration order of names
         self._visited = name_dict()             # name -> True (emitted)
         self._names = name_dict()
         self._names[Name.ANONYMOUS] = 0
@@ -239,7 +241,15 @@ class Exporter(object):
         """Add a declaration to the export pool.
 
         Must be called for every constant before `dump_all` / `dump_named`."""
+        if decl.name not in self.decls:
+            self._order.append(decl.name)
         self.decls[decl.name] = decl
+
+    @specialize.argtype(1)
+    def register_all(self, decls):
+        """Register every declaration in ``decls``."""
+        for decl in decls:
+            self.register(decl)
 
     def set_lean_meta(self, version, githash):
         """Record the Lean toolchain's version + git hash, to be
@@ -249,6 +259,15 @@ class Exporter(object):
 
     def emit_meta(self):
         self.stream.write(_meta_line(self._lean_version, self._lean_githash))
+
+    def export(self, names=None):
+        """Emit the metadata line followed by the named declarations
+        (or all registered declarations when ``names`` is ``None``)."""
+        self.emit_meta()
+        if names is not None:
+            self.dump_named(names)
+        else:
+            self.dump_all()
 
     def _begin_decl(self, decl):
         self._visited[decl.name] = True
@@ -276,7 +295,7 @@ class Exporter(object):
           `lean4export` only includes them with `--export-unsafe`.
         """
         self._index_inductive_members()
-        for name in self.decls:
+        for name in self._order:
             decl = self.decls[name]
             if name.is_internal:
                 continue
@@ -296,7 +315,7 @@ class Exporter(object):
         if self._indexed:
             return
         self._indexed = True
-        for name in self.decls:
+        for name in self._order:
             kind = self.decls[name].kind
             if isinstance(kind, Inductive):
                 self._ctors_of[name] = list(kind.ctor_names)
@@ -743,3 +762,21 @@ class Exporter(object):
                kind.num_indices, kind.num_minors, kind.num_motives,
                kind.num_params, ",".join(rule_parts), tid)
         )
+
+
+@not_rpython
+def to_str(decls, names=None):
+    """Serialize ``decls`` to a lean4export NDJSON string.
+
+    Unlike `Environment.having`, this registers only the declarations
+    explicitly present in ``decls`` (it does not auto-register constructors or
+    recursors attached to an `Inductive`). Include those in ``decls``, or
+    use `Environment.having(...).to_export_str()`.
+    """
+    from StringIO import StringIO
+
+    buf = StringIO()
+    exporter = Exporter(buf)
+    exporter.register_all(decls)
+    exporter.export(names)
+    return buf.getvalue()

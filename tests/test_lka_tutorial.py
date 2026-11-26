@@ -25,7 +25,7 @@ def _name_of(path):
 @pytest.mark.parametrize("path", GOOD, ids=_name_of)
 def test_tutorial_good(path):
     environment = from_export(path.open())
-    errors = list(environment.type_check(environment.all()))
+    errors = list(environment.type_check())
     assert not errors
 
 
@@ -35,5 +35,5 @@ def test_tutorial_bad(path):
         environment = from_export(path.open())
     except ExportError:
         return
-    errors = list(environment.type_check(environment.all()))
+    errors = list(environment.type_check())
     assert errors

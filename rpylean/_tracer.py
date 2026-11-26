@@ -24,7 +24,7 @@ class Tracer(object):
 
     _attrs_ = ['_writer', '_depth', 'recording', 'writes']
 
-    def __init__(self, writer):
+    def __init__(self, writer=None):
         self._writer = writer
         self._depth = 0
         # Whether this tracer renders terms (a stream is attached).
@@ -141,7 +141,7 @@ class StreamTracer(Tracer):
         'argchecks', '_arg_marks',
     ]
 
-    def __init__(self, writer):
+    def __init__(self, writer=None):
         Tracer.__init__(self, writer)
         self.recording = True
         self.writes = writer is not None

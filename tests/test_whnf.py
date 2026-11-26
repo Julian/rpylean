@@ -2,18 +2,40 @@
 Tests for weak head normal form (WHNF) reduction.
 """
 
-from rpylean.environment import Environment, Tracer
+from textwrap import dedent
+
+from rpylean._tokens import BufferTokenWriter
+from rpylean.environment import Environment, StreamTracer, Tracer
 from rpylean.objects import (
+    BOOL_FALSE,
+    BOOL_TRUE,
+    LEVEL_ONE,
     NAT,
-    TYPE,
+    NAT_ADD,
+    NAT_BEQ,
+    NAT_BLE,
+    NAT_DIV,
+    NAT_GCD,
+    NAT_LAND,
+    NAT_LOR,
+    NAT_MOD,
+    NAT_MUL,
+    NAT_POW,
+    NAT_SHIFT_LEFT,
+    NAT_SHIFT_RIGHT,
+    NAT_SUB,
+    NAT_SUCC,
+    NAT_XOR,
+    NAT_ZERO,
     PROP,
+    TYPE,
     Name,
     App,
     BVar,
     LitNat,
     LitStr,
     Quotient,
-    RecRule,
+    arrow,
     forall,
     fun,
     names,
@@ -25,7 +47,7 @@ class _CollectingTracer(Tracer):
     """Tracer that records each form seen during WHNF reduction."""
 
     def __init__(self):
-        Tracer.__init__(self, None)
+        Tracer.__init__(self)
         self.recording = True
         self.writes = True
         self.steps = []
@@ -266,35 +288,20 @@ class TestProj(object):
         Then verify that proj(Foo, 0, Foo.mk Nat myVal) reduces to myVal.
         """
         Foo = Name.simple("Foo")
-        Foo_mk = Foo.child("mk")
-
-        # Foo.mk has 1 type parameter (α : Type) and 1 field (val : α)
-        mk_decl = Foo_mk.constructor(
-            type=forall(
-                a.binder(type=TYPE).to_implicit(),  # (α : Type)
-                x.binder(type=b0),  # (val : α)
-            )(Foo.const().app(b1)),  # Foo α
-            num_params=1,
-            num_fields=1,
-        )
-
-        foo_type = Foo.inductive(
-            type=forall(a.binder(type=TYPE))(TYPE),
-            constructors=[mk_decl],
+        a_fv = a.implicit_binder(type=TYPE).fvar()
+        mk_decl = Foo.child("mk").constructor(
+            type=forall(a_fv, x.binder(type=a_fv))(Foo.app(a_fv)),
             num_params=1,
         )
+        foo_type = Foo.structure(type=arrow(TYPE, TYPE), constructor=mk_decl)
+        myVal_decl = Name.simple("myVal").axiom(type=NAT)
 
-        myVal = Name.simple("myVal")
-        myVal_decl = myVal.axiom(type=NAT)
+        env = Environment.having([foo_type, myVal_decl])
 
-        env = Environment.having([foo_type, mk_decl, myVal_decl])
+        ctor_app = mk_decl.app(NAT, myVal_decl.const())
+        proj = foo_type.proj(0, ctor_app)
 
-        # proj(Foo, 0, Foo.mk Nat myVal) should reduce to myVal
-        ctor_app = Foo_mk.const().app(NAT, myVal_decl.const())
-        proj = Foo.proj(field_index=0, struct_expr=ctor_app)
-
-        result = proj.whnf(env)
-        assert syntactic_eq(result, myVal_decl.const())
+        assert syntactic_eq(proj.whnf(env), myVal_decl.const())
 
     def test_extracts_second_field_from_constructor(self):
         """
@@ -307,46 +314,24 @@ class TestProj(object):
         Then proj(Pair, 1, Pair.mk Nat Nat a b) reduces to b.
         """
         Pair = Name.simple("Pair")
-        Pair_mk = Pair.child("mk")
-        alpha = Name.simple("alpha")
-        beta = Name.simple("beta")
-
-        mk_decl = Pair_mk.constructor(
-            type=forall(
-                alpha.binder(type=TYPE).to_implicit(),  # (α : Type)
-                beta.binder(type=TYPE).to_implicit(),  # (β : Type)
-                x.binder(type=b1),  # (fst : α)
-                y.binder(type=b1),  # (snd : β)
-            )(Pair.const().app(b3, b2)),  # Pair α β
-            num_params=2,
-            num_fields=2,
-        )
-
-        pair_type = Pair.inductive(
-            type=forall(
-                alpha.binder(type=TYPE),
-                beta.binder(type=TYPE),
-            )(TYPE),
-            constructors=[mk_decl],
+        alpha_fv = Name.simple("alpha").implicit_binder(type=TYPE).fvar()
+        beta_fv = Name.simple("beta").implicit_binder(type=TYPE).fvar()
+        mk_decl = Pair.child("mk").constructor(
+            type=forall(alpha_fv, beta_fv, x.binder(type=alpha_fv), y.binder(type=beta_fv))(
+                Pair.app(alpha_fv, beta_fv),
+            ),
             num_params=2,
         )
+        pair_type = Pair.structure(type=arrow(TYPE, TYPE, TYPE), constructor=mk_decl)
 
         a_decl = a.axiom(type=NAT)
         b_axiom = b.axiom(type=NAT)
-        env = Environment.having([pair_type, mk_decl, a_decl, b_axiom])
+        env = Environment.having([pair_type, a_decl, b_axiom])
 
-        # Pair.mk Nat Nat a b
-        ctor_app = Pair_mk.const().app(NAT, NAT, a_decl.const(), b_axiom.const())
+        ctor_app = mk_decl.app(NAT, NAT, a_decl.const(), b_axiom.const())
 
-        # proj(Pair, 1, Pair.mk Nat Nat a b) should reduce to b
-        proj = Pair.proj(field_index=1, struct_expr=ctor_app)
-        result = proj.whnf(env)
-        assert syntactic_eq(result, b_axiom.const())
-
-        # proj(Pair, 0, Pair.mk Nat Nat a b) should reduce to a
-        proj0 = Pair.proj(field_index=0, struct_expr=ctor_app)
-        result0 = proj0.whnf(env)
-        assert syntactic_eq(result0, a_decl.const())
+        assert syntactic_eq(pair_type.proj(1, ctor_app).whnf(env), b_axiom.const())
+        assert syntactic_eq(pair_type.proj(0, ctor_app).whnf(env), a_decl.const())
 
     def test_projection_through_definition(self):
         """
@@ -364,35 +349,18 @@ class TestProj(object):
             proj(Foo, 0, myInst) should reduce to myVal
         """
         Foo = Name.simple("Foo")
-        Foo_mk = Foo.child("mk")
+        mk_decl = Foo.child("mk").constructor(type=arrow(NAT, Foo.const()))
+        foo_type = Foo.structure(type=TYPE, constructor=mk_decl)
 
-        mk_decl = Foo_mk.constructor(
-            type=forall(x.binder(type=NAT))(Foo.const()),
-            num_params=0,
-            num_fields=1,
-        )
-
-        foo_type = Foo.structure(
-            type=TYPE,
-            constructor=mk_decl,
-        )
-
-        myVal = Name.simple("myVal")
-        myVal_decl = myVal.axiom(type=NAT)
-
-        myInst = Name.simple("myInst")
-        myInst_decl = myInst.definition(
+        myVal_decl = Name.simple("myVal").axiom(type=NAT)
+        myInst_decl = Name.simple("myInst").definition(
             type=Foo.const(),
-            value=Foo_mk.const().app(myVal_decl.const()),
+            value=mk_decl.app(myVal_decl.const()),
         )
 
-        env = Environment.having([foo_type, mk_decl, myVal_decl, myInst_decl])
-
-        # proj(Foo, 0, myInst) where myInst := Foo.mk myVal
-        proj = Foo.proj(field_index=0, struct_expr=myInst_decl.const())
-
-        result = proj.whnf(env)
-        assert syntactic_eq(result, myVal_decl.const())
+        env = Environment.having([foo_type, myVal_decl, myInst_decl])
+        proj = foo_type.proj(0, myInst_decl.const())
+        assert syntactic_eq(proj.whnf(env), myVal_decl.const())
 
     def test_multilayer_delegate_ctor_let_and_proj_wrapper_chain(self):
         """
@@ -400,30 +368,13 @@ class TestProj(object):
         nested `_CtorBody`, and zero-alloc `simple_proj` wrapper chains inside
         `_try_proj_fused` (both reducing and stuck).
         """
-        Inner = Name.simple("Inner")
-        Inner_mk = Inner.child("mk")
-        Mid = Name.simple("Mid")
-        Mid_mk = Mid.child("mk")
-        Outer = Name.simple("Outer")
-        Outer_mk = Outer.child("mk")
+        Inner, Mid, Outer = names("Inner", "Mid", "Outer")
 
-        inner_mk = Inner_mk.constructor(
-            type=forall(x.binder(type=NAT), y.binder(type=NAT))(Inner.const()),
-            num_params=0,
-            num_fields=2,
-        )
+        inner_mk = Inner.child("mk").constructor(type=arrow(NAT, NAT, Inner.const()))
         inner_ty = Inner.structure(type=TYPE, constructor=inner_mk)
-        mid_mk = Mid_mk.constructor(
-            type=forall(x.binder(type=Inner.const()), y.binder(type=NAT))(Mid.const()),
-            num_params=0,
-            num_fields=2,
-        )
+        mid_mk = Mid.child("mk").constructor(type=arrow(Inner.const(), NAT, Mid.const()))
         mid_ty = Mid.structure(type=TYPE, constructor=mid_mk)
-        outer_mk = Outer_mk.constructor(
-            type=forall(x.binder(type=Mid.const()), y.binder(type=NAT))(Outer.const()),
-            num_params=0,
-            num_fields=2,
-        )
+        outer_mk = Outer.child("mk").constructor(type=arrow(Mid.const(), NAT, Outer.const()))
         outer_ty = Outer.structure(type=TYPE, constructor=outer_mk)
 
         # DirectCB with a let binding wrapping another DirectCB:
@@ -432,52 +383,44 @@ class TestProj(object):
         #   mkOuterDel (x y z w : Nat) := Outer.mk (mkMidLet x y z) w
         #   wrapOuter (x y z w : Nat) := mkOuterDel x y z w
         mkInner = Name.simple("mkInner").definition(
-            type=forall(x.binder(type=NAT), y.binder(type=NAT))(Inner.const()),
-            value=fun(x.binder(type=NAT), y.binder(type=NAT))(
-                Inner_mk.const().app(b1, b0),
-            ),
+            type=arrow(NAT, NAT, Inner.const()),
+            value=fun(x.binder(type=NAT), y.binder(type=NAT))(inner_mk.app(b1, b0)),
         )
         mkMidLet = Name.simple("mkMidLet").definition(
-            type=forall(x.binder(type=NAT), y.binder(type=NAT), z.binder(type=NAT))(Mid.const()),
+            type=arrow(NAT, NAT, NAT, Mid.const()),
             value=fun(x.binder(type=NAT), y.binder(type=NAT), z.binder(type=NAT))(
                 a.let(
                     type=Inner.const(),
-                    value=mkInner.const().app(b2, b1),
-                    body=Mid_mk.const().app(b0, b1),
+                    value=mkInner.app(b2, b1),
+                    body=mid_mk.app(b0, b1),
                 ),
             ),
         )
         mkOuterDel = Name.simple("mkOuterDel").definition(
-            type=forall(
-                x.binder(type=NAT), y.binder(type=NAT),
-                z.binder(type=NAT), f.binder(type=NAT),
-            )(Outer.const()),
+            type=arrow(NAT, NAT, NAT, NAT, Outer.const()),
             value=fun(
                 x.binder(type=NAT), y.binder(type=NAT),
                 z.binder(type=NAT), f.binder(type=NAT),
-            )(Outer_mk.const().app(mkMidLet.const().app(b3, b2, b1), b0)),
+            )(outer_mk.app(mkMidLet.app(b3, b2, b1), b0)),
         )
         wrapOuter = Name.simple("wrapOuter").definition(
-            type=forall(
-                x.binder(type=NAT), y.binder(type=NAT),
-                z.binder(type=NAT), f.binder(type=NAT),
-            )(Outer.const()),
+            type=arrow(NAT, NAT, NAT, NAT, Outer.const()),
             value=fun(
                 x.binder(type=NAT), y.binder(type=NAT),
                 z.binder(type=NAT), f.binder(type=NAT),
-            )(mkOuterDel.const().app(b3, b2, b1, b0)),
+            )(mkOuterDel.app(b3, b2, b1, b0)),
         )
         # Projection wrapper & identity argument-picker wrapper
         toMid = Name.simple("toMid").definition(
-            type=forall(x.binder(type=Outer.const()))(Mid.const()),
+            type=arrow(Outer.const(), Mid.const()),
             value=fun(x.binder(type=Outer.const()))(Outer.proj(0, b0)),
         )
         toInner = Name.simple("toInner").definition(
-            type=forall(x.binder(type=Mid.const()))(Inner.const()),
+            type=arrow(Mid.const(), Inner.const()),
             value=fun(x.binder(type=Mid.const()))(Mid.proj(0, b0)),
         )
         idOuter = Name.simple("idOuter").definition(
-            type=forall(x.binder(type=Outer.const()))(Outer.const()),
+            type=arrow(Outer.const(), Outer.const()),
             value=fun(x.binder(type=Outer.const()))(b0),
         )
 
@@ -488,23 +431,23 @@ class TestProj(object):
         stuck = Name.simple("stuck").axiom(type=Outer.const())
 
         env = Environment.having([
-            inner_ty, inner_mk, mid_ty, mid_mk, outer_ty, outer_mk,
+            inner_ty, mid_ty, outer_ty,
             mkInner, mkMidLet, mkOuterDel, wrapOuter,
             toMid, toInner, idOuter, a0, a1, a2, a3, stuck,
         ])
 
-        w_app = wrapOuter.const().app(a0.const(), a1.const(), a2.const(), a3.const())
+        w_app = wrapOuter.app(a0.const(), a1.const(), a2.const(), a3.const())
         # Field 0 -> 0 -> 1 through wrapper chain: should pick a1
-        expr_f1 = Inner.proj(1, toInner.const().app(toMid.const().app(idOuter.const().app(w_app))))
+        expr_f1 = Inner.proj(1, toInner.app(toMid.app(idOuter.app(w_app))))
         assert syntactic_eq(expr_f1.whnf(env), a1.const())
         # Field 0 -> 0 -> 0 through wrapper chain: should pick a0
-        expr_f0 = Inner.proj(0, toInner.const().app(toMid.const().app(w_app)))
+        expr_f0 = Inner.proj(0, toInner.app(toMid.app(w_app)))
         assert syntactic_eq(expr_f0.whnf(env), a0.const())
         # Field 0 -> 1: should pick a2 (bypasses inner let entirely)
-        expr_m1 = Mid.proj(1, toMid.const().app(w_app))
+        expr_m1 = Mid.proj(1, toMid.app(w_app))
         assert syntactic_eq(expr_m1.whnf(env), a2.const())
         # Stuck projection through wrapper chain must stay stuck
-        stuck_proj = Inner.proj(0, toInner.const().app(toMid.const().app(idOuter.const().app(stuck.const()))))
+        stuck_proj = Inner.proj(0, toInner.app(toMid.app(idOuter.app(stuck.const()))))
         assert stuck_proj.whnf(env) is stuck_proj
 
 
@@ -523,139 +466,35 @@ class TestIotaReduction(object):
         Returns (env, declarations dict).
         """
         MyBool = Name.simple("MyBool")
-        MyBool_false = MyBool.child("false")
-        MyBool_true = MyBool.child("true")
-        MyBool_rec = MyBool.child("rec")
-
-        u_name = Name.simple("u")
-        u_level = u_name.level()
-
-        false_decl = MyBool_false.constructor(
-            type=MyBool.const(),
-            num_params=0,
-            num_fields=0,
-        )
-        true_decl = MyBool_true.constructor(
-            type=MyBool.const(),
-            num_params=0,
-            num_fields=0,
-        )
+        false_decl = MyBool.child("false").constructor(type=MyBool.const(), cidx=0)
+        true_decl = MyBool.child("true").constructor(type=MyBool.const(), cidx=1)
         mybool_decl = MyBool.inductive(
             type=TYPE,
             constructors=[false_decl, true_decl],
         )
-
-        # MyBool.rec.{u} :
-        #   (motive : MyBool → Sort u) →
-        #   motive MyBool.false →
-        #   motive MyBool.true →
-        #   (t : MyBool) → motive t
-        motive = Name.simple("motive")
-        t = Name.simple("t")
-        motive_type = forall(t.binder(type=MyBool.const()))(u_level.sort())
-
-        rec_type = forall(
-            motive.binder(type=motive_type),
-            Name.simple("hf").binder(
-                type=BVar(0).app(MyBool_false.const()),
-            ),
-            Name.simple("ht").binder(
-                type=BVar(1).app(MyBool_true.const()),
-            ),
-            t.binder(type=MyBool.const()),
-        )(BVar(3).app(BVar(0)))
-
-        # Rec rule for false:
-        #   fun (motive) (hf) (ht) => hf
-        false_rule_val = fun(
-            motive.binder(type=motive_type),
-            Name.simple("hf").binder(
-                type=BVar(0).app(MyBool_false.const()),
-            ),
-            Name.simple("ht").binder(
-                type=BVar(1).app(MyBool_true.const()),
-            ),
-        )(BVar(1))
-
-        # Rec rule for true:
-        #   fun (motive) (hf) (ht) => ht
-        true_rule_val = fun(
-            motive.binder(type=motive_type),
-            Name.simple("hf").binder(
-                type=BVar(0).app(MyBool_false.const()),
-            ),
-            Name.simple("ht").binder(
-                type=BVar(1).app(MyBool_true.const()),
-            ),
-        )(BVar(0))
-
-        rec_decl = MyBool_rec.recursor(
-            type=rec_type,
-            rules=[
-                RecRule(
-                    ctor_name=MyBool_false,
-                    num_fields=0,
-                    rhs=false_rule_val,
-                ),
-                RecRule(
-                    ctor_name=MyBool_true,
-                    num_fields=0,
-                    rhs=true_rule_val,
-                ),
-            ],
-            num_motives=1,
-            num_params=0,
-            num_indices=0,
-            num_minors=2,
-            levels=[u_name],
-        )
-
-        # Nat is needed when the motive returns Nat
-        Nat_decl = Name.simple("Nat").inductive(type=TYPE)
-
-        decls = [mybool_decl, false_decl, true_decl, rec_decl, Nat_decl]
+        decls = [mybool_decl, NAT.name.inductive(type=TYPE)]
         if extra_decls:
-            for d in extra_decls:
-                decls.append(d)
+            decls.extend(extra_decls)
         env = Environment.having(decls)
-
+        [rec_decl] = env.add_recursors(mybool_decl)
         return env, {
             "MyBool": MyBool,
-            "false": MyBool_false,
-            "true": MyBool_true,
-            "rec": MyBool_rec,
-            "false_decl": false_decl,
-            "true_decl": true_decl,
-            "rec_decl": rec_decl,
-            "u_name": u_name,
+            "false": false_decl.name,
+            "true": true_decl.name,
+            "rec": rec_decl.name,
         }
 
     def test_iota_direct_constructor(self):
         """Recursor applied to a direct constructor reduces."""
-        env, d = self._make_mybool_env()
-
-        # MyBool.rec.{1} (fun _ => Nat) z_val t_val MyBool.true
-        # should reduce to t_val
         z_val = Name.simple("z_val").axiom(type=NAT)
         t_val = Name.simple("t_val").axiom(type=NAT)
-        env = Environment.having(
-            list(env.declarations.itervalues()) + [z_val, t_val],
-        )
+        env, d = self._make_mybool_env([z_val, t_val])
 
-        one = u.succ()  # Sort 1 = Type
         motive = fun(Name.simple("_").binder(type=d["MyBool"].const()))(NAT)
-
-        app = (
-            d["rec"]
-            .const(levels=[one])
-            .app(motive)
-            .app(z_val.const())
-            .app(t_val.const())
-            .app(d["true"].const())
+        app = d["rec"].const([LEVEL_ONE]).app(
+            motive, z_val.const(), t_val.const(), d["true"].const(),
         )
-
-        result = app.whnf(env)
-        assert syntactic_eq(result, t_val.const())
+        assert syntactic_eq(app.whnf(env), t_val.const())
 
     def test_iota_major_premise_behind_definition(self):
         """
@@ -666,160 +505,50 @@ class TestIotaReduction(object):
         the recursor sees a Const (the definition name) instead of the
         constructor, and fails to match any rec rule.
         """
-        myTrue = Name.simple("myTrue")
         z_val = Name.simple("z_val").axiom(type=NAT)
         t_val = Name.simple("t_val").axiom(type=NAT)
-
-        env, d = self._make_mybool_env()
-
-        myTrue_decl = myTrue.definition(
-            type=d["MyBool"].const(),
-            value=d["true"].const(),
+        MyBool = Name.simple("MyBool")
+        myTrue_decl = Name.simple("myTrue").definition(
+            type=MyBool.const(),
+            value=MyBool.child("true").const(),
         )
+        env, d = self._make_mybool_env([z_val, t_val, myTrue_decl])
 
-        env = Environment.having(
-            list(env.declarations.itervalues()) + [z_val, t_val, myTrue_decl],
+        motive = fun(Name.simple("_").binder(type=MyBool.const()))(NAT)
+        app = d["rec"].const([LEVEL_ONE]).app(
+            motive, z_val.const(), t_val.const(), myTrue_decl.const(),
         )
-
-        one = u.succ()  # Sort 1 = Type
-        motive = fun(Name.simple("_").binder(type=d["MyBool"].const()))(NAT)
-
-        # MyBool.rec.{1} (fun _ => Nat) z_val t_val myTrue
-        # myTrue := MyBool.true, so this should reduce to t_val
-        app = (
-            d["rec"]
-            .const(levels=[one])
-            .app(motive)
-            .app(z_val.const())
-            .app(t_val.const())
-            .app(myTrue_decl.const())
-        )
-
-        result = app.whnf(env)
-        assert syntactic_eq(result, t_val.const())
+        assert syntactic_eq(app.whnf(env), t_val.const())
 
     def _make_nat_env(self):
-        """
-        Build an environment with Nat, Nat.zero, Nat.succ, Nat.rec.
-
-        Returns (env, dict of names).
-        """
-        Nat = Name.simple("Nat")
-        Nat_zero = Nat.child("zero")
-        Nat_succ = Nat.child("succ")
-        Nat_rec = Nat.child("rec")
-
-        u_name = Name.simple("u")
-        u_level = u_name.level()
-
-        zero_decl = Nat_zero.constructor(
-            type=NAT,
-            num_params=0,
-            num_fields=0,
-        )
-        succ_decl = Nat_succ.constructor(
-            type=forall(Name.simple("n").binder(type=NAT))(NAT),
-            num_params=0,
-            num_fields=1,
-        )
-        nat_decl = Nat.inductive(
+        """Build an environment with Nat, Nat.zero, Nat.succ, Nat.rec."""
+        zero_decl = NAT_ZERO.name.constructor(type=NAT, cidx=0)
+        succ_decl = NAT_SUCC.name.constructor(type=arrow(NAT, NAT), cidx=1)
+        nat_decl = NAT.name.inductive(
             type=TYPE,
             constructors=[zero_decl, succ_decl],
+            is_recursive=True,
         )
-
-        # Nat.rec.{u} :
-        #   (motive : Nat → Sort u) →
-        #   motive Nat.zero →
-        #   ((n : Nat) → motive n → motive (Nat.succ n)) →
-        #   (t : Nat) → motive t
-        motive = Name.simple("motive")
-        n = Name.simple("n")
-        ih = Name.simple("ih")
-        t = Name.simple("t")
-        motive_type = forall(t.binder(type=NAT))(u_level.sort())
-        # In the hs binder context, motive is bvar 2 (after motive, hz).
-        hs_binder_type = forall(
-            n.binder(type=NAT),
-            ih.binder(type=BVar(2).app(BVar(0))),
-        )(BVar(3).app(Nat_succ.const().app(BVar(1))))
-
-        rec_type = forall(
-            motive.binder(type=motive_type),
-            Name.simple("hz").binder(type=BVar(0).app(Nat_zero.const())),
-            Name.simple("hs").binder(type=hs_binder_type),
-            t.binder(type=NAT),
-        )(BVar(3).app(BVar(0)))
-
-        # Zero rule: λ motive hz hs => hz
-        zero_rule_val = fun(
-            motive.binder(type=motive_type),
-            Name.simple("hz").binder(type=BVar(0).app(Nat_zero.const())),
-            Name.simple("hs").binder(type=hs_binder_type),
-        )(BVar(1))
-
-        # Succ rule: λ motive hz hs n => hs n (Nat.rec.{u} motive hz hs n)
-        succ_rule_val = fun(
-            motive.binder(type=motive_type),
-            Name.simple("hz").binder(type=BVar(0).app(Nat_zero.const())),
-            Name.simple("hs").binder(type=hs_binder_type),
-            n.binder(type=NAT),
-        )(
-            BVar(1).app(BVar(0)).app(
-                Nat_rec.const(levels=[u_level])
-                    .app(BVar(3))
-                    .app(BVar(2))
-                    .app(BVar(1))
-                    .app(BVar(0))
-            )
-        )
-
-        rec_decl = Nat_rec.recursor(
-            type=rec_type,
-            rules=[
-                RecRule(ctor_name=Nat_zero, num_fields=0, rhs=zero_rule_val),
-                RecRule(ctor_name=Nat_succ, num_fields=1, rhs=succ_rule_val),
-            ],
-            num_motives=1,
-            num_params=0,
-            num_indices=0,
-            num_minors=2,
-            levels=[u_name],
-        )
-
-        env = Environment.having([nat_decl, zero_decl, succ_decl, rec_decl])
-        return env, {
-            "Nat_rec": Nat_rec,
-            "Nat_zero": Nat_zero,
-            "u_level": u_level,
-        }
+        env = Environment.having([nat_decl])
+        [rec_decl] = env.add_recursors(nat_decl)
+        return env, rec_decl
 
     def test_iota_natrec_on_huge_litnat_is_lazy(self):
         """Nat.rec on a huge LitNat does one constructor step instead of building a deep succ chain."""
-        env, d = self._make_nat_env()
+        env, nat_rec = self._make_nat_env()
 
-        n = Name.simple("n")
-        ih = Name.simple("ih")
+        n, ih = names("n", "ih")
         # Step: λ n ih => Nat.succ ih  (uses the IH but does not force its WHNF)
-        Nat_succ = Name.simple("Nat").child("succ").const()
-        ms = fun(
-            n.binder(type=NAT),
-            ih.binder(type=NAT),
-        )(Nat_succ.app(BVar(0)))
-
+        ms = fun(n.binder(type=NAT), ih.binder(type=NAT))(NAT_SUCC.app(BVar(0)))
         motive = fun(Name.simple("_").binder(type=NAT))(NAT)
 
         depth = 1000000
-        app = (
-            d["Nat_rec"].const(levels=[d["u_level"].succ()])
-                .app(motive)
-                .app(d["Nat_zero"].const())
-                .app(ms)
-                .app(LitNat.int(depth))
+        app = nat_rec.const([LEVEL_ONE]).app(
+            motive, NAT_ZERO, ms, LitNat.int(depth),
         )
 
         result = app.whnf(env)
-        assert (isinstance(result, App)
-                and syntactic_eq(result.fn, Nat_succ))
+        assert isinstance(result, App) and syntactic_eq(result.fn, NAT_SUCC)
 
 
 #: Native nat reduction probes only declared constants: the probe runs
@@ -828,11 +557,11 @@ class TestIotaReduction(object):
 #: export. The axiom type is irrelevant; only the declaration's
 #: presence matters on this path.
 NAT_OPS_ENV = Environment.having([
-    Name.simple("Nat").child(op).axiom(type=NAT)
+    op.name.axiom(type=NAT)
     for op in [
-        "add", "sub", "mul", "pow", "div", "mod", "gcd",
-        "beq", "ble", "land", "lor", "xor",
-        "shiftLeft", "shiftRight",
+        NAT_ADD, NAT_SUB, NAT_MUL, NAT_POW, NAT_DIV, NAT_MOD, NAT_GCD,
+        NAT_BEQ, NAT_BLE, NAT_LAND, NAT_LOR, NAT_XOR,
+        NAT_SHIFT_LEFT, NAT_SHIFT_RIGHT,
     ]
 ])
 
@@ -842,234 +571,110 @@ class TestNativeNatReduction(object):
 
     def test_nat_succ_not_natively_reduced(self):
         """Nat.succ is not natively reduced; it stays as a constructor app."""
-        app = Name.simple("Nat").child("succ").const().app(LitNat.int(5))
+        app = NAT_SUCC.app(LitNat.int(5))
         assert app.whnf(NAT_OPS_ENV) is app
 
     def test_nat_add(self):
-        app = (
-            Name.simple("Nat")
-            .child("add")
-            .const()
-            .app(LitNat.int(3))
-            .app(LitNat.int(7))
-        )
-        result = app.whnf(NAT_OPS_ENV)
+        result = NAT_ADD.app(LitNat.int(3), LitNat.int(7)).whnf(NAT_OPS_ENV)
         assert isinstance(result, LitNat)
         assert result.val.str() == "10"
 
     def test_nat_sub(self):
-        app = (
-            Name.simple("Nat")
-            .child("sub")
-            .const()
-            .app(LitNat.int(10))
-            .app(LitNat.int(3))
-        )
-        result = app.whnf(NAT_OPS_ENV)
+        result = NAT_SUB.app(LitNat.int(10), LitNat.int(3)).whnf(NAT_OPS_ENV)
         assert isinstance(result, LitNat)
         assert result.val.str() == "7"
 
     def test_nat_sub_underflow_is_zero(self):
-        app = (
-            Name.simple("Nat")
-            .child("sub")
-            .const()
-            .app(LitNat.int(3))
-            .app(LitNat.int(10))
-        )
-        result = app.whnf(NAT_OPS_ENV)
+        result = NAT_SUB.app(LitNat.int(3), LitNat.int(10)).whnf(NAT_OPS_ENV)
         assert isinstance(result, LitNat)
         assert result.val.str() == "0"
 
     def test_nat_mul(self):
-        app = (
-            Name.simple("Nat")
-            .child("mul")
-            .const()
-            .app(LitNat.int(6))
-            .app(LitNat.int(7))
-        )
-        result = app.whnf(NAT_OPS_ENV)
+        result = NAT_MUL.app(LitNat.int(6), LitNat.int(7)).whnf(NAT_OPS_ENV)
         assert isinstance(result, LitNat)
         assert result.val.str() == "42"
 
     def test_nat_pow(self):
-        app = (
-            Name.simple("Nat")
-            .child("pow")
-            .const()
-            .app(LitNat.int(2))
-            .app(LitNat.int(32))
-        )
-        result = app.whnf(NAT_OPS_ENV)
+        result = NAT_POW.app(LitNat.int(2), LitNat.int(32)).whnf(NAT_OPS_ENV)
         assert isinstance(result, LitNat)
         assert result.val.str() == "4294967296"
 
     def test_nat_div(self):
-        app = (
-            Name.simple("Nat")
-            .child("div")
-            .const()
-            .app(LitNat.int(10))
-            .app(LitNat.int(3))
-        )
-        result = app.whnf(NAT_OPS_ENV)
+        result = NAT_DIV.app(LitNat.int(10), LitNat.int(3)).whnf(NAT_OPS_ENV)
         assert isinstance(result, LitNat)
         assert result.val.str() == "3"
 
     def test_nat_div_by_zero(self):
-        app = (
-            Name.simple("Nat")
-            .child("div")
-            .const()
-            .app(LitNat.int(10))
-            .app(LitNat.int(0))
-        )
-        result = app.whnf(NAT_OPS_ENV)
+        result = NAT_DIV.app(LitNat.int(10), LitNat.int(0)).whnf(NAT_OPS_ENV)
         assert isinstance(result, LitNat)
         assert result.val.str() == "0"
 
     def test_nat_mod(self):
-        app = (
-            Name.simple("Nat")
-            .child("mod")
-            .const()
-            .app(LitNat.int(10))
-            .app(LitNat.int(3))
-        )
-        result = app.whnf(NAT_OPS_ENV)
+        result = NAT_MOD.app(LitNat.int(10), LitNat.int(3)).whnf(NAT_OPS_ENV)
         assert isinstance(result, LitNat)
         assert result.val.str() == "1"
 
     def test_nat_mod_by_zero(self):
-        app = (
-            Name.simple("Nat")
-            .child("mod")
-            .const()
-            .app(LitNat.int(10))
-            .app(LitNat.int(0))
-        )
-        result = app.whnf(NAT_OPS_ENV)
+        result = NAT_MOD.app(LitNat.int(10), LitNat.int(0)).whnf(NAT_OPS_ENV)
         assert isinstance(result, LitNat)
         assert result.val.str() == "10"
 
     def test_nat_beq_true(self):
-        from rpylean.objects import _BOOL_TRUE
-
-        app = (
-            Name.simple("Nat")
-            .child("beq")
-            .const()
-            .app(LitNat.int(5))
-            .app(LitNat.int(5))
-        )
-        result = app.whnf(NAT_OPS_ENV)
-        assert syntactic_eq(result, _BOOL_TRUE)
+        result = NAT_BEQ.app(LitNat.int(5), LitNat.int(5)).whnf(NAT_OPS_ENV)
+        assert syntactic_eq(result, BOOL_TRUE)
 
     def test_nat_beq_false(self):
-        from rpylean.objects import _BOOL_FALSE
-
-        app = (
-            Name.simple("Nat")
-            .child("beq")
-            .const()
-            .app(LitNat.int(5))
-            .app(LitNat.int(3))
-        )
-        result = app.whnf(NAT_OPS_ENV)
-        assert syntactic_eq(result, _BOOL_FALSE)
+        result = NAT_BEQ.app(LitNat.int(5), LitNat.int(3)).whnf(NAT_OPS_ENV)
+        assert syntactic_eq(result, BOOL_FALSE)
 
     def test_nat_ble_true(self):
-        from rpylean.objects import _BOOL_TRUE
-
-        app = (
-            Name.simple("Nat")
-            .child("ble")
-            .const()
-            .app(LitNat.int(3))
-            .app(LitNat.int(5))
-        )
-        result = app.whnf(NAT_OPS_ENV)
-        assert syntactic_eq(result, _BOOL_TRUE)
+        result = NAT_BLE.app(LitNat.int(3), LitNat.int(5)).whnf(NAT_OPS_ENV)
+        assert syntactic_eq(result, BOOL_TRUE)
 
     def test_nat_ble_equal(self):
-        from rpylean.objects import _BOOL_TRUE
-
-        app = (
-            Name.simple("Nat")
-            .child("ble")
-            .const()
-            .app(LitNat.int(5))
-            .app(LitNat.int(5))
-        )
-        result = app.whnf(NAT_OPS_ENV)
-        assert syntactic_eq(result, _BOOL_TRUE)
+        result = NAT_BLE.app(LitNat.int(5), LitNat.int(5)).whnf(NAT_OPS_ENV)
+        assert syntactic_eq(result, BOOL_TRUE)
 
     def test_nat_ble_false(self):
-        from rpylean.objects import _BOOL_FALSE
-
-        app = (
-            Name.simple("Nat")
-            .child("ble")
-            .const()
-            .app(LitNat.int(5))
-            .app(LitNat.int(3))
-        )
-        result = app.whnf(NAT_OPS_ENV)
-        assert syntactic_eq(result, _BOOL_FALSE)
+        result = NAT_BLE.app(LitNat.int(5), LitNat.int(3)).whnf(NAT_OPS_ENV)
+        assert syntactic_eq(result, BOOL_FALSE)
 
     def test_nat_shift_huge_counts(self):
         huge = LitNat.long(1 << 64)
-        shr = Name.simple("Nat").child("shiftRight").const()
-        shl = Name.simple("Nat").child("shiftLeft").const()
 
-        res_shr = shr.app(LitNat.int(42), huge).whnf(NAT_OPS_ENV)
+        res_shr = NAT_SHIFT_RIGHT.app(LitNat.int(42), huge).whnf(NAT_OPS_ENV)
         assert isinstance(res_shr, LitNat)
         assert res_shr.val.str() == "0"
 
-        res_shl_zero = shl.app(LitNat.int(0), huge).whnf(NAT_OPS_ENV)
+        res_shl_zero = NAT_SHIFT_LEFT.app(LitNat.int(0), huge).whnf(NAT_OPS_ENV)
         assert isinstance(res_shl_zero, LitNat)
         assert res_shl_zero.val.str() == "0"
 
         # Non-zero shiftLeft past the cap declines cleanly instead of overflowing.
-        capped = shl.app(LitNat.int(1), huge)
+        capped = NAT_SHIFT_LEFT.app(LitNat.int(1), huge)
         assert capped.whnf(NAT_OPS_ENV) is capped
 
     def test_non_literal_arg_falls_through(self):
         """Native reduction does not fire when an arg isn't a nat value."""
         a_decl = a.axiom(type=NAT)
-        env = Environment.having([
-            a_decl, Name.simple("Nat").child("add").axiom(type=NAT),
-        ])
-        app = (
-            Name.simple("Nat")
-            .child("add")
-            .const()
-            .app(a_decl.const())
-            .app(LitNat.int(3))
-        )
+        env = Environment.having([a_decl, NAT_ADD.name.axiom(type=NAT)])
+        app = NAT_ADD.app(a_decl.const(), LitNat.int(3))
         assert app.whnf(env) is app
 
     def test_succ_of_zero_is_a_nat_value(self):
         """Nat.succ Nat.zero is the value 1 to native reduction."""
-        one = (
-            Name.simple("Nat").child("succ").const()
-            .app(Name.simple("Nat").child("zero").const())
-        )
-        app = Name.simple("Nat").child("add").const().app(one, LitNat.int(3))
-        result = app.whnf(NAT_OPS_ENV)
+        one = NAT_SUCC.app(NAT_ZERO)
+        result = NAT_ADD.app(one, LitNat.int(3)).whnf(NAT_OPS_ENV)
         assert isinstance(result, LitNat)
         assert result.val.str() == "4"
 
     def test_long_succ_chain_is_a_nat_value(self):
         """A long Nat.succ chain is read as its value."""
-        succ = Name.simple("Nat").child("succ").const()
-        expr = Name.simple("Nat").child("zero").const()
+        expr = NAT_ZERO
         depth = 300
         for _ in range(depth):
-            expr = succ.app(expr)
-        app = Name.simple("Nat").child("add").const().app(expr, LitNat.int(1))
-        result = app.whnf(NAT_OPS_ENV)
+            expr = NAT_SUCC.app(expr)
+        result = NAT_ADD.app(expr, LitNat.int(1)).whnf(NAT_OPS_ENV)
         assert isinstance(result, LitNat)
         assert result.val.str() == str(depth + 1)
 
@@ -1081,40 +686,23 @@ class TestNativeNatReduction(object):
         Given:  structure S where mk :: (fld : Nat)
         Then:   (S.mk a).fld should reduce to a
         """
-        # Create structure S with one field
         S_name = Name.simple("S")
-        mk_name = S_name.child("mk")
-
-        # S.mk : Nat → S
-        mk_ctor = mk_name.constructor(
-            type=forall(x.binder(type=NAT))(S_name.const()),
-            num_params=0,
-            num_fields=1,
-        )
-        S_inductive = S_name.inductive(
-            type=TYPE,
-            constructors=[mk_ctor],
-            num_params=0,
-        )
+        mk_ctor = S_name.child("mk").constructor(type=arrow(NAT, S_name.const()))
+        S_inductive = S_name.structure(type=TYPE, constructor=mk_ctor)
 
         a_decl = a.axiom(type=NAT)
-        env = Environment.having([S_inductive, mk_ctor, a_decl])
+        env = Environment.having([S_inductive, a_decl])
 
-        # Build: (S.mk a).0  -- projection of field 0
-        ctor_app = mk_name.const().app(a_decl.const())
-        proj = S_name.proj(field_index=0, struct_expr=ctor_app)
-
-        # Should reduce to a
-        reduced = proj.whnf(env)
-        assert syntactic_eq(reduced, a_decl.const())
+        proj = S_inductive.proj(0, mk_ctor.app(a_decl.const()))
+        assert syntactic_eq(proj.whnf(env), a_decl.const())
 
 
 def test_quot_lift_reduction():
     """Quot.lift f h (Quot.mk r a) reduces to f a."""
     env = Environment.having([
-        Name.simple("Nat").axiom(type=TYPE),
+        NAT.name.axiom(type=TYPE),
         a.axiom(type=NAT),
-        f.axiom(type=forall(x.binder(type=NAT))(NAT)),
+        f.axiom(type=arrow(NAT, NAT)),
         Name.simple("r").axiom(type=TYPE),
         Name.simple("h").axiom(type=TYPE),
         Quot.child("mk").quotient(
@@ -1135,7 +723,7 @@ def test_quot_lift_reduction():
     )
 
     reduced = lift_app.whnf(env)
-    assert syntactic_eq(reduced, f.const().app(a.const()))
+    assert syntactic_eq(reduced, f.app(a.const()))
 
 
 def test_struct_eta_reduction_on_stuck_major():
@@ -1147,82 +735,20 @@ def test_struct_eta_reduction_on_stuck_major():
     that stalls in `Nat.Linear.ExprCnstr.denote_toNormPoly`.
     """
     Pair = Name.simple("Pair")
-    Pair_mk = Pair.child("mk")
-    Pair_rec = Pair.child("rec")
-    u_name = Name.simple("u")
-    u_level = u_name.level()
-
-    fst_name = Name.simple("fst")
-    snd_name = Name.simple("snd")
-    mk_decl = Pair_mk.constructor(
-        type=forall(
-            fst_name.binder(type=NAT),
-            snd_name.binder(type=NAT),
-        )(Pair.const()),
-        num_params=0,
-        num_fields=2,
-    )
-    pair_decl = Pair.inductive(type=TYPE, constructors=[mk_decl])
-
-    # Pair.rec.{u} :
-    #   {motive : Pair → Sort u} →
-    #   ((fst snd : Nat) → motive (Pair.mk fst snd)) →
-    #   (s : Pair) → motive s
-    motive = Name.simple("motive")
-    s_name = Name.simple("s")
-    motive_type = forall(s_name.binder(type=Pair.const()))(u_level.sort())
-    mk_case_type = forall(
-        fst_name.binder(type=NAT),
-        snd_name.binder(type=NAT),
-    )(BVar(2).app(Pair_mk.const().app(BVar(1), BVar(0))))
-    rec_type = forall(
-        motive.binder(type=motive_type),
-        Name.simple("mk_case").binder(type=mk_case_type),
-        s_name.binder(type=Pair.const()),
-    )(BVar(2).app(BVar(0)))
-
-    # Rec rule for mk: fun motive mk_case fst snd => mk_case fst snd
-    mk_rule_val = fun(
-        motive.binder(type=motive_type),
-        Name.simple("mk_case").binder(type=mk_case_type),
-        fst_name.binder(type=NAT),
-        snd_name.binder(type=NAT),
-    )(BVar(2).app(BVar(1), BVar(0)))
-    rec_decl = Pair_rec.recursor(
-        type=rec_type,
-        rules=[
-            RecRule(ctor_name=Pair_mk, num_fields=2, rhs=mk_rule_val),
-        ],
-        num_motives=1,
-        num_params=0,
-        num_indices=0,
-        num_minors=1,
-        levels=[u_name],
-    )
-
-    Nat_decl = Name.simple("Nat").inductive(type=TYPE)
+    fst_name, snd_name = names("fst", "snd")
+    mk_decl = Pair.child("mk").constructor(type=arrow(NAT, NAT, Pair.const()))
+    pair_decl = Pair.structure(type=TYPE, constructor=mk_decl)
     stuck = Name.simple("stuck").axiom(type=Pair.const())
-    env = Environment.having(
-        [pair_decl, mk_decl, rec_decl, Nat_decl, stuck],
-    )
+    env = Environment.having([NAT.name.inductive(type=TYPE), pair_decl, stuck])
+    [rec_decl] = env.add_recursors(pair_decl)
 
     # Pair.rec.{1} (fun _ => Nat) (fun fst snd => fst) stuck
-    one = u.succ()
     motive_lam = fun(Name.simple("_t").binder(type=Pair.const()))(NAT)
-    fst_minor = fun(
-        fst_name.binder(type=NAT),
-        snd_name.binder(type=NAT),
-    )(BVar(1))  # returns fst
-    rec_app = (
-        Pair_rec.const(levels=[one])
-        .app(motive_lam)
-        .app(fst_minor)
-        .app(stuck.const())
-    )
+    fst_minor = fun(fst_name.binder(type=NAT), snd_name.binder(type=NAT))(b1)
+    rec_app = rec_decl.const([LEVEL_ONE]).app(motive_lam, fst_minor, stuck.const())
 
     # After struct-eta + beta: stuck.fst (Pair's first projection).
-    expected = Pair.proj(0, stuck.const())
-    assert syntactic_eq(rec_app.whnf(env), expected)
+    assert syntactic_eq(rec_app.whnf(env), pair_decl.proj(0, stuck.const()))
 
 
 def test_struct_eta_inside_outer_recursor_major():
@@ -1236,149 +762,40 @@ def test_struct_eta_inside_outer_recursor_major():
         E.rec M ok_case err_case (Pair.rec M' (fun a b ↦ E.ok a) stuck)
           ≡ ok_case stuck.fst
     """
-    Pair = Name.simple("Pair")
-    Pair_mk = Pair.child("mk")
-    Pair_rec = Pair.child("rec")
-    u_name = Name.simple("u")
-    u_level = u_name.level()
-    one = u.succ()
-
-    fst_name = Name.simple("fst")
-    snd_name = Name.simple("snd")
-    mk_decl = Pair_mk.constructor(
-        type=forall(
-            fst_name.binder(type=NAT),
-            snd_name.binder(type=NAT),
-        )(Pair.const()),
-        num_params=0,
-        num_fields=2,
-    )
-    pair_decl = Pair.inductive(type=TYPE, constructors=[mk_decl])
-
-    motive = Name.simple("motive")
-    s_name = Name.simple("s")
-    pair_motive_type = forall(s_name.binder(type=Pair.const()))(
-        u_level.sort(),
-    )
-    mk_case_type = forall(
-        fst_name.binder(type=NAT),
-        snd_name.binder(type=NAT),
-    )(BVar(2).app(Pair_mk.const().app(BVar(1), BVar(0))))
-    pair_rec_type = forall(
-        motive.binder(type=pair_motive_type),
-        Name.simple("mk_case").binder(type=mk_case_type),
-        s_name.binder(type=Pair.const()),
-    )(BVar(2).app(BVar(0)))
-    mk_rule_val = fun(
-        motive.binder(type=pair_motive_type),
-        Name.simple("mk_case").binder(type=mk_case_type),
-        fst_name.binder(type=NAT),
-        snd_name.binder(type=NAT),
-    )(BVar(2).app(BVar(1), BVar(0)))
-    pair_rec_decl = Pair_rec.recursor(
-        type=pair_rec_type,
-        rules=[
-            RecRule(ctor_name=Pair_mk, num_fields=2, rhs=mk_rule_val),
-        ],
-        num_motives=1,
-        num_params=0,
-        num_indices=0,
-        num_minors=1,
-        levels=[u_name],
-    )
+    Pair, E = names("Pair", "E")
+    fst_name, snd_name, n_name, t_name = names("fst", "snd", "n", "t")
+    pair_mk = Pair.child("mk").constructor(type=arrow(NAT, NAT, Pair.const()))
+    pair_decl = Pair.structure(type=TYPE, constructor=pair_mk)
 
     # E is a two-constructor inductive (Result-like), so struct-eta
     # can never apply to `E.rec` itself: its major has to become a
     # constructor for reduction to proceed.
-    E = Name.simple("E")
-    E_ok = E.child("ok")
-    E_err = E.child("err")
-    E_rec = E.child("rec")
-    n_name = Name.simple("n")
-    ok_decl = E_ok.constructor(
-        type=forall(n_name.binder(type=NAT))(E.const()),
-        num_params=0,
-        num_fields=1,
-    )
-    err_decl = E_err.constructor(
-        type=forall(n_name.binder(type=NAT))(E.const()),
-        num_params=0,
-        num_fields=1,
-        cidx=1,
-    )
+    ok_decl = E.child("ok").constructor(type=arrow(NAT, E.const()), cidx=0)
+    err_decl = E.child("err").constructor(type=arrow(NAT, E.const()), cidx=1)
     e_decl = E.inductive(type=TYPE, constructors=[ok_decl, err_decl])
 
-    t_name = Name.simple("t")
-    e_motive_type = forall(t_name.binder(type=E.const()))(u_level.sort())
-    ok_case_type = forall(n_name.binder(type=NAT))(
-        BVar(1).app(E_ok.const().app(BVar(0))),
-    )
-    err_case_type = forall(n_name.binder(type=NAT))(
-        BVar(2).app(E_err.const().app(BVar(0))),
-    )
-    e_rec_type = forall(
-        motive.binder(type=e_motive_type),
-        Name.simple("ok_case").binder(type=ok_case_type),
-        Name.simple("err_case").binder(type=err_case_type),
-        t_name.binder(type=E.const()),
-    )(BVar(3).app(BVar(0)))
-    ok_rule_val = fun(
-        motive.binder(type=e_motive_type),
-        Name.simple("ok_case").binder(type=ok_case_type),
-        Name.simple("err_case").binder(type=err_case_type),
-        n_name.binder(type=NAT),
-    )(BVar(2).app(BVar(0)))
-    err_rule_val = fun(
-        motive.binder(type=e_motive_type),
-        Name.simple("ok_case").binder(type=ok_case_type),
-        Name.simple("err_case").binder(type=err_case_type),
-        n_name.binder(type=NAT),
-    )(BVar(1).app(BVar(0)))
-    e_rec_decl = E_rec.recursor(
-        type=e_rec_type,
-        rules=[
-            RecRule(ctor_name=E_ok, num_fields=1, rhs=ok_rule_val),
-            RecRule(ctor_name=E_err, num_fields=1, rhs=err_rule_val),
-        ],
-        num_motives=1,
-        num_params=0,
-        num_indices=0,
-        num_minors=2,
-        levels=[u_name],
-    )
-
-    Nat_decl = Name.simple("Nat").inductive(type=TYPE)
     stuck = Name.simple("stuck").axiom(type=Pair.const())
-    env = Environment.having([
-        pair_decl, mk_decl, pair_rec_decl,
-        e_decl, ok_decl, err_decl, e_rec_decl,
-        Nat_decl, stuck,
-    ])
+    env = Environment.having([NAT.name.inductive(type=TYPE), pair_decl, e_decl, stuck])
+    [pair_rec] = env.add_recursors(pair_decl)
+    [e_rec] = env.add_recursors(e_decl)
 
     # Pair.rec.{1} (fun _ => E) (fun fst snd => E.ok fst) stuck —
-    # stuck major, so only struct-eta can reduce it (to `E.ok
-    # stuck.fst`).
-    inner = (
-        Pair_rec.const(levels=[one])
-        .app(fun(Name.simple("_t").binder(type=Pair.const()))(E.const()))
-        .app(fun(
-            fst_name.binder(type=NAT),
-            snd_name.binder(type=NAT),
-        )(E_ok.const().app(BVar(1))))
-        .app(stuck.const())
+    # stuck major, so only struct-eta can reduce it (to `E.ok stuck.fst`).
+    inner = pair_rec.const([LEVEL_ONE]).app(
+        fun(Name.simple("_t").binder(type=Pair.const()))(E.const()),
+        fun(fst_name.binder(type=NAT), snd_name.binder(type=NAT))(ok_decl.app(b1)),
+        stuck.const(),
     )
 
     # E.rec.{1} (fun _ => Nat) (fun n => n) (fun n => n) inner
-    outer = (
-        E_rec.const(levels=[one])
-        .app(fun(t_name.binder(type=E.const()))(NAT))
-        .app(fun(n_name.binder(type=NAT))(BVar(0)))
-        .app(fun(n_name.binder(type=NAT))(BVar(0)))
-        .app(inner)
+    outer = e_rec.const([LEVEL_ONE]).app(
+        fun(t_name.binder(type=E.const()))(NAT),
+        fun(n_name.binder(type=NAT))(b0),
+        fun(n_name.binder(type=NAT))(b0),
+        inner,
     )
 
-    expected = Pair.proj(0, stuck.const())
-    assert syntactic_eq(outer.whnf(env), expected)
+    assert syntactic_eq(outer.whnf(env), pair_decl.proj(0, stuck.const()))
 
 
 class TestTracer(object):
@@ -1394,8 +811,7 @@ class TestTracer(object):
         """An expression already in WHNF yields a single trace entry."""
         a_decl = a.axiom(type=NAT)
         tracer = _CollectingTracer()
-        env = Environment.having([a_decl])
-        env.tracer = tracer
+        env = Environment.having([a_decl], tracer=tracer)
 
         const = a_decl.const()
         const.whnf(env)
@@ -1407,8 +823,7 @@ class TestTracer(object):
         """(fun x ↦ x) a reduces in one step: traces input then result."""
         a_decl = a.axiom(type=NAT)
         tracer = _CollectingTracer()
-        env = Environment.having([a_decl])
-        env.tracer = tracer
+        env = Environment.having([a_decl], tracer=tracer)
 
         identity = fun(x.binder(type=NAT))(b0)
         app = identity.app(a_decl.const())
@@ -1422,14 +837,13 @@ class TestTracer(object):
         """f a where f := fun x ↦ x traces f a, (fun x ↦ x) a, then a."""
         a_decl = a.axiom(type=NAT)
         f_decl = f.definition(
-            type=forall(x.binder(type=NAT))(NAT),
+            type=arrow(NAT, NAT),
             value=fun(x.binder(type=NAT))(b0),
         )
         tracer = _CollectingTracer()
-        env = Environment.having([f_decl, a_decl])
-        env.tracer = tracer
+        env = Environment.having([f_decl, a_decl], tracer=tracer)
 
-        app = f_decl.const().app(a_decl.const())
+        app = f_decl.app(a_decl.const())
         app.whnf(env)
 
         assert len(tracer.steps) == 3
@@ -1445,8 +859,7 @@ class TestTracer(object):
         b_decl = b.axiom(type=NAT)
         a_decl = a.definition(type=NAT, value=b_decl.const())
         tracer = _CollectingTracer()
-        env = Environment.having([a_decl, b_decl])
-        env.tracer = tracer
+        env = Environment.having([a_decl, b_decl], tracer=tracer)
 
         a_decl.const().whnf(env)
 
@@ -1460,33 +873,23 @@ class TestTracer(object):
         and the tracer sees the inner steps as well as the outer ones.
         """
         Foo = Name.simple("Foo")
-        Foo_mk = Foo.child("mk")
-        mk_decl = Foo_mk.constructor(
-            type=forall(
-                a.binder(type=TYPE).to_implicit(),
-                x.binder(type=b0),
-            )(Foo.const().app(b1)),
-            num_params=1,
-            num_fields=1,
-        )
-        foo_type = Foo.inductive(
-            type=forall(a.binder(type=TYPE))(TYPE),
-            constructors=[mk_decl],
+        a_fv = a.implicit_binder(type=TYPE).fvar()
+        mk_decl = Foo.child("mk").constructor(
+            type=forall(a_fv, x.binder(type=a_fv))(Foo.app(a_fv)),
             num_params=1,
         )
+        foo_type = Foo.structure(type=arrow(TYPE, TYPE), constructor=mk_decl)
 
         myVal_decl = Name.simple("myVal").axiom(type=NAT)
         # def origin := Foo.mk Nat myVal — forces a nested whnf when projected.
         origin_decl = Name.simple("origin").definition(
-            type=Foo.const().app(NAT),
-            value=Foo_mk.const().app(NAT, myVal_decl.const()),
+            type=Foo.app(NAT),
+            value=mk_decl.app(NAT, myVal_decl.const()),
         )
-        env = Environment.having([foo_type, mk_decl, myVal_decl, origin_decl])
-
         tracer = _CollectingTracer()
-        env.tracer = tracer
+        env = Environment.having([foo_type, myVal_decl, origin_decl], tracer=tracer)
 
-        proj = Foo.proj(field_index=0, struct_expr=origin_decl.const())
+        proj = foo_type.proj(0, origin_decl.const())
         proj.whnf(env)
 
         # 1: outer proj input
@@ -1496,26 +899,16 @@ class TestTracer(object):
         assert len(tracer.steps) == 4
         assert syntactic_eq(tracer.steps[0], proj)
         assert syntactic_eq(tracer.steps[1], origin_decl.const())
-        assert syntactic_eq(
-            tracer.steps[2],
-            Foo_mk.const().app(NAT, myVal_decl.const()),
-        )
+        assert syntactic_eq(tracer.steps[2], mk_decl.app(NAT, myVal_decl.const()))
         assert syntactic_eq(tracer.steps[3], myVal_decl.const())
 
     def test_stream_tracer_renders_each_step(self):
         """StreamTracer writes one indented `whnf <expr>` line per step."""
-        from io import BytesIO
-        from textwrap import dedent
-
-        from rpylean._tokens import FORMAT_PLAIN, TokenWriter
-        from rpylean.environment import StreamTracer
-
         b_decl = b.axiom(type=NAT)
         a_decl = a.definition(type=NAT, value=b_decl.const())
-        env = Environment.having([a_decl, b_decl])
+        out = BufferTokenWriter()
+        env = Environment.having([a_decl, b_decl], tracer=StreamTracer(out))
 
-        out = BytesIO()
-        env.tracer = StreamTracer(TokenWriter(out, FORMAT_PLAIN))
         a_decl.const().whnf(env)
 
         assert out.getvalue().decode("utf-8") == dedent(
@@ -1539,99 +932,42 @@ def test_quot_lift_inside_recursor_major():
           ≡ ok_case a
     """
     E = Name.simple("E")
-    E_ok = E.child("ok")
-    E_err = E.child("err")
-    E_rec = E.child("rec")
-    u_name = Name.simple("u")
-    u_level = u_name.level()
-    one = u.succ()
-    n_name = Name.simple("n")
-    t_name = Name.simple("t")
-    motive = Name.simple("motive")
-
-    ok_decl = E_ok.constructor(
-        type=forall(n_name.binder(type=NAT))(E.const()),
-        num_params=0,
-        num_fields=1,
-    )
-    err_decl = E_err.constructor(
-        type=forall(n_name.binder(type=NAT))(E.const()),
-        num_params=0,
-        num_fields=1,
-        cidx=1,
-    )
+    n_name, t_name = names("n", "t")
+    ok_decl = E.child("ok").constructor(type=arrow(NAT, E.const()), cidx=0)
+    err_decl = E.child("err").constructor(type=arrow(NAT, E.const()), cidx=1)
     e_decl = E.inductive(type=TYPE, constructors=[ok_decl, err_decl])
-
-    e_motive_type = forall(t_name.binder(type=E.const()))(u_level.sort())
-    ok_case_type = forall(n_name.binder(type=NAT))(
-        BVar(1).app(E_ok.const().app(BVar(0))),
-    )
-    err_case_type = forall(n_name.binder(type=NAT))(
-        BVar(2).app(E_err.const().app(BVar(0))),
-    )
-    e_rec_type = forall(
-        motive.binder(type=e_motive_type),
-        Name.simple("ok_case").binder(type=ok_case_type),
-        Name.simple("err_case").binder(type=err_case_type),
-        t_name.binder(type=E.const()),
-    )(BVar(3).app(BVar(0)))
-    ok_rule_val = fun(
-        motive.binder(type=e_motive_type),
-        Name.simple("ok_case").binder(type=ok_case_type),
-        Name.simple("err_case").binder(type=err_case_type),
-        n_name.binder(type=NAT),
-    )(BVar(2).app(BVar(0)))
-    err_rule_val = fun(
-        motive.binder(type=e_motive_type),
-        Name.simple("ok_case").binder(type=ok_case_type),
-        Name.simple("err_case").binder(type=err_case_type),
-        n_name.binder(type=NAT),
-    )(BVar(1).app(BVar(0)))
-    e_rec_decl = E_rec.recursor(
-        type=e_rec_type,
-        rules=[
-            RecRule(ctor_name=E_ok, num_fields=1, rhs=ok_rule_val),
-            RecRule(ctor_name=E_err, num_fields=1, rhs=err_rule_val),
-        ],
-        num_motives=1,
-        num_params=0,
-        num_indices=0,
-        num_minors=2,
-        levels=[u_name],
-    )
 
     a_decl = a.axiom(type=NAT)
     r_decl = Name.simple("r").axiom(type=TYPE)
     h_decl = Name.simple("h").axiom(type=TYPE)
     env = Environment.having([
-        Name.simple("Nat").inductive(type=TYPE),
-        e_decl, ok_decl, err_decl, e_rec_decl,
-        a_decl, r_decl, h_decl,
+        NAT.name.inductive(type=TYPE),
+        e_decl, a_decl, r_decl, h_decl,
         Quot.child("mk").quotient(
-            type=TYPE, kind=Quotient.KIND_CTOR, levels=[u_name],
+            type=TYPE, kind=Quotient.KIND_CTOR, levels=[u.name],
         ),
         Quot.child("lift").quotient(
-            type=TYPE, kind=Quotient.KIND_LIFT, levels=[u_name, Name.simple("v")],
+            type=TYPE, kind=Quotient.KIND_LIFT, levels=[u.name, v.name],
         ),
     ])
+    [e_rec] = env.add_recursors(e_decl)
 
     # Quot.lift {Nat} {r} {E} (fun n ↦ E.ok n) h (Quot.mk {Nat} r a)
-    mk_app = Quot.child("mk").const(levels=[one]).app(
+    mk_app = Quot.child("mk").const([LEVEL_ONE]).app(
         NAT, r_decl.const(), a_decl.const(),
     )
-    lift_app = Quot.child("lift").const(levels=[one, one]).app(
+    lift_app = Quot.child("lift").const([LEVEL_ONE, LEVEL_ONE]).app(
         NAT, r_decl.const(), E.const(),
-        fun(n_name.binder(type=NAT))(E_ok.const().app(BVar(0))),
+        fun(n_name.binder(type=NAT))(ok_decl.app(b0)),
         h_decl.const(), mk_app,
     )
 
     # E.rec.{1} (fun _ ↦ Nat) (fun n ↦ n) (fun n ↦ n) lift_app
-    outer = (
-        E_rec.const(levels=[one])
-        .app(fun(t_name.binder(type=E.const()))(NAT))
-        .app(fun(n_name.binder(type=NAT))(BVar(0)))
-        .app(fun(n_name.binder(type=NAT))(BVar(0)))
-        .app(lift_app)
+    outer = e_rec.const([LEVEL_ONE]).app(
+        fun(t_name.binder(type=E.const()))(NAT),
+        fun(n_name.binder(type=NAT))(b0),
+        fun(n_name.binder(type=NAT))(b0),
+        lift_app,
     )
 
     assert syntactic_eq(outer.whnf(env), a_decl.const())
@@ -1642,30 +978,21 @@ def test_spoofed_quot_lift_does_not_reduce():
     one = LitNat.int(1)
     two = LitNat.int(2)
     qmk = Quot.child("mk").opaque(
-        type=forall(
-            a.binder(type=NAT), x.binder(type=NAT), y.binder(type=NAT),
-        )(NAT),
-        value=fun(
-            a.binder(type=NAT), x.binder(type=NAT), y.binder(type=NAT),
-        )(LitNat.int(0)),
+        type=arrow(NAT, NAT, NAT, NAT),
+        value=fun(a.binder(type=NAT), x.binder(type=NAT), y.binder(type=NAT))(LitNat.int(0)),
     )
     qlift = Quot.child("lift").definition(
-        type=forall(
-            a.binder(type=NAT), x.binder(type=NAT), y.binder(type=NAT),
-            f.binder(type=forall(a.binder(type=NAT))(NAT)),
-            Name.simple("h").binder(type=NAT),
-            Name.simple("q").binder(type=NAT),
-        )(NAT),
+        type=arrow(NAT, NAT, NAT, arrow(NAT, NAT), NAT, NAT, NAT),
         value=fun(
             a.binder(type=NAT), x.binder(type=NAT), y.binder(type=NAT),
-            f.binder(type=forall(a.binder(type=NAT))(NAT)),
+            f.binder(type=arrow(NAT, NAT)),
             Name.simple("h").binder(type=NAT),
             Name.simple("q").binder(type=NAT),
         )(one),
     )
-    env = Environment.having([Name.simple("Nat").inductive(type=TYPE), qmk, qlift])
-    mk_app = qmk.const().app(LitNat.int(0), LitNat.int(0), LitNat.int(0))
-    lift_app = qlift.const().app(
+    env = Environment.having([NAT.name.inductive(type=TYPE), qmk, qlift])
+    mk_app = qmk.app(LitNat.int(0), LitNat.int(0), LitNat.int(0))
+    lift_app = qlift.app(
         LitNat.int(0), LitNat.int(0), LitNat.int(0),
         fun(a.binder(type=NAT))(two),
         LitNat.int(0),
@@ -1680,61 +1007,27 @@ def test_spoofed_quot_lift_does_not_reduce():
 def test_struct_eta_does_not_expand_prop_structure():
     """`_to_cnstr_when_structure` must not synthesize illegal `Proj` on a Prop structure."""
     Ex = Name.simple("Exists")
-    Ex_intro = Ex.child("intro")
-    Ex_rec = Ex.child("rec")
-    P = Name.simple("P")
-    w = Name.simple("w")
-    h = Name.simple("h")
-    ex_decl = Ex.inductive(
-        type=forall(P.binder(type=forall(x.binder(type=NAT))(PROP)))(PROP),
-        constructors=[
-            Ex_intro.constructor(
-                type=forall(
-                    P.binder(type=forall(x.binder(type=NAT))(PROP)),
-                    w.binder(type=NAT),
-                    h.binder(type=BVar(1).app(BVar(0))),
-                )(Ex.const().app(BVar(2))),
-                num_params=1, num_fields=2,
-            ),
-        ],
+    P, w, h, t = names("P", "w", "h", "t")
+    P_fv = P.binder(type=arrow(NAT, PROP)).fvar()
+    w_fv = w.binder(type=NAT).fvar()
+    ex_intro_decl = Ex.child("intro").constructor(
+        type=forall(P_fv, w_fv, h.binder(type=P_fv.app(w_fv)))(Ex.app(P_fv)),
         num_params=1,
     )
-    ex_intro_decl = ex_decl.kind.constructors[0]
-    motive = Name.simple("motive")
-    minor = Name.simple("minor")
-    t = Name.simple("t")
-    ex_rec_decl = Ex_rec.recursor(
-        type=forall(
-            P.binder(type=forall(x.binder(type=NAT))(PROP)),
-            motive.binder(type=forall(t.binder(type=Ex.const().app(BVar(0))))(PROP)),
-            minor.binder(type=forall(
-                w.binder(type=NAT), h.binder(type=BVar(2).app(BVar(0))),
-            )(BVar(2).app(Ex_intro.const().app(BVar(3), BVar(1), BVar(0))))),
-            t.binder(type=Ex.const().app(BVar(2))),
-        )(BVar(2).app(BVar(0))),
-        rules=[RecRule(
-            ctor_name=Ex_intro, num_fields=2,
-            rhs=fun(
-                P.binder(type=forall(x.binder(type=NAT))(PROP)),
-                motive.binder(type=forall(t.binder(type=Ex.const().app(BVar(0))))(PROP)),
-                minor.binder(type=PROP),
-                w.binder(type=NAT),
-                h.binder(type=PROP),
-            )(BVar(2).app(BVar(1), BVar(0))),
-        )],
-        num_params=1, num_motives=1, num_minors=1,
+    ex_decl = Ex.structure(
+        type=arrow(arrow(NAT, PROP), PROP),
+        constructor=ex_intro_decl,
     )
-    pred = Name.simple("pred").axiom(type=forall(x.binder(type=NAT))(PROP))
-    stuck = Name.simple("e").axiom(type=Ex.const().app(pred.const()))
+    pred = Name.simple("pred").axiom(type=arrow(NAT, PROP))
+    stuck = Name.simple("e").axiom(type=Ex.app(pred.const()))
     Q = Name.simple("Q").axiom(type=PROP)
-    env = Environment.having([
-        Name.simple("Nat").inductive(type=TYPE),
-        ex_decl, ex_intro_decl, ex_rec_decl, pred, stuck, Q,
-    ])
-    redex = Ex_rec.const().app(
+    env = Environment.having([NAT.name.inductive(type=TYPE), ex_decl, pred, stuck, Q])
+    [ex_rec] = env.add_recursors(ex_decl)
+
+    redex = ex_rec.app(
         pred.const(),
-        fun(t.binder(type=Ex.const().app(pred.const())))(Q.const()),
-        fun(w.binder(type=NAT), h.binder(type=pred.const().app(BVar(0))))(Q.const()),
+        fun(t.binder(type=Ex.app(pred.const())))(Q.const()),
+        fun(w.binder(type=NAT), h.binder(type=pred.app(b0)))(Q.const()),
         stuck.const(),
     )
     # Must stay stuck (no illegal projection `e.0 : Nat` out of Prop `Exists`).

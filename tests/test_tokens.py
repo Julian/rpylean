@@ -3,6 +3,7 @@ from __future__ import print_function
 from StringIO import StringIO
 
 from rpylean._tokens import (
+    BufferTokenWriter,
     DEFAULT_THEME,
     Diagnostic,
     FORMAT_COLOR,
@@ -69,6 +70,22 @@ class TestWriter(object):
         writer.writeline_diagnostic(d)
         assert out.getvalue() == "expr\noops\n"
 
+    def test_default_formatter_is_plain(self):
+        out = StringIO()
+        writer = TokenWriter(out)
+        writer.write([KEYWORD.emit("def"), PLAIN.emit(" foo")])
+        assert out.getvalue() == "def foo"
+
+    def test_buffer_writer_defaults_to_plain(self):
+        writer = BufferTokenWriter()
+        writer.writeline([KEYWORD.emit("def"), PLAIN.emit(" foo")])
+        assert writer.getvalue() == "def foo\n"
+
+    def test_buffer_writer_color(self):
+        writer = BufferTokenWriter(FORMAT_COLOR)
+        writer.write([KEYWORD.emit("def")])
+        assert writer.getvalue() == "\033[1;38;2;86;156;214mdef\033[0m"
+
     def test_writeline_diagnostic_color_applies_ansi(self):
         """writeline_diagnostic with FORMAT_COLOR applies ANSI codes."""
         out = StringIO()
@@ -127,3 +144,8 @@ class TestFormatWith(object):
     def test_out_of_range_span_preserves_message(self):
         d = Diagnostic([PLAIN.emit("a")], (5, 6), [PLAIN.emit("\nmsg")])
         assert d.format_with(FORMAT_PLAIN) == "a\nmsg"
+
+    def test_str_formats_plain(self):
+        tokens = [PLAIN.emit("xx "), SORT.emit("Type"), PLAIN.emit(" yy")]
+        d = Diagnostic(tokens, (1, 2), [PLAIN.emit("\nbad")])
+        assert str(d) == d.format_with(FORMAT_PLAIN) == "xx Type yy\n   ^^^^\n   bad"

@@ -4,13 +4,14 @@ using `rpylean._format` and a local bound-variable stack (no AST-copying
 `instantiate` walks on printed terms).
 """
 
-from rpython.rlib.objectmodel import r_dict
+from rpython.rlib.objectmodel import not_rpython, r_dict
 
 from rpylean import _format
 from rpylean._format import _RENDER_BUDGET
 from rpylean._tokens import (
     BINDER_NAME,
     DECL_NAME,
+    FORMAT_PLAIN,
     KEYWORD,
     LEVEL,
     LITERAL,
@@ -48,6 +49,7 @@ from rpylean.objects import (
     Sort,
     Theorem,
     expr_has_bvar_lt,
+    name_dict,
     syntactic_eq,
 )
 
@@ -870,29 +872,39 @@ def format_decl(decl, constants, marker):
     )
 
 
+_EMPTY_CONSTANTS = name_dict()
+
+
 def name_tokens(name, constants=None, mark=None, span_holder=None):
     return _tokens_from_format(format_name(name), span_holder)
 
 
-def binder_tokens(binder, constants, mark=None, span_holder=None):
+def binder_tokens(binder, constants=None, mark=None, span_holder=None):
+    if constants is None:
+        constants = _EMPTY_CONSTANTS
     return _tokens_from_format(
         _sub_binder(_marker_for(mark), binder, constants, None), span_holder,
     )
 
 
-def expr_tokens(expr, constants, mark=None, span_holder=None):
+def expr_tokens(expr, constants=None, mark=None, span_holder=None):
+    if constants is None:
+        constants = _EMPTY_CONSTANTS
     return _tokens_from_format(
         _sub_expr(_marker_for(mark), expr, constants, None), span_holder,
     )
 
 
-def decl_tokens(decl, constants, mark=None, span_holder=None):
+def decl_tokens(decl, constants=None, mark=None, span_holder=None):
+    if constants is None:
+        constants = _EMPTY_CONSTANTS
     return _tokens_from_format(
         format_decl(decl, constants, _marker_for(mark)), span_holder,
     )
 
 
-def tokens(obj, constants, mark=None, span_holder=None):
+@not_rpython
+def tokens(obj, constants=None, mark=None, span_holder=None):
     """Generic entry point for tests / interactive callers."""
     if isinstance(obj, Expr):
         return expr_tokens(obj, constants, mark=mark, span_holder=span_holder)
@@ -903,3 +915,12 @@ def tokens(obj, constants, mark=None, span_holder=None):
     if isinstance(obj, Binder):
         return binder_tokens(obj, constants, mark=mark, span_holder=span_holder)
     raise TypeError("cannot render %r" % (obj,))
+
+
+@not_rpython
+def pretty(obj, constants=None, width=None):
+    """Render a `Name`, `Binder`, `Expr`, or `Declaration` as a plain string."""
+    if width is not None:
+        with _format.using_width(width):
+            return FORMAT_PLAIN(tokens(obj, constants))
+    return FORMAT_PLAIN(tokens(obj, constants))

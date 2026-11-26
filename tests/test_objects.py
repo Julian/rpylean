@@ -2,11 +2,29 @@ from rpython.rlib.rbigint import rbigint
 import pytest
 
 from rpylean.objects import (
+    BOOL,
+    BOOL_FALSE,
+    BOOL_TRUE,
+    LEVEL_ONE,
+    LEVEL_ZERO,
     NAT,
+    NAT_ADD,
+    NAT_BEQ,
+    NAT_BLE,
+    NAT_DIV,
+    NAT_GCD,
+    NAT_LAND,
+    NAT_LOR,
+    NAT_MOD,
+    NAT_MUL,
+    NAT_POW,
+    NAT_SHIFT_LEFT,
+    NAT_SHIFT_RIGHT,
+    NAT_SUB,
+    NAT_XOR,
     NAT_ZERO,
     PROP,
     TYPE,
-    LEVEL_ZERO,
     Binder,
     Name,
     App,
@@ -32,8 +50,12 @@ from rpylean.objects import (
     Recursor,
     Sort,
     Theorem,
+    _arrow,
+    arrow,
     forall,
+    forall_fvars,
     fun,
+    fun_fvars,
     names,
 )
 
@@ -176,14 +198,39 @@ class TestName(object):
         x_nat, y_nat = x.binder(type=NAT), y.binder(type=NAT)
         mk = Point.child("mk").constructor(
             type=forall(x_nat, y_nat)(Point.const()),
-            num_params=0,
-            num_fields=2,
         )
         struct = Point.structure(type=TYPE, constructor=mk)
         assert struct == Point.inductive(
             type=TYPE,
             constructors=[mk],
         )
+
+    def test_structure_defaults_num_params_from_constructor(self):
+        Box = Name.simple("Box")
+        a = Name.simple("a").binder(type=TYPE).fvar()
+        val = Name.simple("val").binder(type=a).fvar()
+        mk = Box.child("mk").constructor(
+            type=forall(a, val)(Box.app(a)),
+            num_params=1,
+        )
+        assert mk.kind.num_fields == 1
+        struct = Box.structure(type=arrow(TYPE, TYPE), constructor=mk)
+        assert struct.kind.num_params == 1
+        assert struct == Box.inductive(
+            type=arrow(TYPE, TYPE),
+            constructors=[mk],
+            num_params=1,
+        )
+
+    def test_structure_explicit_num_params_and_recursors(self):
+        Box = Name.simple("Box")
+        mk = Box.child("mk").constructor(type=Box.const(), num_params=0)
+        rec = Box.child("rec").recursor(type=Box.const())
+        struct = Box.structure(
+            type=TYPE, constructor=mk, num_params=2, recursors=[rec],
+        )
+        assert struct.kind.num_params == 2
+        assert struct.kind.recursors == [rec]
 
     def test_constructor(self):
         True_ = Name.simple("True")
@@ -194,6 +241,29 @@ class TestName(object):
             levels=[],
             kind=Constructor(num_params=0, num_fields=0, induct=True_),
         )
+
+    def test_constructor_auto_num_fields(self):
+        Pair = Name.simple("Pair")
+        a = Name.simple("a").binder(type=TYPE).fvar()
+        b = Name.simple("b").binder(type=TYPE).fvar()
+        mk = Pair.child("mk").constructor(
+            type=forall(a, b, x.binder(type=a), y.binder(type=b))(Pair.app(a, b)),
+            num_params=2,
+        )
+        assert mk.kind.num_params == 2
+        assert mk.kind.num_fields == 2
+
+        # Clamps at 0 if num_params exceeds leading binders
+        clamped = Pair.child("empty").constructor(type=Pair.const(), num_params=3)
+        assert clamped.kind.num_fields == 0
+
+        # Explicit num_fields override is respected
+        explicit = Pair.child("override").constructor(
+            type=arrow(NAT, Pair.const()),
+            num_params=0,
+            num_fields=5,
+        )
+        assert explicit.kind.num_fields == 5
 
     def test_recursor(self):
         rec = Empty.child("rec")
@@ -301,6 +371,18 @@ class TestDeclaration(object):
         decl = Name.simple("foo").axiom(type=NAT)
         assert decl.const() == Const(Name.simple("foo"), [])
 
+    def test_app(self):
+        decl = Name.simple("foo").axiom(type=arrow(NAT, NAT, NAT))
+        assert decl.app(NAT_ZERO) == App(decl.const(), NAT_ZERO)
+        assert decl.app(NAT_ZERO, BVar(0)) == App(App(decl.const(), NAT_ZERO), BVar(0))
+
+    def test_proj(self):
+        Prod = Name.simple("Prod")
+        mk = Prod.child("mk").constructor(type=arrow(NAT, NAT, Prod.const()))
+        struct = Prod.structure(type=TYPE, constructor=mk)
+        expr = mk.app(NAT_ZERO, NAT_ZERO)
+        assert struct.proj(1, expr) == Proj(Prod, 1, expr)
+
     def test_const_with_level_params_no_levels(self):
         decl = Name.simple("foo").axiom(type=NAT)
         assert decl.const_with_level_params() == Const(Name.simple("foo"), [])
@@ -312,6 +394,32 @@ class TestDeclaration(object):
             Name.simple("foo"),
             [LevelParam(u), LevelParam(v)],
         )
+
+
+def test_builtin_constants():
+    assert LEVEL_ONE == LEVEL_ZERO.succ()
+    assert LEVEL_ONE.sort() == TYPE
+    assert BOOL == Name.simple("Bool").const()
+    assert BOOL_TRUE == Name.of(["Bool", "true"]).const()
+    assert BOOL_FALSE == Name.of(["Bool", "false"]).const()
+    expected_nat_ops = [
+        (NAT_ADD, "add"),
+        (NAT_SUB, "sub"),
+        (NAT_MUL, "mul"),
+        (NAT_POW, "pow"),
+        (NAT_GCD, "gcd"),
+        (NAT_MOD, "mod"),
+        (NAT_DIV, "div"),
+        (NAT_BEQ, "beq"),
+        (NAT_BLE, "ble"),
+        (NAT_LAND, "land"),
+        (NAT_LOR, "lor"),
+        (NAT_XOR, "xor"),
+        (NAT_SHIFT_LEFT, "shiftLeft"),
+        (NAT_SHIFT_RIGHT, "shiftRight"),
+    ]
+    for const, op_name in expected_nat_ops:
+        assert const == Name.of(["Nat", op_name]).const()
 
 
 class TestLevel(object):
@@ -606,6 +714,104 @@ class TestForAll(object):
             body=ForAll(binder=y_type, body=P),
         )
 
+    def test_fvars_abstracted_in_types_and_body(self):
+        a = Name.simple("a").implicit_binder(type=TYPE).fvar()
+        x_fv = x.binder(type=a).fvar()
+        y_fv = y.binder(type=a).fvar()
+        got = forall(a, x_fv, y_fv)(Name.simple("Eq").app(a, x_fv, y_fv))
+        expected = ForAll(
+            a.binder,
+            ForAll(
+                x.binder(type=BVar(0)),
+                ForAll(
+                    y.binder(type=BVar(1)),
+                    Name.simple("Eq").app(BVar(2), BVar(1), BVar(0)),
+                ),
+            ),
+        )
+        assert got == expected
+        assert forall_fvars([a, x_fv, y_fv], Name.simple("Eq").app(a, x_fv, y_fv)) == expected
+
+    def test_mixed_binder_and_fvar(self):
+        # Plain Binder whose .fvar() was created separately must NOT be abstracted.
+        a_binder = Name.simple("a").binder(type=TYPE)
+        a_fv = a_binder.fvar()
+        x_fv = x.binder(type=NAT).fvar()
+        f_const = Name.simple("f").const()
+        # `a_binder` is plain, so `a_fv` stays free while `x_fv` binds to BVar(0),
+        # and an explicit BVar(1) referencing the outer `a_binder` stays BVar(1).
+        got = forall(a_binder, x_fv)(f_const.app(a_fv, x_fv, BVar(1)))
+        expected = ForAll(
+            a_binder,
+            ForAll(
+                x_fv.binder,
+                f_const.app(a_fv, BVar(0), BVar(1)),
+            ),
+        )
+        assert got == expected
+
+    def test_fvar_followed_by_plain_binder_adjusts_depth(self):
+        a_fv = Name.simple("a").binder(type=TYPE).fvar()
+        plain = x.binder(type=a_fv)
+        got = forall(a_fv, plain)(Name.simple("P").app(a_fv, BVar(0)))
+        expected = ForAll(
+            a_fv.binder,
+            ForAll(
+                x.binder(type=BVar(0)),
+                Name.simple("P").app(BVar(1), BVar(0)),
+            ),
+        )
+        assert got == expected
+
+    def test_empty_fvars_helpers(self):
+        body = Name.simple("P").const()
+        assert forall_fvars([], body) is body
+        assert fun_fvars([], body) is body
+
+    def test_fvars_inside_let_proj_and_nested_binders(self):
+        S = Name.simple("S")
+        a_fv = Name.simple("a").binder(type=TYPE).fvar()
+        x_fv = x.binder(type=a_fv).fvar()
+        inner_let = y.let(type=a_fv, value=x_fv, body=S.proj(0, BVar(0)).app(x_fv))
+        nested_lam = fun(Name.simple("z").binder(type=a_fv))(
+            Name.simple("f").app(a_fv, x_fv, BVar(0)),
+        )
+        got = forall(a_fv, x_fv)(Name.simple("g").app(inner_let, nested_lam))
+        expected = ForAll(
+            a_fv.binder,
+            ForAll(
+                x.binder(type=BVar(0)),
+                Name.simple("g").app(
+                    y.let(
+                        type=BVar(1),
+                        value=BVar(0),
+                        body=S.proj(0, BVar(0)).app(BVar(1)),
+                    ),
+                    Lambda(
+                        Name.simple("z").binder(type=BVar(1)),
+                        Name.simple("f").app(BVar(2), BVar(1), BVar(0)),
+                    ),
+                ),
+            ),
+        )
+        assert got == expected
+
+    def test_duplicate_fvar_raises(self):
+        a_fv = Name.simple("a").binder(type=TYPE).fvar()
+        with pytest.raises(ValueError):
+            forall(a_fv, a_fv)(a_fv)
+        with pytest.raises(ValueError):
+            fun(a_fv, a_fv)(a_fv)
+
+    def test_telescope_reuse(self):
+        from rpylean.objects import Telescope
+
+        a_fv = Name.simple("a").binder(type=TYPE).fvar()
+        x_fv = x.binder(type=a_fv).fvar()
+        tele = Telescope(a_fv, x_fv)
+        assert tele.forall(a_fv) == forall(a_fv, x_fv)(a_fv)
+        assert tele.fun(x_fv) == fun(a_fv, x_fv)(x_fv)
+
 
 class TestFun(object):
     def test_single(self):
@@ -620,6 +826,57 @@ class TestFun(object):
             binder=x_nat,
             body=Lambda(binder=y_type, body=P),
         )
+
+    def test_fvars_and_fun_fvars(self):
+        a = Name.simple("a").implicit_binder(type=TYPE).fvar()
+        x_fv = x.binder(type=a).fvar()
+        got = fun(a, x_fv)(x_fv)
+        expected = Lambda(
+            a.binder,
+            Lambda(x.binder(type=BVar(0)), BVar(0)),
+        )
+        assert got == expected
+        assert fun_fvars([a, x_fv], x_fv) == expected
+
+
+class TestArrow(object):
+    def test_binary_and_right_associative(self):
+        assert _arrow(NAT, PROP) == ForAll(Name.ANONYMOUS.binder(type=NAT), PROP)
+        assert arrow(NAT, PROP) == _arrow(NAT, PROP)
+        assert arrow(NAT, TYPE, PROP) == _arrow(NAT, _arrow(TYPE, PROP))
+
+    def test_shifts_free_bvars_in_codomain(self):
+        # Under one binder `a : Type`, `BVar(0) -> BVar(0)` must shift the codomain to BVar(1).
+        expr = arrow(BVar(0), BVar(0))
+        assert expr == ForAll(Name.ANONYMOUS.binder(type=BVar(0)), BVar(1))
+
+        # Three-way arrow shifts codomains at each step.
+        triple = arrow(BVar(0), BVar(0), BVar(0))
+        assert triple == ForAll(
+            Name.ANONYMOUS.binder(type=BVar(0)),
+            ForAll(Name.ANONYMOUS.binder(type=BVar(1)), BVar(2)),
+        )
+
+    def test_composes_with_forall_fvars(self):
+        a = Name.simple("a").binder(type=TYPE).fvar()
+        got = forall(a)(arrow(a, a))
+        expected = ForAll(
+            a.binder,
+            ForAll(Name.ANONYMOUS.binder(type=BVar(0)), BVar(1)),
+        )
+        assert got == expected
+
+    def test_preserves_bound_bvars_while_shifting_free(self):
+        # Bound BVar(0) inside the codomain's binder stays 0; free BVar(1) shifts to 2.
+        got = arrow(BVar(0), forall(x.binder(type=NAT))(Name.simple("f").app(BVar(0), BVar(1))))
+        expected = ForAll(
+            Name.ANONYMOUS.binder(type=BVar(0)),
+            ForAll(
+                x.binder(type=NAT),
+                Name.simple("f").app(BVar(0), BVar(2)),
+            ),
+        )
+        assert got == expected
 
 
 class TestLevelOrderSoundness(object):

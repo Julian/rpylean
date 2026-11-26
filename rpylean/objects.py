@@ -925,11 +925,24 @@ class Name(_Item):
             safety=safety,
         )
 
-    def constructor(self, type, num_params=0, num_fields=0, cidx=0,
+    def constructor(self, type, num_params=0, num_fields=-1, cidx=0,
                     levels=None, is_unsafe=False, induct=None):
         """
         Make a constructor declaration with this name.
+
+        When ``num_fields`` is omitted (``-1``), counts the leading
+        ``ForAll`` binders in ``type`` past ``num_params`` (stopping at any
+        non-``ForAll`` node such as a ``Let``).
         """
+        if num_fields == -1:
+            n = 0
+            cur = type
+            while isinstance(cur, ForAll):
+                n += 1
+                cur = cur.body
+            num_fields = n - num_params
+            if num_fields < 0:
+                num_fields = 0
         constructor = Constructor(
             num_params=num_params,
             num_fields=num_fields,
@@ -980,17 +993,24 @@ class Name(_Item):
             safety=_safety_of(is_unsafe),
         )
 
-    def structure(self, type, constructor, levels=None):
+    def structure(self, type, constructor, levels=None, num_params=-1,
+                  recursors=None):
         """
         Make a structure declaration with this name.
 
         Structures are inductive types that have only a single constructor and
-        no indices.
+        no indices. ``num_params`` defaults to the constructor's
+        ``num_params``.
         """
-
+        if num_params == -1:
+            ck = constructor.kind
+            assert isinstance(ck, Constructor)
+            num_params = ck.num_params
         return self.inductive(
             type=type,
             constructors=[constructor],
+            recursors=recursors,
+            num_params=num_params,
             num_indices=0,
             levels=levels,
         )
@@ -1578,7 +1598,7 @@ class Level(_Item):
 
         if isinstance(other, LevelZero):
             return LEVEL_ZERO
-        if syntactic_eq(self, LEVEL_ZERO.succ()):
+        if syntactic_eq(self, LEVEL_ONE):
             return other
         if other.is_not_zero():
             return self.max(other)
@@ -2045,6 +2065,9 @@ class LevelParam(Level):
         )
 
 
+LEVEL_ONE = LEVEL_ZERO.succ()
+
+
 _LP_BIT = 1 << 62
 _STYLE_SHIFT = 60
 _CANON_BIT = 1 << 59
@@ -2391,7 +2414,7 @@ class Sort(Expr):
 
 
 PROP = LEVEL_ZERO.sort()
-TYPE = LEVEL_ZERO.succ().sort()
+TYPE = LEVEL_ONE.sort()
 
 
 class Const(Expr):
@@ -2482,29 +2505,29 @@ class Const(Expr):
 NAT = Name.simple("Nat").const()
 NAT_ZERO = NAT.child("zero")
 NAT_SUCC = NAT.child("succ")
+NAT_ADD = NAT.child("add")
+NAT_SUB = NAT.child("sub")
+NAT_MUL = NAT.child("mul")
+NAT_POW = NAT.child("pow")
+NAT_GCD = NAT.child("gcd")
+NAT_MOD = NAT.child("mod")
+NAT_DIV = NAT.child("div")
+NAT_BEQ = NAT.child("beq")
+NAT_BLE = NAT.child("ble")
+NAT_LAND = NAT.child("land")
+NAT_LOR = NAT.child("lor")
+NAT_XOR = NAT.child("xor")
+NAT_SHIFT_LEFT = NAT.child("shiftLeft")
+NAT_SHIFT_RIGHT = NAT.child("shiftRight")
 STRING = Name.simple("String").const()
 
-# Names for native nat kernel operations (matching Lean's kernel)
-_NAT_NAME = Name.simple("Nat")
-_NAT_ADD = _NAT_NAME.child("add")
-_NAT_SUB = _NAT_NAME.child("sub")
-_NAT_MUL = _NAT_NAME.child("mul")
-_NAT_POW = _NAT_NAME.child("pow")
-_NAT_GCD = _NAT_NAME.child("gcd")
-_NAT_MOD = _NAT_NAME.child("mod")
-_NAT_DIV = _NAT_NAME.child("div")
-_NAT_BEQ = _NAT_NAME.child("beq")
-_NAT_BLE = _NAT_NAME.child("ble")
-_NAT_LAND = _NAT_NAME.child("land")
-_NAT_LOR = _NAT_NAME.child("lor")
-_NAT_XOR = _NAT_NAME.child("xor")
-_NAT_SHIFT_LEFT = _NAT_NAME.child("shiftLeft")
-_NAT_SHIFT_RIGHT = _NAT_NAME.child("shiftRight")
-_NAT_SUCC_NAME = _NAT_NAME.child("succ")
-_NAT_REC_NAME = _NAT_NAME.child("rec")
+BOOL = Name.simple("Bool").const()
+BOOL_TRUE = BOOL.child("true")
+BOOL_FALSE = BOOL.child("false")
 
-_BOOL_TRUE = Name.simple("Bool").child("true").const()
-_BOOL_FALSE = Name.simple("Bool").child("false").const()
+_NAT_NAME = NAT.name
+_NAT_SUCC_NAME = NAT_SUCC.name
+_NAT_REC_NAME = _NAT_NAME.child("rec")
 
 _BIG_ZERO = rbigint.fromint(0)
 _BIG_ONE = rbigint.fromint(1)
@@ -2579,33 +2602,33 @@ NAT_OP_SHR = 14
 def nat_op_id(name):
     """Tag identifying a kernel native binary Nat op, or `NAT_OP_NONE`."""
     # Use `name_eq` (`@elidable`) so a promoted name folds in the JIT.
-    if name_eq(name, _NAT_ADD):
+    if name_eq(name, NAT_ADD.name):
         return NAT_OP_ADD
-    if name_eq(name, _NAT_SUB):
+    if name_eq(name, NAT_SUB.name):
         return NAT_OP_SUB
-    if name_eq(name, _NAT_MUL):
+    if name_eq(name, NAT_MUL.name):
         return NAT_OP_MUL
-    if name_eq(name, _NAT_POW):
+    if name_eq(name, NAT_POW.name):
         return NAT_OP_POW
-    if name_eq(name, _NAT_GCD):
+    if name_eq(name, NAT_GCD.name):
         return NAT_OP_GCD
-    if name_eq(name, _NAT_MOD):
+    if name_eq(name, NAT_MOD.name):
         return NAT_OP_MOD
-    if name_eq(name, _NAT_DIV):
+    if name_eq(name, NAT_DIV.name):
         return NAT_OP_DIV
-    if name_eq(name, _NAT_BEQ):
+    if name_eq(name, NAT_BEQ.name):
         return NAT_OP_BEQ
-    if name_eq(name, _NAT_BLE):
+    if name_eq(name, NAT_BLE.name):
         return NAT_OP_BLE
-    if name_eq(name, _NAT_LAND):
+    if name_eq(name, NAT_LAND.name):
         return NAT_OP_LAND
-    if name_eq(name, _NAT_LOR):
+    if name_eq(name, NAT_LOR.name):
         return NAT_OP_LOR
-    if name_eq(name, _NAT_XOR):
+    if name_eq(name, NAT_XOR.name):
         return NAT_OP_XOR
-    if name_eq(name, _NAT_SHIFT_LEFT):
+    if name_eq(name, NAT_SHIFT_LEFT.name):
         return NAT_OP_SHL
-    if name_eq(name, _NAT_SHIFT_RIGHT):
+    if name_eq(name, NAT_SHIFT_RIGHT.name):
         return NAT_OP_SHR
     return NAT_OP_NONE
 
@@ -2673,9 +2696,9 @@ def nat_binop_value(name, v1, v2):
     """
     op_id = nat_op_id(name)
     if op_id == NAT_OP_BEQ:
-        return _BOOL_TRUE if v1.eq(v2) else _BOOL_FALSE
+        return BOOL_TRUE if v1.eq(v2) else BOOL_FALSE
     if op_id == NAT_OP_BLE:
-        return _BOOL_TRUE if v1.le(v2) else _BOOL_FALSE
+        return BOOL_TRUE if v1.le(v2) else BOOL_FALSE
     res = nat_op_bigint(op_id, v1, v2)
     if res is None:
         return None
@@ -3200,6 +3223,21 @@ class Declaration(_Item):
         """
         return self.name.const(levels=levels)
 
+    @unroll_safe
+    def app(self, arg, *more):
+        """
+        Apply a monomorphic constant referring to this declaration to the given
+        argument(s). Universe-polymorphic declarations should use
+        ``decl.const(levels).app(...)``.
+        """
+        return self.const().app(arg, *more)
+
+    def proj(self, field_index, struct_expr):
+        """
+        Construct a projection for this structure declaration.
+        """
+        return self.name.proj(field_index, struct_expr)
+
     def const_with_level_params(self):
         """
         Create a constant referring to this declaration at its level params.
@@ -3597,31 +3635,264 @@ def syntactic_eq(expr1, expr2):
     return expr1.syntactic_eq(expr2)
 
 
+def _expr_depth_eq(a, b):
+    return a[0] is b[0] and a[1] == b[1]
+
+
+def _expr_depth_hash(a):
+    return (a[0].hash() * 1000003) ^ a[1]
+
+
+class _DepthMemo(object):
+    """Intrusive `Expr._cache` memo keyed by `(expr, depth)`: avoids `r_dict`,
+    2-tuple keys, and GC identity-hash shadow allocations on the common
+    single-depth path, falling back to `r_dict` only on multi-depth DAG
+    collisions or cache-generation exhaustion."""
+
+    _attrs_ = ['base_gen', 'gens', 'results', 'overflow']
+
+    def __init__(self):
+        self.base_gen = 0
+        self.gens = []
+        self.results = []
+        self.overflow = None
+        self.reset()
+
+    def reset(self):
+        g0 = 0 if _COW_FLAG.enabled else _next_cache_gen()
+        self.base_gen = g0
+        del self.gens[:]
+        self.gens.append(g0)
+        del self.results[:]
+        self.overflow = None
+
+    def gen(self, depth):
+        if self.base_gen <= 0:
+            return -1
+        gens = self.gens
+        while depth >= len(gens):
+            gens.append(0)
+        g = gens[depth]
+        if g == 0:
+            g = _next_cache_gen()
+            gens[depth] = g
+        return g
+
+    def put_overflow(self, expr, depth, res):
+        ov = self.overflow
+        if ov is None:
+            ov = self.overflow = r_dict(_expr_depth_eq, _expr_depth_hash)
+        ov[(expr, depth)] = res
+
+    @always_inline
+    def get(self, expr, depth, dgen):
+        if dgen > 0:
+            c = expr._cache
+            cg = c >> 32
+            if cg == dgen:
+                return self.results[c & 0xFFFFFFFF]
+            if cg >= self.base_gen and self.overflow is not None:
+                return self.overflow.get((expr, depth), None)
+        elif self.overflow is not None:
+            return self.overflow.get((expr, depth), None)
+        return None
+
+    @always_inline
+    def put(self, expr, depth, dgen, res):
+        if dgen > 0:
+            cg = expr._cache >> 32
+            if cg < self.base_gen:
+                idx = len(self.results)
+                self.results.append(res)
+                expr._cache = (dgen << 32) | idx
+            elif cg != dgen:
+                self.put_overflow(expr, depth, res)
+        else:
+            self.put_overflow(expr, depth, res)
+
+
+def _bind_fvars_prefix(expr, fvar_idx, limit, depth, dgen, memo):
+    """DAG-memoized substitution of `fvars[0..limit-1]` with de Bruijn indices
+    starting at ``depth`` (innermost `fvars[limit-1]` -> ``depth``)."""
+    if limit <= 0 or not expr.has_fvar():
+        return expr
+    if isinstance(expr, FVar):
+        k = fvar_idx.get(expr.id, -1)
+        if 0 <= k < limit:
+            return _mk_bvar(depth + limit - 1 - k)
+        return expr
+    cached = memo.get(expr, depth, dgen)
+    if cached is not None:
+        return cached
+    if isinstance(expr, App):
+        new_fn = _bind_fvars_prefix(expr.fn, fvar_idx, limit, depth, dgen, memo)
+        new_arg = _bind_fvars_prefix(expr.arg, fvar_idx, limit, depth, dgen, memo)
+        if new_fn is expr.fn and new_arg is expr.arg:
+            res = expr
+        else:
+            res = new_fn.app(new_arg)
+    elif isinstance(expr, FunBase):
+        new_bt = _bind_fvars_prefix(expr.type, fvar_idx, limit, depth, dgen, memo)
+        ndepth = depth + 1
+        ndgen = memo.gen(ndepth)
+        new_body = _bind_fvars_prefix(
+            expr.body, fvar_idx, limit, ndepth, ndgen, memo,
+        )
+        if new_bt is expr.type and new_body is expr.body:
+            res = expr
+        else:
+            res = expr._rebuild(new_bt, new_body)
+    elif isinstance(expr, Let):
+        new_type = _bind_fvars_prefix(expr.type, fvar_idx, limit, depth, dgen, memo)
+        new_val = _bind_fvars_prefix(expr.value, fvar_idx, limit, depth, dgen, memo)
+        ndepth = depth + 1
+        ndgen = memo.gen(ndepth)
+        new_body = _bind_fvars_prefix(
+            expr.body, fvar_idx, limit, ndepth, ndgen, memo,
+        )
+        if (new_type is expr.type
+                and new_val is expr.value
+                and new_body is expr.body):
+            res = expr
+        else:
+            res = expr.name.let(type=new_type, value=new_val, body=new_body)
+    elif isinstance(expr, Proj):
+        new_se = _bind_fvars_prefix(
+            expr.struct_expr, fvar_idx, limit, depth, dgen, memo,
+        )
+        res = expr if new_se is expr.struct_expr else expr.with_expr(new_se)
+    else:
+        res = expr
+    memo.put(expr, depth, dgen, res)
+    return res
+
+
+def _mk_binders(fvars, body, is_pi):
+    n = len(fvars)
+    if n == 0:
+        return body
+    fvar_idx = {}
+    for i in range(n):
+        fvar = fvars[i]
+        assert isinstance(fvar, FVar)
+        assert fvar.id not in fvar_idx
+        fvar_idx[fvar.id] = i
+    memo = _DepthMemo()
+    body = _bind_fvars_prefix(body, fvar_idx, n, 0, memo.base_gen, memo)
+    i = n - 1
+    while i >= 0:
+        fvar = fvars[i]
+        assert isinstance(fvar, FVar)
+        binder = fvar.binder
+        if i > 0 and binder.type.has_fvar():
+            memo.reset()
+            new_type = _bind_fvars_prefix(
+                binder.type, fvar_idx, i, 0, memo.base_gen, memo,
+            )
+            if new_type is not binder.type:
+                binder = binder.with_type(new_type)
+        body = _mk_forall(binder, body) if is_pi else _mk_lambda(binder, body)
+        i -= 1
+    return body
+
+
+def forall_fvars(fvars, body):
+    """Abstract ``fvars`` (a list of `FVar`s, outermost first) over ``body``
+    as nested `ForAll` binders, turning matching free variables into de Bruijn
+    indices."""
+    return _mk_binders(fvars, body, True)
+
+
+def fun_fvars(fvars, body):
+    """Abstract ``fvars`` (a list of `FVar`s, outermost first) over ``body``
+    as nested `Lambda` binders, turning matching free variables into de Bruijn
+    indices."""
+    return _mk_binders(fvars, body, False)
+
+
+def _arrow(dom, cod):
+    """Non-dependent function type ``dom → cod``, shifting free `BVar`s in
+    ``cod`` by 1 for the anonymous binder."""
+    return _mk_forall(Name.ANONYMOUS.binder(dom), cod.incr_free_bvars(1, 0))
+
+
+@not_rpython
+def arrow(dom, cod, *more):
+    """Right-associative non-dependent function type ``dom → cod → ...``,
+    shifting free `BVar`s in each codomain for its enclosing anonymous
+    binder."""
+    types = (dom, cod) + more
+    result = types[-1]
+    for i in range(len(types) - 2, -1, -1):
+        result = _arrow(types[i], result)
+    return result
+
+
 class Telescope(object):
-    _attrs_ = ['_binders']
+    """Build nested `ForAll` or `Lambda` expressions from a sequence of
+    `Binder` and/or `FVar` items (outermost first).
 
-    def __init__(self, *binders):
-        assert len(binders) > 0
-        self._binders = list(binders)
+    Any `FVar` item contributes its `binder` and abstracts occurrences of that
+    free variable in later binder types and the body into de Bruijn indices.
+    Plain `Binder` items bind without abstracting any free variable.
+    """
 
-    @unroll_safe
+    @not_rpython
+    def __init__(self, *items):
+        assert len(items) > 0
+        self._items = list(items)
+
+    @not_rpython
+    def _build(self, body, is_pi):
+        items = self._items
+        n = len(items)
+        fvar_idx = {}
+        for i in range(n):
+            item = items[i]
+            if isinstance(item, FVar):
+                if item.id in fvar_idx:
+                    raise ValueError(
+                        "duplicate FVar in telescope: %s"
+                        % (item.binder.name.str(),),
+                    )
+                fvar_idx[item.id] = i
+        if not fvar_idx:
+            result = body
+            for i in range(n - 1, -1, -1):
+                binder = items[i]
+                assert isinstance(binder, Binder)
+                result = _mk_forall(binder, result) if is_pi else _mk_lambda(binder, result)
+            return result
+        memo = _DepthMemo()
+        result = _bind_fvars_prefix(body, fvar_idx, n, 0, memo.base_gen, memo)
+        for i in range(n - 1, -1, -1):
+            item = items[i]
+            binder = item.binder if isinstance(item, FVar) else item
+            assert isinstance(binder, Binder)
+            if i > 0 and binder.type.has_fvar():
+                memo.reset()
+                new_type = _bind_fvars_prefix(
+                    binder.type, fvar_idx, i, 0, memo.base_gen, memo,
+                )
+                if new_type is not binder.type:
+                    binder = binder.with_type(new_type)
+            result = _mk_forall(binder, result) if is_pi else _mk_lambda(binder, result)
+        return result
+
+    @not_rpython
     def forall(self, body):
-        forall = _mk_forall(self._binders[-1], body)
-        for binder in reversed(self._binders[:-1]):
-            forall = _mk_forall(binder, forall)
-        return forall
+        return self._build(body, True)
 
-    @unroll_safe
+    @not_rpython
     def fun(self, body):
-        fun = _mk_lambda(self._binders[-1], body)
-        for binder in reversed(self._binders[:-1]):
-            fun = _mk_lambda(binder, fun)
-        return fun
+        return self._build(body, False)
 
 
+@not_rpython
 def forall(*binders):
     return Telescope(*binders).forall
 
 
+@not_rpython
 def fun(*binders):
     return Telescope(*binders).fun

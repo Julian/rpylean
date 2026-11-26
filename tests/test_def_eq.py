@@ -5,25 +5,26 @@ Tests for definitional equality of Lean objects.
 
 import pytest
 
-from io import BytesIO
-
+from rpylean._tokens import BufferTokenWriter
 from rpylean.environment import Environment, StreamTracer
 from rpylean.objects import (
+    LEVEL_ONE,
     LEVEL_ZERO,
     NAT,
+    NAT_SUCC,
+    NAT_ZERO,
+    PROP,
     STRING,
     TYPE,
     Name,
     BVar,
     FVar,
-    LevelIMax,
     LitNat,
     LitStr,
-    Proj,
+    arrow,
     forall,
     fun,
     names,
-    syntactic_eq,
 )
 
 env = Environment.having([
@@ -63,34 +64,25 @@ class TestLitNat(object):
         """Comparing a nonzero Nat literal against Nat.zero must terminate
         immediately without ping-ponging between one-step expansion and
         closed-scalar evaluation."""
-        zero_name = Name.of(["Nat", "zero"])
-        succ_name = Name.of(["Nat", "succ"])
-        nat_ind = Name.simple("Nat").inductive(
+        nat_ind = NAT.name.inductive(
             type=TYPE,
             constructors=[
-                zero_name.constructor(type=NAT),
-                succ_name.constructor(
-                    type=forall(x.binder(type=NAT))(NAT),
-                    num_fields=1,
-                ),
+                NAT_ZERO.name.constructor(type=NAT),
+                NAT_SUCC.name.constructor(type=arrow(NAT, NAT)),
             ],
             is_recursive=True,
         )
-        nat_env = Environment.having(
-            [nat_ind] + nat_ind.kind.constructors,
-        )
-        zero = zero_name.const()
-        succ = succ_name.const()
-        assert nat_env.def_eq(LitNat.int(0), zero)
-        assert nat_env.def_eq(zero, LitNat.int(0))
-        assert not nat_env.def_eq(LitNat.int(1), zero)
-        assert not nat_env.def_eq(zero, LitNat.int(1))
-        assert not nat_env.def_eq(LitNat.int(5), zero)
-        assert not nat_env.def_eq(zero, LitNat.int(5))
-        assert not nat_env.def_eq(succ.app(zero), zero)
-        assert not nat_env.def_eq(zero, succ.app(zero))
-        assert nat_env.def_eq(LitNat.int(1), succ.app(zero))
-        assert not nat_env.def_eq(LitNat.int(2), succ.app(zero))
+        nat_env = Environment.having([nat_ind])
+        assert nat_env.def_eq(LitNat.int(0), NAT_ZERO)
+        assert nat_env.def_eq(NAT_ZERO, LitNat.int(0))
+        assert not nat_env.def_eq(LitNat.int(1), NAT_ZERO)
+        assert not nat_env.def_eq(NAT_ZERO, LitNat.int(1))
+        assert not nat_env.def_eq(LitNat.int(5), NAT_ZERO)
+        assert not nat_env.def_eq(NAT_ZERO, LitNat.int(5))
+        assert not nat_env.def_eq(NAT_SUCC.app(NAT_ZERO), NAT_ZERO)
+        assert not nat_env.def_eq(NAT_ZERO, NAT_SUCC.app(NAT_ZERO))
+        assert nat_env.def_eq(LitNat.int(1), NAT_SUCC.app(NAT_ZERO))
+        assert not nat_env.def_eq(LitNat.int(2), NAT_SUCC.app(NAT_ZERO))
 
 
 class TestLitStr(object):
@@ -104,29 +96,26 @@ class TestLitStr(object):
         """
         "ok" = String.ofList (List.nil.cons (Char.ofNat 107) |>.cons <| Char.ofNat 111)
         """
-        alpha = Name.simple("α").binder(type=u.succ().sort())
-        b0, b1, b2 = [BVar(i) for i in range(3)]
-
+        alpha_fv = Name.simple("α").implicit_binder(type=u.succ().sort()).fvar()
         head, tail = names("head", "tail")
 
         ListFn = Name.simple("List").const(levels=[u])
         nil_ctor = Name.of(["List", "nil"]).constructor(
-            type=forall(alpha.to_implicit())(ListFn.app(b0)),
+            type=forall(alpha_fv)(ListFn.app(alpha_fv)),
             levels=[u.name],
             num_params=1,
         )
         cons_ctor = Name.of(["List", "cons"]).constructor(
             type=forall(
-                alpha.to_implicit(),
-                head.binder(type=b0),
-                tail.binder(type=ListFn.app(b1)),
-            )(ListFn.app(b2)),
+                alpha_fv,
+                head.binder(type=alpha_fv),
+                tail.binder(type=ListFn.app(alpha_fv)),
+            )(ListFn.app(alpha_fv)),
             levels=[u.name],
             num_params=1,
-            num_fields=2,
         )
         List = Name.simple("List").inductive(
-            type=forall(alpha)(u.succ().sort()),
+            type=arrow(u.succ().sort(), u.succ().sort()),
             constructors=[nil_ctor, cons_ctor],
             levels=[u.name],
             num_params=1,
@@ -138,31 +127,23 @@ class TestLitStr(object):
         # List.{0} Char = List Char
         List_Char = Name.simple("List").const([LEVEL_ZERO]).app(Char.const())
 
-        String = Name.simple("String").inductive(
+        String = Name.simple("String").structure(
             type=TYPE,
-            constructors=[
-                String_mk.constructor(
-                    type=forall(x.binder(type=List_Char))(STRING),
-                ),
-            ],
+            constructor=String_mk.constructor(type=arrow(List_Char, STRING)),
         )
 
-        decls = [
+        env = Environment.having([
             List,
-            nil_ctor,
-            cons_ctor,
             String,
-            String.kind.constructors[0],
             Char.axiom(type=TYPE),
             NAT.name.axiom(type=TYPE),
-            ofNat.axiom(type=forall(x.binder(type=NAT))(Char.const())),
-        ]
-        env = Environment.having(decls)
+            ofNat.axiom(type=arrow(NAT, Char.const())),
+        ])
 
         o = ofNat.app(LitNat.char("o"))
         k = ofNat.app(LitNat.char("k"))
-        nil = Name.of(["List", "nil"]).const([LEVEL_ZERO]).app(Char.const())
-        cons = Name.of(["List", "cons"]).const([LEVEL_ZERO]).app(Char.const())
+        nil = nil_ctor.const([LEVEL_ZERO]).app(Char.const())
+        cons = cons_ctor.const([LEVEL_ZERO]).app(Char.const())
         o_k = cons.app(o, cons.app(k, nil))
         assert env.def_eq(LitStr("ok"), String_mk.app(o_k))
 
@@ -467,33 +448,25 @@ class TestApp(object):
 class TestProj(object):
     def test_eq(self):
         Foo = Name.simple("Foo")
-        mk = Foo.child("mk")
-        Nat_decl = Name.simple("Nat").axiom(type=TYPE)
-        mk_decl = mk.constructor(
-            type=forall(a.binder(type=NAT))(Foo.const()),
-            num_fields=1,
-        )
+        Nat_decl = NAT.name.axiom(type=TYPE)
+        mk_decl = Foo.child("mk").constructor(type=arrow(NAT, Foo.const()))
         foo_type = Foo.structure(type=TYPE, constructor=mk_decl)
         bar = Name.simple("bar")
         x_decl = x.axiom(type=Foo.const())
         bar_def = bar.definition(type=Foo.const(), value=x.const())
-        env = Environment.having([foo_type, mk_decl, Nat_decl, x_decl, bar_def])
+        env = Environment.having([foo_type, Nat_decl, x_decl, bar_def])
         proj1 = Foo.proj(0, x.const())
         proj2 = Foo.proj(0, bar.const())
         assert env.def_eq(proj1, proj2)
 
     def test_not_def_eq(self):
         Foo = Name.simple("Foo")
-        mk = Foo.child("mk")
-        Nat_decl = Name.simple("Nat").axiom(type=TYPE)
-        mk_decl = mk.constructor(
-            type=forall(a.binder(type=NAT))(Foo.const()),
-            num_fields=1,
-        )
+        Nat_decl = NAT.name.axiom(type=TYPE)
+        mk_decl = Foo.child("mk").constructor(type=arrow(NAT, Foo.const()))
         foo_type = Foo.structure(type=TYPE, constructor=mk_decl)
         x_decl = x.axiom(type=Foo.const())
         y_decl = y.axiom(type=Foo.const())
-        env = Environment.having([foo_type, mk_decl, Nat_decl, x_decl, y_decl])
+        env = Environment.having([foo_type, Nat_decl, x_decl, y_decl])
         proj1 = Foo.proj(0, x.const())
         proj2 = Foo.proj(0, y.const())
         assert not env.def_eq(proj1, proj2)
@@ -505,139 +478,87 @@ class TestStructEta(object):
     def test_struct_eta_single_field(self):
         """Wrap.mk (Wrap.proj 0 b) is def-eq to b for b : Wrap."""
         Wrap = Name.simple("Wrap")
-        mk = Wrap.child("mk")
-        mk_decl = mk.constructor(
-            type=forall(x.binder(type=NAT))(Wrap.const()),
-            num_params=0,
-            num_fields=1,
-        )
+        mk_decl = Wrap.child("mk").constructor(type=arrow(NAT, Wrap.const()))
         wrap_type = Wrap.structure(type=TYPE, constructor=mk_decl)
-        Nat_decl = Name.simple("Nat").axiom(type=TYPE)
+        Nat_decl = NAT.name.axiom(type=TYPE)
 
-        b_binder = Name.simple("b").binder(type=Wrap.const())
-        b_fvar = FVar(b_binder)
+        b_fvar = Name.simple("b").binder(type=Wrap.const()).fvar()
+        ctor_app = mk_decl.app(Wrap.proj(0, b_fvar))
 
-        # Wrap.mk (Wrap.proj 0 b)
-        ctor_app = mk.app(Proj(Wrap, 0, b_fvar))
-
-        env = Environment.having([wrap_type, mk_decl, Nat_decl])
+        env = Environment.having([wrap_type, Nat_decl])
         assert env.def_eq(b_fvar, ctor_app)
         assert env.def_eq(ctor_app, b_fvar)
 
     def test_struct_eta_multiple_fields(self):
         """Pair.mk (Pair.proj 0 p) (Pair.proj 1 p) is def-eq to p."""
         Pair = Name.simple("Pair")
-        Pair_mk = Pair.child("mk")
-        mk_decl = Pair_mk.constructor(
-            type=forall(
-                x.binder(type=NAT),
-                y.binder(type=NAT),
-            )(Pair.const()),
-            num_params=0,
-            num_fields=2,
-        )
+        mk_decl = Pair.child("mk").constructor(type=arrow(NAT, NAT, Pair.const()))
         pair_type = Pair.structure(type=TYPE, constructor=mk_decl)
-        Nat_decl = Name.simple("Nat").axiom(type=TYPE)
+        Nat_decl = NAT.name.axiom(type=TYPE)
 
-        p_binder = Name.simple("p").binder(type=Pair.const())
-        p_fvar = FVar(p_binder)
+        p_fvar = Name.simple("p").binder(type=Pair.const()).fvar()
+        ctor_app = mk_decl.app(Pair.proj(0, p_fvar), Pair.proj(1, p_fvar))
 
-        # Pair.mk (Pair.proj 0 p) (Pair.proj 1 p)
-        ctor_app = Pair_mk.app(
-            Proj(Pair, 0, p_fvar),
-            Proj(Pair, 1, p_fvar),
-        )
-
-        env = Environment.having([pair_type, mk_decl, Nat_decl])
+        env = Environment.having([pair_type, Nat_decl])
         assert env.def_eq(p_fvar, ctor_app)
         assert env.def_eq(ctor_app, p_fvar)
 
     def test_struct_eta_parametric(self):
         """Struct eta skips type parameters, comparing only fields."""
-        alpha = Name.simple("alpha")
+        alpha_fv = Name.simple("alpha").implicit_binder(type=TYPE).fvar()
         Box = Name.simple("Box")
-        Box_mk = Box.child("mk")
-        mk_decl = Box_mk.constructor(
-            type=forall(
-                alpha.binder(type=TYPE).to_implicit(),  # (α : Type)
-                x.binder(type=BVar(0)),  # (val : α)
-            )(Box.const().app(BVar(1))),  # Box α
-            num_params=1,
-            num_fields=1,
-        )
-        box_type = Box.inductive(
-            type=forall(alpha.binder(type=TYPE))(TYPE),
-            constructors=[mk_decl],
+        mk_decl = Box.child("mk").constructor(
+            type=forall(alpha_fv, x.binder(type=alpha_fv))(Box.app(alpha_fv)),
             num_params=1,
         )
-        Nat_decl = Name.simple("Nat").axiom(type=TYPE)
+        box_type = Box.structure(type=arrow(TYPE, TYPE), constructor=mk_decl)
+        Nat_decl = NAT.name.axiom(type=TYPE)
 
-        b_binder = Name.simple("b").binder(type=Box.const().app(NAT))
-        b_fvar = FVar(b_binder)
+        b_fvar = Name.simple("b").binder(type=Box.app(NAT)).fvar()
+        ctor_app = mk_decl.app(NAT, Box.proj(0, b_fvar))
 
-        # Box.mk Nat (Box.proj 0 b)
-        ctor_app = Box_mk.const().app(NAT, Proj(Box, 0, b_fvar))
-
-        env = Environment.having([box_type, mk_decl, Nat_decl])
+        env = Environment.having([box_type, Nat_decl])
         assert env.def_eq(b_fvar, ctor_app)
         assert env.def_eq(ctor_app, b_fvar)
 
     def test_struct_eta_rejects_recursive_type(self):
         """Struct eta does not apply to recursive inductive types."""
         MyNat = Name.simple("MyNat")
-        mk = MyNat.child("mk")
-        mk_decl = mk.constructor(
-            type=forall(x.binder(type=MyNat.const()))(MyNat.const()),
-            num_params=0,
-            num_fields=1,
-        )
+        mk_decl = MyNat.child("mk").constructor(type=arrow(MyNat.const(), MyNat.const()))
         mynat_type = MyNat.inductive(
             type=TYPE,
             constructors=[mk_decl],
-            num_indices=0,
             is_recursive=True,
         )
 
-        b_binder = Name.simple("b").binder(type=MyNat.const())
-        b_fvar = FVar(b_binder)
+        b_fvar = Name.simple("b").binder(type=MyNat.const()).fvar()
+        ctor_app = mk_decl.app(MyNat.proj(0, b_fvar))
 
-        ctor_app = mk.app(Proj(MyNat, 0, b_fvar))
-
-        env = Environment.having([mynat_type, mk_decl])
+        env = Environment.having([mynat_type])
         assert not env.def_eq(b_fvar, ctor_app)
 
     def test_struct_eta_rejects_wrong_field(self):
         """Struct eta fails when a field does not match the projection."""
         Wrap = Name.simple("Wrap")
-        mk = Wrap.child("mk")
-        mk_decl = mk.constructor(
-            type=forall(x.binder(type=NAT))(Wrap.const()),
-            num_params=0,
-            num_fields=1,
-        )
+        mk_decl = Wrap.child("mk").constructor(type=arrow(NAT, Wrap.const()))
         wrap_type = Wrap.structure(type=TYPE, constructor=mk_decl)
-        Nat_decl = Name.simple("Nat").axiom(type=TYPE)
-        c = Name.simple("c")
-        c_decl = c.axiom(type=NAT)
+        Nat_decl = NAT.name.axiom(type=TYPE)
+        c_decl = Name.simple("c").axiom(type=NAT)
 
-        b_binder = Name.simple("b").binder(type=Wrap.const())
-        b_fvar = FVar(b_binder)
+        b_fvar = Name.simple("b").binder(type=Wrap.const()).fvar()
+        ctor_app = mk_decl.app(c_decl.const())
 
-        # Wrap.mk c -- c is not Wrap.proj 0 b
-        ctor_app = mk.app(c_decl.const())
-
-        env = Environment.having([wrap_type, mk_decl, Nat_decl, c_decl])
+        env = Environment.having([wrap_type, Nat_decl, c_decl])
         assert not env.def_eq(b_fvar, ctor_app)
 
     def test_unit_like_eta(self):
         """Any two values of a zero-field structure are def-eq."""
         MyUnit = Name.simple("MyUnit")
-        mk = MyUnit.child("mk")
-        mk_decl = mk.constructor(type=MyUnit.const(), num_fields=0)
+        mk_decl = MyUnit.child("mk").constructor(type=MyUnit.const())
         unit_type = MyUnit.structure(type=TYPE, constructor=mk_decl)
-        env = Environment.having([unit_type, mk_decl])
-        fvar1 = FVar(x.binder(type=MyUnit.const()))
-        fvar2 = FVar(y.binder(type=MyUnit.const()))
+        env = Environment.having([unit_type])
+        fvar1 = x.binder(type=MyUnit.const()).fvar()
+        fvar2 = y.binder(type=MyUnit.const()).fvar()
         assert env.def_eq(fvar1, fvar2)
 
 
@@ -703,37 +624,33 @@ def test_zeta_reduction():
 
 
 def test_succ_max_eq_imax_succ():
-    assert (LEVEL_ZERO.succ().max(u)).eq(u.imax(LEVEL_ZERO.succ()))
+    assert (LEVEL_ONE.max(u)).eq(u.imax(LEVEL_ONE))
 
 
 def test_trace_def_eq():
     """Tracing def_eq writes each comparison to the trace stream."""
-    trace = BytesIO()
-    from rpylean._tokens import TokenWriter, FORMAT_PLAIN
-
+    trace = BufferTokenWriter()
     traced_env = Environment.having(
-        [Name.simple("Nat").axiom(type=TYPE)],
+        [NAT.name.axiom(type=TYPE)],
+        tracer=StreamTracer(trace),
     )
-    traced_env.tracer = StreamTracer(TokenWriter(trace, FORMAT_PLAIN))
     traced_env.def_eq(NAT, NAT)
     assert "def_eq" in trace.getvalue()
 
 
 def test_trace_def_eq_records_whnf_of_each_side():
     """A def_eq trace nests the WHNF reduction of each side under it."""
-    trace = BytesIO()
-    from rpylean._tokens import TokenWriter, FORMAT_PLAIN
-
+    trace = BufferTokenWriter()
     # Use a beta-redex on one side and a bare constant on the other:
     # they're def-equal but not syntactically equal, so def_eq has to
     # actually WHNF rather than short-circuit on either pointer- or
     # syntactic-equality. Binder type is `Type` (= `Nat`'s sort) so
     # the redex itself type-checks: `(fun x : Type => x) Nat`.
-    beta = fun(Name.simple("x").binder(type=TYPE))(BVar(0)).app(NAT)
+    beta = fun(x.binder(type=TYPE))(b0).app(NAT)
     traced_env = Environment.having(
-        [Name.simple("Nat").axiom(type=TYPE)],
+        [NAT.name.axiom(type=TYPE)],
+        tracer=StreamTracer(trace),
     )
-    traced_env.tracer = StreamTracer(TokenWriter(trace, FORMAT_PLAIN))
     traced_env.def_eq(beta, NAT)
     output = trace.getvalue().decode("utf-8")
     assert u"whnf" in output
@@ -742,47 +659,40 @@ def test_trace_def_eq_records_whnf_of_each_side():
 
 def test_trace_def_eq_short_circuits_on_identity():
     """When both sides are the same instance, def_eq skips WHNF."""
-    trace = BytesIO()
-    from rpylean._tokens import TokenWriter, FORMAT_PLAIN
-
+    trace = BufferTokenWriter()
     traced_env = Environment.having(
-        [Name.simple("Nat").axiom(type=TYPE)],
+        [NAT.name.axiom(type=TYPE)],
+        tracer=StreamTracer(trace),
     )
-    traced_env.tracer = StreamTracer(TokenWriter(trace, FORMAT_PLAIN))
     traced_env.def_eq(NAT, NAT)
     assert trace.getvalue().decode("utf-8") == u"def_eq Nat ≟ Nat ✓\n"
 
 
 def test_trace_uses_check_and_cross_marks():
     """Successful comparisons use ✓ and failures use ✗."""
-    trace = BytesIO()
-    from rpylean._tokens import TokenWriter, FORMAT_PLAIN
-
+    trace = BufferTokenWriter()
     traced_env = Environment.having(
-        [Name.simple("Nat").axiom(type=TYPE),
-         Name.simple("String").axiom(type=TYPE)],
+        [NAT.name.axiom(type=TYPE), STRING.name.axiom(type=TYPE)],
+        tracer=StreamTracer(trace),
     )
-    traced_env.tracer = StreamTracer(TokenWriter(trace, FORMAT_PLAIN))
     traced_env.def_eq(NAT, STRING)
     assert u"✗" in trace.getvalue().decode("utf-8")
 
 
 def test_trace_nested_result_on_own_line():
     """A parent def_eq shows its result on its own line below children."""
-    trace = BytesIO()
-    from rpylean._tokens import TokenWriter, FORMAT_PLAIN
-
+    trace = BufferTokenWriter()
     # A forall whose binder type is a beta-redex def-equal but not
     # syntactically equal to its reduct on the other side. Forces
     # def_eq to recurse into the binder so the parent's ✓ lands on
     # its own line below the children.
-    redex_nat = fun(Name.simple("x").binder(type=TYPE))(BVar(0)).app(NAT)
-    pi_lhs = forall(Name.simple("x").binder(type=redex_nat))(NAT)
-    pi_rhs = forall(Name.simple("x").binder(type=NAT))(NAT)
-    traced_env = Environment.having([
-        Name.simple("Nat").axiom(type=TYPE),
-    ])
-    traced_env.tracer = StreamTracer(TokenWriter(trace, FORMAT_PLAIN))
+    redex_nat = fun(x.binder(type=TYPE))(b0).app(NAT)
+    pi_lhs = forall(x.binder(type=redex_nat))(NAT)
+    pi_rhs = forall(x.binder(type=NAT))(NAT)
+    traced_env = Environment.having(
+        [NAT.name.axiom(type=TYPE)],
+        tracer=StreamTracer(trace),
+    )
     traced_env.def_eq(pi_lhs, pi_rhs)
     output = trace.getvalue().decode("utf-8")
     lines = output.strip().split(u"\n")
@@ -796,89 +706,59 @@ class TestProofArgSkipping(object):
     polymorphism, and still reject ill-typed proofs."""
 
     def _base_decls(self):
-        from rpylean.objects import PROP
         P, Q, h, n = names("P", "Q", "h", "n")
         Eq = Name.simple("Eq")
-        Eq_refl = Name.of(["Eq", "refl"])
         # Eq.{u} : {α : Sort u} → α → α → Prop
         eq_const = Eq.const(levels=[u])
-        eq_refl_ctor = Eq_refl.constructor(
-            type=forall(
-                Name.simple("α").binder(type=u.sort()).to_implicit(),
-                a.binder(type=BVar(0)).to_implicit(),
-            )(eq_const.app(BVar(1), BVar(0), BVar(0))),
+        alpha_fv = Name.simple("α").implicit_binder(type=u.sort()).fvar()
+        a_fv = a.implicit_binder(type=alpha_fv).fvar()
+        eq_refl_ctor = Eq.child("refl").constructor(
+            type=forall(alpha_fv, a_fv)(eq_const.app(alpha_fv, a_fv, a_fv)),
             levels=[u.name],
             num_params=2,
-            num_fields=0,
         )
         eq_ind = Eq.inductive(
-            type=forall(
-                Name.simple("α").binder(type=u.sort()).to_implicit(),
-                a.binder(type=BVar(0)),
-                Name.simple("b").binder(type=BVar(1)),
-            )(PROP),
+            type=forall(alpha_fv, a.binder(type=alpha_fv), Name.simple("b").binder(type=alpha_fv))(PROP),
             constructors=[eq_refl_ctor],
             levels=[u.name],
             num_params=2,
             num_indices=1,
-            is_recursive=False,
         )
+        n_fv = n.binder(type=NAT).fvar()
+        A_fv = Name.simple("A").binder(type=PROP).fvar()
+        poly_a = Name.simple("α").binder(type=u.sort()).fvar()
+        all_Pm = forall(Name.simple("m").binder(type=NAT))(P.app(b0))
         return [
-            Name.simple("Nat").axiom(type=TYPE),
+            NAT.name.axiom(type=TYPE),
             Name.simple("z").axiom(type=NAT),
             Name.simple("o").axiom(type=NAT),
             eq_ind,
-            eq_refl_ctor,
-            P.axiom(type=forall(n.binder(type=NAT))(PROP)),
+            P.axiom(type=arrow(NAT, PROP)),
             Q.axiom(type=PROP),
-            Name.simple("p1").axiom(type=P.const().app(Name.simple("z").const())),
-            Name.simple("p2").axiom(type=P.const().app(Name.simple("z").const())),
+            Name.simple("p1").axiom(type=P.app(Name.simple("z").const())),
+            Name.simple("p2").axiom(type=P.app(Name.simple("z").const())),
             Name.simple("q1").axiom(type=Q.const()),
             Name.simple("q2").axiom(type=Q.const()),
             # fn : (n : Nat) → P n → Nat
-            Name.simple("fn").axiom(
-                type=forall(
-                    n.binder(type=NAT),
-                    h.binder(type=P.const().app(BVar(0))),
-                )(NAT),
-            ),
+            Name.simple("fn").axiom(type=forall(n_fv, h.binder(type=P.app(n_fv)))(NAT)),
             # takes_prop : (A : Prop) → A → Nat
-            Name.simple("takes_prop").axiom(
-                type=forall(
-                    Name.simple("A").binder(type=PROP),
-                    h.binder(type=BVar(0)),
-                )(NAT),
-            ),
+            Name.simple("takes_prop").axiom(type=forall(A_fv, h.binder(type=A_fv))(NAT)),
             # poly_id.{u} : (α : Sort u) → α → α
             Name.simple("poly_id").axiom(
-                type=forall(
-                    Name.simple("α").binder(type=u.sort()),
-                    x.binder(type=BVar(0)),
-                )(BVar(1)),
+                type=forall(poly_a, x.binder(type=poly_a))(poly_a),
                 levels=[u.name],
             ),
             # ho : (n : Nat) → (∀ m : Nat, P m) → Nat
-            Name.simple("ho").axiom(
-                type=forall(
-                    n.binder(type=NAT),
-                    h.binder(type=forall(Name.simple("m").binder(type=NAT))(
-                        P.const().app(BVar(0)),
-                    )),
-                )(NAT),
-            ),
-            Name.simple("hp1").axiom(
-                type=forall(Name.simple("m").binder(type=NAT))(P.const().app(BVar(0))),
-            ),
-            Name.simple("hp2").axiom(
-                type=forall(Name.simple("m").binder(type=NAT))(P.const().app(BVar(0))),
-            ),
+            Name.simple("ho").axiom(type=arrow(NAT, all_Pm, NAT)),
+            Name.simple("hp1").axiom(type=all_Pm),
+            Name.simple("hp2").axiom(type=all_Pm),
         ]
 
     def test_skips_proof_arg_and_avoids_pi_fallback(self):
         """Comparing `fn z p1` vs `fn z p2` skips the proof arg via
         `leaf_prop_mask` without needing proof-irrelevance fallback."""
-        Eq = Name.simple("Eq").const(levels=[LEVEL_ZERO.succ()])
-        refl = Name.of(["Eq", "refl"]).const(levels=[LEVEL_ZERO.succ()])
+        Eq = Name.simple("Eq").const(levels=[LEVEL_ONE])
+        refl = Name.of(["Eq", "refl"]).const(levels=[LEVEL_ONE])
         fn = Name.simple("fn").const()
         z = Name.simple("z").const()
         p1 = Name.simple("p1").const()
@@ -887,8 +767,7 @@ class TestProofArgSkipping(object):
             type=Eq.app(NAT, fn.app(z, p1), fn.app(z, p2)),
             value=refl.app(NAT, fn.app(z, p1)),
         )
-        e = Environment.having(self._base_decls() + [thm])
-        e.tracer = StreamTracer(None)
+        e = Environment.having(self._base_decls() + [thm], tracer=StreamTracer())
         res = e.type_check_one(thm)
         assert res.error is None
         assert e.tracer.pi_hit_count == 0
@@ -896,8 +775,8 @@ class TestProofArgSkipping(object):
     def test_never_skips_prop_type_arg(self):
         """`(A : Prop) → A → Nat` must still compare `A`, only skipping the
         proof of `A` once `A` agrees."""
-        Eq = Name.simple("Eq").const(levels=[LEVEL_ZERO.succ()])
-        refl = Name.of(["Eq", "refl"]).const(levels=[LEVEL_ZERO.succ()])
+        Eq = Name.simple("Eq").const(levels=[LEVEL_ONE])
+        refl = Name.of(["Eq", "refl"]).const(levels=[LEVEL_ONE])
         tp = Name.simple("takes_prop").const()
         P = Name.simple("P").const()
         Q = Name.simple("Q").const()
@@ -915,8 +794,9 @@ class TestProofArgSkipping(object):
             type=Eq.app(NAT, tp.app(P.app(z), p1), tp.app(Q, q1)),
             value=refl.app(NAT, tp.app(P.app(z), p1)),
         )
-        e = Environment.having(self._base_decls() + [ok_thm, bad_thm])
-        e.tracer = StreamTracer(None)
+        e = Environment.having(
+            self._base_decls() + [ok_thm, bad_thm], tracer=StreamTracer(),
+        )
         assert e.type_check_one(ok_thm).error is None
         assert e.tracer.pi_hit_count == 0
         assert e.type_check_one(bad_thm).error is not None
@@ -926,10 +806,10 @@ class TestProofArgSkipping(object):
         and `poly_id.{u}` never do."""
         Eq0 = Name.simple("Eq").const(levels=[LEVEL_ZERO])
         refl0 = Name.of(["Eq", "refl"]).const(levels=[LEVEL_ZERO])
-        Eq1 = Name.simple("Eq").const(levels=[LEVEL_ZERO.succ()])
-        refl1 = Name.of(["Eq", "refl"]).const(levels=[LEVEL_ZERO.succ()])
+        Eq1 = Name.simple("Eq").const(levels=[LEVEL_ONE])
+        refl1 = Name.of(["Eq", "refl"]).const(levels=[LEVEL_ONE])
         pid0 = Name.simple("poly_id").const(levels=[LEVEL_ZERO])
-        pid1 = Name.simple("poly_id").const(levels=[LEVEL_ZERO.succ()])
+        pid1 = Name.simple("poly_id").const(levels=[LEVEL_ONE])
         Q = Name.simple("Q").const()
         z = Name.simple("z").const()
         o = Name.simple("o").const()
@@ -950,8 +830,8 @@ class TestProofArgSkipping(object):
     def test_higher_order_proof_arg_and_ill_typed_rejection(self):
         """Higher-order proof args `(∀ m, P m)` are skipped once earlier args
         agree, while an ill-typed proof arg is still rejected by `_infer_app`."""
-        Eq = Name.simple("Eq").const(levels=[LEVEL_ZERO.succ()])
-        refl = Name.of(["Eq", "refl"]).const(levels=[LEVEL_ZERO.succ()])
+        Eq = Name.simple("Eq").const(levels=[LEVEL_ONE])
+        refl = Name.of(["Eq", "refl"]).const(levels=[LEVEL_ONE])
         ho = Name.simple("ho").const()
         fn = Name.simple("fn").const()
         z = Name.simple("z").const()
@@ -971,8 +851,10 @@ class TestProofArgSkipping(object):
             type=Eq.app(NAT, fn.app(z, q1), fn.app(z, q1)),
             value=refl.app(NAT, fn.app(z, q1)),
         )
-        e = Environment.having(self._base_decls() + [ok_ho, bad_earlier, ill_typed])
-        e.tracer = StreamTracer(None)
+        e = Environment.having(
+            self._base_decls() + [ok_ho, bad_earlier, ill_typed],
+            tracer=StreamTracer(),
+        )
         assert e.type_check_one(ok_ho).error is None
         assert e.tracer.pi_hit_count == 0
         assert e.type_check_one(bad_earlier).error is not None
@@ -981,37 +863,27 @@ class TestProofArgSkipping(object):
     def test_structure_proj_lazy_skips_proof_field(self):
         """Comparing projections of two structure constructors differing only
         in a proof field succeeds via `_proj_lazy_eq` + `leaf_prop_mask`."""
-        Eq = Name.simple("Eq").const(levels=[LEVEL_ZERO.succ()])
-        refl = Name.of(["Eq", "refl"]).const(levels=[LEVEL_ZERO.succ()])
+        Eq = Name.simple("Eq").const(levels=[LEVEL_ONE])
+        refl = Name.of(["Eq", "refl"]).const(levels=[LEVEL_ONE])
         Box = Name.simple("Box")
-        Box_mk = Name.of(["Box", "mk"])
         P = Name.simple("P").const()
         n, h = names("n", "h")
-        mk_ctor = Box_mk.constructor(
-            type=forall(
-                n.binder(type=NAT),
-                h.binder(type=P.app(BVar(0))),
-            )(Box.const()),
-            num_params=0,
-            num_fields=2,
+        n_fv = n.binder(type=NAT).fvar()
+        mk_ctor = Box.child("mk").constructor(
+            type=forall(n_fv, h.binder(type=P.app(n_fv)))(Box.const()),
         )
-        box_ind = Box.inductive(
-            type=TYPE,
-            constructors=[mk_ctor],
-            num_params=0,
-            num_indices=0,
-            is_recursive=False,
-        )
+        box_ind = Box.structure(type=TYPE, constructor=mk_ctor)
         z = Name.simple("z").const()
         p1 = Name.simple("p1").const()
         p2 = Name.simple("p2").const()
-        proj1 = Proj(Box, 0, Box_mk.const().app(z, p1))
-        proj2 = Proj(Box, 0, Box_mk.const().app(z, p2))
+        proj1 = box_ind.proj(0, mk_ctor.app(z, p1))
+        proj2 = box_ind.proj(0, mk_ctor.app(z, p2))
         thm = Name.simple("box_proj_ok").theorem(
             type=Eq.app(NAT, proj1, proj2),
             value=refl.app(NAT, proj1),
         )
-        e = Environment.having(self._base_decls() + [box_ind, mk_ctor, thm])
-        e.tracer = StreamTracer(None)
+        e = Environment.having(
+            self._base_decls() + [box_ind, thm], tracer=StreamTracer(),
+        )
         assert e.type_check_one(thm).error is None
         assert e.tracer.pi_hit_count == 0

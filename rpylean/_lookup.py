@@ -95,12 +95,36 @@ class _ResolverHolder(object):
 _RESOLVER = _ResolverHolder()
 
 
+def get_resolver():
+    """Return the currently installed `Resolver`, or `None`."""
+    return _RESOLVER.current
+
+
 def set_resolver(resolver):
     """
     Install the `Resolver` consulted on declaration-lookup misses, or
     uninstall it by passing `None`.
     """
     _RESOLVER.current = resolver
+
+
+class using_resolver(object):
+    """Install a `Resolver` for the duration of a ``with`` block,
+    restoring the previous resolver on exit."""
+
+    _attrs_ = ['_resolver', '_prev']
+
+    def __init__(self, resolver):
+        self._resolver = resolver
+        self._prev = None
+
+    def __enter__(self):
+        self._prev = _RESOLVER.current
+        _RESOLVER.current = self._resolver
+        return self._resolver
+
+    def __exit__(self, *args):
+        _RESOLVER.current = self._prev
 
 
 def _decl_visible(current, target):

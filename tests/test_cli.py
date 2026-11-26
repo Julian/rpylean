@@ -1,19 +1,29 @@
 from io import BytesIO
-from StringIO import StringIO
 import os
 import threading
 
+from rpylean import exporter
 from rpylean._checker import (
     MIN_FORK_DECLS, _DeclChunkRunner, _ParallelChecker, _parse_bytes,
     _parse_seconds, _write_progress_heap_dump,
 )
 from rpylean._printers import Printer, _HEAT_LEVELS, _heat_level
 from rpylean._rlib.rcli import CLI, Args, UsageError
-from rpylean._tokens import FORMAT_COLOR, FORMAT_PLAIN, TokenWriter
+from rpylean._tokens import BufferTokenWriter, FORMAT_COLOR, FORMAT_PLAIN
 from rpylean.cli import _module_name_from_path, cli as rpylean_cli
 from rpylean.exporter import json_escape as _json_escape
 from rpylean.environment import CheckResult, Environment
-from rpylean.objects import TYPE, Name
+from rpylean.objects import (
+    HINT_ABBREV,
+    HINT_OPAQUE,
+    LEVEL_ONE,
+    PROP,
+    TYPE,
+    Name,
+    arrow,
+    forall,
+    fun,
+)
 
 
 def run(cli, argv, exit=0):
@@ -528,14 +538,9 @@ class TestCheckCLI(object):
 
     def test_check_regular_file_single_open_prescan_and_rewind(self, tmpdir):
         export = tmpdir.join("ok.ndjson")
-        export.write(
-            '{"meta":{"format":{"version":"3.1.0"},"exporter":{"name":"leanexport","version":"4.35.0"}}}\n'
-            '{"in":1,"str":{"pre":0,"str":"P"}}\n'
-            '{"il":1,"succ":0}\n'
-            '{"ie":0,"sort":1}\n'
-            '{"ie":1,"sort":0}\n'
-            '{"def":{"all":[1],"hints":"opaque","levelParams":[],"name":1,"safety":"safe","type":0,"value":1}}\n'
-        )
+        export.write(exporter.to_str([
+            Name.simple("P").definition(type=TYPE, value=PROP, hint=HINT_OPAQUE),
+        ]))
         out, err = run(rpylean_cli, ["rpylean", "check", "--", str(export)], exit=0)
         assert out == ""
         assert "1/1 decls checked" in err
@@ -550,14 +555,9 @@ class TestCheckCLI(object):
     def test_check_non_seekable_fifo_works_in_single_pass(self, tmpdir):
         fifo_path = str(tmpdir.join("export.fifo"))
         os.mkfifo(fifo_path)
-        payload = (
-            '{"meta":{"format":{"version":"3.1.0"}}}\n'
-            '{"in":1,"str":{"pre":0,"str":"P"}}\n'
-            '{"il":1,"succ":0}\n'
-            '{"ie":0,"sort":1}\n'
-            '{"ie":1,"sort":0}\n'
-            '{"def":{"all":[1],"hints":"opaque","levelParams":[],"name":1,"safety":"safe","type":0,"value":1}}\n'
-        )
+        payload = exporter.to_str([
+            Name.simple("P").definition(type=TYPE, value=PROP, hint=HINT_OPAQUE),
+        ])
 
         def write_once():
             fd = os.open(fifo_path, os.O_WRONLY)
@@ -582,22 +582,16 @@ class TestCheckCLI(object):
         assert "Could not read" in err
 
     def test_progress_heap_dump_swallows_oserror(self, tmpdir):
-        out = StringIO()
-        stderrw = TokenWriter(out, FORMAT_PLAIN)
+        stderrw = BufferTokenWriter()
         missing_dir = str(tmpdir.join("no-such-dir"))
         _write_progress_heap_dump(stderrw, directory=missing_dir)
-        assert "[progress] skipped heap dump:" in out.getvalue()
+        assert "[progress] skipped heap dump:" in stderrw.getvalue()
 
     def test_dump_export_emits_declarations(self, tmpdir):
         export = tmpdir.join("ok.ndjson")
-        export.write(
-            '{"meta":{"format":{"version":"3.1.0"}}}\n'
-            '{"in":1,"str":{"pre":0,"str":"P"}}\n'
-            '{"il":1,"succ":0}\n'
-            '{"ie":0,"sort":1}\n'
-            '{"ie":1,"sort":0}\n'
-            '{"def":{"all":[1],"hints":"opaque","levelParams":[],"name":1,"safety":"safe","type":0,"value":1}}\n'
-        )
+        export.write(exporter.to_str([
+            Name.simple("P").definition(type=TYPE, value=PROP, hint=HINT_OPAQUE),
+        ]))
         out, err = run(rpylean_cli, ["rpylean", "dump", "--export", str(export)], exit=0)
         assert err == ""
         assert '{"def":' in out
@@ -605,7 +599,7 @@ class TestCheckCLI(object):
 
     def test_dump_missing_decl_and_directory_exit_cleanly(self, tmpdir):
         export = tmpdir.join("ok.ndjson")
-        export.write('{"meta":{"format":{"version":"3.1.0"}}}\n')
+        export.write(exporter.to_str([]))
         out, err = run(rpylean_cli, ["rpylean", "dump", str(export), "Missing"], exit=1)
         assert out == ""
         assert "Missing does not exist" in err
@@ -616,7 +610,7 @@ class TestCheckCLI(object):
 
     def test_check_invalid_max_fail_and_bytes_overflow(self, tmpdir):
         export = tmpdir.join("ok.ndjson")
-        export.write('{"meta":{"format":{"version":"3.1.0"}}}\n')
+        export.write(exporter.to_str([]))
         for bad in ["abc", "-1"]:
             out, err = run(
                 rpylean_cli,
@@ -710,15 +704,14 @@ class TestCheckCLI(object):
     def test_ffi_collector_skipped_then_dep_checked_no_double_n_seen(self):
         from rpylean._checker import _StreamingChecker
         from rpylean.cli import _FFICollector
-        from rpylean.objects import name_dict
 
         A = Name.simple("A")
         B = Name.simple("B")
-        env = Environment(declarations=name_dict())
+        env = Environment()
         decl_a = A.axiom(type=TYPE)
         decl_b = B.axiom(type=TYPE)
-        outw = TokenWriter(StringIO(), FORMAT_PLAIN)
-        errw = TokenWriter(StringIO(), FORMAT_PLAIN)
+        outw = BufferTokenWriter()
+        errw = BufferTokenWriter()
         checker = _StreamingChecker(
             env=env, stdoutw=outw, stderrw=errw, printer=None,
             slow_secs=-1.0, filter_match="B", filter_names=None,
@@ -742,32 +735,22 @@ class TestPrinter(object):
     decl = Name.simple("Foo").axiom(type=TYPE)
     env = Environment.having([decl])
 
-    def _ok(self, elapsed=0.0):
-        return CheckResult(
-            elapsed=elapsed, gc_elapsed=0.0, bytes_allocated=0,
-            live_memory=0, peak_growth=0, error=None,
-        )
-
-    def _run(self, mode, formatter, result=None):
-        out = StringIO()
-        printer = Printer.from_str(mode, TokenWriter(out, formatter))
+    def _run(self, mode, formatter=FORMAT_PLAIN, result=None):
+        writer = BufferTokenWriter(formatter)
+        printer = Printer.from_str(mode, writer)
         printer.before(self.env, self.decl)
-        printer.after(self.env, self.decl, result or self._ok())
-        return out.getvalue()
+        printer.after(self.env, self.decl, result or CheckResult())
+        return writer.getvalue()
 
     def test_name_color(self):
         assert "\033[" in self._run("name", FORMAT_COLOR)
 
     def test_name_plain(self):
-        assert self._run("name", FORMAT_PLAIN) == "Foo ... OK\n"
+        assert self._run("name") == "Foo ... OK\n"
 
     def test_name_fail(self):
-        result = CheckResult(
-            elapsed=0.0, gc_elapsed=0.0, bytes_allocated=0,
-            live_memory=0, peak_growth=0,
-            error=object(),  # truthy non-None; printer only branches on `is None`
-        )
-        assert self._run("name", FORMAT_PLAIN, result=result) == "Foo ... FAIL\n"
+        # truthy non-None; printer only branches on `is None`
+        assert self._run("name", result=CheckResult(error=object())) == "Foo ... FAIL\n"
 
     def test_dots_plain_distinct_glyphs(self):
         # All 5 heat levels must use distinct ASCII glyphs so --color=no
@@ -782,24 +765,24 @@ class TestPrinter(object):
         # `_heat_level`.
         per_bucket = [0.0005, 0.005, 0.05, 0.5, 5.0]
         outs = [
-            self._run("dots", FORMAT_PLAIN, result=self._ok(elapsed=secs))
+            self._run("dots", result=CheckResult(elapsed=secs))
             for secs in per_bucket
         ]
         assert len(set(outs)) == 5
 
     def test_dots_plain(self):
-        assert self._run("dots", FORMAT_PLAIN) == "."
+        assert self._run("dots") == "."
 
     def test_dots_color_hot(self):
-        out = self._run("dots", FORMAT_COLOR, result=self._ok(elapsed=5.0))
+        out = self._run("dots", FORMAT_COLOR, result=CheckResult(elapsed=5.0))
         assert "\033[" in out and "#" in out
 
     def test_timing(self):
-        out = self._run("timing", FORMAT_PLAIN, result=self._ok(elapsed=0.5))
+        out = self._run("timing", result=CheckResult(elapsed=0.5))
         assert out.startswith("Foo ... ") and "0.5" in out and out.endswith("s\n")
 
     def test_jsonl(self):
-        out = self._run("jsonl", FORMAT_PLAIN, result=self._ok(elapsed=0.5))
+        out = self._run("jsonl", result=CheckResult(elapsed=0.5))
         # Only `after` writes; `before` is a no-op, so output is exactly one line.
         # `ok` is positioned right after `name` so previews / `head -c` snippets
         # show success status first.
@@ -816,11 +799,7 @@ class TestPrinter(object):
                 from rpylean._tokens import PLAIN
                 return [PLAIN.emit("oops")]
 
-        result = CheckResult(
-            elapsed=0.0, gc_elapsed=0.0, bytes_allocated=0,
-            live_memory=0, peak_growth=0, error=FakeError(),
-        )
-        out = self._run("jsonl", FORMAT_PLAIN, result=result)
+        out = self._run("jsonl", result=CheckResult(error=FakeError()))
         assert out.startswith('{"name":"Foo","ok":false,"error":"oops",')
 
     def test_jsonl_failure_includes_error(self):
@@ -829,31 +808,27 @@ class TestPrinter(object):
                 from rpylean._tokens import PLAIN
                 return [PLAIN.emit("boom\nline2")]
 
-        result = CheckResult(
-            elapsed=0.0, gc_elapsed=0.0, bytes_allocated=0,
-            live_memory=0, peak_growth=0, error=FakeError(),
-        )
-        out = self._run("jsonl", FORMAT_PLAIN, result=result)
+        out = self._run("jsonl", result=CheckResult(error=FakeError()))
         # `\n` in the error must be JSON-escaped (`\\n`), not raw, so the line stays parseable.
         assert '"ok":false' in out
         assert '"error":"boom\\nline2"' in out
 
     def test_decls_plain(self):
-        out = self._run("all", FORMAT_PLAIN)
+        out = self._run("all")
         # Full declaration prints in `before`; `after` is a no-op.
         assert "Foo" in out and out.endswith("\n")
 
     def test_unknown(self):
         try:
-            Printer.from_str("nope", TokenWriter(StringIO(), FORMAT_PLAIN))
+            Printer.from_str("nope", BufferTokenWriter())
         except UsageError as err:
             assert "nope" in err.message
         else:
             assert False, "expected UsageError"
 
     def test_none(self):
-        assert Printer.from_str(None, TokenWriter(StringIO(), FORMAT_PLAIN)) is None
-        assert Printer.from_str("none", TokenWriter(StringIO(), FORMAT_PLAIN)) is None
+        assert Printer.from_str(None, BufferTokenWriter()) is None
+        assert Printer.from_str("none", BufferTokenWriter()) is None
 
 
 class TestHeatLevel(object):
@@ -983,7 +958,6 @@ class TestFFICollector(object):
         instance — the one other declarations resolved against.
         """
         from rpylean.cli import _FFICollector
-        from rpylean.objects import name_dict
         from rpylean.parser import DeclarationHook
 
         class Record(DeclarationHook):
@@ -994,7 +968,7 @@ class TestFFICollector(object):
                 return False
 
         A = Name.simple("A")
-        env = Environment(declarations=name_dict())
+        env = Environment()
         registered = A.axiom(type=TYPE)
         env.register_declaration(registered, ordered=False)
 
@@ -1088,7 +1062,6 @@ class TestShortOptionsAndJobs(object):
         from rpylean._parallel import (
             ChunkRunner, finish_parallel_batch, start_parallel_batch,
         )
-        from rpylean.objects import Axiom, Declaration, LEVEL_ZERO
 
         class _RaiseKeyboardInterrupt(ChunkRunner):
             def run_chunk(self, start, end, sink):
@@ -1098,10 +1071,7 @@ class TestShortOptionsAndJobs(object):
                     sink.record_checked()
 
         parent_pid = os.getpid()
-        batch = [
-            Declaration(Name.simple("K%d" % i), LEVEL_ZERO.sort(), Axiom(), [])
-            for i in range(6)
-        ]
+        batch = [Name.simple("K%d" % i).axiom(type=PROP) for i in range(6)]
         import time
 
         inflight = start_parallel_batch(batch, 2, _RaiseKeyboardInterrupt())
@@ -1113,7 +1083,7 @@ class TestShortOptionsAndJobs(object):
 
     def test_break_at_falls_back_on_default_jobs_and_rejects_explicit_parallel(self, tmpdir):
         export = tmpdir.join("ok.ndjson")
-        export.write('{"meta":{"format":{"version":"3.1.0"}}}\n')
+        export.write(exporter.to_str([]))
         # Without explicit -j, --break-at falls back to single-process checking.
         out, err = run(
             rpylean_cli,
@@ -1132,7 +1102,6 @@ class TestShortOptionsAndJobs(object):
 
     def test_auto_default_skips_fork_for_tiny_batches(self, tmpdir):
         from rpylean._parallel import start_parallel_batch, finish_parallel_batch
-        from rpylean.objects import name_dict
 
         path = self._write_multi_export(tmpdir)
         # Default (no -j) runs cleanly on tiny exports (< MIN_FORK_DECLS) without forking.
@@ -1142,14 +1111,11 @@ class TestShortOptionsAndJobs(object):
         assert "8/8 decls checked" in err_def
         assert "8/8 decls checked" in err1
         # Verify start_parallel_batch skips fork below MIN_FORK_DECLS even for non-empty batches.
-        from rpylean.objects import Axiom, Declaration, LEVEL_ZERO
-        env = Environment(declarations=name_dict())
         tiny = [
-            Declaration(Name.simple("A"), LEVEL_ZERO.sort(), Axiom(), []),
-            Declaration(Name.simple("B"), LEVEL_ZERO.sort(), Axiom(), []),
+            Name.simple("A").axiom(type=PROP),
+            Name.simple("B").axiom(type=PROP),
         ]
-        for d in tiny:
-            env.register_declaration(d)
+        env = Environment.having(tiny)
         runner = _DeclChunkRunner(env, tiny, FORMAT_PLAIN, FORMAT_PLAIN, None, -1.0)
         inflight = start_parallel_batch(tiny, 4, runner, min_fork_decls=MIN_FORK_DECLS)
         assert inflight.work_r == -1
@@ -1160,43 +1126,26 @@ class TestShortOptionsAndJobs(object):
     def _write_multi_export(self, tmpdir, bad_indices=()):
         """Build an export with 8 declarations (theorems + defs); indices in
         ``bad_indices`` have ill-typed values."""
-        lines = [
-            '{"meta":{"format":{"version":"3.1.0"}}}',
-            '{"il":1,"succ":0}',
-            '{"in":100,"str":{"pre":0,"str":"p"}}',
-            '{"in":101,"str":{"pre":0,"str":"h"}}',
-            '{"ie":0,"sort":1}',  # Type 0 (Sort 1)
-            '{"ie":1,"sort":0}',  # Prop   (Sort 0)
-            '{"ie":2,"bvar":0}',
-            '{"ie":3,"bvar":1}',
-            # ie 4: ∀ (h : p), p  (under binder p : Prop)
-            '{"ie":4,"forallE":{"binderInfo":"default","body":3,"name":101,"type":2}}',
-            # ie 5: ∀ (p : Prop) (h : p), p  (: Prop)
-            '{"ie":5,"forallE":{"binderInfo":"default","body":4,"name":100,"type":1}}',
-            # ie 6: fun (h : p) => h
-            '{"ie":6,"lam":{"binderInfo":"default","body":2,"name":101,"type":2}}',
-            # ie 7: fun (p : Prop) (h : p) => h  (: ∀ (p : Prop) (h : p), p)
-            '{"ie":7,"lam":{"binderInfo":"default","body":6,"name":100,"type":1}}',
-        ]
+        p_fv = Name.simple("p").binder(type=PROP).fvar()
+        h_fv = Name.simple("h").binder(type=p_fv).fvar()
+        id_prop_ty = forall(p_fv)(arrow(p_fv, p_fv))
+        id_prop_val = fun(p_fv, h_fv)(h_fv)
+        decls = []
         for i in range(1, 9):
-            lines.append('{"in":%d,"str":{"pre":0,"str":"D%d"}}' % (i, i))
+            name = Name.simple("D%d" % i)
             if i % 2 == 0:
-                # Valid theorem: type=ie 5 (∀ p, p → p), value=ie 7; invalid: value=ie 1 (Prop)
-                v_idx = 1 if i in bad_indices else 7
-                lines.append(
-                    '{"thm":{"all":[%d],"levelParams":[],"name":%d,'
-                    '"type":5,"value":%d}}' % (i, i, v_idx)
-                )
+                decls.append(name.theorem(
+                    type=id_prop_ty,
+                    value=PROP if i in bad_indices else id_prop_val,
+                ))
             else:
-                # Valid def: type=Sort 1, value=Sort 0; invalid: type=Sort 0, value=Sort 0
-                t_idx = 1 if i in bad_indices else 0
-                lines.append(
-                    '{"def":{"all":[%d],"hints":"opaque","levelParams":[],'
-                    '"name":%d,"safety":"safe","type":%d,"value":1}}'
-                    % (i, i, t_idx)
-                )
+                decls.append(name.definition(
+                    type=PROP if i in bad_indices else TYPE,
+                    value=PROP,
+                    hint=HINT_OPAQUE,
+                ))
         export = tmpdir.join("multi.ndjson")
-        export.write("\n".join(lines) + "\n")
+        export.write(exporter.to_str(decls))
         return str(export)
 
     def test_parallel_check_passing_matches_sequential(self, tmpdir):
@@ -1284,62 +1233,33 @@ class TestShortOptionsAndJobs(object):
         assert "2/2 decls checked" in err1 and "2/2 decls checked" in err4
 
     def test_parallel_inductive_block_and_multi_batch_drop(self, tmpdir):
-        # Valid inductive `Unit` + 6 theorems checked with tiny batch_size=2
+        # Valid inductive `Unit` + 4 theorems checked with tiny batch_size=2
         # to exercise multiple fork waves and proof dropping.
         from rpylean.parser import EnvironmentBuilder, validate_export_metadata
-        from rpylean.objects import Theorem, name_dict
+        from rpylean.objects import Theorem
         from rpython.rlib.streamio import open_file_as_stream
 
+        U = Name.simple("U")
+        u_mk = U.child("mk").constructor(type=U.const())
+        u_ind = U.structure(type=TYPE, constructor=u_mk)
+        p_fv = Name.simple("p").binder(type=PROP).fvar()
+        h_fv = Name.simple("h").binder(type=p_fv).fvar()
+        thm_ty = forall(p_fv)(arrow(p_fv, p_fv))
+        thm_val = fun(p_fv, h_fv)(h_fv)
+        src = Environment.having([u_ind] + [
+            Name.simple("T%d" % i).theorem(type=thm_ty, value=thm_val)
+            for i in range(1, 5)
+        ])
+        src.add_recursors(u_ind)
+
         export = tmpdir.join("ind.ndjson")
-        export.write(
-            '{"meta":{"format":{"version":"3.1.0"}}}\n'
-            '{"il":1,"succ":0}\n'
-            '{"in":1,"str":{"pre":0,"str":"U"}}\n'
-            '{"in":2,"str":{"pre":1,"str":"mk"}}\n'
-            '{"in":3,"str":{"pre":1,"str":"rec"}}\n'
-            '{"in":4,"str":{"pre":0,"str":"motive"}}\n'
-            '{"in":5,"str":{"pre":0,"str":"t"}}\n'
-            '{"in":6,"str":{"pre":0,"str":"u"}}\n'
-            '{"il":2,"param":6}\n'
-            '{"ie":0,"sort":1}\n'
-            '{"ie":1,"sort":0}\n'
-            '{"ie":2,"const":{"name":1,"us":[]}}\n'
-            '{"ie":3,"sort":2}\n'
-            '{"ie":4,"forallE":{"binderInfo":"default","body":3,"name":5,"type":2}}\n'
-            '{"ie":5,"bvar":0}\n'
-            '{"ie":6,"bvar":1}\n'
-            '{"ie":7,"bvar":2}\n'
-            '{"ie":8,"const":{"name":2,"us":[]}}\n'
-            '{"ie":9,"app":{"arg":8,"fn":5}}\n'
-            '{"ie":10,"app":{"arg":5,"fn":7}}\n'
-            '{"ie":11,"forallE":{"binderInfo":"default","body":10,"name":5,"type":2}}\n'
-            '{"ie":12,"forallE":{"binderInfo":"default","body":11,"name":2,"type":9}}\n'
-            '{"ie":13,"forallE":{"binderInfo":"implicit","body":12,"name":4,"type":4}}\n'
-            '{"ie":14,"lam":{"binderInfo":"default","body":5,"name":2,"type":9}}\n'
-            '{"ie":15,"lam":{"binderInfo":"implicit","body":14,"name":4,"type":4}}\n'
-            '{"ie":16,"forallE":{"binderInfo":"default","body":6,"name":5,"type":5}}\n'
-            '{"ie":17,"forallE":{"binderInfo":"default","body":16,"name":4,"type":1}}\n'
-            '{"ie":18,"lam":{"binderInfo":"default","body":5,"name":5,"type":5}}\n'
-            '{"ie":19,"lam":{"binderInfo":"default","body":18,"name":4,"type":1}}\n'
-            '{"inductive":{"ctors":[{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":2,"numFields":0,"numParams":0,"type":2}],'
-            '"recs":[{"all":[1],"isUnsafe":false,"k":false,"levelParams":[6],"name":3,"numIndices":0,"numMinors":1,"numMotives":1,"numParams":0,'
-            '"rules":[{"ctor":2,"nfields":0,"rhs":15}],"type":13}],'
-            '"types":[{"all":[1],"ctors":[2],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}\n'
-            '{"in":10,"str":{"pre":0,"str":"T1"}}\n'
-            '{"in":11,"str":{"pre":0,"str":"T2"}}\n'
-            '{"in":12,"str":{"pre":0,"str":"T3"}}\n'
-            '{"in":13,"str":{"pre":0,"str":"T4"}}\n'
-            '{"thm":{"all":[10],"levelParams":[],"name":10,"type":17,"value":19}}\n'
-            '{"thm":{"all":[11],"levelParams":[],"name":11,"type":17,"value":19}}\n'
-            '{"thm":{"all":[12],"levelParams":[],"name":12,"type":17,"value":19}}\n'
-            '{"thm":{"all":[13],"levelParams":[],"name":13,"type":17,"value":19}}\n'
-        )
-        env = Environment(declarations=name_dict())
-        out_s, err_s = StringIO(), StringIO()
+        export.write(src.to_export_str())
+        env = Environment()
+        stdoutw, stderrw = BufferTokenWriter(), BufferTokenWriter()
         checker = _ParallelChecker(
             env=env,
-            stdoutw=TokenWriter(out_s, FORMAT_PLAIN),
-            stderrw=TokenWriter(err_s, FORMAT_PLAIN),
+            stdoutw=stdoutw,
+            stderrw=stderrw,
             slow_secs=-1.0,
             filter_match=None,
             filter_names=None,
@@ -1355,7 +1275,7 @@ class TestShortOptionsAndJobs(object):
             checker.finish()
         finally:
             stream.close()
-        assert checker.failures == 0, err_s.getvalue()
+        assert checker.failures == 0, stderrw.getvalue()
         assert checker.n_checked == 7
         assert not env.cow_mode
         for tname in ["T1", "T2", "T3", "T4"]:
@@ -1399,59 +1319,41 @@ class TestShortOptionsAndJobs(object):
         assert "already declared" not in err_mf4
 
     def test_cow_mode_never_mutates_expr_cache(self):
-        from rpylean.objects import (
-            Binder, HINT_ABBREV, App, BVar, ForAll, Lambda, Let,
-            LEVEL_ZERO, Declaration, Definition, name_dict,
-        )
+        from rpylean.objects import App, BVar
         from rpylean.machine import reset_spare
 
         reset_spare()
         u = Name.simple("u")
-        u_lvl = u.level()
-        sort_u = u_lvl.sort()
+        sort_u = u.level().sort()
         # Polymorphic identity: id.{u} : (A : Sort u) -> (a : A) -> A := fun A a => a
         id_name = Name.simple("id")
-        id_type = ForAll(
-            Binder(Name.simple("A"), sort_u),
-            ForAll(Binder(Name.simple("a"), BVar(0)), BVar(1)),
-        )
-        id_val = Lambda(
-            Binder(Name.simple("A"), sort_u),
-            Lambda(Binder(Name.simple("a"), BVar(0)), BVar(0)),
-        )
-        id_decl = Declaration(
-            name=id_name,
-            levels=[u],
-            type=id_type,
-            kind=Definition(value=id_val, hint=HINT_ABBREV),
+        A_fv = Name.simple("A").binder(type=sort_u).fvar()
+        a_fv = Name.simple("a").binder(type=A_fv).fvar()
+        id_type = forall(A_fv, a_fv)(A_fv)
+        id_val = fun(A_fv, a_fv)(a_fv)
+        id_decl = id_name.definition(
+            levels=[u], type=id_type, value=id_val, hint=HINT_ABBREV,
         )
         # Consumer with shared DAG subterms, let, and polymorphic constant app
-        id_prop = id_name.const([LEVEL_ZERO.succ()])
-        prop = LEVEL_ZERO.sort()
-        shared = id_prop.app(prop)
-        body = Let(
-            Name.simple("z"),
-            ForAll(Binder(Name.simple("x"), prop), prop),
-            shared,
-            App(BVar(0), App(shared, BVar(1))),
+        id_prop = id_name.const([LEVEL_ONE])
+        shared = id_prop.app(PROP)
+        body = Name.simple("z").let(
+            type=arrow(PROP, PROP),
+            value=shared,
+            body=App(BVar(0), App(shared, BVar(1))),
         )
-        use_type = ForAll(Binder(Name.simple("p"), prop), prop)
-        use_val = Lambda(Binder(Name.simple("p"), prop), body)
-        use_decl = Declaration(
-            name=Name.simple("use"),
-            levels=[],
-            type=use_type,
-            kind=Definition(value=use_val, hint=HINT_ABBREV),
+        use_type = arrow(PROP, PROP)
+        use_val = fun(Name.simple("p").binder(type=PROP))(body)
+        use_decl = Name.simple("use").definition(
+            type=use_type, value=use_val, hint=HINT_ABBREV,
         )
-        env = Environment(declarations=name_dict())
+        env = Environment.having([id_decl, use_decl])
         env.cow_mode = True
-        env.register_declaration(id_decl)
-        env.register_declaration(use_decl)
 
         # Ensure every Expr starts with _cache == 0
         all_exprs = [
             sort_u, id_type, id_type.body, id_val, id_val.body,
-            id_prop, prop, shared, body, body.type, body.body,
+            id_prop, PROP, shared, body, body.type, body.body,
             use_type, use_val,
         ]
         for e in all_exprs:

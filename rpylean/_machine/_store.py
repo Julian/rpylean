@@ -533,6 +533,12 @@ class TermStore(object):
         if self._cow_t is not None:
             self._cow_t.free()
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.free()
+
     # ---- record access ---------------------------------------------------
 
     @always_inline

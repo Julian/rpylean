@@ -6,15 +6,18 @@ from time import clock
 from traceback import print_exc
 
 from rpython.rlib import rgc
+from rpython.rlib.listsort import make_timsort_class
 from rpython.rlib.objectmodel import not_rpython, we_are_translated
 
 from rpylean import _gcstats
+from rpylean._eval import eval_closed_scalar
 from rpylean._inductive import (
     check_constructor,
     check_inductive,
     check_recursor,
+    recursors_of,
 )
-from rpylean._lookup import find_decl
+from rpylean._lookup import find_decl, get_decl
 from rpylean._rlib import r_dict_eq
 from rpylean._tracer import StreamTracer, Tracer  # noqa: F401 (re-exported)
 from rpylean.exceptions import (
@@ -26,6 +29,7 @@ from rpylean.exceptions import (
     CheckError,
     KernelError,
     InvalidDeclaration,
+    InvalidInductive,
     InvalidQuotient,
     MemoryExceeded,
     NotASort,
@@ -33,6 +37,7 @@ from rpylean.exceptions import (
     UnsafeReference,
     WallTimeExceeded,
 )
+from rpylean.exporter import Exporter
 from rpylean.machine import acquire, release
 from rpylean.objects import (
     PROP,
@@ -49,9 +54,8 @@ from rpylean.objects import (
     Quotient,
     Recursor,
     Theorem,
-    _mk_app,
-    _mk_bvar,
-    _mk_forall,
+    _arrow,
+    forall_fvars,
     name_dict,
     name_eq,
 )
@@ -62,15 +66,6 @@ _QUOT_MK_NAME = _QUOT_NAME.child("mk")
 _QUOT_LIFT_NAME = _QUOT_NAME.child("lift")
 _QUOT_IND_NAME = _QUOT_NAME.child("ind")
 _EQ_NAME = Name.simple("Eq")
-
-
-def _pi(binders, body):
-    result = body
-    i = len(binders) - 1
-    while i >= 0:
-        result = _mk_forall(binders[i], result)
-        i -= 1
-    return result
 
 
 def _check_eq_for_quot(tc):
@@ -88,16 +83,8 @@ def _check_eq_for_quot(tc):
     tc.check_reference(_EQ_NAME.const([eq_u]), eq_decl)
     if len(eq_ind.ctor_names) != 1:
         return "`Eq` must have 1 constructor"
-    alpha = Name.simple("α")
-    anon = Name.ANONYMOUS
-    expected_eq_type = _pi(
-        [
-            alpha.implicit_binder(eq_u.sort()),
-            anon.binder(_mk_bvar(0)),
-            anon.binder(_mk_bvar(1)),
-        ],
-        PROP,
-    )
+    alpha = Name.simple("α").implicit_binder(eq_u.sort()).fvar()
+    expected_eq_type = forall_fvars([alpha], _arrow(alpha, _arrow(alpha, PROP)))
     if not tc.def_eq(eq_decl.type, expected_eq_type):
         return "`Eq` does not have the expected type"
     eq_refl = find_decl(tc.declarations, eq_ind.ctor_names[0])
@@ -116,17 +103,10 @@ def _check_eq_for_quot(tc):
     if len(eq_refl.levels) != 1:
         return "`Eq` constructor must have 1 universe parameter"
     refl_u = eq_refl.levels[0].as_level_param()
-    a = Name.simple("a")
-    eq_refl_ret = _mk_app(
-        _mk_app(_mk_app(_EQ_NAME.const([refl_u]), _mk_bvar(1)), _mk_bvar(0)),
-        _mk_bvar(0),
-    )
-    expected_refl_type = _pi(
-        [
-            alpha.implicit_binder(refl_u.sort()),
-            a.binder(_mk_bvar(0)),
-        ],
-        eq_refl_ret,
+    refl_alpha = Name.simple("α").implicit_binder(refl_u.sort()).fvar()
+    a = Name.simple("a").binder(refl_alpha).fvar()
+    expected_refl_type = forall_fvars(
+        [refl_alpha, a], _EQ_NAME.const([refl_u]).app(refl_alpha, a, a),
     )
     if not tc.def_eq(eq_refl.type, expected_refl_type):
         return "`Eq` constructor does not have the expected type"
@@ -171,20 +151,12 @@ def _check_quotient(quot, type, tc):
 
     u = decl.levels[0].as_level_param()
     sort_u = u.sort()
-    alpha = Name.simple("α")
-    r = Name.simple("r")
-    a = Name.simple("a")
-    anon = Name.ANONYMOUS
-    r_type = _pi(
-        [anon.binder(_mk_bvar(0)), anon.binder(_mk_bvar(1))],
-        PROP,
-    )
+    alpha = Name.simple("α").implicit_binder(sort_u).fvar()
+    r_type = _arrow(alpha, _arrow(alpha, PROP))
 
     if kind == Quotient.KIND_TYPE:
-        expected = _pi(
-            [alpha.implicit_binder(sort_u), r.binder(r_type)],
-            sort_u,
-        )
+        r = Name.simple("r").binder(r_type).fvar()
+        expected = forall_fvars([alpha, r], sort_u)
     else:
         quot_decl = find_decl(tc.declarations, _QUOT_NAME)
         if quot_decl is None:
@@ -203,48 +175,26 @@ def _check_quotient(quot, type, tc):
         quot_u = _QUOT_NAME.const([u])
         tc.check_reference(quot_u, quot_decl)
         if kind == Quotient.KIND_CTOR:
-            expected = _pi(
-                [
-                    alpha.implicit_binder(sort_u),
-                    r.binder(r_type),
-                    a.binder(_mk_bvar(1)),
-                ],
-                _mk_app(_mk_app(quot_u, _mk_bvar(2)), _mk_bvar(1)),
-            )
+            r = Name.simple("r").binder(r_type).fvar()
+            a = Name.simple("a").binder(alpha).fvar()
+            expected = forall_fvars([alpha, r, a], quot_u.app(alpha, r))
         elif kind == Quotient.KIND_LIFT:
             eq_err = _check_eq_for_quot(tc)
             if eq_err is not None:
                 return InvalidQuotient(tc.declarations, eq_err, type)
             v = decl.levels[1].as_level_param()
-            sort_v = v.sort()
-            beta = Name.simple("β")
-            f = Name.simple("f")
-            b = Name.simple("b")
-            f_type = _pi([anon.binder(_mk_bvar(2))], _mk_bvar(1))
+            r = Name.simple("r").implicit_binder(r_type).fvar()
+            beta = Name.simple("β").implicit_binder(v.sort()).fvar()
+            f = Name.simple("f").binder(_arrow(alpha, beta)).fvar()
+            a = Name.simple("a").binder(alpha).fvar()
+            b = Name.simple("b").binder(alpha).fvar()
             eq_v = _EQ_NAME.const([v])
-            r_a_b = _mk_app(_mk_app(_mk_bvar(4), _mk_bvar(1)), _mk_bvar(0))
-            fa = _mk_app(_mk_bvar(3), _mk_bvar(2))
-            fb = _mk_app(_mk_bvar(3), _mk_bvar(1))
-            eq_fa_fb = _mk_app(_mk_app(_mk_app(eq_v, _mk_bvar(4)), fa), fb)
-            sanity = _pi(
-                [
-                    a.binder(_mk_bvar(3)),
-                    b.binder(_mk_bvar(4)),
-                    anon.binder(r_a_b),
-                ],
-                eq_fa_fb,
+            sanity = forall_fvars(
+                [a, b], _arrow(r.app(a, b), eq_v.app(beta, f.app(a), f.app(b))),
             )
-            quot_a_r = _mk_app(_mk_app(quot_u, _mk_bvar(4)), _mk_bvar(3))
-            expected = _pi(
-                [
-                    alpha.implicit_binder(sort_u),
-                    r.implicit_binder(r_type),
-                    beta.implicit_binder(sort_v),
-                    f.binder(f_type),
-                    anon.binder(sanity),
-                    anon.binder(quot_a_r),
-                ],
-                _mk_bvar(3),
+            expected = forall_fvars(
+                [alpha, r, beta, f],
+                _arrow(sanity, _arrow(quot_u.app(alpha, r), beta)),
             )
         else:
             mk_decl = find_decl(tc.declarations, _QUOT_MK_NAME)
@@ -263,30 +213,15 @@ def _check_quotient(quot, type, tc):
                 )
             quot_mk_u = _QUOT_MK_NAME.const([u])
             tc.check_reference(quot_mk_u, mk_decl)
-            beta = Name.simple("β")
-            q = Name.simple("q")
-            beta_type = _pi(
-                [anon.binder(_mk_app(_mk_app(quot_u, _mk_bvar(1)), _mk_bvar(0)))],
-                PROP,
-            )
-            quot_mk_a = _mk_app(
-                _mk_app(_mk_app(quot_mk_u, _mk_bvar(3)), _mk_bvar(2)),
-                _mk_bvar(0),
-            )
-            mk_hyp = _pi(
-                [a.binder(_mk_bvar(2))],
-                _mk_app(_mk_bvar(1), quot_mk_a),
-            )
-            quot_a_r = _mk_app(_mk_app(quot_u, _mk_bvar(3)), _mk_bvar(2))
-            expected = _pi(
-                [
-                    alpha.implicit_binder(sort_u),
-                    r.implicit_binder(r_type),
-                    beta.implicit_binder(beta_type),
-                    anon.binder(mk_hyp),
-                    q.binder(quot_a_r),
-                ],
-                _mk_app(_mk_bvar(2), _mk_bvar(0)),
+            r = Name.simple("r").implicit_binder(r_type).fvar()
+            quot_a_r = quot_u.app(alpha, r)
+            beta = Name.simple("β").implicit_binder(_arrow(quot_a_r, PROP)).fvar()
+            a = Name.simple("a").binder(alpha).fvar()
+            mk_hyp = forall_fvars([a], beta.app(quot_mk_u.app(alpha, r, a)))
+            q = Name.simple("q").binder(quot_a_r).fvar()
+            expected = forall_fvars(
+                [alpha, r, beta],
+                _arrow(mk_hyp, forall_fvars([q], beta.app(q))),
             )
 
     if not tc.def_eq(type, expected):
@@ -353,6 +288,23 @@ def _check_duplicate_levels(name, levels):
             seen[level] = True
 
 
+def _decl_lt(a, b):
+    """Order declarations by registration index (ordered first), then name."""
+    ai = a.index
+    bi = b.index
+    if ai >= 0:
+        if bi < 0:
+            return True
+        if ai != bi:
+            return ai < bi
+    elif bi >= 0:
+        return False
+    return a.name.str() < b.name.str()
+
+
+_DeclTimSort = make_timsort_class(lt=_decl_lt)
+
+
 def _link_inductive_groups(env, declarations):
     """
     Place each inductive's constructors and recursors in its block when
@@ -403,7 +355,7 @@ class TypeChecker(object):
     # tick so the per-tick cost stays a counter bump and a mask test.
     _WALL_TIME_SAMPLE_MASK = 1023
 
-    def __init__(self, env, decl, allow_warm=False):
+    def __init__(self, env, decl=None, allow_warm=False):
         self.env = env
         self.decl = decl
         self.declarations = env.declarations
@@ -439,6 +391,12 @@ class TypeChecker(object):
             return
         self._released = True
         release(self.machine, failed, self._keep_warm and not failed)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.free(exc_type is not None)
 
     def tick_wall_time(self):
         """
@@ -551,6 +509,17 @@ class TypeChecker(object):
             store.import_term(expr1), store.import_term(expr2),
         )
 
+    def eval_scalar(self, expr):
+        """Evaluate a closed expression to a `LitNat` or `Bool` constant
+        via the call-by-need evaluator, or return ``None`` if evaluation
+        bails or yields a non-scalar."""
+        machine = self.machine
+        h = machine.store.import_term(expr)
+        res = eval_closed_scalar(machine, h)
+        if res == 0:
+            return None
+        return machine.export(res)
+
 
 class CheckResult(object):
     """
@@ -575,14 +544,24 @@ class CheckResult(object):
         'peak_growth', 'error',
     ]
 
-    def __init__(self, elapsed, gc_elapsed, bytes_allocated, live_memory,
-                 peak_growth, error):
+    def __init__(
+        self,
+        elapsed=0.0,
+        gc_elapsed=0.0,
+        bytes_allocated=0,
+        live_memory=0,
+        peak_growth=0,
+        error=None,
+    ):
         self.elapsed = elapsed
         self.gc_elapsed = gc_elapsed
         self.bytes_allocated = bytes_allocated
         self.live_memory = live_memory
         self.peak_growth = peak_growth
         self.error = error
+
+
+_DEFAULT_TRACER = Tracer()
 
 
 class Environment(object):
@@ -611,9 +590,9 @@ class Environment(object):
         '_code_cache?',
     ]
 
-    def __init__(self, declarations, tracer=Tracer(None)):
-        self.declarations = declarations
-        self.tracer = tracer
+    def __init__(self, declarations=None, tracer=None):
+        self.declarations = name_dict() if declarations is None else declarations
+        self.tracer = _DEFAULT_TRACER if tracer is None else tracer
         self.max_wall_time = 0.0
         self.max_memory = 0
         self.cow_mode = False
@@ -693,24 +672,100 @@ class Environment(object):
         decl.group = group
 
     @staticmethod
-    def having(declarations):
+    def having(declarations, tracer=None):
         """
         Construct an environment with the given declarations.
+
+        Constructors and recursors attached to an `Inductive` declaration are
+        registered automatically unless also passed explicitly in
+        ``declarations``.
         """
-        env = Environment(declarations=name_dict())
+        env = Environment(tracer=tracer)
+        decls = list(declarations)
+        explicit = name_dict()
+        for each in decls:
+            explicit[each.name] = True
         has_inductive = False
-        for each in declarations:
+        for each in decls:
             env.register_declaration(each)
-            if isinstance(each.kind, Inductive):
+            kind = each.kind
+            if isinstance(kind, Inductive):
                 has_inductive = True
+                for member in kind.constructors:
+                    if (member.name not in explicit
+                            and member.name not in env.declarations):
+                        env.register_declaration(member, group=each.group)
+                for member in kind.recursors:
+                    if (member.name not in explicit
+                            and member.name not in env.declarations):
+                        env.register_declaration(member, group=each.group)
         if has_inductive:
-            _link_inductive_groups(env, declarations)
+            _link_inductive_groups(env, decls)
         return env
 
-    def type_check(self, declarations, printer=None):
+    def checker(self, decl=None):
+        """Return a `TypeChecker` for this environment (use as a context manager)."""
+        return TypeChecker(self, decl)
+
+    def _first_inductive(self, ind_decl):
+        kind = ind_decl.kind
+        assert isinstance(kind, Inductive)
+        if not kind.all:
+            raise InvalidInductive(self.declarations, "inductive block is empty")
+        first = get_decl(self.declarations, kind.all[0])
+        if not isinstance(first.kind, Inductive):
+            raise InvalidInductive(
+                self.declarations,
+                "%s is not an inductive type" % kind.all[0].str(),
+            )
+        return first
+
+    def recursors_for(self, ind_decl):
+        """Generate the kernel recursor `Declaration`s for ``ind_decl``."""
+        first = self._first_inductive(ind_decl)
+        with self.checker(first) as tc:
+            specs = recursors_of(first, tc)
+        return [spec.to_declaration(first) for spec in specs]
+
+    def add_recursors(self, ind_decl):
+        """Generate and register the kernel recursors for ``ind_decl``,
+        returning the registered `Declaration`s.
+
+        In an ordered environment, call before registering declarations
+        that reference the generated recursors.
+        """
+        first = self._first_inductive(ind_decl)
+        with self.checker(first) as tc:
+            specs = recursors_of(first, tc)
+        recs = [spec.to_declaration(first) for spec in specs]
+        ordered = first.index >= 0
+        for rec in recs:
+            self.register_declaration(rec, group=first.group, ordered=ordered)
+        return recs
+
+    def export(self, stream, names=None):
+        """Write this environment as lean4export NDJSON to ``stream``."""
+        decls = self.declarations.values()
+        _DeclTimSort(decls).sort()
+        exporter = Exporter(stream)
+        exporter.register_all(decls)
+        exporter.export(names)
+
+    @not_rpython
+    def to_export_str(self, names=None):
+        """Serialize this environment to a lean4export NDJSON string."""
+        from StringIO import StringIO
+
+        buf = StringIO()
+        self.export(buf, names)
+        return buf.getvalue()
+
+    def type_check(self, declarations=None, printer=None):
         """
         Type check each declaration, yielding only the errors.
         """
+        if declarations is None:
+            declarations = self.declarations.values()
         measure = printer is not None
         for each in declarations:
             result = self.type_check_one(each, printer=printer, measure=measure)
@@ -725,11 +780,8 @@ class Environment(object):
         scripts that want a one-shot check; production paths should
         use `type_check_one`.
         """
-        tc = TypeChecker(self, decl)
-        try:
+        with self.checker(decl) as tc:
             return check_declaration(decl, tc)
-        finally:
-            tc.free()
 
     def type_check_one(self, decl, printer=None, measure=True):
         """
@@ -852,32 +904,31 @@ class Environment(object):
         checker and uses it throughout, so its memos are scoped to the
         declaration.
         """
-        tc = TypeChecker(self, None)
-        try:
+        with self.checker() as tc:
             return tc.def_eq(expr1, expr2)
-        finally:
-            tc.free()
 
     def infer(self, expr):
         """
         Type inference, with a transient `TypeChecker`. See `def_eq`.
         """
-        tc = TypeChecker(self, None)
-        try:
+        with self.checker() as tc:
             return tc.infer(expr)
-        finally:
-            tc.free()
 
     def whnf(self, expr):
         """
         Weak head normal form, with a transient `TypeChecker`. See
         `def_eq`.
         """
-        tc = TypeChecker(self, None)
-        try:
+        with self.checker() as tc:
             return tc.whnf(expr)
-        finally:
-            tc.free()
+
+    def eval_scalar(self, expr):
+        """
+        Evaluate a closed expression to a `LitNat` or `Bool` constant, with a
+        transient `TypeChecker`, or return ``None``. See `def_eq`.
+        """
+        with self.checker() as tc:
+            return tc.eval_scalar(expr)
 
 
 #: The empty environment.

@@ -16,7 +16,7 @@ constructors. Members found this way get the recursors `T.rec_1`,
 `T.rec_2`, … in order of discovery.
 """
 
-from rpython.rlib.objectmodel import always_inline, r_dict
+from rpython.rlib.objectmodel import r_dict
 
 from rpylean._lookup import _decl_visible, find_decl, get_decl
 from rpylean.exceptions import (
@@ -51,10 +51,14 @@ from rpylean.objects import (
     Sort,
     LEVEL_ZERO,
     _COW_FLAG,
+    _DepthMemo,
+    _bind_fvars_prefix,
+    _mk_binders,
     _mk_bvar,
     _mk_forall,
     _mk_lambda,
     _next_cache_gen,
+    forall_fvars,
     name_dict,
     syntactic_eq,
 )
@@ -148,13 +152,6 @@ def _expr_id_hash(a):
     return a.hash()
 
 
-def _expr_depth_eq(a, b):
-    return a[0] is b[0] and a[1] == b[1]
-
-
-def _expr_depth_hash(a):
-    return (a[0].hash() * 1000003) ^ a[1]
-
 
 def _expr_pair_eq(a, b):
     return a[0] is b[0] and a[1] is b[1]
@@ -162,130 +159,6 @@ def _expr_pair_eq(a, b):
 
 def _expr_pair_hash(a):
     return (a[0].hash() * 1000003) ^ a[1].hash()
-
-
-class _DepthMemo(object):
-    """Intrusive `Expr._cache` memo keyed by `(expr, depth)`: avoids `r_dict`,
-    2-tuple keys, and GC identity-hash shadow allocations on the common
-    single-depth path, falling back to `r_dict` only on multi-depth DAG
-    collisions or cache-generation exhaustion."""
-
-    _attrs_ = ['base_gen', 'gens', 'results', 'overflow']
-
-    def __init__(self):
-        self.base_gen = 0
-        self.gens = []
-        self.results = []
-        self.overflow = None
-        self.reset()
-
-    def reset(self):
-        g0 = 0 if _COW_FLAG.enabled else _next_cache_gen()
-        self.base_gen = g0
-        del self.gens[:]
-        self.gens.append(g0)
-        del self.results[:]
-        self.overflow = None
-
-    def gen(self, depth):
-        if self.base_gen <= 0:
-            return -1
-        gens = self.gens
-        while depth >= len(gens):
-            gens.append(0)
-        g = gens[depth]
-        if g == 0:
-            g = _next_cache_gen()
-            gens[depth] = g
-        return g
-
-    def put_overflow(self, expr, depth, res):
-        ov = self.overflow
-        if ov is None:
-            ov = self.overflow = r_dict(_expr_depth_eq, _expr_depth_hash)
-        ov[(expr, depth)] = res
-
-    @always_inline
-    def get(self, expr, depth, dgen):
-        if dgen > 0:
-            c = expr._cache
-            cg = c >> 32
-            if cg == dgen:
-                return self.results[c & 0xFFFFFFFF]
-            if cg >= self.base_gen and self.overflow is not None:
-                return self.overflow.get((expr, depth), None)
-        elif self.overflow is not None:
-            return self.overflow.get((expr, depth), None)
-        return None
-
-    @always_inline
-    def put(self, expr, depth, dgen, res):
-        if dgen > 0:
-            cg = expr._cache >> 32
-            if cg < self.base_gen:
-                idx = len(self.results)
-                self.results.append(res)
-                expr._cache = (dgen << 32) | idx
-            elif cg != dgen:
-                self.put_overflow(expr, depth, res)
-        else:
-            self.put_overflow(expr, depth, res)
-
-
-def _bind_fvars_prefix(expr, fvar_idx, limit, depth, dgen, memo):
-    """DAG-memoized substitution of `fvars[0..limit-1]` with de Bruijn indices
-    starting at ``depth`` (innermost `fvars[limit-1]` -> ``depth``)."""
-    if limit <= 0 or not expr.has_fvar():
-        return expr
-    if isinstance(expr, FVar):
-        k = fvar_idx.get(expr.id, -1)
-        if 0 <= k < limit:
-            return _mk_bvar(depth + limit - 1 - k)
-        return expr
-    cached = memo.get(expr, depth, dgen)
-    if cached is not None:
-        return cached
-    if isinstance(expr, App):
-        new_fn = _bind_fvars_prefix(expr.fn, fvar_idx, limit, depth, dgen, memo)
-        new_arg = _bind_fvars_prefix(expr.arg, fvar_idx, limit, depth, dgen, memo)
-        if new_fn is expr.fn and new_arg is expr.arg:
-            res = expr
-        else:
-            res = new_fn.app(new_arg)
-    elif isinstance(expr, FunBase):
-        new_bt = _bind_fvars_prefix(expr.type, fvar_idx, limit, depth, dgen, memo)
-        ndepth = depth + 1
-        ndgen = memo.gen(ndepth)
-        new_body = _bind_fvars_prefix(
-            expr.body, fvar_idx, limit, ndepth, ndgen, memo,
-        )
-        if new_bt is expr.type and new_body is expr.body:
-            res = expr
-        else:
-            res = expr._rebuild(new_bt, new_body)
-    elif isinstance(expr, Let):
-        new_type = _bind_fvars_prefix(expr.type, fvar_idx, limit, depth, dgen, memo)
-        new_val = _bind_fvars_prefix(expr.value, fvar_idx, limit, depth, dgen, memo)
-        ndepth = depth + 1
-        ndgen = memo.gen(ndepth)
-        new_body = _bind_fvars_prefix(
-            expr.body, fvar_idx, limit, ndepth, ndgen, memo,
-        )
-        if (new_type is expr.type
-                and new_val is expr.value
-                and new_body is expr.body):
-            res = expr
-        else:
-            res = expr.name.let(type=new_type, value=new_val, body=new_body)
-    elif isinstance(expr, Proj):
-        new_se = _bind_fvars_prefix(
-            expr.struct_expr, fvar_idx, limit, depth, dgen, memo,
-        )
-        res = expr if new_se is expr.struct_expr else expr.with_expr(new_se)
-    else:
-        res = expr
-    memo.put(expr, depth, dgen, res)
-    return res
 
 
 def _inst_multi_dag_rec(expr, vals, nvals, all_closed, depth, dgen, memo):
@@ -382,37 +255,7 @@ def _instantiate_dag(expr, val):
     return _instantiate_multi_dag(expr, [val])
 
 
-def _mk_binders(fvars, body, is_pi):
-    n = len(fvars)
-    if n == 0:
-        return body
-    fvar_idx = {}
-    for i in range(n):
-        fvar = fvars[i]
-        assert isinstance(fvar, FVar)
-        fvar_idx[fvar.id] = i
-    memo = _DepthMemo()
-    body = _bind_fvars_prefix(body, fvar_idx, n, 0, memo.base_gen, memo)
-    i = n - 1
-    while i >= 0:
-        fvar = fvars[i]
-        assert isinstance(fvar, FVar)
-        binder = fvar.binder
-        if i > 0 and binder.type.has_fvar():
-            memo.reset()
-            new_type = _bind_fvars_prefix(
-                binder.type, fvar_idx, i, 0, memo.base_gen, memo,
-            )
-            if new_type is not binder.type:
-                binder = binder.with_type(new_type)
-        body = _mk_forall(binder, body) if is_pi else _mk_lambda(binder, body)
-        i -= 1
-    return body
-
-
-def _mk_pi(fvars, body):
-    return _mk_binders(fvars, body, True)
-
+_mk_pi = forall_fvars
 
 def _level_substs(decl_levels, member_levels):
     substs = {}
@@ -635,6 +478,27 @@ class RecursorSpec(object):
         self.num_indices = num_indices
         self.num_motives = num_motives
         self.num_minors = num_minors
+
+    def to_declaration(self, ind_decl):
+        """Materialize this spec as a `Recursor` `Declaration` for ``ind_decl``."""
+        kind = ind_decl.kind
+        assert isinstance(kind, Inductive)
+        if self.elim_name is not None:
+            levels = [self.elim_name] + ind_decl.levels
+        else:
+            levels = list(ind_decl.levels)
+        return self.name.recursor(
+            type=self.type,
+            rules=list(self.rules),
+            num_motives=self.num_motives,
+            num_params=self.num_params,
+            num_indices=self.num_indices,
+            num_minors=self.num_minors,
+            k=self.k,
+            all=list(kind.all),
+            levels=levels,
+            is_unsafe=ind_decl.is_unsafe(),
+        )
 
 
 _OCC_KNOWN = 1

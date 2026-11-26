@@ -32,7 +32,7 @@ same representation the rest of rpylean already consumes -- so nothing
 downstream needs to change.
 """
 
-from rpylean._tokens import PLAIN, MESSAGE, NO_SPAN, _utf8_width
+from rpylean._tokens import FORMAT_PLAIN, MESSAGE, NO_SPAN, PLAIN, _utf8_width
 
 #: ``group`` behaviors, mirroring Lean's ``Format.FlattenBehavior``.
 ALL_OR_NONE = 0  # every soft line in the group breaks, or none do
@@ -61,9 +61,32 @@ class _RenderWidth(object):
 RENDER_WIDTH = _RenderWidth()
 
 
+def get_render_width():
+    """Return the current process-wide rendering width."""
+    return RENDER_WIDTH.width
+
+
 def set_render_width(width):
     """Set the process-wide rendering width."""
     RENDER_WIDTH.width = width
+
+
+class using_width(object):
+    """Temporarily set the process-wide rendering width within a ``with`` block."""
+
+    _attrs_ = ['_width', '_prev']
+
+    def __init__(self, width):
+        self._width = width
+        self._prev = DEFAULT_WIDTH
+
+    def __enter__(self):
+        self._prev = RENDER_WIDTH.width
+        RENDER_WIDTH.width = self._width
+        return self._width
+
+    def __exit__(self, *args):
+        RENDER_WIDTH.width = self._prev
 
 
 class _RenderBudget(object):
@@ -533,3 +556,9 @@ def render(f, width=DEFAULT_WIDTH):
     if r.span_start != -1 and r.span_end != -1:
         return r.out, (r.span_start, r.span_end)
     return r.out, NO_SPAN
+
+
+def pretty(f, width=DEFAULT_WIDTH):
+    """Render ``f`` at ``width`` columns as a plain string."""
+    tokens, _ = render(f, width)
+    return FORMAT_PLAIN(tokens)

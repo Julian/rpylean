@@ -15,7 +15,7 @@ from rpython.rlib.streamio import fdopen_as_stream, open_file_as_stream
 
 from rpylean import _format, _gcstats, _progress, parser
 from rpylean._checker import _BaseChecker, _CheckRun
-from rpylean._lookup import Resolver, set_resolver
+from rpylean._lookup import Resolver, using_resolver
 from rpylean._pretty import decl_tokens
 from rpylean._rlib.rcli import CLI, UsageError
 from rpylean._rlib.rterminal import terminal_width
@@ -152,14 +152,6 @@ def _setup_writers(args, stdout, stderr):
     stderrw = writer_from_arg(args.options["color"], stderr)
     apply_width(args.options["width"], stdout)
     return stdoutw, stderrw
-
-
-def _emit_export(exporter, names=None):
-    exporter.emit_meta()
-    if names is not None:
-        exporter.dump_named(names)
-    else:
-        exporter.dump_all()
 
 
 JOBS = (
@@ -349,10 +341,7 @@ def dump(self, args, stdin, stdout, stderr):
         if missing:
             return 1
     if args.options["export"]:
-        exporter = Exporter(stdout)
-        for each in env.declarations.values():
-            exporter.register(each)
-        _emit_export(exporter, names)
+        env.export(stdout, names)
         return 0
     declarations = env.only(names) if names is not None else env.all()
     for each in declarations:
@@ -597,8 +586,7 @@ def _check_ffi_env(
     dep_queue = [] if need_dep_queue else None
     collector = _FFICollector(env, checker)
     missing = 0
-    set_resolver(_FFIResolver(ffi_obj, env_obj, env, loaded=dep_queue))
-    try:
+    with using_resolver(_FFIResolver(ffi_obj, env_obj, env, loaded=dep_queue)):
         aborted = False
         if run.filter_names is not None:
             # Fast path: look up each filtered name individually rather than
@@ -628,8 +616,6 @@ def _check_ffi_env(
                 i += 1
                 if collector._handle(dep):
                     break
-    finally:
-        set_resolver(None)
     return missing
 
 
@@ -756,7 +742,7 @@ def ffi_check(self, args, stdin, stdout, stderr):
 
 
 def _ffi_repl_modules(prefix, targets):
-    env = Environment(declarations=name_dict())
+    env = Environment()
     collector = _FFILoader(env)
     with FFI.from_prefix(prefix) as ffi_obj:
         env_obj = ffi_obj.import_modules(targets)
@@ -774,14 +760,11 @@ def _ffi_repl_file(prefix, source, file_name, module_name, args, stdin, stdout, 
         )
         if not env_obj:
             return 1
-        env = Environment(declarations=name_dict())
+        env = Environment()
         try:
             ffi_obj.each_local_constant(env_obj, _FFILoader(env))
-            set_resolver(_FFIResolver(ffi_obj, env_obj, env))
-            try:
+            with using_resolver(_FFIResolver(ffi_obj, env_obj, env)):
                 return _run_repl(env, args, stdin, stdout, stderr)
-            finally:
-                set_resolver(None)
         finally:
             ffi_obj.release(env_obj)
 
@@ -1059,7 +1042,7 @@ def ffi_export(self, args, stdin, stdout, stderr):
         return 1
     if not ok:
         return 1
-    _emit_export(exporter, emit_names)
+    exporter.export(emit_names)
     return 0
 
 

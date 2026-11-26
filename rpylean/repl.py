@@ -17,7 +17,6 @@ from rpylean._tokens import (
     writer_from_arg,
 )
 from rpylean._tracer import StreamTracer
-from rpylean.environment import TypeChecker
 from rpylean.exceptions import KernelError
 from rpylean.objects import Name
 
@@ -183,13 +182,13 @@ def reduce_decl(env, args, _, stdoutw, stderrw):
 
     prev_tracer = env.tracer
     env.tracer = StreamTracer(stdoutw)
-    tc = TypeChecker(env, declaration)
     try:
-        const.whnf(tc)
-    except KernelError as err:
-        err.write_to(stderrw)
+        with env.checker(declaration) as tc:
+            try:
+                const.whnf(tc)
+            except KernelError as err:
+                err.write_to(stderrw)
     finally:
-        tc.free()
         env.tracer = prev_tracer
 
 

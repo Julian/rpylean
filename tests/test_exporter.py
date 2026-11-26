@@ -4,44 +4,24 @@ Tests for `rpylean.exporter` (lean4export 3.1.0 NDJSON emission).
 
 from StringIO import StringIO
 
+from rpylean import exporter
 from rpylean.environment import Environment
 from rpylean.exporter import Exporter, json_escape, json_string
-from rpylean.parser import from_export
+from rpylean.parser import from_export_str
 from rpylean.objects import (
     HINT_ABBREV,
     HINT_OPAQUE,
     PROP,
     SAFETY_PARTIAL,
     SAFETY_SAFE,
-    SAFETY_UNSAFE,
     TYPE,
     Binder,
     Name,
     BVar,
-    ForAll,
     Lambda,
     RecRule,
+    arrow,
 )
-
-
-def _export_all(decls):
-    buf = StringIO()
-    exporter = Exporter(buf)
-    for d in decls:
-        exporter.register(d)
-    exporter.emit_meta()
-    exporter.dump_all()
-    return buf.getvalue()
-
-
-def _export_named(decls, names):
-    buf = StringIO()
-    exporter = Exporter(buf)
-    for d in decls:
-        exporter.register(d)
-    exporter.emit_meta()
-    exporter.dump_named(names)
-    return buf.getvalue()
 
 
 class TestJSONEncoding(object):
@@ -61,10 +41,10 @@ class TestDumpAll(object):
             type=TYPE, value=internal_dep.const(),
         )
 
-        out = _export_all([
+        out = exporter.to_str([
             pub, unsafe_ax, internal_unused, internal_dep, uses_internal,
         ])
-        env = from_export(StringIO(out))
+        env = from_export_str(out)
 
         assert Name.simple("Pub") in env.declarations
         assert Name.simple("Uses") in env.declarations
@@ -92,8 +72,8 @@ class TestDumpAll(object):
             levels=[u],
         )
 
-        out = _export_all([ax, dfn, reg_def, op, thm])
-        env = from_export(StringIO(out))
+        out = exporter.to_str([ax, dfn, reg_def, op, thm])
+        env = from_export_str(out)
 
         assert set(env.declarations.keys()) == set([
             Name.simple("A"),
@@ -113,98 +93,54 @@ class TestDumpAll(object):
         mk_name = unit_name.child("mk")
         rec_name = unit_name.child("rec")
 
-        mk = mk_name.constructor(
-            type=unit_name.const(), num_params=0, num_fields=0, cidx=0,
-            induct=unit_name, is_unsafe=True,
-        )
+        mk = mk_name.constructor(type=unit_name.const(), is_unsafe=True)
         rec = rec_name.recursor(
             type=TYPE,
             rules=[RecRule(ctor_name=mk_name, num_fields=0, rhs=PROP)],
-            num_motives=1, num_params=0, num_indices=0, num_minors=1,
+            num_motives=1, num_minors=1,
             k=True, all=[unit_name], is_unsafe=True,
         )
         ind = unit_name.inductive(
-            type=TYPE, constructors=[mk], recursors=[rec],
-            ctor_names=[mk_name], is_unsafe=True,
+            type=TYPE, constructors=[mk], recursors=[rec], is_unsafe=True,
         )
 
-        out = _export_named([ind, mk, rec], [unit_name])
+        out = exporter.to_str([ind, mk, rec], [unit_name])
         ind_lines = [l for l in out.splitlines() if l.startswith('{"inductive":')]
         assert len(ind_lines) == 1
         assert '"isUnsafe":false' not in ind_lines[0]
         assert ind_lines[0].count('"isUnsafe":true') == 3
 
-        env = from_export(StringIO(out))
+        env = from_export_str(out)
         assert env.declarations[unit_name].is_unsafe()
         assert env.declarations[mk_name].is_unsafe()
         assert env.declarations[rec_name].is_unsafe()
 
     def test_safe_inductive_roundtrips_and_typechecks(self):
         unit_name = Name.simple("MyUnit")
-        mk_name = unit_name.child("mk")
-        rec_name = unit_name.child("rec")
-        motive_var = Name.simple("motive")
-        u = Name.simple("u")
-        u_sort = u.as_level_param().sort()
+        mk = unit_name.child("mk").constructor(type=unit_name.const())
+        ind = unit_name.structure(type=TYPE, constructor=mk)
+        src_env = Environment.having([ind])
+        src_env.add_recursors(ind)
 
-        mk = mk_name.constructor(
-            type=unit_name.const(), num_params=0, num_fields=0, cidx=0,
-            induct=unit_name,
-        )
-        # motive : MyUnit -> Sort u
-        motive_ty = ForAll(
-            Binder.default(Name.simple("t"), unit_name.const()), u_sort,
-        )
-        # minor : motive MyUnit.mk
-        minor_ty = BVar(0).app(mk_name.const())
-        # rec : (motive : MyUnit -> Sort u) -> motive MyUnit.mk -> (t : MyUnit) -> motive t
-        rec_ty = ForAll(
-            Binder.implicit(motive_var, motive_ty),
-            ForAll(
-                Binder.default(Name.simple("mk"), minor_ty),
-                ForAll(
-                    Binder.default(Name.simple("t"), unit_name.const()),
-                    BVar(2).app(BVar(0)),
-                ),
-            ),
-        )
-        rec_rhs = Lambda(
-            Binder.implicit(motive_var, motive_ty),
-            Lambda(
-                Binder.default(Name.simple("mk"), minor_ty),
-                BVar(0),
-            ),
-        )
-        rec = rec_name.recursor(
-            type=rec_ty,
-            rules=[RecRule(ctor_name=mk_name, num_fields=0, rhs=rec_rhs)],
-            num_motives=1, num_params=0, num_indices=0, num_minors=1,
-            k=False, all=[unit_name], levels=[u],
-        )
-        ind = unit_name.inductive(
-            type=TYPE, constructors=[mk], recursors=[rec],
-            ctor_names=[mk_name],
-        )
-
-        out = _export_all([ind, mk, rec])
-        env = from_export(StringIO(out))
-        errors = list(env.type_check(env.all()))
+        out = src_env.to_export_str()
+        env = from_export_str(out)
+        errors = list(env.type_check())
         assert errors == [], [str(e) for e in errors]
         assert not env.declarations[unit_name].is_unsafe()
-        assert not env.declarations[mk_name].is_unsafe()
-        assert not env.declarations[rec_name].is_unsafe()
+        assert not env.declarations[mk.name].is_unsafe()
+        assert not env.declarations[unit_name.child("rec")].is_unsafe()
 
     def test_dump_named_emits_transitive_deps_in_order(self):
         a = Name.simple("A").axiom(type=TYPE)
         b = Name.simple("B").definition(type=TYPE, value=a.const(), hint=HINT_OPAQUE)
         c = Name.simple("C").axiom(type=TYPE)
 
-        out = _export_named([a, b, c], [Name.simple("B")])
-        env = from_export(StringIO(out))
+        out = exporter.to_str([a, b, c], [Name.simple("B")])
+        env = from_export_str(out)
         assert Name.simple("A") in env.declarations
         assert Name.simple("B") in env.declarations
         assert Name.simple("C") not in env.declarations
-        assert list(env.type_check(env.all())) == []
+        assert list(env.type_check()) == []
 
     def test_mutual_inductive_roundtrips_without_duplicate_recursors(self):
         """Regression: mutual inductives must emit each recursor once, not k times."""
@@ -216,60 +152,48 @@ class TestDumpAll(object):
         erec = even.child("rec")
         orec = odd.child("rec")
 
-        c_ez = ez.constructor(
-            type=even.const(), num_params=0, num_fields=0, cidx=0, induct=even,
-        )
-        c_es = es.constructor(
-            type=ForAll(Binder.default(Name.simple("x"), odd.const()), even.const()),
-            num_params=0, num_fields=1, cidx=1, induct=even,
-        )
-        c_os = os_.constructor(
-            type=ForAll(Binder.default(Name.simple("x"), even.const()), odd.const()),
-            num_params=0, num_fields=1, cidx=0, induct=odd,
-        )
+        c_ez = ez.constructor(type=even.const(), cidx=0)
+        c_es = es.constructor(type=arrow(odd.const(), even.const()), cidx=1)
+        c_os = os_.constructor(type=arrow(even.const(), odd.const()), cidx=0)
         r_e = erec.recursor(
             type=PROP, rules=[RecRule(ez, 0, PROP)],
-            num_motives=2, num_params=0, num_indices=0, num_minors=3,
-            k=False, all=[even, odd],
+            num_motives=2, num_minors=3, all=[even, odd],
         )
         r_o = orec.recursor(
             type=PROP, rules=[RecRule(os_, 1, PROP)],
-            num_motives=2, num_params=0, num_indices=0, num_minors=3,
-            k=False, all=[even, odd],
+            num_motives=2, num_minors=3, all=[even, odd],
         )
         ind_e = even.inductive(
-            type=TYPE, constructors=[c_ez, c_es], recursors=[r_e],
-            ctor_names=[ez, es], all=[even, odd],
+            type=TYPE, constructors=[c_ez, c_es], recursors=[r_e], all=[even, odd],
         )
         ind_o = odd.inductive(
-            type=TYPE, constructors=[c_os], recursors=[r_o],
-            ctor_names=[os_], all=[even, odd],
+            type=TYPE, constructors=[c_os], recursors=[r_o], all=[even, odd],
         )
 
-        out = _export_all([ind_e, c_ez, c_es, r_e, ind_o, c_os, r_o])
-        env = from_export(StringIO(out))
+        out = exporter.to_str([ind_e, c_ez, c_es, r_e, ind_o, c_os, r_o])
+        env = from_export_str(out)
         assert even in env.declarations and odd in env.declarations
         assert erec in env.declarations and orec in env.declarations
 
     def test_proj_struct_dependency_and_deep_dag_export(self):
         """Proj.struct_name is exported as a dep, and deep/DAG ASTs don't overflow."""
-        from rpylean.objects import App, Proj
+        from rpylean.objects import App
 
         s_name = Name.simple("Box")
         s_decl = s_name.axiom(type=TYPE)
         f_decl = Name.simple("f").axiom(type=TYPE)
         # Deep chain (1200 nested Apps) + shared DAG (30 doublings = 2^30 paths)
-        dag = f_decl.name.const()
+        dag = f_decl.const()
         for _ in range(30):
             dag = App(dag, dag)
         deep = dag
         for _ in range(1200):
-            deep = App(f_decl.name.const(), deep)
+            deep = App(f_decl.const(), deep)
         proj_user = Name.simple("useProj").definition(
-            type=TYPE, value=Proj(s_name, 0, deep),
+            type=TYPE, value=s_name.proj(0, deep),
         )
-        out = _export_named([s_decl, f_decl, proj_user], [proj_user.name])
-        env = from_export(StringIO(out))
+        out = exporter.to_str([s_decl, f_decl, proj_user], [proj_user.name])
+        env = from_export_str(out)
         assert s_name in env.declarations
         assert proj_user.name in env.declarations
 
@@ -281,3 +205,63 @@ class TestDumpAll(object):
         parsed = json.loads(line)
         assert parsed["meta"]["lean"]["version"] == '4.0"bad'
         assert parsed["meta"]["lean"]["githash"] == 'abc\\def'
+
+    def test_register_all_export_and_deterministic_order(self):
+        a = Name.simple("Alpha").axiom(type=TYPE)
+        b = Name.simple("Beta").axiom(type=TYPE)
+        c = Name.simple("Gamma").axiom(type=TYPE)
+
+        buf = StringIO()
+        exp = Exporter(buf)
+        exp.register_all([c, a, b])
+        exp.export()
+        env = from_export_str(buf.getvalue())
+        assert [d.name for d in env.all()] == [c.name, a.name, b.name]
+
+        # Re-registering an existing name preserves its position in _order
+        # and uses the updated declaration.
+        a_updated = Name.simple("Alpha").axiom(type=PROP)
+        buf2 = StringIO()
+        exp2 = Exporter(buf2)
+        exp2.register_all([a, b, a_updated])
+        exp2.export()
+        env2 = from_export_str(buf2.getvalue())
+        assert [d.name for d in env2.all()] == [a.name, b.name]
+        assert env2["Alpha"].type == PROP
+
+        # Named export emits only the requested root (and its deps).
+        buf3 = StringIO()
+        exp3 = Exporter(buf3)
+        exp3.register_all([a, b])
+        exp3.export([b.name])
+        env3 = from_export_str(buf3.getvalue())
+        assert [d.name for d in env3.all()] == [b.name]
+
+    def test_environment_export_and_to_export_str(self):
+        a = Name.simple("A").axiom(type=TYPE)
+        b = Name.simple("B").definition(type=TYPE, value=a.const())
+        c = Name.simple("C").axiom(type=TYPE)
+        env = Environment.having([a, b, c])
+
+        full = from_export_str(env.to_export_str())
+        assert [d.name for d in full.all()] == [a.name, b.name, c.name]
+
+        subset = from_export_str(env.to_export_str([b.name]))
+        assert [d.name for d in subset.all()] == [a.name, b.name]
+
+        stream = StringIO()
+        env.export(stream)
+        assert stream.getvalue() == env.to_export_str()
+
+        # Unordered environments (index == -1) emit deterministically in name
+        # order and agree byte-for-byte between export() and to_export_str().
+        z_decl = Name.simple("Zeta").axiom(type=TYPE)
+        a_decl = Name.simple("Alpha").axiom(type=TYPE)
+        unordered = Environment()
+        unordered.register_declaration(z_decl, ordered=False)
+        unordered.register_declaration(a_decl, ordered=False)
+        unordered_stream = StringIO()
+        unordered.export(unordered_stream)
+        assert unordered_stream.getvalue() == unordered.to_export_str()
+        roundtripped = from_export_str(unordered_stream.getvalue())
+        assert [d.name for d in roundtripped.all()] == [a_decl.name, z_decl.name]

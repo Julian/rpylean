@@ -155,19 +155,17 @@ def test_mdata_unwraps_inner_expr_and_prescans():
 
     expected = EnvironmentBuilder()
     expected.start_scan()
-    expected.consume(StringIO(body))
-    got_rc = parser.prescan_refcounts(StringIO(body))
-    assert got_rc == expected._refcount
+    with expected._refcount as exp_rc:
+        expected.consume(StringIO(body))
+        with parser.prescan_refcounts(StringIO(body)) as got_rc:
+            assert got_rc == exp_rc
 
-    b = EnvironmentBuilder()
-    b.set_refcount(got_rc)
-    b.consume(StringIO(body))
-    assert len(b.declarations) == 1
-    assert b.declarations[0].name == Name.simple("P")
-    assert b.declarations[0].type == b.levels[1].sort()
-
-    got_rc.free()
-    expected._refcount.free()
+            b = EnvironmentBuilder()
+            b.set_refcount(got_rc)
+            b.consume(StringIO(body))
+            assert len(b.declarations) == 1
+            assert b.declarations[0].name == Name.simple("P")
+            assert b.declarations[0].type == b.levels[1].sort()
 
 
 def test_mdata_missing_expr_rejected():
@@ -291,11 +289,10 @@ def test_prescan_refcounts_matches_scan_builder():
     ]) + "\n"
     expected = EnvironmentBuilder()
     expected.start_scan()
-    expected.consume(StringIO(body))
-    got = parser.prescan_refcounts(StringIO(body))
-    assert got == expected._refcount
-    got.free()
-    expected._refcount.free()
+    with expected._refcount as exp_rc:
+        expected.consume(StringIO(body))
+        with parser.prescan_refcounts(StringIO(body)) as got:
+            assert got == exp_rc
 
 
 class _TinyChunkStream(object):
@@ -321,13 +318,12 @@ def test_chunked_consume_and_prescan_boundary_splits():
         '{"axiom":{"levelParams":[],"name":1,"type":0}}'
     )
     for step in (1, 2, 7, 19, 37, 4096):
-        rc = parser.prescan_refcounts(_TinyChunkStream(body, step))
-        b = EnvironmentBuilder()
-        b.set_refcount(rc)
-        b.consume(_TinyChunkStream(body, step))
-        assert len(b.declarations) == 1
-        assert b.declarations[0].name == Name.simple("P")
-        rc.free()
+        with parser.prescan_refcounts(_TinyChunkStream(body, step)) as rc:
+            b = EnvironmentBuilder()
+            b.set_refcount(rc)
+            b.consume(_TinyChunkStream(body, step))
+            assert len(b.declarations) == 1
+            assert b.declarations[0].name == Name.simple("P")
 
 
 def test_compact_fast_paths_all_record_kinds():
@@ -384,14 +380,15 @@ def test_compact_fast_paths_all_record_kinds():
     # Verify prescan_refcounts matches scanning builder identically
     expected = EnvironmentBuilder()
     expected.start_scan()
-    expected.consume(StringIO(body))
-    got_rc = parser.prescan_refcounts(StringIO(body))
-    assert got_rc == expected._refcount
+    with expected._refcount as exp_rc:
+        expected.consume(StringIO(body))
+        with parser.prescan_refcounts(StringIO(body)) as got_rc:
+            assert got_rc == exp_rc
 
-    # Verify compact-parsed builder matches general-parsed builder identically
-    b_compact = EnvironmentBuilder()
-    b_compact.set_refcount(got_rc)
-    b_compact.consume(StringIO(body))
+            # Verify compact-parsed builder matches general-parsed builder identically
+            b_compact = EnvironmentBuilder()
+            b_compact.set_refcount(got_rc)
+            b_compact.consume(StringIO(body))
 
     b_general = EnvironmentBuilder()
     for line in body.splitlines():
@@ -417,17 +414,14 @@ def test_compact_fast_paths_all_record_kinds():
     # Also verify every unescaped compact line stays on the fast path (no fallback)
     unescaped_lines = [l for l in body.splitlines() if '\\' not in l]
     compact_chunk = "\n".join(unescaped_lines) + "\n"
-    rc_fast = parser.RefCountTable(64)
-    assert parser._prescan_chunk_fast(
-        compact_chunk, 0, len(compact_chunk), rc_fast,
-    ) == len(compact_chunk)
+    with parser.RefCountTable(64) as rc_fast:
+        assert parser._prescan_chunk_fast(
+            compact_chunk, 0, len(compact_chunk), rc_fast,
+        ) == len(compact_chunk)
     b_fast = EnvironmentBuilder()
     assert parser._parse_chunk_fast(
         compact_chunk, 0, len(compact_chunk), b_fast, False,
     ) == len(compact_chunk)
-    rc_fast.free()
-    got_rc.free()
-    expected._refcount.free()
 
 
 def test_prescan_malformed_const_does_not_cross_newline():
@@ -533,24 +527,44 @@ def test_swar_find_nl_every_offset():
 
 
 def test_refcount_table_saturating_u8():
-    rc = parser.RefCountTable(16)
-    rc.ensure(10)
-    # Exact count up to 254
-    for _ in range(254):
-        rc.bump(0)
-    assert rc.get(0) == 254
-    for expected_rem in range(253, -1, -1):
-        assert rc.dec(0) == expected_rem
-    assert rc.get(0) == 0
+    with parser.RefCountTable(16) as rc:
+        rc.ensure(10)
+        # Exact count up to 254
+        for _ in range(254):
+            rc.bump(0)
+        assert rc.get(0) == 254
+        for expected_rem in range(253, -1, -1):
+            assert rc.dec(0) == expected_rem
+        assert rc.get(0) == 0
 
-    # Saturation at 255: stays pinned forever across further bumps and decs
-    for _ in range(300):
-        rc.bump(1)
-    assert rc.get(1) == 255
-    for _ in range(300):
-        assert rc.dec(1) == 255
-    assert rc.get(1) == 255
-    rc.free()
+        # Saturation at 255: stays pinned forever across further bumps and decs
+        for _ in range(300):
+            rc.bump(1)
+        assert rc.get(1) == 255
+        for _ in range(300):
+            assert rc.dec(1) == 255
+        assert rc.get(1) == 255
+    assert rc._freed is True
+
+
+def test_refcount_table_context_manager_frees_on_exception():
+    with pytest.raises(RuntimeError):
+        with parser.RefCountTable(16) as rc:
+            rc.bump(0)
+            raise RuntimeError("boom")
+    assert rc._freed is True
+
+
+def test_from_export_str():
+    text = (
+        '{"meta":{"format":{"version":"3.1.0"}}}\n'
+        '{"in":1,"str":{"pre":0,"str":"P"}}\n'
+        '{"ie":0,"sort":0}\n'
+        '{"axiom":{"levelParams":[],"name":1,"type":0}}\n'
+    )
+    env = parser.from_export_str(text)
+    assert Name.simple("P") in env.declarations
+    assert env["P"].type == LEVEL_ZERO.sort()
 
 
 def test_streaming_prescan_with_saturated_and_dead_exprs():
@@ -575,25 +589,23 @@ def test_streaming_prescan_with_saturated_and_dead_exprs():
 
     expected = EnvironmentBuilder()
     expected.start_scan()
-    expected.consume(StringIO(body))
-    rc = parser.prescan_refcounts(StringIO(body))
-    assert rc == expected._refcount
-    assert rc.get(0) == 255
-    assert rc.get(1) == 0
+    with expected._refcount as exp_rc:
+        expected.consume(StringIO(body))
+        with parser.prescan_refcounts(StringIO(body)) as rc:
+            assert rc == exp_rc
+            assert rc.get(0) == 255
+            assert rc.get(1) == 0
 
-    b_rc = EnvironmentBuilder()
-    b_rc.set_refcount(rc)
-    b_rc.consume(StringIO(body))
+            b_rc = EnvironmentBuilder()
+            b_rc.set_refcount(rc)
+            b_rc.consume(StringIO(body))
 
-    b_plain = EnvironmentBuilder()
-    b_plain.consume(StringIO(body))
-    assert b_rc.declarations[0].type == b_plain.declarations[0].type
-    # Saturated expr 0 stayed pinned; single-use expr 2 was pruned to None.
-    assert b_rc.exprs[0] is not None
-    assert b_rc.exprs[2] is None
-
-    rc.free()
-    expected._refcount.free()
+            b_plain = EnvironmentBuilder()
+            b_plain.consume(StringIO(body))
+            assert b_rc.declarations[0].type == b_plain.declarations[0].type
+            # Saturated expr 0 stayed pinned; single-use expr 2 was pruned to None.
+            assert b_rc.exprs[0] is not None
+            assert b_rc.exprs[2] is None
 
 
 @pytest.mark.parametrize(
@@ -647,13 +659,13 @@ def test_malformed_export_lines_raise_malformed_line(line):
                 rc = parser.prescan_refcounts(StringIO(line + "\n"))
             except MalformedLine:
                 continue
-            builder.set_refcount(rc)
-        try:
+            with rc:
+                builder.set_refcount(rc)
+                with pytest.raises(MalformedLine):
+                    builder.consume(StringIO(line + "\n"))
+        else:
             with pytest.raises(MalformedLine):
                 builder.consume(StringIO(line + "\n"))
-        finally:
-            if with_rc:
-                rc.free()
 
 
 def test_parse_huge_name_num_bigint():

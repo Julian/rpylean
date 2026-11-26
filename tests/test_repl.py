@@ -8,15 +8,14 @@ from textwrap import dedent
 import pytest
 
 from rpylean._rlib.rlineedit import _bare_prompt, _marked_prompt
-from rpylean._tokens import FORMAT_PLAIN, TokenWriter
+from rpylean._tokens import BufferTokenWriter
 from rpylean.environment import Environment
 from rpylean.objects import NAT, Name
 from rpylean.repl import _Quit, _matching_completions, dispatch
 
 
 def _writers():
-    out, err = BytesIO(), BytesIO()
-    return out, err, TokenWriter(out, FORMAT_PLAIN), TokenWriter(err, FORMAT_PLAIN)
+    return BufferTokenWriter(), BufferTokenWriter()
 
 
 class TestPrompt(object):
@@ -62,16 +61,16 @@ class TestCompletions(object):
 class TestDispatch(object):
     def test_unknown_command_exits_nonzero(self):
         """An unknown command writes a diagnostic and returns exit code 1."""
-        out, err, stdoutw, stderrw = _writers()
-        assert dispatch(Environment.EMPTY, "frobnicate", BytesIO(), stdoutw, stderrw) == 1
+        out, err = _writers()
+        assert dispatch(Environment.EMPTY, "frobnicate", BytesIO(), out, err) == 1
         assert err.getvalue() == "Unknown command: frobnicate\n"
         assert out.getvalue() == ""
 
     def test_quit_raises_quit_with_success(self):
         """``exit``/``quit`` unwinds the loop via ``_Quit`` with exit code 0."""
-        out, err, stdoutw, stderrw = _writers()
+        out, err = _writers()
         with pytest.raises(_Quit) as exc:
-            dispatch(Environment.EMPTY, "exit", BytesIO(), stdoutw, stderrw)
+            dispatch(Environment.EMPTY, "exit", BytesIO(), out, err)
         assert exc.value.exit_code == 0
 
     def test_known_command_exits_zero(self):
@@ -79,8 +78,8 @@ class TestDispatch(object):
         a_decl = Name.simple("a").axiom(type=NAT)
         env = Environment.having([a_decl])
 
-        out, err, stdoutw, stderrw = _writers()
-        assert dispatch(env, "print a", BytesIO(), stdoutw, stderrw) == 0
+        out, err = _writers()
+        assert dispatch(env, "print a", BytesIO(), out, err) == 0
         assert out.getvalue().decode("utf-8") == "axiom a : Nat\n"
         assert err.getvalue() == ""
 
@@ -88,15 +87,15 @@ class TestDispatch(object):
         a_decl = Name.simple("a").axiom(type=NAT)
         env = Environment.having([a_decl])
 
-        out, err, stdoutw, stderrw = _writers()
-        assert dispatch(env, "print   a  ", BytesIO(), stdoutw, stderrw) == 0
+        out, err = _writers()
+        assert dispatch(env, "print   a  ", BytesIO(), out, err) == 0
         assert out.getvalue().decode("utf-8") == "axiom a : Nat\n"
         assert err.getvalue() == ""
 
     def test_missing_decl_reports_to_stderr(self):
         for cmd in ["print nope", "check nope", "reduce nope"]:
-            out, err, stdoutw, stderrw = _writers()
-            assert dispatch(Environment.EMPTY, cmd, BytesIO(), stdoutw, stderrw) == 0
+            out, err = _writers()
+            assert dispatch(Environment.EMPTY, cmd, BytesIO(), out, err) == 0
             assert out.getvalue() == ""
             assert err.getvalue() == "nope does not exist in the environment.\n"
 
@@ -106,8 +105,8 @@ class TestDispatch(object):
         b_decl = Name.simple("b").definition(type=NAT, value=a_decl.const())
         env = Environment.having([a_decl, b_decl])
 
-        out, err, stdoutw, stderrw = _writers()
-        assert dispatch(env, "reduce b", BytesIO(), stdoutw, stderrw) == 0
+        out, err = _writers()
+        assert dispatch(env, "reduce b", BytesIO(), out, err) == 0
         assert out.getvalue().decode("utf-8") == dedent(
             u"""\
             whnf b
@@ -120,8 +119,8 @@ class TestDispatch(object):
         priv = Name.from_str("Foo._private.bar.0.secret").axiom(type=NAT)
         env = Environment.having([priv, pub])
 
-        out, err, stdoutw, stderrw = _writers()
-        assert dispatch(env, "dump", BytesIO(), stdoutw, stderrw) == 0
+        out, err = _writers()
+        assert dispatch(env, "dump", BytesIO(), out, err) == 0
         assert out.getvalue().decode("utf-8") == "axiom pub : Nat\n"
         assert err.getvalue() == ""
 
@@ -129,8 +128,8 @@ class TestDispatch(object):
         bad = Name.simple("bad").axiom(type=Name.simple("Missing").const())
         env = Environment.having([bad])
 
-        out, err, stdoutw, stderrw = _writers()
-        assert dispatch(env, "check bad", BytesIO(), stdoutw, stderrw) == 0
+        out, err = _writers()
+        assert dispatch(env, "check bad", BytesIO(), out, err) == 0
         assert "unknown declaration Missing" in out.getvalue().decode("utf-8")
         assert err.getvalue() == ""
 
@@ -138,8 +137,8 @@ class TestDispatch(object):
         bad = Name.simple("bad").axiom(type=Name.simple("Missing").const())
         env = Environment.having([bad])
 
-        out, err, stdoutw, stderrw = _writers()
-        assert dispatch(env, "first", BytesIO(), stdoutw, stderrw) == 0
+        out, err = _writers()
+        assert dispatch(env, "first", BytesIO(), out, err) == 0
         assert "unknown declaration Missing" in out.getvalue().decode("utf-8")
         assert err.getvalue() == ""
 
@@ -147,13 +146,13 @@ class TestDispatch(object):
         a_decl = Name.simple("a").axiom(type=NAT)
         env = Environment.having([a_decl])
 
-        out, err, stdoutw, stderrw = _writers()
-        assert dispatch(env, "  \tprint\ta  ", BytesIO(), stdoutw, stderrw) == 0
+        out, err = _writers()
+        assert dispatch(env, "  \tprint\ta  ", BytesIO(), out, err) == 0
         assert out.getvalue().decode("utf-8") == "axiom a : Nat\n"
         assert err.getvalue() == ""
 
-        out, err, stdoutw, stderrw = _writers()
-        assert dispatch(env, "   \t  ", BytesIO(), stdoutw, stderrw) == 0
+        out, err = _writers()
+        assert dispatch(env, "   \t  ", BytesIO(), out, err) == 0
         assert out.getvalue() == "" and err.getvalue() == ""
 
     def test_reduce_catches_kernel_error_and_names_handles_huge_int(self):
@@ -164,11 +163,11 @@ class TestDispatch(object):
         env = Environment.having([loop])
         env.max_wall_time = 1e-9
 
-        out, err, stdoutw, stderrw = _writers()
-        assert dispatch(env, "reduce loop", BytesIO(), stdoutw, stderrw) == 0
+        out, err = _writers()
+        assert dispatch(env, "reduce loop", BytesIO(), out, err) == 0
         assert "wall-time limit exceeded" in err.getvalue().decode("utf-8")
 
-        out, err, stdoutw, stderrw = _writers()
-        assert dispatch(env, "names 99999999999999999999999999999", BytesIO(), stdoutw, stderrw) == 0
+        out, err = _writers()
+        assert dispatch(env, "names 99999999999999999999999999999", BytesIO(), out, err) == 0
         assert "loop" in out.getvalue().decode("utf-8")
         assert err.getvalue() == ""
