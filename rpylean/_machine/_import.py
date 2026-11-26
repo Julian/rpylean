@@ -4,7 +4,6 @@ AST import/export mixin and COW/non-COW import factory for `TermStore`.
 
 from rpython.rlib.objectmodel import (
     always_inline,
-    compute_identity_hash,
     dont_inline,
     r_dict,
     we_are_translated,
@@ -41,6 +40,8 @@ from rpylean._machine._ll import (
     _canonical_const,
     _canonical_sort,
     _check_stack_store,
+    _expr_id_hash,
+    _expr_is,
     _s32,
     _subst_lvl_inline,
     _u32,
@@ -50,18 +51,10 @@ from rpylean._machine._ll import (
 )
 
 
-def _expr_is(a, b):
-    return a is b
-
-
-def _expr_id_hash(e):
-    return compute_identity_hash(e)
-
-
 @always_inline
 def _is_identity_levels(params, clevels, n):
     """Whether `clevels` is the identity instantiation `[LevelParam(p) for p in params]`
-    without mutating `Name._level_cache` on shared COW pages."""
+    without allocating or mutating `_LEVEL_PARAM_CACHE` on shared COW pages."""
     i = 0
     while i < n:
         cl = clevels[i]
@@ -906,13 +899,19 @@ def _install_import_family(store_cls, cow):
         if cls is Lambda or cls is ForAll:
             assert isinstance(e, Lambda) or isinstance(e, ForAll)
             btype = e.type
-            type_h = _p_get(self, btype, gen)
-            if type_h == 0:
-                type_h = _import_rec(self, btype, gen, nr)
+            if cow and btype.__class__ is BVar:
+                type_h = self._bvar_leaf_fast(btype)
+            else:
+                type_h = _p_get(self, btype, gen)
+                if type_h == 0:
+                    type_h = _import_rec(self, btype, gen, nr)
             ebody = e.body
-            body_h = _p_get(self, ebody, gen)
-            if body_h == 0:
-                body_h = _import_rec(self, ebody, gen, nr)
+            if cow and ebody.__class__ is BVar:
+                body_h = self._bvar_leaf_fast(ebody)
+            else:
+                body_h = _p_get(self, ebody, gen)
+                if body_h == 0:
+                    body_h = _import_rec(self, ebody, gen, nr)
             if cls is Lambda:
                 h = self.lam(e, type_h, body_h)
             else:

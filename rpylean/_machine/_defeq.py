@@ -228,10 +228,12 @@ class _DefEqMixin(object):
             return False
 
         if h2 == self.h_true:
-            if self.whnf(h1) == self.h_true:
+            h1 = self.whnf(h1)
+            if h1 == self.h_true:
                 return True
         elif h1 == self.h_true:
-            if self.whnf(h2) == self.h_true:
+            h2 = self.whnf(h2)
+            if h2 == self.h_true:
                 return True
 
         status = self._try_lazy_delta(h1, h2)
@@ -265,12 +267,12 @@ class _DefEqMixin(object):
         decl = self._leaf_decl(head, e)
         if decl is None:
             return False
-        wk = decl.kind
-        if not isinstance(wk, Definition):
+        kind = decl.kind
+        if not isinstance(kind, Definition):
             return False
-        cb = wk._ctor_body
+        cb = kind._ctor_body
         if cb is None:
-            cb = init_ctor_body(wk, self.tc.declarations)
+            cb = init_ctor_body(kind, self.tc.declarations)
         return cb.m >= 0
 
     def _proj_lazy_eq(self, h1, h2, depth):
@@ -768,8 +770,7 @@ class _DefEqMixin(object):
                 if cls1 is Sort:
                     assert isinstance(e1, Sort)
                     assert isinstance(e2, Sort)
-                    if e1.level.eq(e2.level):
-                        return True
+                    return e1.level.eq(e2.level)
                 elif cls1 is Const:
                     assert isinstance(e1, Const)
                     assert isinstance(e2, Const)
@@ -781,8 +782,7 @@ class _DefEqMixin(object):
                 if self._def_eq_app(h1, h2):
                     return True
             elif kind1 == KIND_LAMBDA or kind1 == KIND_FORALL:
-                if self._def_eq_binders(h1, h2):
-                    return True
+                return self._def_eq_binders(h1, h2)
             elif kind1 == KIND_PROJ:
                 if (store.field_b(h1) == store.field_b(h2)
                         and self.def_eq(store.field_a(h1), store.field_a(h2))):
@@ -830,13 +830,7 @@ class _DefEqMixin(object):
     def _def_eq_app(self, h1, h2):
         store = self.store
         fn1 = store.field_a(h1)
-        if store.kind(fn1) == KIND_LAMBDA:
-            if self.def_eq(store.instantiate(store.field_b(fn1), store.field_b(h1), 0), h2):
-                return True
         fn2 = store.field_a(h2)
-        if store.kind(fn2) == KIND_LAMBDA:
-            if self.def_eq(h1, store.instantiate(store.field_b(fn2), store.field_b(h2), 0)):
-                return True
         if store.kind(fn1) != KIND_APP or store.kind(fn2) != KIND_APP:
             if not self.def_eq(fn1, fn2):
                 return False
@@ -1009,11 +1003,12 @@ class _DefEqMixin(object):
             if n != num_params + num_fields:
                 return False
             ctor_ty = self.whnf(self.infer(ctor_side, False))
-            result_const = store.const_leaf(store.head(ctor_ty))
+            ty_head = store.head(ctor_ty)
+            result_const = store.const_leaf(ty_head)
             if result_const is None:
                 return False
             struct_name = result_const.name
-            ind_decl = find_decl(tc.declarations, struct_name)
+            ind_decl = self._leaf_decl(ty_head, result_const)
             if ind_decl is None or not isinstance(ind_decl.kind, Inductive):
                 return False
             ind = ind_decl.kind

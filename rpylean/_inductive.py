@@ -53,6 +53,8 @@ from rpylean.objects import (
     _COW_FLAG,
     _DepthMemo,
     _bind_fvars_prefix,
+    _expr_id_hash,
+    _expr_is,
     _mk_binders,
     _mk_bvar,
     _mk_forall,
@@ -142,15 +144,6 @@ def _names_eq(xs, ys):
 
 def _local(name, type):
     return Binder.default(Name.simple(name), type).fvar()
-
-
-def _expr_is(a, b):
-    return a is b
-
-
-def _expr_id_hash(a):
-    return a.hash()
-
 
 
 def _expr_pair_eq(a, b):
@@ -256,6 +249,7 @@ def _instantiate_dag(expr, val):
 
 
 _mk_pi = forall_fvars
+
 
 def _level_substs(decl_levels, member_levels):
     substs = {}
@@ -905,22 +899,23 @@ class _Block(object):
             )
         return True
 
+    def _member_matches(self, member, head, args, num_args):
+        if not member.name.syntactic_eq(head.name):
+            return False
+        if not _levels_eq(member.levels, head.levels):
+            return False
+        if len(member.args) != num_args:
+            return False
+        for j in range(num_args):
+            if not alpha_eq(member.args[j], args[j]):
+                return False
+        return True
+
     def find_member(self, head, args):
         """The index of the member which is ``head`` applied to ``args``."""
+        n = len(args)
         for i in range(len(self.members)):
-            member = self.members[i]
-            if not member.name.syntactic_eq(head.name):
-                continue
-            if not _levels_eq(member.levels, head.levels):
-                continue
-            if len(member.args) != len(args):
-                continue
-            same = True
-            for j in range(len(args)):
-                if not alpha_eq(member.args[j], args[j]):
-                    same = False
-                    break
-            if same:
+            if self._member_matches(self.members[i], head, args, n):
                 return i
         return -1
 
@@ -937,7 +932,7 @@ class _Block(object):
             num_args = len(member.args)
             if len(args) != num_args + len(member.indices):
                 continue
-            if self.find_member(head, _take(args, num_args)) != i:
+            if not self._member_matches(member, head, args, num_args):
                 continue
             for j in range(num_args, len(args)):
                 if self.has_occurrence(args[j]):

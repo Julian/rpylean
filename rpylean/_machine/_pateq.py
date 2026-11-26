@@ -93,10 +93,11 @@ def _install_ast_inst_eq(store_cls, cow):
 
     def _ast_inst_eq(self, pat, params, clevels, buf, start, n, target, depth, budget):
         if not pat.has_level_param() and pat.loose_bvar_range() <= depth:
-            c = pat._cache
-            if (c >> 32) == self._store_gen:
-                return budget if (c & _TABLE_SLOT_MASK) == target else -1
-            if cow:
+            if not cow:
+                c = pat._cache
+                if (c >> 32) == self._store_gen:
+                    return budget if (c & _TABLE_SLOT_MASK) == target else -1
+            else:
                 ch = self._cached_handle_cow(pat)
                 if ch != 0:
                     return budget if ch == target else -1
@@ -161,10 +162,11 @@ def _install_ast_inst_eq(store_cls, cow):
                 ta = _s32(recs[tbase + F_A])
                 if pf.__class__ is App:
                     if not pf.has_level_param() and pf.loose_bvar_range() <= depth:
-                        fc = pf._cache
-                        if (fc >> 32) == self._store_gen:
-                            return budget if (fc & _TABLE_SLOT_MASK) == ta else -1
-                        if cow:
+                        if not cow:
+                            fc = pf._cache
+                            if (fc >> 32) == self._store_gen:
+                                return budget if (fc & _TABLE_SLOT_MASK) == ta else -1
+                        else:
                             fch = self._cached_handle_cow(pf)
                             if fch != 0:
                                 return budget if fch == ta else -1
@@ -340,13 +342,14 @@ def _install_ast_inst_eq(store_cls, cow):
                 self, pat, params, clevels, buf, s1, n1, h2, depth, budget,
             )
         if not pat.has_level_param() and pat.loose_bvar_range() <= depth:
-            c = pat._cache
-            if (c >> 32) == self._store_gen:
-                v1 = c & _TABLE_SLOT_MASK
-                if depth == 0:
-                    return self._inst_eq_d0(h2, buf, s2, n2, v1, budget)
-                return self._inst_eq_depth(h2, buf, s2, n2, v1, depth, budget)
-            if cow:
+            if not cow:
+                c = pat._cache
+                if (c >> 32) == self._store_gen:
+                    v1 = c & _TABLE_SLOT_MASK
+                    if depth == 0:
+                        return self._inst_eq_d0(h2, buf, s2, n2, v1, budget)
+                    return self._inst_eq_depth(h2, buf, s2, n2, v1, depth, budget)
+            else:
                 v1 = self._cached_handle_cow(pat)
                 if v1 != 0:
                     if depth == 0:

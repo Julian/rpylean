@@ -196,7 +196,7 @@ class TestRecords(object):
         p = S.proj(1, x.const())
         hp = roundtrip(store, p)
         assert store.kind(hp) == KIND_PROJ
-        assert store.field_b(hp) == 1
+        assert store.proj_index(hp) == 1
         assert store.name_of(hp) is S
         let = x.let(type=NAT, value=LitNat.int(1), body=f.const().app(b0))
         hl = roundtrip(store, let)
@@ -2252,7 +2252,7 @@ class TestJointCheckAndInferExpected(object):
             assert id(store.infos) == infos_id
             assert id(store.names) == names_id
             assert store.ninfos == 0
-            assert store.nnames == 0
+            assert store.nnames == 1
             assert store.leaf_decl[pd_j] is None
 
     def test_cases_on_direct_iota_fusion(self):
@@ -2537,10 +2537,10 @@ class TestJointCheckAndInferExpected(object):
             assert m.fvar_for_domain(h_id, store.field_a(h_id)) == fv
 
     def test_cow_identity_levels_does_not_mutate_name_level_cache(self):
-        from rpylean.objects import LevelParam
+        from rpylean.objects import LevelParam, _LEVEL_PARAM_CACHE
 
         u = Name.simple("fresh_cow_u")
-        assert u._level_cache is None
+        assert u not in _LEVEL_PARAM_CACHE
         u_param = LevelParam(u)
         decl = Name.simple("PolyId").axiom(levels=[u], type=u_param.sort())
         const = decl.const([u_param])
@@ -2548,4 +2548,19 @@ class TestJointCheckAndInferExpected(object):
             store.cow_mode = True
             h = store.import_const_term(const, decl, decl.type)
             assert store.export_term(h).syntactic_eq(u_param.sort())
-            assert u._level_cache is None
+            assert u not in _LEVEL_PARAM_CACHE
+
+    def test_warm_let_does_not_pollute_names_and_reset_shrinks(self):
+        with TermStore(None, capacity=16) as store:
+            store.record_nodes = False
+            h_nat = store.import_term(NAT)
+            for i in range(20):
+                store.let(Name.simple("let_var_%d" % i), h_nat, h_nat, h_nat)
+            # Slot 0 is reserved for Name.ANONYMOUS; warm lets must not grow names.
+            assert store.nnames == 1
+            assert store.name_of(store.let(Name.simple("foo"), h_nat, h_nat, h_nat)) is Name.ANONYMOUS
+            # Grow spine & subst past shrink threshold and verify reset shrinks them.
+            store.ensure_spine_room(20000)
+            assert store._spine_cap > 16384
+            store.reset()
+            assert store._spine_cap == 4096

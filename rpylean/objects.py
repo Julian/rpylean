@@ -266,6 +266,18 @@ class _OpenNameTable(object):
         self.indexes = ni
         self.mask = new_mask
 
+    def _insert_index(self, h, idx):
+        indexes = self.indexes
+        mask = self.mask
+        if (idx + 1) * 2 > mask + 1:
+            self._grow()
+            indexes = self.indexes
+            mask = self.mask
+        slot = (h ^ (h >> 15)) & mask
+        while indexes[slot] != 0:
+            slot = (slot + 1) & mask
+        indexes[slot] = (h << 32) | (idx + 1)
+
 
 class _StrNameTable(_OpenNameTable):
     """Compact open-addressed hash table for globally interned `StrName`s."""
@@ -299,7 +311,7 @@ _EMPTY_LEVEL_NAMES = []    # shared empty list[Name] for monomorphic Declaration
 # buckets cost a `list` + backing array apiece — tens of millions of
 # entries on Mathlib-sized exports. The name/level tables stay chained:
 # they are small, and keeping every name canonical preserves the `is`
-# fast paths and per-instance caches (`_level_cache`) at full strength.
+# fast paths and per-instance caches at full strength.
 _CONST_CACHE_SIZE = 1 << 16
 _CONST_CACHE_MASK = _CONST_CACHE_SIZE - 1
 _CONST_CACHE = [None] * _CONST_CACHE_SIZE
@@ -307,7 +319,10 @@ _INTERN_SORT = {}        # int -> list[Sort]
 _INTERN_LEVEL_SUCC = {}    # int -> list[LevelSucc]
 _INTERN_LEVEL_MAX = {}     # int -> list[LevelMax]
 _INTERN_LEVEL_IMAX = {}    # int -> list[LevelIMax]
-_INTERN_LEVEL_PARAM = {}   # int -> list[LevelParam]
+# Tiny table (~20 entries across Mathlib) mapping universe-param Names to
+# their canonical `LevelParam`, keeping `Name` free of an extra word slot and
+# free of COW mutations during parallel checking.
+_LEVEL_PARAM_CACHE = name_dict()
 # NOT hash-consed (see comments by their `_mk_*` factories):
 #   * App / Proj / Let — `lean4export` already DAG-shares parsed terms
 #     by `ie` index and `TermStore` hash-conses them per declaration; keeping
@@ -352,14 +367,7 @@ def _mk_str_name(parent, suffix):
     e = StrName(parent, suffix, h)
     idx = len(entries)
     entries.append(e)
-    if (idx + 1) * 2 > mask + 1:
-        table._grow()
-        indexes = table.indexes
-        mask = table.mask
-        slot = (h ^ (h >> 15)) & mask
-        while indexes[slot] != 0:
-            slot = (slot + 1) & mask
-    indexes[slot] = (h << 32) | (idx + 1)
+    table._insert_index(h, idx)
     return e
 
 
@@ -382,17 +390,10 @@ def _mk_num_name_int(parent, idx):
             if cand._small_idx == idx and cand.parent is parent:
                 return cand
         slot = (slot + 1) & mask
-    e = NumName(parent, idx, None, h)
-    eidx = len(entries)
+    e = NumName(parent, idx, h)
+    entry_idx = len(entries)
     entries.append(e)
-    if (eidx + 1) * 2 > mask + 1:
-        table._grow()
-        indexes = table.indexes
-        mask = table.mask
-        slot = (h ^ (h >> 15)) & mask
-        while indexes[slot] != 0:
-            slot = (slot + 1) & mask
-    indexes[slot] = (h << 32) | (eidx + 1)
+    table._insert_index(h, entry_idx)
     return e
 
 
@@ -418,22 +419,14 @@ def _mk_num_name(parent, idx):
         if (v >> 32) == h:
             cand = entries[(v & 0xFFFFFFFF) - 1]
             if cand._small_idx < 0 and cand.parent is parent:
-                big = cand._big_idx
-                assert big is not None
-                if big.eq(idx):
+                assert isinstance(cand, _BigNumName)
+                if cand._big_idx.eq(idx):
                     return cand
         slot = (slot + 1) & mask
-    e = NumName(parent, -1, idx, h)
-    eidx = len(entries)
+    e = _BigNumName(parent, idx, h)
+    entry_idx = len(entries)
     entries.append(e)
-    if (eidx + 1) * 2 > mask + 1:
-        table._grow()
-        indexes = table.indexes
-        mask = table.mask
-        slot = (h ^ (h >> 15)) & mask
-        while indexes[slot] != 0:
-            slot = (slot + 1) & mask
-    indexes[slot] = (h << 32) | (eidx + 1)
+    table._insert_index(h, entry_idx)
     return e
 
 
@@ -514,18 +507,11 @@ def _mk_level_imax(lhs, rhs):
 
 def _mk_level_param(name):
     assert isinstance(name, Name)
-    h = _mix1(name.hash())
-    bucket = _INTERN_LEVEL_PARAM.get(h, None)
-    if bucket is None:
-        e = LevelParam(name)
-        _INTERN_LEVEL_PARAM[h] = [e]
-        return e
-    for existing in bucket:
-        if existing.name is name:
-            return existing
-    e = LevelParam(name)
-    bucket.append(e)
-    return e
+    lp = _LEVEL_PARAM_CACHE.get(name, None)
+    if lp is None:
+        lp = LevelParam(name)
+        _LEVEL_PARAM_CACHE[name] = lp
+    return lp
 
 
 def _mk_sort(level):
@@ -598,10 +584,6 @@ def _mk_const2(name, l0, l1):
     return e
 
 
-# Binder style is fixed per `_mk_binder_*` factory, so we use one
-# table per style. The hash mixes name + type only; left/right are
-# implied by which table you're in.
-
 # Binders are NOT hash-consed. Each `Binder` instance carries a
 # mutable `_fvar` slot used by `binder.fvar()` to hand out a stable
 # `FVar` for that *binding occurrence*. Interning would collapse two
@@ -610,33 +592,6 @@ def _mk_const2(name, l0, l1):
 # type-checker uses FVar identity to distinguish enclosing binders, so
 # this silently corrupts inferred types (e.g. `∀ p p, Eq p p` checks
 # even where the declared signature was `∀ p a, Eq p a`).
-
-def _mk_binder_default(name, type):
-    return Binder(name, type, style=_BINDER_DEFAULT)
-
-
-def _mk_binder_implicit(name, type):
-    return Binder(name, type, style=_BINDER_IMPLICIT)
-
-
-def _mk_binder_instance(name, type):
-    return Binder(name, type, style=_BINDER_INSTANCE)
-
-
-def _mk_binder_strict_implicit(name, type):
-    return Binder(name, type, style=_BINDER_STRICT_IMPLICIT)
-
-
-# App is hash-consed via `_INTERN_APP`. Its fields (`fn`, `arg`)
-# are themselves Exprs, mostly drawn from already-interned classes
-# (`Const`, `Sort`, `Proj`, …) or from other interned Apps,
-# so identity-keyed bucket lookup finds duplicates reliably during
-# reduction (the case `assemble*`-family `init.ndjson` decls hit).
-#
-# Lambda / ForAll have no intern table: their binders carry a
-# mutable `_fvar` slot used by `binder.fvar()` to hand out a stable
-# FVar for that *binding occurrence*, so binders themselves can't be
-# interned (see the comment by `_mk_binder_default`).
 
 def _mk_app(fn, arg):
     """Allocate a `App(fn, arg)`."""
@@ -667,20 +622,6 @@ def _mk_forall_flat(name, style, btype, body):
     return e
 
 
-def _mk_proj(struct_name, field_index, struct_expr):
-    assert isinstance(struct_name, Name)
-    assert isinstance(struct_expr, Expr)
-    return Proj(struct_name, field_index, struct_expr)
-
-
-def _mk_let(name, type, value, body):
-    assert isinstance(name, Name)
-    assert isinstance(type, Expr)
-    assert isinstance(value, Expr)
-    assert isinstance(body, Expr)
-    return Let(name=name, type=type, value=value, body=body)
-
-
 class Name(_Item):
     """
     Lean's ``Name`` inductive type — a linked structure mirroring::
@@ -698,17 +639,13 @@ class Name(_Item):
     """
 
     _attrs_ = [
-        '_level_cache', '_empty_const', 'parent', '_hash',
+        '_empty_const', 'parent', '_hash',
         'is_internal', 'is_private',
         '_decl_dict', '_decl_cached',
     ]
     _immutable_fields_ = ['parent', '_hash', 'is_internal', 'is_private']
 
     def __init__(self):
-        # Lazy cache for `as_level_param()`; populated on first call.
-        # Subclasses set their own `parent` / `_hash` / `is_internal` /
-        # `is_private` fields after calling this.
-        self._level_cache = None
         # Lazy cache for `const()` with no universe levels.
         self._empty_const = None
         # Inline cache for `get_decl`: the declarations dict this name
@@ -1099,31 +1036,30 @@ class Name(_Item):
         """
         Construct a let expression with this name.
         """
-        return _mk_let(self, type, value, body)
+        assert isinstance(type, Expr)
+        assert isinstance(value, Expr)
+        assert isinstance(body, Expr)
+        return Let(name=self, type=type, value=value, body=body)
 
     def proj(self, field_index, struct_expr):
         """
         Construct a projection with this name.
         """
-        return _mk_proj(self, field_index, struct_expr)
-
+        assert isinstance(struct_expr, Expr)
+        return Proj(self, field_index, struct_expr)
 
     def as_level_param(self):
         """
-        Return this name's `LevelParam`. Cached: every reader
-        (the FFI walker's `read_level` for `Lean.Level.param`, the
-        exporter's pre-emit, tests, etc.) sees the same instance,
-        so `compute_unique_id`-based dedup in the exporter works
-        without a separate name-keyed cache.
+        Return this name's `LevelParam`. Cached in `_LEVEL_PARAM_CACHE`
+        so every reader sees the same canonical instance without storing
+        a cache slot on `Name` or mutating `Name` in COW mode.
 
         Spelled `as_level_param` rather than `level` because the
         latter would shadow `Sort.level` in RPython's annotator
         (both are read as `.level`; the union of an instancemethod
         PBC and `Level` is then unanalysable).
         """
-        if self._level_cache is None:
-            self._level_cache = _mk_level_param(self)
-        return self._level_cache
+        return _mk_level_param(self)
 
     # Kept for backwards-compat with test fixtures that call `.level()`
     # — they don't run through the annotator in the same way, so the
@@ -1199,18 +1135,17 @@ class NumName(Name):
     """
     Lean's ``Name.num p n``: a numerically-indexed name nested in ``p``.
     Non-negative indices that fit in a machine int are stored directly in
-    ``_small_idx`` without allocating an ``rbigint``; larger indices store
-    ``_small_idx = -1`` and the ``rbigint`` in ``_big_idx``.
+    ``_small_idx`` without an ``rbigint`` slot; larger indices use the
+    `_BigNumName` subclass.
     """
 
-    _attrs_ = ['_small_idx', '_big_idx']
-    _immutable_fields_ = ['_small_idx', '_big_idx']
+    _attrs_ = ['_small_idx']
+    _immutable_fields_ = ['_small_idx']
 
-    def __init__(self, parent, small_idx, big_idx, h):
+    def __init__(self, parent, small_idx, h):
         Name.__init__(self)
         self.parent = parent
         self._small_idx = small_idx
-        self._big_idx = big_idx
         self._hash = h
         # Lean's `isInternal` / private-name checks: num parts don't
         # trigger themselves but they don't block parent propagation.
@@ -1222,19 +1157,30 @@ class NumName(Name):
         return self.parent.has_macro_scopes()
 
     def idx_str(self):
-        if self._small_idx >= 0:
-            return str(self._small_idx)
-        assert self._big_idx is not None
-        return self._big_idx.str()
+        return str(self._small_idx)
 
     def idx_int(self):
-        if self._small_idx >= 0:
-            return self._small_idx
-        assert self._big_idx is not None
-        return self._big_idx.toint()
+        return self._small_idx
 
     def _part_str(self):
         return self.idx_str()
+
+
+class _BigNumName(NumName):
+    """A `NumName` whose numeric component exceeds a signed machine int."""
+
+    _attrs_ = ['_big_idx']
+    _immutable_fields_ = ['_big_idx']
+
+    def __init__(self, parent, big_idx, h):
+        NumName.__init__(self, parent, -1, h)
+        self._big_idx = big_idx
+
+    def idx_str(self):
+        return self._big_idx.str()
+
+    def idx_int(self):
+        return self._big_idx.toint()
 
 
 def names(*many):
@@ -1273,28 +1219,28 @@ class Binder(_Item):
         """
         A default style binder.
         """
-        return _mk_binder_default(name, type)
+        return Binder(name, type, style=_BINDER_DEFAULT)
 
     @staticmethod
     def implicit(name, type):
         """
         An implicit style binder.
         """
-        return _mk_binder_implicit(name, type)
+        return Binder(name, type, style=_BINDER_IMPLICIT)
 
     @staticmethod
     def instance(name, type):
         """
-        An intance-implicit style binder.
+        An instance-implicit style binder.
         """
-        return _mk_binder_instance(name, type)
+        return Binder(name, type, style=_BINDER_INSTANCE)
 
     @staticmethod
     def strict_implicit(name, type):
         """
         A strict implicit style binder.
         """
-        return _mk_binder_strict_implicit(name, type)
+        return Binder(name, type, style=_BINDER_STRICT_IMPLICIT)
 
     def __init__(self, name, type, left=None, right=None, style=_BINDER_DEFAULT):
         if left is not None:
@@ -1371,30 +1317,6 @@ class Binder(_Item):
             fvar = FVar(self, self._pos_style >> 2)
             self._fvar = fvar
         return fvar
-
-    def bind_fvar(self, fvar, depth):
-        if not self.type.has_fvar():
-            return self
-        new_type = self.type.bind_fvar(fvar, depth)
-        if new_type is self.type:
-            return self
-        return self.with_type(type=new_type)
-
-    def incr_free_bvars(self, expr, depth):
-        if self.type.loose_bvar_range() <= depth:
-            return self
-        return self.with_type(type=self.type.incr_free_bvars(expr, depth))
-
-    def instantiate(self, expr, depth=0):
-        if self.type.loose_bvar_range() <= depth:
-            return self
-        return self.with_type(type=self.type.instantiate(expr, depth))
-
-    def subst_levels(self, subts):
-        new_type = self.type.subst_levels(subts)
-        if new_type is self.type:
-            return self
-        return self.with_type(type=new_type)
 
     def syntactic_eq(self, other):
         """
@@ -2122,9 +2044,6 @@ class Expr(_Item):
         return (self._packed & _LP_BIT) != 0
 
 
-    def bind_fvar(self, fvar, depth):
-        return self
-
     def instantiate(self, expr, depth=0):
         return self
 
@@ -2259,12 +2178,6 @@ class FVar(Expr):
     def syntactic_eq(self, other):
         assert isinstance(other, FVar)
         return self.id == other.id and syntactic_eq(self.binder, other.binder)
-
-
-    def bind_fvar(self, fvar, depth):
-        if self.id == fvar.id:
-            return _mk_bvar(depth)
-        return self
 
 
 def _utf8_codepoints(s):
@@ -2727,14 +2640,6 @@ class Proj(Expr):
             return self
         return self.with_expr(self.struct_expr.incr_free_bvars(count, depth))
 
-    def bind_fvar(self, fvar, depth):
-        if not self.has_fvar():
-            return self
-        new_expr = self.struct_expr.bind_fvar(fvar, depth)
-        if new_expr is self.struct_expr:
-            return self
-        return self.with_expr(new_expr)
-
     def instantiate(self, expr, depth=0):
         if self.loose_bvar_range() <= depth:
             return self
@@ -2844,15 +2749,6 @@ class FunBase(Expr):
             and syntactic_eq(self.body, other.body)
         )
 
-    def bind_fvar(self, fvar, depth):
-        if not self.has_fvar():
-            return self
-        new_type = self.type.bind_fvar(fvar, depth)
-        new_body = self.body.bind_fvar(fvar, depth + 1)
-        if new_type is self.type and new_body is self.body:
-            return self
-        return self._rebuild(new_type, new_body)
-
     def instantiate(self, expr, depth=0):
         if self.loose_bvar_range() <= depth:
             return self
@@ -2948,20 +2844,6 @@ class Let(Expr):
             body=self.body.incr_free_bvars(count, depth + 1),
         )
 
-    def bind_fvar(self, fvar, depth):
-        if not self.has_fvar():
-            return self
-        new_type = self.type.bind_fvar(fvar, depth)
-        new_value = self.value.bind_fvar(fvar, depth)
-        new_body = self.body.bind_fvar(fvar, depth + 1)
-        if (new_type is self.type
-                and new_value is self.value
-                and new_body is self.body):
-            return self
-        return self.name.let(
-            type=new_type, value=new_value, body=new_body,
-        )
-
     def syntactic_eq(self, other):
         assert isinstance(other, Let)
         return (
@@ -3025,16 +2907,6 @@ class App(Expr):
     _QUOT_LIFT = Name.from_str("Quot.lift")
     _QUOT_MK = Name.from_str("Quot.mk")
 
-
-    def bind_fvar(self, fvar, depth):
-        if not self.has_fvar():
-            return self
-        new_fn = self.fn.bind_fvar(fvar, depth)
-        new_arg = self.arg.bind_fvar(fvar, depth)
-        if new_fn is self.fn and new_arg is self.arg:
-            return self
-        return new_fn.app(new_arg)
-
     def instantiate(self, expr, depth=0):
         if self.loose_bvar_range() <= depth:
             return self
@@ -3065,6 +2937,44 @@ _LIST_CONS_CHAR = Name.from_str("List.cons").const([LEVEL_ZERO]).app(_CHAR_CONST
 _LIST_NIL_CHAR = Name.from_str("List.nil").const([LEVEL_ZERO]).app(_CHAR_CONST)
 _CHAR_OF_NAT = Name.from_str("Char.ofNat")
 _STRING_OF_LIST = Name.from_str("String.ofList")
+
+
+def _expr_is(a, b):
+    return a is b
+
+
+def _expr_id_hash(e):
+    return e.hash()
+
+
+def _canonical_const(const):
+    """
+    ``const`` with its universe levels in normal form, so constants at
+    equal universes written differently share one leaf.
+    """
+    if (const._packed & _CANON_BIT) != 0:
+        return const
+    levels = const.levels
+    n = len(levels)
+    normalized = None
+    i = 0
+    while i < n:
+        level = levels[i]
+        nl = level.normalize()
+        if nl is not level:
+            if normalized is None:
+                normalized = list(levels)
+            normalized[i] = nl
+        i += 1
+    return const if normalized is None else const.name.const(normalized)
+
+
+def _canonical_sort(sort):
+    """``sort`` with its level in normal form (see `_canonical_const`)."""
+    if (sort._packed & _CANON_BIT) != 0:
+        return sort
+    n = sort.level.normalize()
+    return sort if n is sort.level else n.sort()
 
 
 def _bvar_key_eq(a, b):

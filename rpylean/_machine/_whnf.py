@@ -27,6 +27,8 @@ from rpylean.objects import (
     Lambda,
     Proj,
     Recursor,
+    _BIG_ONE,
+    _BIG_ZERO,
     _NAT_REC_NAME,
     _NAT_SUCC_NAME,
     _mk_litnat,
@@ -514,7 +516,7 @@ class _WhnfMixin(object):
             lit = store.litnat_leaf(major)
             if lit is not None:
                 if rec_decl.name.syntactic_eq(_NAT_REC_NAME):
-                    is_zero = lit.val.eq(rbigint.fromint(0))
+                    is_zero = lit.val.eq(_BIG_ZERO)
                     rule = rec.rule_for_ctor(
                         NAT_ZERO.name if is_zero else _NAT_SUCC_NAME,
                     )
@@ -530,7 +532,7 @@ class _WhnfMixin(object):
                     if is_zero:
                         return self._apply_minor_extra(minor, mark, extra)
                     pred = store.leaf_for(
-                        _mk_litnat(lit.val.sub(rbigint.fromint(1))),
+                        _mk_litnat(lit.val.sub(_BIG_ONE)),
                     )
                     return self._apply_minor_one(minor, pred, mark, extra)
                 major = store.import_term(lit.one_step_constructor())
@@ -857,7 +859,7 @@ class _WhnfMixin(object):
             return True
         lit = self.store.litnat_leaf(h)
         if lit is not None:
-            return lit.val.eq(rbigint.fromint(0))
+            return lit.val.eq(_BIG_ZERO)
         return False
 
     def _nat_succ_pred(self, h):
@@ -867,9 +869,9 @@ class _WhnfMixin(object):
         if is_leaf(h):
             lit = store.litnat_leaf(h)
             if lit is not None:
-                if lit.val.eq(rbigint.fromint(0)):
+                if lit.val.eq(_BIG_ZERO):
                     return 0
-                return store.leaf_for(_mk_litnat(lit.val.sub(rbigint.fromint(1))))
+                return store.leaf_for(_mk_litnat(lit.val.sub(_BIG_ONE)))
             return 0
         if store.kind(h) == KIND_APP:
             if (self._leaf_flags(store.field_a(h)) & _LF_NAT_SUCC) != 0:
@@ -912,7 +914,7 @@ class _WhnfMixin(object):
                     tc.tracer.iota(const.name)
                 succ_case = store.spine_arg(mark + major_idx + 1)
                 zero_case = store.spine_arg(mark + major_idx + 2)
-                if lit.val.eq(rbigint.fromint(0)):
+                if lit.val.eq(_BIG_ZERO):
                     if major_idx == 0:
                         return zero_case
                     if (store.kind(zero_case) == KIND_LAMBDA
@@ -920,7 +922,7 @@ class _WhnfMixin(object):
                         return self._beta_spine_buf(zero_case, mark, major_idx)
                     return store.apply_buf_rev(zero_case, mark, major_idx - 1)
                 pred = store.leaf_for(
-                    _mk_litnat(lit.val.sub(rbigint.fromint(1))),
+                    _mk_litnat(lit.val.sub(_BIG_ONE)),
                 )
                 rec_prefix = store.field_a(h)
                 step = major_idx
@@ -1203,11 +1205,8 @@ class _WhnfMixin(object):
             return 0
         if not ind.is_non_recursive_structure():
             return 0
-        head_const = store.const_leaf(store.head(major))
-        if head_const is not None:
-            head_decl = find_decl(tc.declarations, head_const.name)
-            if head_decl is not None and head_decl.kind.is_constructor():
-                return 0
+        if (self._leaf_flags(store.head(major)) & _LF_CTOR) != 0:
+            return 0
         e_type = self.whnf(self.infer(major, False))
         if len(rec_decl.levels) <= len(ind_decl.levels) and self._is_prop(e_type, False):
             return 0
@@ -1247,10 +1246,10 @@ def _install_nat_reducers(machine_cls):
             while True:
                 if is_leaf(h):
                     if (self._leaf_flags(h) & _LF_NAT_ZERO) != 0:
-                        return rbigint.fromint(succs)
+                        return _BIG_ZERO if succs == 0 else rbigint.fromint(succs)
                     lit = store.litnat_leaf(h)
                     if lit is not None:
-                        return lit.val.add(rbigint.fromint(succs))
+                        return lit.val if succs == 0 else lit.val.add(rbigint.fromint(succs))
                     return None
                 if store.kind(h) == KIND_APP:
                     if (self._leaf_flags(store.field_a(h)) & _LF_NAT_SUCC) != 0:

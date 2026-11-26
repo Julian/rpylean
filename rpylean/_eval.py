@@ -59,19 +59,14 @@ from rpylean.objects import (
     _CANON_BIT,
     _NAT_REC_NAME,
     _NAT_SUCC_NAME,
+    _canonical_const,
+    _expr_id_hash,
+    _expr_is,
     _mk_litnat,
     nat_op_bigint,
     nat_op_id,
     syntactic_eq,
 )
-
-
-def _expr_is(a, b):
-    return a is b
-
-
-def _expr_id_hash(a):
-    return a.hash()
 
 
 # ---- Bail signal ---------------------------------------------------------
@@ -829,22 +824,6 @@ def _const_eq(a, b):
 
 def _const_hash(a):
     return a.hash()
-
-
-def _canonical_const(const):
-    if (const._packed & _CANON_BIT) != 0:
-        return const
-    levels = const.levels
-    changed = False
-    normalized = []
-    for level in levels:
-        n = level.normalize()
-        if n is not level:
-            changed = True
-        normalized.append(n)
-    if not changed:
-        return const
-    return const.name.const(normalized)
 
 
 def _subst_const_levels(const, level_subst):

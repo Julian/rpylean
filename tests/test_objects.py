@@ -690,11 +690,6 @@ class TestLitStr(object):
         lit = LitStr("hi")
         assert lit.subst_levels({Name.simple("u"): LEVEL_ZERO}) is lit
 
-    def test_bind_fvar(self):
-        lit = LitStr("hi")
-        fvar = x.binder(type=NAT).fvar()
-        assert lit.bind_fvar(fvar, 0) is lit
-
     def test_incr_free_bvars(self):
         lit = LitStr("hi")
         assert lit.incr_free_bvars(1, 0) is lit

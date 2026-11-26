@@ -49,6 +49,7 @@ from rpylean._machine._ll import (
     _CowPCache,
     _CowTCache,
     _HEAVY_ENC,
+    _I32_ARRAY,
     _INFO_MASK,
     _KIND_MASK,
     _LF_CLASSIFIED,
@@ -158,31 +159,18 @@ class TermStore(object):
         self._bind_lo = 0
         self._bind_span = r_uint(0)
         self._inst_all_closed = -1
-        #: Leaves by index; `leaf_meta` mirrors `(loose_bvar_range << 1) | has_fvar`
-        #: in 32 bits (for a `BVar(id)`, `leaf_meta == (id + 1) << 1 > 1`, so
-        #: `id == (leaf_meta >> 1) - 1` without a separate `leaf_bvar` array).
-        self.leaf_cap = 1 << 10
-        self.leaf_meta = _alloc_u32_uninit(self.leaf_cap)
-        self.leaf_whnf = _alloc_u32(self.leaf_cap)
-        #: A leaf's inferred type (0 = not yet), and the `check_gen` under
-        #: which its reference check ran.
-        self.leaf_infer = _alloc_u32(self.leaf_cap)
-        self.leaf_checked = _alloc_u32(self.leaf_cap)
-        #: Delta-unfolded handle for a constant leaf (0 = uncached, -1 = none).
-        self.leaf_delta = _alloc_i32(self.leaf_cap)
-        #: Stripped delta-unfold body for an applied constant leaf:
-        #: 0 = uncached, -1 = none, else `(arity << 32) | body_handle` after
-        #: peeling all leading `Lambda` binders without importing their types.
-        self.leaf_delta_body = _alloc_words(self.leaf_cap)
-        #: Collision chain for unmanaged `_content_head` leaf interning.
-        self.leaf_next = _alloc_u32(self.leaf_cap)
-        #: Union-find parent handle for proven-def-eq leaves (0 = root).
-        self.leaf_eqv = _alloc_u32(self.leaf_cap)
-        #: Packed classification flags & definition hint (`_LF_*`).
-        self.leaf_head_kind = _alloc_u32(self.leaf_cap)
-        #: Per-leaf bitmask of argument positions (0..61) whose domain lives
-        #: in `Prop`, with `_PROP_MASK_DONE` (bit 62) marking computed entries.
-        self.leaf_prop_mask = _alloc_words(self.leaf_cap)
+        self.leaf_cap = 0
+        self.leaf_meta = lltype.nullptr(_U32_ARRAY)
+        self.leaf_whnf = lltype.nullptr(_U32_ARRAY)
+        self.leaf_infer = lltype.nullptr(_U32_ARRAY)
+        self.leaf_checked = lltype.nullptr(_U32_ARRAY)
+        self.leaf_delta = lltype.nullptr(_I32_ARRAY)
+        self.leaf_delta_body = lltype.nullptr(_SIGNED_ARRAY)
+        self.leaf_next = lltype.nullptr(_U32_ARRAY)
+        self.leaf_eqv = lltype.nullptr(_U32_ARRAY)
+        self.leaf_head_kind = lltype.nullptr(_U32_ARRAY)
+        self.leaf_prop_mask = lltype.nullptr(_SIGNED_ARRAY)
+        self._alloc_leaves(1 << 10)
         #: Flat array for small bound-variable leaf handles (`id < 256`).
         self._bvar_arr = _alloc_words(_BVAR_ARR_LEN)
         self._bvar_max = 0
@@ -245,7 +233,9 @@ class TermStore(object):
         self.infos = [None] * 1024
         self.ninfos = 0
         self.names = [Name.ANONYMOUS] * 64
-        self.nnames = 0
+        # Slot 0 is reserved for `Name.ANONYMOUS` so warm-mode `KIND_LET`
+        # records can store `info=0` without consuming fast `_PROJ_OVF_NAME` IDs.
+        self.nnames = 1
         self._name_ids = name_dict()
         self._proj_overflow = []
         self._bvar_leaves = {}
@@ -323,6 +313,59 @@ class TermStore(object):
             _free_words(self.table)
             self.table = lltype.nullptr(_SIGNED_ARRAY)
 
+    def _alloc_leaves(self, cap):
+        self.leaf_cap = cap
+        self.leaf_meta = _alloc_u32_uninit(cap)
+        self.leaf_whnf = _alloc_u32(cap)
+        self.leaf_infer = _alloc_u32(cap)
+        self.leaf_checked = _alloc_u32(cap)
+        self.leaf_delta = _alloc_i32(cap)
+        self.leaf_delta_body = _alloc_words(cap)
+        self.leaf_next = _alloc_u32(cap)
+        self.leaf_eqv = _alloc_u32(cap)
+        self.leaf_head_kind = _alloc_u32(cap)
+        self.leaf_prop_mask = _alloc_words(cap)
+
+    def _free_leaves(self):
+        if self.leaf_meta:
+            _free_u32(self.leaf_meta)
+            self.leaf_meta = lltype.nullptr(_U32_ARRAY)
+        if self.leaf_whnf:
+            _free_u32(self.leaf_whnf)
+            self.leaf_whnf = lltype.nullptr(_U32_ARRAY)
+        if self.leaf_infer:
+            _free_u32(self.leaf_infer)
+            self.leaf_infer = lltype.nullptr(_U32_ARRAY)
+        if self.leaf_checked:
+            _free_u32(self.leaf_checked)
+            self.leaf_checked = lltype.nullptr(_U32_ARRAY)
+        if self.leaf_delta:
+            _free_i32(self.leaf_delta)
+            self.leaf_delta = lltype.nullptr(_I32_ARRAY)
+        if self.leaf_delta_body:
+            _free_words(self.leaf_delta_body)
+            self.leaf_delta_body = lltype.nullptr(_SIGNED_ARRAY)
+        if self.leaf_next:
+            _free_u32(self.leaf_next)
+            self.leaf_next = lltype.nullptr(_U32_ARRAY)
+        if self.leaf_eqv:
+            _free_u32(self.leaf_eqv)
+            self.leaf_eqv = lltype.nullptr(_U32_ARRAY)
+        if self.leaf_head_kind:
+            _free_u32(self.leaf_head_kind)
+            self.leaf_head_kind = lltype.nullptr(_U32_ARRAY)
+        if self.leaf_prop_mask:
+            _free_words(self.leaf_prop_mask)
+            self.leaf_prop_mask = lltype.nullptr(_SIGNED_ARRAY)
+        self.leaf_cap = 0
+
+    def _shrink_leaves(self, cap):
+        self._free_leaves()
+        self._alloc_leaves(cap)
+        self.leaves = [PROP] * cap
+        self.leaf_decl = [None] * cap
+        self.nleaves = 0
+
     def _forget(self):
         """Clear used slots in GC-managed side tables in place, avoiding
         re-allocating `leaves`/`leaf_decl`/`infos`/`names` on every epoch reset."""
@@ -345,16 +388,16 @@ class TermStore(object):
                 i += 1
         self.ninfos = 0
         nnames = self.nnames
-        if nnames > 0:
+        if nnames > 1:
             names = self.names
             if len(names) > 4096 and nnames * 8 < len(names):
                 self.names = [Name.ANONYMOUS] * 256
             else:
-                i = 0
+                i = 1
                 while i < nnames:
                     names[i] = Name.ANONYMOUS
                     i += 1
-            self.nnames = 0
+            self.nnames = 1
             self._name_ids.clear()
         if self._proj_overflow:
             self._proj_overflow = []
@@ -395,18 +438,31 @@ class TermStore(object):
                 self._call_epoch = 1
             else:
                 self._call_epoch += 1
+        if self._spine_cap > 16384:
+            _free_u32(self._spine_buf)
+            self._spine_buf = lltype.nullptr(_U32_ARRAY)
+            self._spine_cap = 4096
+            self._spine_buf = _alloc_u32_uninit(4096)
         self._spine_top = 0
+        if self._subst_cap > 16384:
+            _free_u32(self._subst_stack)
+            self._subst_stack = lltype.nullptr(_U32_ARRAY)
+            self._subst_cap = 4096
+            self._subst_stack = _alloc_u32_uninit(4096)
         self._subst_top = 0
         leaves = self.nleaves
-        _zero_u32(self.leaf_whnf, leaves)
-        _zero_u32(self.leaf_infer, leaves)
-        _zero_u32(self.leaf_checked, leaves)
-        _zero_i32(self.leaf_delta, leaves)
-        _zero_words(self.leaf_delta_body, leaves)
-        _zero_u32(self.leaf_next, leaves)
-        _zero_u32(self.leaf_eqv, leaves)
-        _zero_u32(self.leaf_head_kind, leaves)
-        _zero_words(self.leaf_prop_mask, leaves)
+        if self.leaf_cap > 16384 and leaves * 8 < self.leaf_cap:
+            self._shrink_leaves(2048)
+        else:
+            _zero_u32(self.leaf_whnf, leaves)
+            _zero_u32(self.leaf_infer, leaves)
+            _zero_u32(self.leaf_checked, leaves)
+            _zero_i32(self.leaf_delta, leaves)
+            _zero_words(self.leaf_delta_body, leaves)
+            _zero_u32(self.leaf_next, leaves)
+            _zero_u32(self.leaf_eqv, leaves)
+            _zero_u32(self.leaf_head_kind, leaves)
+            _zero_words(self.leaf_prop_mask, leaves)
         if self._bvar_max > 0:
             _zero_words(self._bvar_arr, self._bvar_max)
             self._bvar_max = 0
@@ -505,18 +561,13 @@ class TermStore(object):
             return
         self._freed = True
         self._free_records()
-        _free_u32(self._spine_buf)
-        _free_u32(self._subst_stack)
-        _free_u32(self.leaf_meta)
-        _free_u32(self.leaf_whnf)
-        _free_u32(self.leaf_infer)
-        _free_u32(self.leaf_checked)
-        _free_i32(self.leaf_delta)
-        _free_words(self.leaf_delta_body)
-        _free_u32(self.leaf_next)
-        _free_u32(self.leaf_eqv)
-        _free_u32(self.leaf_head_kind)
-        _free_words(self.leaf_prop_mask)
+        if self._spine_buf:
+            _free_u32(self._spine_buf)
+            self._spine_buf = lltype.nullptr(_U32_ARRAY)
+        if self._subst_stack:
+            _free_u32(self._subst_stack)
+            self._subst_stack = lltype.nullptr(_U32_ARRAY)
+        self._free_leaves()
         _free_words(self._bvar_arr)
         _free_words(self._lgen1_g)
         _free_words(self._lgen2_g)
@@ -1036,9 +1087,6 @@ class TermStore(object):
                 table[i] = (key << 20) | (idx + 1)
             idx += 1
 
-    def app(self, fn, arg):
-        return self.cons_app(fn, arg)
-
     def _cons_binder(self, kind, binder, a, b):
         if (a | b) >= self._other_limit:
             return self._cons_general_wide(kind, a, b, 0, binder)
@@ -1056,13 +1104,13 @@ class TermStore(object):
 
     @dont_inline
     def _cons_let_wide(self, name, a, pair):
-        return self._cons_general_wide(KIND_LET, a, pair, self._name_index(name))
+        nid = self._name_index(name) if self.record_nodes else 0
+        return self._cons_general_wide(KIND_LET, a, pair, nid)
 
     @dont_inline
     def _cons_let_miss(self, name, a, pair, key, i):
-        return self._cons_general_miss(
-            KIND_LET, a, pair, self._name_index(name), key, i,
-        )
+        nid = self._name_index(name) if self.record_nodes else 0
+        return self._cons_general_miss(KIND_LET, a, pair, nid, key, i)
 
     @always_inline
     def lam(self, binder, type, body):
@@ -1140,6 +1188,8 @@ class TermStore(object):
         self.names = new
 
     def _name_index(self, name):
+        if name.is_anonymous():
+            return 0
         i = self._name_ids.get(name, -1)
         if i >= 0:
             return i
@@ -1244,11 +1294,11 @@ class TermStore(object):
 
     def cached_handle(self, e):
         """Return the cached handle for ``e`` at `_store_gen`, or 0."""
+        if self._cow_mode:
+            return self._cached_handle_cow(e)
         c = e._cache
         if (c >> 32) == self._store_gen:
             return c & _TABLE_SLOT_MASK
-        if self._cow_mode:
-            return self._cached_handle_cow(e)
         return 0
 
     @always_inline

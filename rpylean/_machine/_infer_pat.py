@@ -357,11 +357,12 @@ def _install_infer_lambda_expected(machine_cls):
                         vc = store.instantiate(vc, fvar, 0)
                     exp_h = 0
                     if not tc.has_level_param():
-                        tc_c = tc._cache
-                        if (tc_c >> 32) == store._store_gen:
-                            exp_h = tc_c & _TABLE_SLOT_MASK
-                        elif store._cow_mode:
+                        if store._cow_mode:
                             exp_h = store._cached_handle_cow(tc)
+                        else:
+                            tc_c = tc._cache
+                            if (tc_c >> 32) == store._store_gen:
+                                exp_h = tc_c & _TABLE_SLOT_MASK
                     if exp_h != 0:
                         r = self._cheap_beta(self.infer_expected(vc, exp_h))
                         matched = (r == exp_h or self.def_eq(exp_h, r))
@@ -533,11 +534,12 @@ def _install_infer_lambda_expected(machine_cls):
                     if is_ast:
                         exp_h = 0
                         if not tcur.has_level_param():
-                            tc_c = tcur._cache
-                            if (tc_c >> 32) == store._store_gen:
-                                exp_h = tc_c & _TABLE_SLOT_MASK
-                            elif store._cow_mode:
+                            if store._cow_mode:
                                 exp_h = store._cached_handle_cow(tcur)
+                            else:
+                                tc_c = tcur._cache
+                                if (tc_c >> 32) == store._store_gen:
+                                    exp_h = tc_c & _TABLE_SLOT_MASK
                         if exp_h != 0:
                             r = self._cheap_beta(self.infer_expected(vcur, exp_h))
                             matched = (r == exp_h or self.def_eq(exp_h, r))

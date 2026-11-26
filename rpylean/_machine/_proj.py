@@ -254,12 +254,12 @@ class _ProjMixin(object):
             decl = self._leaf_decl(head, const)
             if decl is None or len(const.levels) != len(decl.levels):
                 break
-            wk = decl.kind
-            if not isinstance(wk, Definition):
+            kind = decl.kind
+            if not isinstance(kind, Definition):
                 break
-            cb = wk._ctor_body
+            cb = kind._ctor_body
             if cb is None:
-                cb = init_ctor_body(wk, self.tc.declarations)
+                cb = init_ctor_body(kind, self.tc.declarations)
             cm = cb.m
             if cm < 0 or cb.delegate_const is not None or cb.let_vals is not None:
                 break

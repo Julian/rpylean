@@ -22,6 +22,10 @@ from rpylean.objects import (
     LevelParam,
     LevelSucc,
     _CANON_BIT,
+    _canonical_const,
+    _canonical_sort,
+    _expr_id_hash,
+    _expr_is,
 )
 
 
@@ -75,19 +79,18 @@ def leaf_handle(j):
 
 # ---- Records --------------------------------------------------------------
 #
-# Five words per record: kind, three kind-specific fields, and `meta`,
-# which packs `loose_bvar_range << 1 | has_fvar` exactly as a
-# `Expr`'s `_packed` upper half does.
+# Four 32-bit words per record: word 0 packs `kind` (bits 0..2), `has_fvar`
+# (bit 3), and `loose_bvar_range` (bits 4..31); words 1-2 hold two
+# kind-specific fields (`F_A`, `F_B`); word 3 (`F_INFO`) packs `size` (top
+# 8 bits) and an auxiliary info/name index (low 24 bits).
 
 KIND_APP = 1      # a = fn, b = arg
-KIND_LAMBDA = 2   # a = binder type, b = body; info = the Binder
-KIND_FORALL = 3   # a = binder type, b = body; info = the Binder
-KIND_PROJ = 4     # a = struct, b = (name_id << 32) | field_index; info = name_id
-KIND_LET = 5      # a = type, b = PAIR(value, body); info = the let Name
+KIND_LAMBDA = 2   # a = binder type, b = body; info = 1-based Binder index
+KIND_FORALL = 3   # a = binder type, b = body; info = 1-based Binder index
+KIND_PROJ = 4     # a = struct, b = packed (name_id, field_index); info = name_id
+KIND_LET = 5      # a = type, b = PAIR(value, body); info = name_id
 KIND_PAIR = 6     # a = value, b = body (auxiliary to KIND_LET)
 
-REC_WORDS = 4
-F_KM = 0
 F_A = 1
 F_B = 2
 F_INFO = 3
@@ -378,14 +381,6 @@ _COW_OVF_BIT = 1 << 62
 _COW_GEN_MASK = 0x3FFFFFFF
 
 
-def _expr_is(a, b):
-    return a is b
-
-
-def _expr_id_hash(e):
-    return e.hash()
-
-
 def _make_cow_cache_class(name, cap, set_mask, dirty_cap, shift):
     """Import-time factory generating a monomorphic 4-way set-associative
     COW-free `Expr -> handle` cache with compile-time power-of-two sizing."""
@@ -572,10 +567,6 @@ _OR_NAME = Name.simple("or")
 #: finding out what is heavy.
 _OPEN_RECORDS = 1 << 17
 
-#: How many nodes make a term heavy: one whose type is inferred without
-#: substituting into it (see `Machine._infer_open`).
-_HEAVY = 256
-
 #: How many slots a `SubstMemo` may have. A substitution memo only
 #: pays for itself while a lookup is cheaper than redoing the work,
 #: which it stops being once the table has outgrown the caches.
@@ -588,36 +579,6 @@ _DIRTY_CAP = 4096
 #: The depths a `SubstMemo` remembers beyond what packs into a word.
 _WIDE_DEPTH_BITS = 24
 _WIDE_DEPTH = 1 << _WIDE_DEPTH_BITS
-
-
-def _canonical_const(const):
-    """
-    ``const`` with its universe levels in normal form, so constants at
-    equal universes written differently share one leaf.
-    """
-    if (const._packed & _CANON_BIT) != 0:
-        return const
-    levels = const.levels
-    n = len(levels)
-    normalized = None
-    i = 0
-    while i < n:
-        level = levels[i]
-        nl = level.normalize()
-        if nl is not level:
-            if normalized is None:
-                normalized = list(levels)
-            normalized[i] = nl
-        i += 1
-    return const if normalized is None else const.name.const(normalized)
-
-
-def _canonical_sort(sort):
-    """``sort`` with its level in normal form (see `_canonical_const`)."""
-    if (sort._packed & _CANON_BIT) != 0:
-        return sort
-    n = sort.level.normalize()
-    return sort if n is sort.level else n.sort()
 
 
 class _RawOpenTable(object):

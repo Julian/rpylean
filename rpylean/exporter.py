@@ -30,7 +30,7 @@ env and produces the same diagnostics as `rpylean ffi check Init`.
 """
 from __future__ import print_function
 
-from rpython.rlib.objectmodel import compute_identity_hash, not_rpython, r_dict, specialize
+from rpython.rlib.objectmodel import not_rpython, r_dict, specialize
 
 from rpylean.objects import (
     HINT_ABBREV,
@@ -65,9 +65,12 @@ from rpylean.objects import (
     Recursor,
     Sort,
     Theorem,
+    _expr_id_hash,
+    _expr_is,
     name_dict,
     syntactic_eq,
 )
+
 
 EXPORT_VERSION = "3.1.0"
 
@@ -92,14 +95,6 @@ def _expr_dict():
         return expr.hash()
 
     return r_dict(_eq, _hash)
-
-
-def _expr_is(a, b):
-    return a is b
-
-
-def _expr_id_hash(a):
-    return compute_identity_hash(a)
 
 
 def _collect_consts_into(expr, out, seen):

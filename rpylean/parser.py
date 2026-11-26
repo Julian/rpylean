@@ -200,7 +200,6 @@ class RefCountTable(object):
         return not (self == other)
 
 
-
 class ExportVersionError(ExportError):
     """
     The export file version doesn't match one we know how to parse.
@@ -1729,24 +1728,7 @@ def _make_chunk_fast(mode):
                                     )
                                 pos = np
                                 continue
-                if is_prescan:
-                    target.length = rc_len
-                    np = _try_prescan_compact_rare(line, pos, end, target)
-                    rc_data = target.data
-                    rc_len = target.length
-                    rc_cap = target.cap
-                    if np >= 0:
-                        pos = np
-                        continue
-                else:
-                    rr = _try_parse_compact_rare(line, pos, end, target)
-                    if rr >= 0:
-                        pos = rr >> 1
-                        if (rr & 1) and stop_on_decl:
-                            return pos
-                        continue
-                break
-            if w0 == _W8_FORALL_0:
+            elif w0 == _W8_FORALL_0:
                 # {"forallE":{"binderInfo":"...","body":B,"name":N,"type":T},"ie":E}
                 if (pos + 26 <= end
                         and _load_u64(line, pos + 8) == _W8_FORALL_1
@@ -1793,7 +1775,7 @@ def _make_chunk_fast(mode):
                                 pos = np
                                 continue
                 break
-            if is_prescan and (w6 == _W6_IN or w6 == _W6_IL):
+            elif is_prescan and (w6 == _W6_IN or w6 == _W6_IL):
                 # Name / Level lines have zero expr definitions and zero expr refs.
                 pos = _find_nl(line, pos + 6, end)
                 continue
@@ -3042,6 +3024,17 @@ def _prescan_line_general(cursor, counts):
     counts.ensure(eidx)
 
 
+def _drain_hook(target, hook, n):
+    """Feed any newly-registered declarations to ``hook``, returning ``(n, aborted)``."""
+    decls = target.declarations
+    total = len(decls)
+    while n < total:
+        if hook.on_declaration(decls[n]):
+            return n, True
+        n += 1
+    return n, False
+
+
 def _make_stream_driver(prescan):
     """Import-time factory generating both 256KB raw-buffer chunk-streaming loops
     (``_consume_stream`` for `EnvironmentBuilder.consume`, ``_prescan_stream``
@@ -3066,10 +3059,9 @@ def _make_stream_driver(prescan):
                         else:
                             parse_cursor(cursor, target)
                             if hook is not None:
-                                while n < len(target.declarations):
-                                    if hook.on_declaration(target.declarations[n]):
-                                        return
-                                    n += 1
+                                n, aborted = _drain_hook(target, hook, n)
+                                if aborted:
+                                    return
                     return
                 if tail:
                     chunk = tail + chunk
@@ -3101,10 +3093,9 @@ def _make_stream_driver(prescan):
                             parse_cursor_general(cursor, target)
                         pos = nl + 1
                     if not prescan and hook is not None:
-                        while n < len(target.declarations):
-                            if hook.on_declaration(target.declarations[n]):
-                                return
-                            n += 1
+                        n, aborted = _drain_hook(target, hook, n)
+                        if aborted:
+                            return
                 if pos < clen:
                     tail = chunk[pos:]
         fd = -1
@@ -3159,10 +3150,9 @@ def _make_stream_driver(prescan):
                                 cursor.reset(tail, 0, end)
                                 parse_cursor_general(cursor, target)
                             if hook is not None:
-                                while n < len(target.declarations):
-                                    if hook.on_declaration(target.declarations[n]):
-                                        return
-                                    n += 1
+                                n, aborted = _drain_hook(target, hook, n)
+                                if aborted:
+                                    return
                     return
                 clen = rem + got
                 last_nl = _rfind_nl(buf, rem, clen)
@@ -3199,10 +3189,9 @@ def _make_stream_driver(prescan):
                             parse_cursor_general(cursor, target)
                         pos = nl_next
                     if not prescan and hook is not None:
-                        while n < len(target.declarations):
-                            if hook.on_declaration(target.declarations[n]):
-                                return
-                            n += 1
+                        n, aborted = _drain_hook(target, hook, n)
+                        if aborted:
+                            return
                 rem = clen - pos
                 if rem > 0:
                     if rem <= pos:
