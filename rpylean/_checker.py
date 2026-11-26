@@ -8,6 +8,7 @@ import os
 
 from rpython.rlib import debug, rgc
 from rpython.rlib.objectmodel import we_are_translated
+from rpython.rlib.rarithmetic import ovfcheck
 
 from rpylean import _gcstats, _parallel, _progress
 from rpylean._pretty import name_tokens
@@ -86,7 +87,11 @@ def _parse_bytes(s):
         end = len(scaled) - 1
         assert end >= 0
         scaled = scaled[:end]
-    return _pos_int(s, scaled) * multiplier
+    base = _pos_int(s, scaled)
+    try:
+        return ovfcheck(base * multiplier)
+    except OverflowError:
+        raise UsageError("Invalid threshold: %s" % (s,))
 
 
 def _pos_int(orig, n):
@@ -106,8 +111,9 @@ def _write_progress_heap_dump(stderrw, directory="/tmp"):
     Swallows ``OSError`` (e.g. a read-only ``/tmp`` inside a sandbox) so a
     progress signal never crashes an in-flight type check.
     """
-    heap_path = directory + "/rpylean-heap.dump"
-    typeids_path = directory + "/rpylean-typeids.z"
+    pid = os.getpid()
+    heap_path = "%s/rpylean-heap-%d.dump" % (directory, pid)
+    typeids_path = "%s/rpylean-typeids-%d.z" % (directory, pid)
     fd = -1
     try:
         fd = os.open(
@@ -414,6 +420,7 @@ class _ParallelChecker(_BaseChecker):
                 return self._finish_inflight(is_final=True)
             return False
         finally:
+            self._resume_parent_gc()
             self._restore_cow()
 
     def _resume_parent_gc(self):
@@ -427,9 +434,9 @@ class _ParallelChecker(_BaseChecker):
                 _parallel.abort_parallel_batch(self._inflight)
                 self._inflight = None
                 self._inflight_batch = None
-            self._resume_parent_gc()
             self._batch = []
         finally:
+            self._resume_parent_gc()
             self._restore_cow()
 
     def _start_batch(self):
@@ -591,7 +598,11 @@ class _CheckRun(object):
         self.stdoutw = stdoutw
         self.stderrw = stderrw
 
-        self.max_fail = int(args.options["max-fail"] or "0")
+        raw_max_fail = args.options["max-fail"]
+        self.max_fail = (
+            _pos_int(raw_max_fail, raw_max_fail)
+            if raw_max_fail is not None else 0
+        )
         self.max_wall_time = _parse_seconds(
             args.options["max-wall-time-per-decl"],
         )

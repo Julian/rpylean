@@ -500,7 +500,11 @@ class _DefEqMixin(object):
 
     def _try_lazy_delta(self, h1, h2):
         store = self.store
+        tc = self.tc
+        has_limits = tc.has_limits
         for _ in range(self._LAZY_DELTA_MAX_ITER):
+            if has_limits:
+                tc.tick_wall_time()
             if h1 == h2:
                 return _LD_TRUE
             peeled = False
@@ -618,7 +622,7 @@ class _DefEqMixin(object):
                     h2 = self.whnf_core(new2)
                     continue
 
-            if hint1 >= 0 and self._same_const(head1, head2):
+            if hint1 != HINT_ABBREV and self._same_const(head1, head2):
                 # Short-circuit `Bool.and`/`Bool.or` when the first argument
                 # is already a concrete Bool or boolean combinator, instead of
                 # comparing potentially expensive discarded second arguments.
@@ -906,14 +910,18 @@ class _DefEqMixin(object):
                 return True
             if store.loose_bvar_range(b1) == 0 and store.loose_bvar_range(b2) == 0:
                 return self.def_eq(b1, b2)
-            fvar = self.fvar_for(h1)
-            return self.def_eq(
+            fvar = self._open_fvar(h1, store.field_a(h1))
+            res = self.def_eq(
                 store.instantiate(b1, fvar, 0),
                 store.instantiate(b2, fvar, 0),
             )
+            self._close_fvar(fvar)
+            return res
         fvars = []
         while store.kind(h1) == kind and store.kind(h2) == kind:
             if h1 == h2 and not self._def_eq_hooked:
+                if len(fvars) > 0:
+                    self._close_fvars(fvars)
                 return True
             d1 = store.field_a(h1)
             d2 = store.field_a(h2)
@@ -936,20 +944,27 @@ class _DefEqMixin(object):
                         d2 = store.instantiate_multi_rev(d2, fvars, nf, 0)
             if not same_d or self._def_eq_hooked:
                 if not self.def_eq(d1, d2):
+                    if nf > 0:
+                        self._close_fvars(fvars)
                     return False
             nxt1 = store.field_b(h1)
             nxt2 = store.field_b(h2)
             if nxt1 == nxt2 and not self._def_eq_hooked:
+                if nf > 0:
+                    self._close_fvars(fvars)
                 return True
             if (store.loose_bvar_range(nxt1) == 0
                     and store.loose_bvar_range(nxt2) == 0):
                 if nf > 0:
+                    self._close_fvars(fvars)
                     fvars = []
             else:
-                fvars.append(self.fvar_for_domain(h1, d1))
+                fvars.append(self._open_fvar(h1, d1))
             h1 = nxt1
             h2 = nxt2
         if h1 == h2 and not self._def_eq_hooked:
+            if len(fvars) > 0:
+                self._close_fvars(fvars)
             return True
         nf = len(fvars)
         if nf > 0:
@@ -957,6 +972,9 @@ class _DefEqMixin(object):
                 h1 = store.instantiate_multi_rev(h1, fvars, nf, 0)
             if store.loose_bvar_range(h2) > 0:
                 h2 = store.instantiate_multi_rev(h2, fvars, nf, 0)
+            res = self.def_eq(h1, h2)
+            self._close_fvars(fvars)
+            return res
         return self.def_eq(h1, h2)
 
     def try_eta_expand(self, h1, h2):

@@ -2775,3 +2775,87 @@ class TestJointCheckAndInferExpected(object):
                 m.infer(h_bad, True)
         finally:
             tc.free()
+
+    def test_store_infos_one_based_and_anon_fvar_roundtrip(self):
+        from rpylean.machine import TermStore
+        from rpylean._machine._store import _ANON_BINDER
+        from rpylean.objects import FVar
+
+        store = TermStore(None, capacity=16)
+        try:
+            xh = store.import_term(x.const())
+            yh = store.import_term(y.const())
+            b_named = x.binder(type=NAT)
+            h_named = store.lam(b_named, xh, store.bvar(0))
+            h_anon = store.lam(None, yh, store.bvar(0))
+            assert store.binder_of(h_named).name.syntactic_eq(x)
+            assert store.binder_of(h_anon) is _ANON_BINDER
+
+            # Exported anonymous FVar registers in _fvar_uid so re-import round-trips.
+            fv = store._new_anon_fvar_leaf()
+            exported = store.export_term(fv)
+            assert isinstance(exported, FVar)
+            assert store.import_term(exported) == fv
+
+            # instantiate_multi_ctx with empty subst list returns h unchanged.
+            assert store.instantiate_multi_ctx(h_named, [], 0) == h_named
+        finally:
+            store.free()
+
+    def test_fvar_open_prevents_capture_in_def_eq_binders(self):
+        from rpylean.environment import Environment, TypeChecker
+        from rpylean.objects import Definition, HINT_ABBREV
+
+        # `def g (a : Nat) := pair (fun x : Nat => x) (fun _ : Nat => a)`
+        # When `def_eq` compares `(fun a => pair (fun x => x) (fun _ => a))` with
+        # `(fun a => pair (fun x => x) (fun x => x))`, opening the inner
+        # `fun x => x` while an outer FVar with the same binder record is open
+        # must never reuse an active FVar and conflate `fun _ => a` with `fun x => x`.
+        nat_decl = Name.simple("Nat").inductive(type=TYPE)
+        id_lam = fun(x.binder(type=NAT))(b0)
+        pair_decl = Name.simple("pair").axiom(
+            type=forall(x.binder(type=forall(y.binder(type=NAT))(NAT)))(
+                forall(y.binder(type=forall(x.binder(type=NAT))(NAT)))(NAT),
+            ),
+        )
+        # Outer def: `wrap a := (fun _ : Nat => a)`
+        wrap_decl = Name.simple("wrap").definition(
+            type=forall(x.binder(type=NAT))(forall(y.binder(type=NAT))(NAT)),
+            value=fun(x.binder(type=NAT))(fun(y.binder(type=NAT))(b1)),
+            hint=HINT_ABBREV,
+        )
+        env = Environment.having([nat_decl, pair_decl, wrap_decl])
+        tc = TypeChecker(env, None)
+        try:
+            m = tc.machine
+            store = m.store
+            h_id = store.import_term(id_lam)
+            # Pre-open `h_id` directly via `_open_fvar` to simulate `fv_id` active on stack.
+            fv = m._open_fvar(h_id, store.field_a(h_id))
+            try:
+                const_fv = store.lam(x.binder(type=NAT), store.field_a(h_id), fv)
+                assert not m.def_eq(h_id, const_fv)
+            finally:
+                m._close_fvar(fv)
+            # After closing, `fvar_for_domain` reuses `fv` (no leak of `_LF_FVAR_OPEN`).
+            assert m.fvar_for_domain(h_id, store.field_a(h_id)) == fv
+        finally:
+            tc.free()
+
+    def test_cow_identity_levels_does_not_mutate_name_level_cache(self):
+        from rpylean.machine import TermStore
+        from rpylean.objects import LevelParam
+
+        u = Name.simple("fresh_cow_u")
+        assert u._level_cache is None
+        u_param = LevelParam(u)
+        decl = Name.simple("PolyId").axiom(levels=[u], type=u_param.sort())
+        const = decl.name.const([u_param])
+        store = TermStore(None, capacity=16)
+        store.cow_mode = True
+        try:
+            h = store.import_const_term(const, decl, decl.type)
+            assert store.export_term(h).syntactic_eq(u_param.sort())
+            assert u._level_cache is None
+        finally:
+            store.free()

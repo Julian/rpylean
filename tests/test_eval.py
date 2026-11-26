@@ -463,3 +463,70 @@ def test_unused_binders_bvar_closure_and_canon_bit():
     s_can = _canonical_sort(s_raw)
     assert syntactic_eq(s_can, u1.sort())
     assert (s_can._packed & _CANON_BIT) != 0
+
+
+def test_eval_shl_overflow_proj_validation_and_succ_peeling():
+    import pytest
+    from rpylean._eval import CodeCache, _EvalBail, eval_whnf, lookup_env
+    from rpylean.objects import Proj
+    from rpython.rlib.rarithmetic import LONG_BIT
+    from rpython.rlib.rbigint import rbigint
+
+    env = _bool_nat_env()
+    shl = Name.from_str("Nat.shiftLeft").const()
+    # Boundary shifts near signed word limit must match exact bigint arithmetic.
+    for a_int, b_int in [
+        (1, LONG_BIT - 3),
+        (1, LONG_BIT - 2),
+        (1, LONG_BIT - 1),
+        (1, LONG_BIT),
+        ((1 << (LONG_BIT - 4)), 3),
+        ((1 << (LONG_BIT - 4)), 4),
+    ]:
+        expected = LitNat(rbigint.fromint(a_int).lshift(b_int))
+        got = _eval(env, shl.app(LitNat.int(a_int), LitNat.int(b_int)))
+        assert syntactic_eq(got, expected), (a_int, b_int, got, expected)
+
+    # Peeling Nat.succ chains in eval_closed_scalar
+    succ = Name.from_str("Nat.succ").const()
+    zero = Name.from_str("Nat.zero").const()
+    add = _NAT_ADD.const()
+    assert syntactic_eq(_eval(env, succ.app(succ.app(zero))), LitNat.int(2))
+    assert syntactic_eq(
+        _eval(env, succ.app(add.app(LitNat.int(10), LitNat.int(31)))),
+        LitNat.int(42),
+    )
+
+    # lookup_env with None or out-of-range index bails cleanly
+    with pytest.raises(_EvalBail):
+        lookup_env(None, 0)
+
+    # KProj rejects wrong structure name and negative field index
+    s1 = Name.simple("S1")
+    s2 = Name.simple("S2")
+    s1_mk = s1.child("mk").constructor(
+        type=forall(Name.simple("a").binder(NAT))(s1.const()),
+        num_params=0, num_fields=1, cidx=0, induct=s1,
+    )
+    s1_ind = s1.inductive(type=TYPE, constructors=[s1_mk], ctor_names=[s1_mk.name])
+    s2_mk = s2.child("mk").constructor(
+        type=forall(Name.simple("a").binder(NAT))(s2.const()),
+        num_params=0, num_fields=1, cidx=0, induct=s2,
+    )
+    s2_ind = s2.inductive(type=TYPE, constructors=[s2_mk], ctor_names=[s2_mk.name])
+    env2 = _bool_nat_env(extra=[s1_ind, s1_mk, s2_ind, s2_mk])
+    cache = CodeCache(env2.declarations)
+    tc = TypeChecker(env2, None)
+    try:
+        # Correct struct projection succeeds
+        ok_code = cache.compile_expr(Proj(s1, 0, s1_mk.name.const().app(LitNat.int(7))), None)
+        assert eval_whnf(ok_code, cache, tc).n == 7
+        # Mismatched struct name bails cleanly
+        bad_struct = cache.compile_expr(Proj(s2, 0, s1_mk.name.const().app(LitNat.int(7))), None)
+        with pytest.raises(_EvalBail):
+            eval_whnf(bad_struct, cache, tc)
+        # Negative field_index bails at compile time
+        with pytest.raises(_EvalBail):
+            cache.compile_expr(Proj(s1, -1, s1_mk.name.const().app(LitNat.int(7))), None)
+    finally:
+        tc.free()

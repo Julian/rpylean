@@ -65,8 +65,10 @@ RPY_EXTERN long rpylean_grow_stack(long wanted, char **argv) {
     current = limit.rlim_cur;
     if (current == RLIM_INFINITY || current >= (rlim_t)wanted)
         return wanted;
-    if (getenv("RPYLEAN_STACK_GROWN") != NULL)
+    if (getenv("RPYLEAN_STACK_GROWN") != NULL) {
+        unsetenv("RPYLEAN_STACK_GROWN");
         return (long)current;
+    }
 
     target = (rlim_t)wanted;
     if (limit.rlim_max != RLIM_INFINITY && limit.rlim_max < target)

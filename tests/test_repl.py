@@ -142,3 +142,33 @@ class TestDispatch(object):
         assert dispatch(env, "first", BytesIO(), stdoutw, stderrw) == 0
         assert "unknown declaration Missing" in out.getvalue().decode("utf-8")
         assert err.getvalue() == ""
+
+    def test_dispatch_handles_leading_whitespace_tabs_and_blank(self):
+        a_decl = Name.simple("a").axiom(type=NAT)
+        env = Environment.having([a_decl])
+
+        out, err, stdoutw, stderrw = _writers()
+        assert dispatch(env, "  \tprint\ta  ", BytesIO(), stdoutw, stderrw) == 0
+        assert out.getvalue().decode("utf-8") == "axiom a : Nat\n"
+        assert err.getvalue() == ""
+
+        out, err, stdoutw, stderrw = _writers()
+        assert dispatch(env, "   \t  ", BytesIO(), stdoutw, stderrw) == 0
+        assert out.getvalue() == "" and err.getvalue() == ""
+
+    def test_reduce_catches_kernel_error_and_names_handles_huge_int(self):
+        # Self-recursive def under a tight wall-time cap triggers WallTimeExceeded
+        # (a KernelError) in _whnf_miss, which `reduce` must catch and report.
+        loop_name = Name.simple("loop")
+        loop = loop_name.definition(type=NAT, value=loop_name.const())
+        env = Environment.having([loop])
+        env.max_wall_time = 1e-9
+
+        out, err, stdoutw, stderrw = _writers()
+        assert dispatch(env, "reduce loop", BytesIO(), stdoutw, stderrw) == 0
+        assert "wall-time limit exceeded" in err.getvalue().decode("utf-8")
+
+        out, err, stdoutw, stderrw = _writers()
+        assert dispatch(env, "names 99999999999999999999999999999", BytesIO(), stdoutw, stderrw) == 0
+        assert "loop" in out.getvalue().decode("utf-8")
+        assert err.getvalue() == ""

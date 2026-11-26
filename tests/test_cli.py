@@ -302,6 +302,28 @@ class TestFlag(object):
         assert "--flag" in err
         assert "A test flag." in err
 
+    def test_flag_rejects_equals_argument(self):
+        out, err = run(self.cli, ["prog", "bar", "--flag=no", "arg"], exit=1)
+        assert "Flag --flag does not take an argument" in err
+        assert out == ""
+
+    def test_unknown_command_without_default_raises_usage(self):
+        out, err = run(self.cli, ["prog", "nope"], exit=1)
+        assert "Unknown command: nope" in err
+        assert out == ""
+
+    def test_subcli_help_includes_shared_options(self):
+        cli = CLI()
+        grp = cli.subcli("grp", help="Group help.", options=[("prefix", "Path prefix.")])
+
+        @grp.subcommand([], help="Leaf.")
+        def leaf(self, args, stdin, stdout, stderr):
+            return 0
+
+        out, err = run(cli, ["prog", "grp", "--help"], exit=0)
+        assert "--prefix" in err and "Path prefix." in err
+        assert out == ""
+
 
 class TestJitOption(object):
     cli = CLI()
@@ -511,6 +533,35 @@ class TestCheckCLI(object):
         assert err == ""
         assert '{"def":' in out
         assert '"str":"P"' in out
+
+    def test_dump_missing_decl_and_directory_exit_cleanly(self, tmpdir):
+        export = tmpdir.join("ok.ndjson")
+        export.write('{"meta":{"format":{"version":"3.1.0"}}}\n')
+        out, err = run(rpylean_cli, ["rpylean", "dump", str(export), "Missing"], exit=1)
+        assert out == ""
+        assert "Missing does not exist" in err
+
+        out, err = run(rpylean_cli, ["rpylean", "dump", str(tmpdir)], exit=1)
+        assert out == ""
+        assert "Could not read" in err
+
+    def test_check_invalid_max_fail_and_bytes_overflow(self, tmpdir):
+        export = tmpdir.join("ok.ndjson")
+        export.write('{"meta":{"format":{"version":"3.1.0"}}}\n')
+        for bad in ["abc", "-1"]:
+            out, err = run(
+                rpylean_cli,
+                ["rpylean", "check", "--max-fail", bad, str(export)],
+                exit=1,
+            )
+            assert out == ""
+            assert "Invalid threshold" in err
+        try:
+            _parse_bytes("9999999999999999999G")
+        except UsageError as err:
+            assert "Invalid threshold" in err.message
+        else:
+            assert False, "expected UsageError on overflow"
 
     def test_ffi_subcommands_require_module(self):
         for sub in ["check", "repl", "export"]:

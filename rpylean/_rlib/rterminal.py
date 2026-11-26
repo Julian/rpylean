@@ -7,8 +7,6 @@ be determined (the descriptor is a pipe or file, the platform lacks
 ``TIOCGWINSZ``, or the ``ioctl`` fails).
 """
 
-import sys
-
 from rpython.rtyper.lltypesystem import lltype, rffi
 from rpython.rtyper.tool import rffi_platform
 from rpython.translator.tool.cbuild import ExternalCompilationInfo
@@ -35,17 +33,13 @@ _WINSIZE = rffi.CStruct(
     ("ws_ypixel", rffi.USHORT),
 )
 
-if sys.platform == "darwin":
-    # `ioctl` is variadic; darwin needs the natural (non-variadic) arity.
-    _c_ioctl = rffi.llexternal(
-        "ioctl", [rffi.INT, rffi.UINT, rffi.VOIDP], rffi.INT,
-        compilation_info=_eci, save_err=rffi.RFFI_SAVE_ERRNO, natural_arity=2,
-    )
-else:
-    _c_ioctl = rffi.llexternal(
-        "ioctl", [rffi.INT, rffi.UINT, rffi.VOIDP], rffi.INT,
-        compilation_info=_eci, save_err=rffi.RFFI_SAVE_ERRNO,
-    )
+# `ioctl` is variadic (`int ioctl(int, unsigned long, ...)`). Passing
+# `natural_arity=2` matches the C ABI on platforms (e.g. macOS arm64) where
+# variadic arguments are passed on the stack.
+_c_ioctl = rffi.llexternal(
+    "ioctl", [rffi.INT, rffi.ULONG, rffi.VOIDP], rffi.INT,
+    compilation_info=_eci, save_err=rffi.RFFI_SAVE_ERRNO, natural_arity=2,
+)
 
 
 def terminal_width(fd):
@@ -57,7 +51,7 @@ def terminal_width(fd):
         return -1
     ws = lltype.malloc(_WINSIZE, flavor="raw")
     try:
-        rc = _c_ioctl(fd, rffi.cast(rffi.UINT, _TIOCGWINSZ),
+        rc = _c_ioctl(fd, rffi.cast(rffi.ULONG, _TIOCGWINSZ),
                       rffi.cast(rffi.VOIDP, ws))
         if rc != 0:
             return -1

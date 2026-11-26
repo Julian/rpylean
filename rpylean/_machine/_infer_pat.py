@@ -118,7 +118,6 @@ class _InferPatMixin(object):
         store = self.store
         prev_np = self._saw_nonperm
         self._saw_nonperm = False
-        has_fv = store.has_fvar(h) or store.has_fvar(expected)
         vbody = store.field_b(h)
         tbody = store.field_b(expected)
         if (store.kind(vbody) != KIND_LAMBDA
@@ -130,9 +129,7 @@ class _InferPatMixin(object):
             tb_open = store.loose_bvar_range(tbody) > 0
             fvar = 0
             if vb_open or tb_open:
-                fvar = self.fvar_for_domain(h, domain)
-                if self._fvar_reused and has_fv:
-                    fvar = self._fresh_fvar(h, domain)
+                fvar = self._open_fvar(h, domain)
                 if vb_open:
                     vbody = store.instantiate(vbody, fvar, 0)
                 if tb_open:
@@ -144,6 +141,8 @@ class _InferPatMixin(object):
                 if fvar != 0:
                     r = store.bind_fvar(r, fvar, 0)
                 t = store.cons(KIND_FORALL, domain, r, store.info(h))
+            if fvar != 0:
+                self._close_fvar(fvar)
         else:
             records = []
             fvars = []
@@ -163,9 +162,7 @@ class _InferPatMixin(object):
                 else:
                     domain = orig_d
                 self._ensure_sort(domain, True)
-                fvar = self.fvar_for_domain(vcur, domain)
-                if self._fvar_reused and has_fv:
-                    fvar = self._fresh_fvar(vcur, domain)
+                fvar = self._open_fvar(vcur, domain)
                 records.append(vcur)
                 fvars.append(fvar)
                 vcur = store.field_b(vcur)
@@ -186,6 +183,7 @@ class _InferPatMixin(object):
                     r = store.cons(KIND_FORALL, store.field_a(rec), r, store.info(rec))
                     i -= 1
                 t = r
+            self._close_fvars(fvars)
         child_np = self._saw_nonperm
         self._saw_nonperm = prev_np or child_np
         if t != expected or not store.has_fvar(expected):
@@ -355,10 +353,7 @@ def _install_infer_lambda_expected(machine_cls):
                 if is_ast and tc_closed:
                     fvar = 0
                     if store.loose_bvar_range(vc) > 0:
-                        fvar = self.fvar_for_domain(h, domain)
-                        if self._fvar_reused and (
-                                store.has_fvar(h) or tc.has_fvar()):
-                            fvar = self._fresh_fvar(h, domain)
+                        fvar = self._open_fvar(h, domain)
                         vc = store.instantiate(vc, fvar, 0)
                     exp_h = 0
                     if not tc.has_level_param():
@@ -400,11 +395,7 @@ def _install_infer_lambda_expected(machine_cls):
                             tb_needs_fv = False
                     fvar = 0
                     if vb_open or tb_needs_fv:
-                        fvar = self.fvar_for_domain(h, domain)
-                        if self._fvar_reused and (
-                                store.has_fvar(h)
-                                or (exp_body != 0 and store.has_fvar(exp_body))):
-                            fvar = self._fresh_fvar(h, domain)
+                        fvar = self._open_fvar(h, domain)
                         if vb_open:
                             vc = store.instantiate(vc, fvar, 0)
                         if tb_needs_fv:
@@ -416,20 +407,11 @@ def _install_infer_lambda_expected(machine_cls):
                     total = 1 + exp_n
                     store.ensure_spine_room(total)
                     buf = store._spine_buf
-                    has_fv = (
-                        store.has_fvar(h)
-                        or (tc.has_fvar() if is_ast else store.has_fvar(exp_pat))
-                    )
                     j = 0
                     while j < exp_n:
-                        a = _s32(buf[exp_start + j])
-                        if not has_fv and store.has_fvar(a):
-                            has_fv = True
-                        buf[smark + 1 + j] = _u32(a)
+                        buf[smark + 1 + j] = buf[exp_start + j]
                         j += 1
-                    fvar = self.fvar_for_domain(h, domain)
-                    if self._fvar_reused and has_fv:
-                        fvar = self._fresh_fvar(h, domain)
+                    fvar = self._open_fvar(h, domain)
                     buf[smark] = _u32(fvar)
                     store._spine_top = smark + total
                     matched = False
@@ -469,6 +451,8 @@ def _install_infer_lambda_expected(machine_cls):
                                     matched = self.def_eq(exp_body, r)
                     finally:
                         store.unapp_pop(smark)
+                if fvar != 0:
+                    self._close_fvar(fvar)
                 child_np = self._saw_nonperm
                 self._saw_nonperm = prev_np or child_np
                 if matched:
@@ -493,16 +477,9 @@ def _install_infer_lambda_expected(machine_cls):
             total = k + exp_n
             store.ensure_spine_room(total)
             buf = store._spine_buf
-            has_fv = (
-                store.has_fvar(h)
-                or (dom_ast.has_fvar() if is_ast else store.has_fvar(exp_pat))
-            )
             j = 0
             while j < exp_n:
-                a = _s32(buf[exp_start + j])
-                if not has_fv and store.has_fvar(a):
-                    has_fv = True
-                buf[smark + k + j] = _u32(a)
+                buf[smark + k + j] = buf[exp_start + j]
                 j += 1
             store._spine_top = smark + total
             records = []
@@ -536,9 +513,7 @@ def _install_infer_lambda_expected(machine_cls):
                                     store.field_a(tcur), smark + k - m, m + exp_n, domain):
                                 break
                     self._ensure_sort(domain, True)
-                    fvar = self.fvar_for_domain(vcur, domain)
-                    if self._fvar_reused and has_fv:
-                        fvar = self._fresh_fvar(vcur, domain)
+                    fvar = self._open_fvar(vcur, domain)
                     records.append(vcur)
                     fvars.append(fvar)
                     m += 1
@@ -621,6 +596,7 @@ def _install_infer_lambda_expected(machine_cls):
                                 exp_body = store.instantiate_multi_buf(tcur, cur_start, cur_n, 0)
                                 matched = self.def_eq(exp_body, r)
             finally:
+                self._close_fvars(fvars)
                 store.unapp_pop(smark)
             child_np = self._saw_nonperm
             self._saw_nonperm = prev_np or child_np

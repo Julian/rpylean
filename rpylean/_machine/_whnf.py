@@ -298,8 +298,12 @@ class _WhnfMixin(object):
     @dont_inline
     def _whnf_miss(self, h):
         store = self.store
+        tc = self.tc
+        has_limits = tc.has_limits
         start = h
         while True:
+            if has_limits:
+                tc.tick_wall_time()
             h = self.whnf_core(h)
             if store.kind(h) == KIND_APP:
                 reduced = self.try_reduce_nat(h)

@@ -41,6 +41,7 @@ from rpylean._machine._ll import (
     _KIND_MASK,
     _LEAF_INFER_PROMOTE,
     _LEAF_INFER_SEEN,
+    _LF_FVAR_OPEN,
     _OPEN_RECORDS,
     _s32,
     _subst_level_fast,
@@ -62,20 +63,37 @@ class _InferMixin(object):
         return self.fvar_for_domain(h, self.store.field_a(h))
 
     def fvar_for_domain(self, h, domain):
+        """Non-scoped lookup/creation of the canonical FVar for ``(h, domain)``."""
+        fv = self._open_fvar(h, domain)
+        self._close_fvar(fv)
+        return fv
+
+    def _open_fvar(self, h, domain):
         """
-        The canonical free variable opening the binder record ``h``
-        when its domain, with the enclosing binders' variables
-        substituted in, is ``domain``.
+        Return the canonical free variable opening binder record ``h``
+        with substituted domain ``domain``, and mark it active
+        (`_LF_FVAR_OPEN`) until the matching `_close_fvar` / `_close_fvars`.
+
+        If the cached FVar is already actively open on an enclosing call
+        frame, allocate a fresh uncached FVar to prevent variable capture.
         """
+        store = self.store
         key = self._pair_key(h, domain)
         if key != 0:
             fv = self._fvars.get(key, 0)
             if fv != 0:
-                self.store.leaf_checked[leaf_index(fv)] = _u32(self.check_gen)
-                self._fvar_reused = True
+                j = leaf_index(fv)
+                hk = _s32(store.leaf_head_kind[j])
+                if (hk & _LF_FVAR_OPEN) == 0:
+                    store.leaf_checked[j] = _u32(self.check_gen)
+                    store.leaf_head_kind[j] = _u32(hk | _LF_FVAR_OPEN)
+                    return fv
+                fv = self._fresh_fvar(h, domain)
+                j = leaf_index(fv)
+                store.leaf_head_kind[j] = _u32(
+                    _s32(store.leaf_head_kind[j]) | _LF_FVAR_OPEN
+                )
                 return fv
-        self._fvar_reused = False
-        store = self.store
         if not store.record_nodes:
             fv = store._new_anon_fvar_leaf()
         else:
@@ -91,9 +109,28 @@ class _InferMixin(object):
         j = leaf_index(fv)
         store.leaf_infer[j] = _u32(domain)
         store.leaf_checked[j] = _u32(self.check_gen)
+        store.leaf_head_kind[j] = _u32(
+            _s32(store.leaf_head_kind[j]) | _LF_FVAR_OPEN
+        )
         if key != 0:
             self._fvars.set(key, fv)
         return fv
+
+    @always_inline
+    def _close_fvar(self, fv):
+        j = leaf_index(fv)
+        self.store.leaf_head_kind[j] = _u32(
+            _s32(self.store.leaf_head_kind[j]) & ~_LF_FVAR_OPEN
+        )
+
+    @always_inline
+    def _close_fvars(self, fvars):
+        hk = self.store.leaf_head_kind
+        i = len(fvars) - 1
+        while i >= 0:
+            j = leaf_index(fvars[i])
+            hk[j] = _u32(_s32(hk[j]) & ~_LF_FVAR_OPEN)
+            i -= 1
 
     def _fresh_fvar(self, h, domain):
         """Allocate a guaranteed-fresh free variable for binder ``h`` with
@@ -319,7 +356,7 @@ class _InferMixin(object):
                         ]
                         self._not_a_function(
                             self._materialize(head, ctx, chain), closed, i,
-                            fn_type,
+                            fn_type_whnf,
                         )
                     fn_type = fn_type_whnf
                 if check:
@@ -360,13 +397,14 @@ class _InferMixin(object):
             domain = self._materialize(store.field_a(e), ctx, chain)
             if check:
                 self._ensure_sort(domain, True)
-            fvar = self.fvar_for_domain(e, domain)
+            fvar = self._open_fvar(e, domain)
             records.append(e)
             domains.append(domain)
             fvars.append(fvar)
             chain = self._push(ctx, chain, fvar)
             e = store.field_b(e)
         r = self._cheap_beta(self._infer_open(e, ctx, chain, check))
+        self._close_fvars(fvars)
         n = len(fvars)
         self._pop(ctx, n)
         # Close the telescope back up as a Pi: the body type over all
@@ -382,13 +420,17 @@ class _InferMixin(object):
     def _infer_open_forall(self, h, ctx, chain, check):
         store = self.store
         levels = []
+        fvars = []
         e = h
         while store.kind(e) == KIND_FORALL:
             domain = self._materialize(store.field_a(e), ctx, chain)
             levels.append(self._ensure_sort(domain, check))
-            chain = self._push(ctx, chain, self.fvar_for_domain(e, domain))
+            fv = self._open_fvar(e, domain)
+            fvars.append(fv)
+            chain = self._push(ctx, chain, fv)
             e = store.field_b(e)
         t = self._infer_open(e, ctx, chain, check)
+        self._close_fvars(fvars)
         sort = store.sort_leaf(self.whnf(t))
         if sort is None:
             raise NotASort(
@@ -1141,16 +1183,15 @@ class _InferMixin(object):
             domain = store.field_a(h)
             if check:
                 self._ensure_sort(domain, True)
-            fvar = self.fvar_for_domain(h, domain)
+            fvar = self._open_fvar(h, domain)
             if store.loose_bvar_range(body) > 0:
                 body = store.instantiate(body, fvar, 0)
             r = self._cheap_beta(self.infer(body, check))
+            self._close_fvar(fvar)
             r = store.bind_fvar(r, fvar, 0)
             return store.cons(KIND_FORALL, domain, r, store.info(h))
         records = []
         fvars = []
-        reused_at = -1
-        reused_domains = None
         e = h
         while store.kind(e) == KIND_LAMBDA:
             orig_d = store.field_a(e)
@@ -1165,35 +1206,22 @@ class _InferMixin(object):
                 domain = orig_d
             if check:
                 self._ensure_sort(domain, True)
-            if reused_at >= 0:
-                assert reused_domains is not None
-                reused_domains.append(domain)
-            fvar = self.fvar_for_domain(e, domain)
-            if self._fvar_reused and reused_at < 0:
-                reused_at = idx
-                reused_domains = []
+            fvar = self._open_fvar(e, domain)
             records.append(e)
             fvars.append(fvar)
             e = store.field_b(e)
         n = len(fvars)
         body = store.instantiate_multi_rev(e, fvars, n, 0)
         r = self._cheap_beta(self.infer(body, check))
-        # Close the telescope back up as a Pi: the body type over all
-        # the variables; each binder's original domain is already closed over
-        # earlier binders whenever earlier fvars were fresh (or domain has no fvars).
+        self._close_fvars(fvars)
+        # Close the telescope back up as a Pi: `fvars` cannot collide with
+        # active outer free variables (`_LF_FVAR_OPEN`), so each binder's
+        # original domain is already closed over earlier binders.
         r = store.bind_fvars(r, fvars, 0, n)
         i = n - 1
         while i >= 0:
             rec = records[i]
-            orig_d = store.field_a(rec)
-            if reused_at >= 0 and i > reused_at and store.has_fvar(orig_d):
-                assert reused_domains is not None
-                domain = store.bind_fvars(
-                    reused_domains[i - reused_at - 1], fvars, 0, i,
-                )
-            else:
-                domain = orig_d
-            r = store.cons(KIND_FORALL, domain, r, store.info(rec))
+            r = store.cons(KIND_FORALL, store.field_a(rec), r, store.info(rec))
             i -= 1
         return r
 
@@ -1203,10 +1231,13 @@ class _InferMixin(object):
         if store.kind(body) != KIND_FORALL:
             domain = store.field_a(h)
             l1 = self._ensure_sort(domain, check)
+            fvar = 0
             if store.loose_bvar_range(body) > 0:
-                fvar = self.fvar_for_domain(h, domain)
+                fvar = self._open_fvar(h, domain)
                 body = store.instantiate(body, fvar, 0)
             l2 = self._ensure_sort(body, check)
+            if fvar != 0:
+                self._close_fvar(fvar)
             return store.leaf_for(l1.imax(l2).sort())
         levels = []
         fvars = []
@@ -1226,14 +1257,17 @@ class _InferMixin(object):
             nxt = store.field_b(e)
             if store.loose_bvar_range(nxt) == 0:
                 if nf > 0:
+                    self._close_fvars(fvars)
                     fvars = []
             else:
-                fvars.append(self.fvar_for_domain(e, domain))
+                fvars.append(self._open_fvar(e, domain))
             e = nxt
         nf = len(fvars)
         if nf > 0 and store.loose_bvar_range(e) > 0:
             e = store.instantiate_multi_rev(e, fvars, nf, 0)
         level = self._ensure_sort(e, check)
+        if nf > 0:
+            self._close_fvars(fvars)
         i = len(levels) - 1
         while i >= 0:
             level = levels[i].imax(level)

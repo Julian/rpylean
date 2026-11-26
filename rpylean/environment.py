@@ -798,9 +798,12 @@ class Environment(object):
             # binder names and original Expr highlight spans.
             return self._run_type_check_one(decl, measure, False)
         if isinstance(error, MemoryExceeded):
-            # The decl blew the memory cap: collect now so the next
-            # decl starts from a shrunken heap instead of riding the
-            # high-water mark into swap.
+            # The decl blew the memory cap: clear persistent caches and
+            # collect now so the next decl starts from a shrunken heap
+            # instead of riding the high-water mark into swap.
+            self._code_cache = None
+            self._inductive_cache_first = None
+            self._inductive_cache_specs = None
             rgc.collect()
         if measure:
             live_memory = _gcstats.live_memory()

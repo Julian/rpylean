@@ -112,7 +112,7 @@ class Machine(object):
         '_open_memo', '_decl_start_recs',
         '_eqv_count', '_neq', '_failed',
         '_ld_h1', '_ld_h2', '_proj_rem',
-        '_def_eq_hooked', '_stack_tick', '_fvar_reused',
+        '_def_eq_hooked', '_stack_tick',
         'check_gen', '_last_env', '_is_clean', 'recheck_on_error',
         '_warm_max_index', '_warm_levels', '_warm_safe_cohort',
         '_can_perm', '_saw_nonperm',
@@ -159,7 +159,6 @@ class Machine(object):
         self._proj_rem = 0
         self._def_eq_hooked = tc.def_eq_hooked
         self._stack_tick = 0
-        self._fvar_reused = False
         #: Generation tag for `check=True` memos so warm cross-declaration
         #: caches re-verify reference ordering, safety, and universe params
         #: on every declaration while reusing pure whnf/infer/def_eq memos.
@@ -338,11 +337,15 @@ class Machine(object):
                     mask |= (1 << k)
             body = store.field_b(ty)
             if store.loose_bvar_range(body) == 0:
-                fvars = []
+                if len(fvars) > 0:
+                    self._close_fvars(fvars)
+                    fvars = []
             else:
-                fvars.append(self.fvar_for_domain(ty, dom))
+                fvars.append(self._open_fvar(ty, dom))
             ty = body
             k += 1
+        if len(fvars) > 0:
+            self._close_fvars(fvars)
         res = _PROP_MASK_DONE | mask
         store.leaf_prop_mask[j] = res
         if decl is not None and len(decl.levels) == 0:
@@ -474,6 +477,10 @@ class Machine(object):
                 fgen = _next_cache_gen()
             if nf > 0 and tcur.loose_bvar_range() > 0:
                 tcur_h = store.import_term_fvars(tcur, fvars, nf, fgen)
+                if store._cow_mode:
+                    if store._fvar_base_gen != 0 or store._fvar_gens_len > 0:
+                        store.clear_fvar_gens()
+                    fgen = _next_cache_gen()
             else:
                 tcur_h = store.import_term(tcur)
             t_ty = self.infer(tcur_h, True)

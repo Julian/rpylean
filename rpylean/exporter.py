@@ -30,7 +30,7 @@ env and produces the same diagnostics as `rpylean ffi check Init`.
 """
 from __future__ import print_function
 
-from rpython.rlib.objectmodel import r_dict
+from rpython.rlib.objectmodel import compute_identity_hash, r_dict
 
 from rpylean.objects import (
     HINT_ABBREV,
@@ -93,25 +93,43 @@ def _expr_dict():
     return r_dict(_eq, _hash)
 
 
+def _expr_is(a, b):
+    return a is b
+
+
+def _expr_id_hash(a):
+    return compute_identity_hash(a)
+
+
 def _collect_consts_into(expr, out, seen):
-    """Append every `Const` name reachable from ``expr`` into ``out``,
-    using ``seen`` (a name-keyed dict) to dedup."""
-    if isinstance(expr, Const):
-        if expr.name not in seen:
-            seen[expr.name] = True
-            out.append(expr.name)
-    elif isinstance(expr, App):
-        _collect_consts_into(expr.fn, out, seen)
-        _collect_consts_into(expr.arg, out, seen)
-    elif isinstance(expr, FunBase):
-        _collect_consts_into(expr.type, out, seen)
-        _collect_consts_into(expr.body, out, seen)
-    elif isinstance(expr, Let):
-        _collect_consts_into(expr.type, out, seen)
-        _collect_consts_into(expr.value, out, seen)
-        _collect_consts_into(expr.body, out, seen)
-    elif isinstance(expr, Proj):
-        _collect_consts_into(expr.struct_expr, out, seen)
+    """Append every `Const` name (and `Proj.struct_name`) reachable from
+    ``expr`` into ``out``, using ``seen`` (a name-keyed dict) to dedup."""
+    visited = r_dict(_expr_is, _expr_id_hash)
+    stack = [expr]
+    while stack:
+        cur = stack.pop()
+        if cur in visited:
+            continue
+        visited[cur] = True
+        if isinstance(cur, Const):
+            if cur.name not in seen:
+                seen[cur.name] = True
+                out.append(cur.name)
+        elif isinstance(cur, App):
+            stack.append(cur.arg)
+            stack.append(cur.fn)
+        elif isinstance(cur, FunBase):
+            stack.append(cur.body)
+            stack.append(cur.type)
+        elif isinstance(cur, Let):
+            stack.append(cur.body)
+            stack.append(cur.value)
+            stack.append(cur.type)
+        elif isinstance(cur, Proj):
+            if cur.struct_name not in seen:
+                seen[cur.struct_name] = True
+                out.append(cur.struct_name)
+            stack.append(cur.struct_expr)
 
 
 try:
@@ -125,10 +143,15 @@ def _meta_line(lean_version, lean_githash):
     # output (which inherits Lean's `Json.compress` key sort): exporter,
     # format, lean.
     return (
-        '{"meta":{"exporter":{"name":"rpylean","version":"%s"},'
-        '"format":{"version":"%s"},'
-        '"lean":{"githash":"%s","version":"%s"}}}\n'
-        % (_RPYLEAN_VERSION, EXPORT_VERSION, lean_githash, lean_version)
+        '{"meta":{"exporter":{"name":"rpylean","version":%s},'
+        '"format":{"version":%s},'
+        '"lean":{"githash":%s,"version":%s}}}\n'
+        % (
+            json_string(_RPYLEAN_VERSION),
+            json_string(EXPORT_VERSION),
+            json_string(lean_githash),
+            json_string(lean_version),
+        )
     )
 
 
@@ -288,6 +311,7 @@ class Exporter(object):
                         bucket = []
                         self._recs_of[induct_name] = bucket
                     bucket.append(name)
+                    break
 
     # ---- dump_constant: dispatch + dep walk ----------------------------
 
@@ -338,11 +362,15 @@ class Exporter(object):
         rec_decls = []
         for n in kind.all:
             for cname in self._ctors_of.get(n, []):
+                if cname in self._visited:
+                    continue
                 cd = self.decls.get(cname, None)
                 if cd is not None:
                     self._visited[cname] = True
                     ctor_pairs.append((n, cd))
             for rname in self._recs_of.get(n, []):
+                if rname in self._visited:
+                    continue
                 rd = self.decls.get(rname, None)
                 if rd is not None:
                     self._visited[rname] = True
@@ -420,82 +448,141 @@ class Exporter(object):
         self._level_ids[level] = lid
         return lid
 
-    def expr_id(self, expr):
-        cached = self._expr_ids.get(expr, -1)
+    def expr_id(self, root):
+        cached = self._expr_ids.get(root, -1)
         if cached != -1:
             return cached
-        if isinstance(expr, App):
-            fn = self.expr_id(expr.fn)
-            arg = self.expr_id(expr.arg)
-            eid = self._next_expr_id()
-            self.stream.write(
-                '{"app":{"arg":%d,"fn":%d},"ie":%d}\n' % (arg, fn, eid),
-            )
-        elif isinstance(expr, Const):
-            nid = self.name_id(expr.name)
-            level_ids = [self.level_id(l) for l in expr.levels]
-            eid = self._next_expr_id()
-            us = "[" + ",".join([str(l) for l in level_ids]) + "]"
-            self.stream.write(
-                '{"const":{"name":%d,"us":%s},"ie":%d}\n' % (nid, us, eid),
-            )
-        elif isinstance(expr, BVar):
-            eid = self._next_expr_id()
-            self.stream.write('{"bvar":%d,"ie":%d}\n' % (expr.id, eid))
-        elif isinstance(expr, FunBase):
-            bnid = self.name_id(expr.name)
-            tid = self.expr_id(expr.type)
-            bid = self.expr_id(expr.body)
-            eid = self._next_expr_id()
-            bi = _BINDER_INFO_NAMES[expr.binder_style()]
-            if isinstance(expr, Lambda):
-                self.stream.write(
-                    '{"ie":%d,"lam":{"binderInfo":"%s","body":%d,"name":%d,"type":%d}}\n'
-                    % (eid, bi, bid, bnid, tid),
-                )
+        stack_expr = [root]
+        stack_state = [0]
+        while stack_expr:
+            expr = stack_expr.pop()
+            state = stack_state.pop()
+            if self._expr_ids.get(expr, -1) != -1:
+                continue
+            if state == 0:
+                if isinstance(expr, App):
+                    stack_expr.append(expr)
+                    stack_state.append(1)
+                    if self._expr_ids.get(expr.arg, -1) == -1:
+                        stack_expr.append(expr.arg)
+                        stack_state.append(0)
+                    if self._expr_ids.get(expr.fn, -1) == -1:
+                        stack_expr.append(expr.fn)
+                        stack_state.append(0)
+                elif isinstance(expr, Const):
+                    nid = self.name_id(expr.name)
+                    level_ids = [self.level_id(l) for l in expr.levels]
+                    eid = self._next_expr_id()
+                    us = "[" + ",".join([str(l) for l in level_ids]) + "]"
+                    self.stream.write(
+                        '{"const":{"name":%d,"us":%s},"ie":%d}\n'
+                        % (nid, us, eid),
+                    )
+                    self._expr_ids[expr] = eid
+                elif isinstance(expr, BVar):
+                    eid = self._next_expr_id()
+                    self.stream.write('{"bvar":%d,"ie":%d}\n' % (expr.id, eid))
+                    self._expr_ids[expr] = eid
+                elif isinstance(expr, FunBase):
+                    self.name_id(expr.name)
+                    stack_expr.append(expr)
+                    stack_state.append(1)
+                    if self._expr_ids.get(expr.body, -1) == -1:
+                        stack_expr.append(expr.body)
+                        stack_state.append(0)
+                    if self._expr_ids.get(expr.type, -1) == -1:
+                        stack_expr.append(expr.type)
+                        stack_state.append(0)
+                elif isinstance(expr, Sort):
+                    lid = self.level_id(expr.level)
+                    eid = self._next_expr_id()
+                    self.stream.write('{"ie":%d,"sort":%d}\n' % (eid, lid))
+                    self._expr_ids[expr] = eid
+                elif isinstance(expr, Let):
+                    self.name_id(expr.name)
+                    stack_expr.append(expr)
+                    stack_state.append(1)
+                    if self._expr_ids.get(expr.body, -1) == -1:
+                        stack_expr.append(expr.body)
+                        stack_state.append(0)
+                    if self._expr_ids.get(expr.value, -1) == -1:
+                        stack_expr.append(expr.value)
+                        stack_state.append(0)
+                    if self._expr_ids.get(expr.type, -1) == -1:
+                        stack_expr.append(expr.type)
+                        stack_state.append(0)
+                elif isinstance(expr, Proj):
+                    stack_expr.append(expr)
+                    stack_state.append(1)
+                    if self._expr_ids.get(expr.struct_expr, -1) == -1:
+                        stack_expr.append(expr.struct_expr)
+                        stack_state.append(0)
+                elif isinstance(expr, LitNat):
+                    eid = self._next_expr_id()
+                    self.stream.write(
+                        '{"ie":%d,"natVal":%s}\n'
+                        % (eid, json_string(expr.val.str())),
+                    )
+                    self._expr_ids[expr] = eid
+                elif isinstance(expr, LitStr):
+                    eid = self._next_expr_id()
+                    self.stream.write(
+                        '{"ie":%d,"strVal":%s}\n'
+                        % (eid, json_string(expr.val)),
+                    )
+                    self._expr_ids[expr] = eid
+                else:
+                    raise RuntimeError("emit_expr: unsupported expression")
             else:
-                assert isinstance(expr, ForAll)
-                self.stream.write(
-                    '{"forallE":{"binderInfo":"%s","body":%d,"name":%d,"type":%d},"ie":%d}\n'
-                    % (bi, bid, bnid, tid, eid),
-                )
-        elif isinstance(expr, Sort):
-            lid = self.level_id(expr.level)
-            eid = self._next_expr_id()
-            self.stream.write('{"ie":%d,"sort":%d}\n' % (eid, lid))
-        elif isinstance(expr, Let):
-            nid = self.name_id(expr.name)
-            tid = self.expr_id(expr.type)
-            vid = self.expr_id(expr.value)
-            bid = self.expr_id(expr.body)
-            eid = self._next_expr_id()
-            self.stream.write(
-                '{"ie":%d,"letE":{"body":%d,"name":%d,"nondep":false,'
-                '"type":%d,"value":%d}}\n' % (eid, bid, nid, tid, vid),
-            )
-        elif isinstance(expr, Proj):
-            sid = self.expr_id(expr.struct_expr)
-            tid = self.name_id(expr.struct_name)
-            eid = self._next_expr_id()
-            self.stream.write(
-                '{"ie":%d,"proj":{"idx":%d,"struct":%d,"typeName":%d}}\n'
-                % (eid, expr.field_index, sid, tid),
-            )
-        elif isinstance(expr, LitNat):
-            eid = self._next_expr_id()
-            self.stream.write(
-                '{"ie":%d,"natVal":%s}\n'
-                % (eid, json_string(expr.val.str())),
-            )
-        elif isinstance(expr, LitStr):
-            eid = self._next_expr_id()
-            self.stream.write(
-                '{"ie":%d,"strVal":%s}\n' % (eid, json_string(expr.val)),
-            )
-        else:
-            raise RuntimeError("emit_expr: unsupported expression")
-        self._expr_ids[expr] = eid
-        return eid
+                if isinstance(expr, App):
+                    fn = self._expr_ids[expr.fn]
+                    arg = self._expr_ids[expr.arg]
+                    eid = self._next_expr_id()
+                    self.stream.write(
+                        '{"app":{"arg":%d,"fn":%d},"ie":%d}\n' % (arg, fn, eid),
+                    )
+                elif isinstance(expr, FunBase):
+                    bnid = self.name_id(expr.name)
+                    tid = self._expr_ids[expr.type]
+                    bid = self._expr_ids[expr.body]
+                    eid = self._next_expr_id()
+                    bi = _BINDER_INFO_NAMES[expr.binder_style()]
+                    if isinstance(expr, Lambda):
+                        self.stream.write(
+                            '{"ie":%d,"lam":{"binderInfo":"%s","body":%d,'
+                            '"name":%d,"type":%d}}\n'
+                            % (eid, bi, bid, bnid, tid),
+                        )
+                    else:
+                        assert isinstance(expr, ForAll)
+                        self.stream.write(
+                            '{"forallE":{"binderInfo":"%s","body":%d,'
+                            '"name":%d,"type":%d},"ie":%d}\n'
+                            % (bi, bid, bnid, tid, eid),
+                        )
+                elif isinstance(expr, Let):
+                    nid = self.name_id(expr.name)
+                    tid = self._expr_ids[expr.type]
+                    vid = self._expr_ids[expr.value]
+                    bid = self._expr_ids[expr.body]
+                    eid = self._next_expr_id()
+                    self.stream.write(
+                        '{"ie":%d,"letE":{"body":%d,"name":%d,"nondep":false,'
+                        '"type":%d,"value":%d}}\n' % (eid, bid, nid, tid, vid),
+                    )
+                elif isinstance(expr, Proj):
+                    sid = self._expr_ids[expr.struct_expr]
+                    tid = self.name_id(expr.struct_name)
+                    eid = self._next_expr_id()
+                    self.stream.write(
+                        '{"ie":%d,"proj":{"idx":%d,"struct":%d,'
+                        '"typeName":%d}}\n'
+                        % (eid, expr.field_index, sid, tid),
+                    )
+                else:
+                    raise RuntimeError("emit_expr: unsupported expression")
+                self._expr_ids[expr] = eid
+        return self._expr_ids[root]
 
     # ---- declaration emit ---------------------------------------------
 
@@ -578,8 +665,9 @@ class Exporter(object):
 
         type_records = []
         for n in kind.all:
-            d = self.decls.get(n, ind_decl)
-            type_records.append(self._inductive_val_json(d))
+            d = self.decls.get(n, None)
+            if d is not None:
+                type_records.append(self._inductive_val_json(d))
 
         ctor_records = []
         for (induct_name, cd) in ctor_pairs:

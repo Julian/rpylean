@@ -12,11 +12,12 @@ from rpylean._tokens import (
     ERROR,
     FORMAT_COLOR,
     PROMPT,
-    TokenWriter,
     _ANSI_RESET,
+    writer_from_arg,
 )
 from rpylean._tracer import StreamTracer
 from rpylean.environment import TypeChecker
+from rpylean.exceptions import KernelError
 from rpylean.objects import Name
 
 
@@ -181,6 +182,8 @@ def reduce_decl(env, args, _, stdoutw, stderrw):
     tc = TypeChecker(env, declaration)
     try:
         const.whnf(tc)
+    except KernelError as err:
+        err.write_to(stderrw)
     finally:
         tc.free()
         env.tracer = prev_tracer
@@ -201,8 +204,12 @@ def names(env, args, stdin, stdoutw, stderrw):
     elif len(args) == 1:
         arg = args[0].strip()
         if arg.isdigit():  # all names with at most `n` components
-            n = int(arg)
-            names = [name for name in names if name.depth() <= n]
+            try:
+                n = int(arg)
+            except OverflowError:
+                pass
+            else:
+                names = [name for name in names if name.depth() <= n]
         else:  # all names starting with the given prefix
             names = [name for name in names if name.str().startswith(arg)]
 
@@ -232,15 +239,21 @@ def dispatch(env, input, stdin, stdoutw, stderrw):
     ``1`` if the command name was unknown. A ``quit``/``exit`` command instead
     raises ``_Quit``, whose ``exit_code`` carries the status to leave with.
     """
-    split = input.split(" ", 1)
-    command = split[0]
+    stripped = input.strip()
+    if not stripped:
+        return 0
+    i = 0
+    n = len(stripped)
+    while i < n and stripped[i] not in " \t\r\n":
+        i += 1
+    command = stripped[:i]
     fn = COMMANDS.get(command, None)
     if fn is None:
         stderrw.write_plain("Unknown command: %s\n" % command)
         return 1
     args = []
-    if len(split) > 1:
-        rest = split[1].strip()
+    if i < n:
+        rest = stripped[i:].strip()
         if rest:
             args = [rest]
     fn(env, args, stdin, stdoutw, stderrw)
@@ -250,13 +263,15 @@ def dispatch(env, input, stdin, stdoutw, stderrw):
 PROMPT_TEXT = "L∃∀N> "
 
 
-def _editor_prompt(editor):
+def _editor_prompt(editor, use_color=True):
     """
     Build the REPL prompt string for the line editor.
 
     Coloured the way the editor's library renders correctly: the editor
     injects the assembler (markers for GNU readline, inline escapes for libedit).
     """
+    if not use_color:
+        return PROMPT_TEXT
     return editor.format_prompt(
         DEFAULT_THEME.get("prompt", ""), PROMPT_TEXT, _ANSI_RESET,
     )
@@ -304,55 +319,57 @@ def _complete(prefix):
     return _matching_completions(env, prefix)
 
 
-def interact(env):
+def interact(env, color="auto"):
     stdin, stdout, stderr = create_stdio()
-    stdoutw = TokenWriter(stdout, FORMAT_COLOR)
-    stderrw = TokenWriter(stderr, FORMAT_COLOR)
+    stdoutw = writer_from_arg(color, stdout)
+    stderrw = writer_from_arg(color, stderr)
 
-    editor = rlineedit.try_open()
+    editor = rlineedit.try_open() if stdin.isatty() else None
     prompt = ""
     if editor is not None:
-        prompt = _editor_prompt(editor)
+        prompt = _editor_prompt(editor, stdoutw.formatter is FORMAT_COLOR)
         _state.env = env
         editor.enable_completion(_complete)
         editor.load_history()
 
     last = "help"
 
-    while True:
-        if editor is None:
-            stdoutw.write([PROMPT.emit(PROMPT_TEXT)])
-            stdoutw.flush()
-            try:
-                line = stdin.readline()
-            except KeyboardInterrupt:
-                continue
-            if not line:
-                return
-        else:
-            stdoutw.flush()
-            stderrw.flush()
-            try:
-                maybe = editor.readline(prompt)
-            except KeyboardInterrupt:
-                continue
-            if maybe is None:
-                stdoutw.write_plain("\n")
+    try:
+        while True:
+            if editor is None:
+                stdoutw.write([PROMPT.emit(PROMPT_TEXT)])
                 stdoutw.flush()
-                editor.save_history()
+                try:
+                    line = stdin.readline()
+                except KeyboardInterrupt:
+                    continue
+                if not line:
+                    return
+            else:
+                stdoutw.flush()
+                stderrw.flush()
+                try:
+                    maybe = editor.readline(prompt)
+                except KeyboardInterrupt:
+                    continue
+                if maybe is None:
+                    stdoutw.write_plain("\n")
+                    stdoutw.flush()
+                    return
+                line = maybe
+                if line.strip():
+                    editor.add_history(line)
+
+            input = line.strip()
+            if not input:
+                input = last
+
+            last = input
+            try:
+                dispatch(env, input, stdin, stdoutw, stderrw)
+            except _Quit:
                 return
-            line = maybe
-            if line.strip():
-                editor.add_history(line)
-
-        input = line.strip()
-        if not input:
-            input = last
-
-        last = input
-        try:
-            dispatch(env, input, stdin, stdoutw, stderrw)
-        except _Quit:
-            if editor is not None:
-                editor.save_history()
-            return
+    finally:
+        _state.env = None
+        if editor is not None:
+            editor.save_history()

@@ -2,7 +2,13 @@
 AST import/export mixin and COW/non-COW import factory for `TermStore`.
 """
 
-from rpython.rlib.objectmodel import always_inline, dont_inline
+from rpython.rlib.objectmodel import (
+    always_inline,
+    compute_identity_hash,
+    dont_inline,
+    r_dict,
+    we_are_translated,
+)
 from rpython.rlib.rstack import stack_almost_full
 
 from rpylean.exceptions import IncorrectLevelCount, DeepRecursion
@@ -14,6 +20,7 @@ from rpylean.objects import (
     ForAll,
     Lambda,
     Let,
+    LevelParam,
     Proj,
     Sort,
     _next_cache_gen,
@@ -43,6 +50,27 @@ from rpylean._machine._ll import (
 )
 
 
+def _expr_is(a, b):
+    return a is b
+
+
+def _expr_id_hash(e):
+    return compute_identity_hash(e)
+
+
+@always_inline
+def _is_identity_levels(params, clevels, n):
+    """Whether `clevels` is the identity instantiation `[LevelParam(p) for p in params]`
+    without mutating `Name._level_cache` on shared COW pages."""
+    i = 0
+    while i < n:
+        cl = clevels[i]
+        if not isinstance(cl, LevelParam) or cl.name is not params[i]:
+            return False
+        i += 1
+    return True
+
+
 class _ImportMixin(object):
     """AST import/export and depth-generation caches for `TermStore`."""
 
@@ -70,9 +98,12 @@ class _ImportMixin(object):
     def set_node(self, h, e):
         if not self.rec_node:
             self.rec_node = _alloc_u32(self.cap)
+        ri = rec_index(h)
+        if _s32(self.rec_node[ri]) != 0:
+            return
         self._rec_node_dirty = True
         self.nodes.append(e)
-        self.rec_node[rec_index(h)] = _u32(len(self.nodes))
+        self.rec_node[ri] = _u32(len(self.nodes))
 
     @dont_inline
     def _grow_import_spine(self, top, e):
@@ -144,7 +175,14 @@ class _ImportMixin(object):
                 mm.append(None)
         dm = mm[depth]
         if dm is None:
-            dm = mm[depth] = {}
+            # In translated RPython a plain `{}` already keys object instances
+            # by identity (`ll_identityhash` + pointer compare) without indirect
+            # callback overhead; untranslated Python 2.7 needs `r_dict` to
+            # bypass `Expr.__eq__`.
+            dm = mm[depth] = (
+                {} if we_are_translated()
+                else r_dict(_expr_is, _expr_id_hash)
+            )
         dm[e] = h
         return mm
 
@@ -319,15 +357,7 @@ class _ImportMixin(object):
             return self.import_term(target)
         # Identity instantiation (e.g. polymorphic decl referring to another
         # at the same universe params): reuse `_store_gen` directly.
-        identity = True
-        i = 0
-        while i < n:
-            cl = clevels[i]
-            if not cl.has_param or cl is not params[i].as_level_param():
-                identity = False
-                break
-            i += 1
-        if identity:
+        if _is_identity_levels(params, clevels, n):
             return self.import_term(target)
         lgen = self._level_cache_gen(params, clevels)
         mark = self._import_spine_len
@@ -402,15 +432,7 @@ class _ImportMixin(object):
         has_lp = False
         lgen = 0
         if np > 0 and target.has_level_param():
-            identity = True
-            i = 0
-            while i < np:
-                cl = clevels[i]
-                if not cl.has_param or cl is not params[i].as_level_param():
-                    identity = False
-                    break
-                i += 1
-            if not identity:
+            if not _is_identity_levels(params, clevels, np):
                 has_lp = True
                 lgen = self._level_cache_gen(params, clevels)
         fgen = _next_cache_gen()
@@ -442,6 +464,7 @@ class _ImportMixin(object):
             if e is _ANON_FVAR:
                 e = FVar(_ANON_BINDER)
                 self.leaves[j] = e
+                self._fvar_uid.set(e._uid, h)
             return e
         cached = self.node_of(h)
         if cached is not None:

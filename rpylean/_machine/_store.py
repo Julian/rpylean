@@ -300,18 +300,28 @@ class TermStore(object):
         self._other_limit = _OTHER_PACK_LIMIT
 
     def _free_records(self):
-        _free_u32(self.recs)
+        if self.recs:
+            _free_u32(self.recs)
+            self.recs = lltype.nullptr(_U32_ARRAY)
         if self.rec_node:
             _free_u32(self.rec_node)
             self.rec_node = lltype.nullptr(_U32_ARRAY)
         self._rec_node_dirty = False
-        _free_u32(self.memos)
-        _free_words(self.call_slot)
+        if self.memos:
+            _free_u32(self.memos)
+            self.memos = lltype.nullptr(_U32_ARRAY)
+        if self.call_slot:
+            _free_words(self.call_slot)
+            self.call_slot = lltype.nullptr(_SIGNED_ARRAY)
         if self.app_table:
             _free_words(self.app_table)
+            self.app_table = lltype.nullptr(_SIGNED_ARRAY)
         if self.app_wide:
             _free_words(self.app_wide)
-        _free_words(self.table)
+            self.app_wide = lltype.nullptr(_SIGNED_ARRAY)
+        if self.table:
+            _free_words(self.table)
+            self.table = lltype.nullptr(_SIGNED_ARRAY)
 
     def _forget(self):
         """Clear used slots in GC-managed side tables in place, avoiding
@@ -601,9 +611,9 @@ class TermStore(object):
     def binder_of(self, h):
         """The `Binder` recorded for a lambda or forall record."""
         idx = self.info(h)
-        if idx >= self.ninfos:
+        if idx <= 0 or idx > self.ninfos:
             return _ANON_BINDER
-        info = self.infos[idx]
+        info = self.infos[idx - 1]
         return _ANON_BINDER if info is None else info.get_binder()
 
     def name_of(self, h):
@@ -750,7 +760,9 @@ class TermStore(object):
 
     @dont_inline
     def _rehash_app_wide(self):
-        _free_words(self.app_wide)
+        if self.app_wide:
+            _free_words(self.app_wide)
+            self.app_wide = lltype.nullptr(_SIGNED_ARRAY)
         self._rebuild_app_wide((self.app_wide_mask + 1) * 2)
 
     @dont_inline
@@ -970,10 +982,14 @@ class TermStore(object):
         self.cap = cap
 
     def _rehash_apps(self):
-        _free_words(self.app_table)
+        if self.app_table:
+            _free_words(self.app_table)
+            self.app_table = lltype.nullptr(_SIGNED_ARRAY)
         cap = (self.app_mask + 1) * 2
         app_table = _alloc_words(cap)
         amask = cap - 1
+        self.app_table = app_table
+        self.app_mask = amask
         recs = self.recs
         idx = 0
         n = self.nrecs
@@ -986,14 +1002,16 @@ class TermStore(object):
                     i = (i + 1) & amask
                 app_table[i] = (pair << 21) | (idx + 1)
             idx += 1
-        self.app_table = app_table
-        self.app_mask = amask
 
     def _rehash(self):
-        _free_words(self.table)
+        if self.table:
+            _free_words(self.table)
+            self.table = lltype.nullptr(_SIGNED_ARRAY)
         cap = (self.tmask + 1) * 2
         table = _alloc_words(cap)
         tmask = cap - 1
+        self.table = table
+        self.tmask = tmask
         recs = self.recs
         idx = 0
         n = self.nrecs
@@ -1011,8 +1029,6 @@ class TermStore(object):
                     i = (i + 1) & tmask
                 table[i] = (key << 20) | (idx + 1)
             idx += 1
-        self.table = table
-        self.tmask = tmask
 
     def app(self, fn, arg):
         return self.cons_app(fn, arg)
@@ -1103,7 +1119,8 @@ class TermStore(object):
             self._grow_infos()
         self.infos[i] = binder
         self.ninfos = i + 1
-        return i
+        # 1-based so `0` unambiguously means `_NO_INFO` (anonymous binder).
+        return i + 1
 
     @dont_inline
     def _grow_names(self):

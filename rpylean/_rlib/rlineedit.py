@@ -80,7 +80,8 @@ def _completion_generator(text, state):
     i = intmask(state)
     if i == 0:
         _completion.matches = _completion.matcher(rffi.charp2str(text))
-    if i >= len(_completion.matches):
+    if i < 0 or i >= len(_completion.matches):
+        _completion.matches = []
         return lltype.nullptr(rffi.CCHARP.TO)
     ll_match = rffi.str2charp(_completion.matches[i])
     out = c_strdup(ll_match)

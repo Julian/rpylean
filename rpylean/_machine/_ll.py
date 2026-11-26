@@ -329,6 +329,7 @@ _LF_NAT_SUCC = 512
 _LF_NAT_ZERO = 1024
 _LF_CASES = 2048
 _LF_QUOT_MK = 4096
+_LF_FVAR_OPEN = 8192
 _LF_HINT_SHIFT = 16
 _LF_HINT_OVF = 65535
 #: Tag bits (60..61) of `TermStore.leaf_delta_body[j]` for fast unfolds that
@@ -644,10 +645,11 @@ class _RawOpenTable(object):
             return
         cap = self.mask + 1
         if cap > self.keep_cap and sz * 8 < cap:
+            new_cap = self.keep_cap
+            new_entries = _alloc_words(new_cap * words_per_slot)
             _free_words(self.entries)
-            cap = self.keep_cap
-            self.entries = _alloc_words(cap * words_per_slot)
-            self.mask = cap - 1
+            self.entries = new_entries
+            self.mask = new_cap - 1
         elif self._dirty_count >= 0:
             entries = self.entries
             dirty = self.dirty
@@ -845,7 +847,8 @@ class U32Map(_RawOpenTable):
     A compact 8-byte/slot open-addressed map for positive 31-bit keys ->
     unsigned 32-bit values (`(key << 32) | val`). Halves cache footprint
     versus `IntMap` (16 entries per 128-byte cache line), falling back
-    losslessly to a lazy `IntMap` for out-of-range keys or values.
+    losslessly to a lazy `IntMap` for out-of-range keys (values must fit in
+    unsigned 32 bits).
     """
 
     _attrs_ = ['overflow']
@@ -964,18 +967,25 @@ class PairMap(object):
         """Forget every entry, and most of the room a few were left."""
         cap = self.mask + 1
         if cap > self.initial and self.size * 8 < cap:
+            new_cap = self.initial
+            new_keys = _alloc_words(new_cap * 2)
+            try:
+                new_vals = _alloc_words(new_cap)
+            except MemoryError:
+                _free_words(new_keys)
+                raise
             _free_words(self.keys)
             _free_words(self.vals)
-            cap = self.initial
-            self.keys = _alloc_words(cap * 2)
-            self.vals = _alloc_words(cap)
-            self.mask = cap - 1
+            self.keys = new_keys
+            self.vals = new_vals
+            self.mask = new_cap - 1
         elif self.size > 0:
             _zero_words(self.keys, cap * 2)
         self.size = 0
 
     def get(self, k1, k2, default):
-        assert k1 != 0
+        if not we_are_translated():
+            assert k1 != 0
         mask = self.mask
         keys = self.keys
         i = _spread(k1 ^ _spread(k2)) & mask
@@ -988,7 +998,8 @@ class PairMap(object):
             i = (i + 1) & mask
 
     def set(self, k1, k2, val):
-        assert k1 != 0
+        if not we_are_translated():
+            assert k1 != 0
         if (self.size + 1) * 2 > self.mask + 1:
             self._grow()
         mask = self.mask

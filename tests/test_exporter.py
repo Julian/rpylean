@@ -205,3 +205,79 @@ class TestDumpAll(object):
         assert Name.simple("B") in env.declarations
         assert Name.simple("C") not in env.declarations
         assert list(env.type_check(env.all())) == []
+
+    def test_mutual_inductive_roundtrips_without_duplicate_recursors(self):
+        """Regression: mutual inductives must emit each recursor once, not k times."""
+        even = Name.simple("Even")
+        odd = Name.simple("Odd")
+        ez = even.child("zero")
+        es = even.child("succ")
+        os_ = odd.child("succ")
+        erec = even.child("rec")
+        orec = odd.child("rec")
+
+        c_ez = ez.constructor(
+            type=even.const(), num_params=0, num_fields=0, cidx=0, induct=even,
+        )
+        c_es = es.constructor(
+            type=ForAll(Binder.default(Name.simple("x"), odd.const()), even.const()),
+            num_params=0, num_fields=1, cidx=1, induct=even,
+        )
+        c_os = os_.constructor(
+            type=ForAll(Binder.default(Name.simple("x"), even.const()), odd.const()),
+            num_params=0, num_fields=1, cidx=0, induct=odd,
+        )
+        r_e = erec.recursor(
+            type=PROP, rules=[RecRule(ez, 0, PROP)],
+            num_motives=2, num_params=0, num_indices=0, num_minors=3,
+            k=False, all=[even, odd],
+        )
+        r_o = orec.recursor(
+            type=PROP, rules=[RecRule(os_, 1, PROP)],
+            num_motives=2, num_params=0, num_indices=0, num_minors=3,
+            k=False, all=[even, odd],
+        )
+        ind_e = even.inductive(
+            type=TYPE, constructors=[c_ez, c_es], recursors=[r_e],
+            ctor_names=[ez, es], all=[even, odd],
+        )
+        ind_o = odd.inductive(
+            type=TYPE, constructors=[c_os], recursors=[r_o],
+            ctor_names=[os_], all=[even, odd],
+        )
+
+        out = _export_all([ind_e, c_ez, c_es, r_e, ind_o, c_os, r_o])
+        env = from_export(StringIO(out))
+        assert even in env.declarations and odd in env.declarations
+        assert erec in env.declarations and orec in env.declarations
+
+    def test_proj_struct_dependency_and_deep_dag_export(self):
+        """Proj.struct_name is exported as a dep, and deep/DAG ASTs don't overflow."""
+        from rpylean.objects import App, Proj
+
+        s_name = Name.simple("Box")
+        s_decl = s_name.axiom(type=TYPE)
+        f_decl = Name.simple("f").axiom(type=TYPE)
+        # Deep chain (1200 nested Apps) + shared DAG (30 doublings = 2^30 paths)
+        dag = f_decl.name.const()
+        for _ in range(30):
+            dag = App(dag, dag)
+        deep = dag
+        for _ in range(1200):
+            deep = App(f_decl.name.const(), deep)
+        proj_user = Name.simple("useProj").definition(
+            type=TYPE, value=Proj(s_name, 0, deep),
+        )
+        out = _export_named([s_decl, f_decl, proj_user], [proj_user.name])
+        env = from_export(StringIO(out))
+        assert s_name in env.declarations
+        assert proj_user.name in env.declarations
+
+    def test_meta_line_escapes_special_characters(self):
+        from rpylean.exporter import _meta_line
+        import json
+
+        line = _meta_line('4.0"bad', 'abc\\def')
+        parsed = json.loads(line)
+        assert parsed["meta"]["lean"]["version"] == '4.0"bad'
+        assert parsed["meta"]["lean"]["githash"] == 'abc\\def'

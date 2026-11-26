@@ -5,6 +5,9 @@ Could in theory move upstream if desired.
 """
 
 
+from rpython.rlib.objectmodel import not_rpython
+
+
 class count(object):
     """
     An equivalent of `itertools.count`.
@@ -23,6 +26,7 @@ class count(object):
         return count
 
 
+@not_rpython
 def r_dict_eq(left, right):
     # r_dict doesn't define sane __eq__
     return (

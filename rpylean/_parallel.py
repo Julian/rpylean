@@ -112,8 +112,12 @@ def _write_all(fd, data):
     pos = 0
     while pos < total:
         assert pos >= 0
+        end = pos + 65536
+        if end > total:
+            end = total
+        chunk = data if (pos == 0 and end == total) else data[pos:end]
         try:
-            n = os.write(fd, data[pos:])
+            n = os.write(fd, chunk)
         except OSError as err:
             if err.errno == errno.EINTR:
                 continue
@@ -219,6 +223,14 @@ class WorkerSink(object):
         buf = self._buf
         assert buf is not None
         return _pack_u32(self.n_checked) + buf.build()
+
+    def write_payload(self, fd):
+        buf = self._buf
+        assert buf is not None
+        _write_all(fd, _pack_u32(self.n_checked))
+        body = buf.build()
+        if body:
+            _write_all(fd, body)
 
 
 class BatchResult(object):
@@ -394,50 +406,65 @@ def _start_fork_pool(
 
     pids = []
     res_rfds = []
-    for _ in range(nworkers - 1):
-        try:
-            res_r, res_w = os.pipe()
-        except OSError:
-            break
-        try:
-            pid = os.fork()
-        except OSError:
-            _close_quiet(res_r)
-            _close_quiet(res_w)
-            break
-        if pid == 0:
-            # Child worker: never return into the caller. Default exit_code to
-            # 2 so even BaseException (e.g. KeyboardInterrupt) exits non-zero.
-            exit_code = 2
+    try:
+        for _ in range(nworkers - 1):
             try:
+                res_r, res_w = os.pipe()
+            except OSError:
+                break
+            try:
+                pid = os.fork()
+            except OSError:
                 _close_quiet(res_r)
-                for fd in res_rfds:
-                    _close_quiet(fd)
-                # Keep minor nursery GC active while disabling major GC
-                # steps so short-lived workers do not dirty COW pages
-                # across the inherited parent heap.
-                if disable_major_gc_in_child and we_are_translated():
-                    rgc.disable()
-                child_sink = WorkerSink(True, n)
-                while True:
-                    cid = _read_u32_fd(work_r)
-                    if cid < 0:
-                        break
-                    runner.run_chunk(
-                        chunk_starts[cid], chunk_ends[cid], child_sink,
-                    )
-                _write_all(res_w, child_sink.build_payload())
-                exit_code = 0
-            except Exception:
-                exit_code = 2
-            finally:
-                _close_quiet(work_r)
                 _close_quiet(res_w)
-                os._exit(exit_code)
-        else:
-            _close_quiet(res_w)
-            pids.append(pid)
-            res_rfds.append(res_r)
+                break
+            if pid == 0:
+                # Child worker: never return into the caller. Default exit_code to
+                # 2 so even BaseException (e.g. KeyboardInterrupt) exits non-zero.
+                exit_code = 2
+                try:
+                    _close_quiet(res_r)
+                    for fd in res_rfds:
+                        _close_quiet(fd)
+                    # Keep minor nursery GC active while disabling major GC
+                    # steps so short-lived workers do not dirty COW pages
+                    # across the inherited parent heap.
+                    if disable_major_gc_in_child and we_are_translated():
+                        rgc.disable()
+                    child_sink = WorkerSink(True, n)
+                    while True:
+                        cid = _read_u32_fd(work_r)
+                        if cid < 0:
+                            break
+                        runner.run_chunk(
+                            chunk_starts[cid], chunk_ends[cid], child_sink,
+                        )
+                    child_sink.write_payload(res_w)
+                    exit_code = 0
+                except Exception as err:
+                    exit_code = 2
+                    try:
+                        os.write(
+                            2,
+                            "parallel worker error: %s\n" % (str(err),),
+                        )
+                    except OSError:
+                        pass
+                finally:
+                    _close_quiet(work_r)
+                    _close_quiet(res_w)
+                    os._exit(exit_code)
+            else:
+                _close_quiet(res_w)
+                pids.append(pid)
+                res_rfds.append(res_r)
+    except:
+        abort_parallel_batch(
+            InFlightBatch(
+                n, chunk_starts, chunk_ends, runner, work_r, pids, res_rfds,
+            )
+        )
+        raise
 
     return InFlightBatch(
         n, chunk_starts, chunk_ends, runner, work_r, pids, res_rfds,
@@ -505,8 +532,8 @@ def _finish_fork_pool(inflight):
                 )
             finally:
                 _close_quiet(rfd)
-            pids[i] = -1
             status = _waitpid_eintr(pid)
+            pids[i] = -1
             if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
                 if worker_errors is None:
                     worker_errors = []
@@ -567,8 +594,8 @@ def abort_parallel_batch(inflight):
     for i in range(len(pids)):
         pid = pids[i]
         if pid > 0:
-            pids[i] = -1
             try:
                 _waitpid_eintr(pid)
             except OSError:
                 pass
+            pids[i] = -1

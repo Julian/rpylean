@@ -189,6 +189,10 @@ class Command(_CommandLike):
 
                 if "=" in opt:
                     opt, arg = opt.split("=", 1)
+                    if opt in self._flags:
+                        self.usage_error(
+                            "Flag --%s does not take an argument" % opt
+                        )
                     if opt not in options:
                         self.usage_error("Unknown option: --%s" % opt)
                     options[opt] = arg
@@ -347,6 +351,8 @@ class CLI(object):
 
         command = self._commands.get(argv[1])
         if command is None:
+            if self._default is None or self._default not in self._commands:
+                raise UsageError("Unknown command: %s" % argv[1])
             command, args = self._commands[self._default], argv[1:]
         else:
             args = argv[2:]
@@ -470,8 +476,16 @@ class SubCLI(_CommandLike):
     def help(self, executable):
         executable = _format_executable(executable, self._executable)
         lines = [self._help, "", "USAGE", "",
-                 "  %s %s <subcommand> [<args>]" % (executable, self.name),
-                 "", "SUBCOMMANDS", ""]
+                 "  %s %s <subcommand> [<args>]" % (executable, self.name)]
+        if self._options:
+            lines.append("")
+            lines.append("OPTIONS")
+            lines.append("")
+            for opt_name, desc in self._options:
+                lines.append("  --%s: %s" % (opt_name, desc))
+        lines.append("")
+        lines.append("SUBCOMMANDS")
+        lines.append("")
         for k, cmd in self._commands.iteritems():
             lines.append("  %s: %s" % (k, cmd.short_help))
         raise UsageError("\n".join(lines), exit_code=0)

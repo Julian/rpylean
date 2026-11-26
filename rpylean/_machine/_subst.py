@@ -207,6 +207,8 @@ class _SubstMixin(object):
         if self.loose_bvar_range(h) == 0:
             return h
         n = len(substs)
+        if n == 0:
+            return h
         if is_leaf(h):
             id = (_s32(self.leaf_meta[leaf_index(h)]) >> 1) - 1
             return substs[id] if id < n else self.bvar(id - n)

@@ -96,7 +96,7 @@ CHECK_OPTIONS = [
         "print",
         (
             "print something for each declaration (valid values are "
-            "name|dots|timing|jsonl|decls|declarations|all)"
+            "name|dots|timing|jsonl|decls|declarations|all|none)"
         ),
     ),
     (
@@ -209,10 +209,8 @@ def _prescan_refcounts(stream):
         stream.seek(start_pos, 0)
     except OSError:
         return None
-    size_hint = 65536
     est = intmask(file_size // 50) + 1024
-    if est > 4096:
-        size_hint = est
+    size_hint = est if est > 4096 else 4096
     counts = None
     try:
         parser.validate_export_metadata(stream)
@@ -319,17 +317,27 @@ def dump(self, args, stdin, stdout, stderr):
         stderrw.writeline(err.tokens())
         stderrw.write_plain("\n")
         return 1
+    names = (
+        [Name.from_str(each) for each in args.varargs]
+        if args.varargs else None
+    )
+    if names is not None:
+        missing = False
+        for each in names:
+            if each not in env.declarations:
+                stderrw.write_plain(
+                    "%s does not exist in the environment.\n" % each.str(),
+                )
+                missing = True
+        if missing:
+            return 1
     if args.options["export"]:
         exporter = Exporter(stdout)
         for each in env.declarations.values():
             exporter.register(each)
-        names = (
-            [Name.from_str(each) for each in args.varargs]
-            if args.varargs else None
-        )
         _emit_export(exporter, names)
         return 0
-    declarations = env.only([Name.from_str(each) for each in args.varargs])
+    declarations = env.only(names) if names is not None else env.all()
     for each in declarations:
         stdoutw.writeline(decl_tokens(each, env.declarations))
     return 0
@@ -341,6 +349,7 @@ REPL_OPTIONS = [
         "command",
         "run a single REPL command and exit instead of starting an interactive session",
     ),
+    COLOR,
     WIDTH,
 ]
 
@@ -351,18 +360,19 @@ def _run_repl(environment, args, stdin, stdout, stderr):
     """
     from rpylean import repl
 
+    color = args.options["color"]
     apply_width(args.options["width"], stdout)
 
     command = args.options["command"]
     if command is not None:
-        stdoutw = writer_from_arg("auto", stdout)
-        stderrw = writer_from_arg("auto", stderr)
+        stdoutw = writer_from_arg(color, stdout)
+        stderrw = writer_from_arg(color, stderr)
         try:
             return repl.dispatch(environment, command, stdin, stdoutw, stderrw)
         except repl._Quit as quit:
             return quit.exit_code
 
-    repl.interact(environment)
+    repl.interact(environment, color=color)
     return 0
 
 
@@ -635,7 +645,12 @@ def _open_export(path, stdin):
 def environment_from(path, stdin):
     file = _open_export(path, stdin)
     try:
-        return from_export(file)
+        try:
+            return from_export(file)
+        except OSError as err:
+            raise UsageError(
+                "Could not read `%s`: %s" % (path, os.strerror(err.errno))
+            )
     finally:
         if path != "-":
             file.close()

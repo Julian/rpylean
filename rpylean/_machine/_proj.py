@@ -665,6 +665,7 @@ class _ProjMixin(object):
         ptop += 1
         self._proj_fidx_top = ptop
         cur = raw
+        expanded_str = False
         try:
             while True:
                 if self.tc.has_limits:
@@ -725,7 +726,7 @@ class _ProjMixin(object):
                                     cur = reduced
                                     continue
                         if (flags & _LF_CTOR) != 0:
-                            if ptop == pbase + 1 and cur != raw:
+                            if ptop == pbase + 1 and cur != raw and not expanded_str:
                                 if is_leaf(raw):
                                     store.leaf_whnf[leaf_index(raw)] = _u32(cur)
                                 else:
@@ -746,8 +747,8 @@ class _ProjMixin(object):
                             packed = store.leaf_delta_body[ch_j]
                             if packed == 0:
                                 packed = self._try_init_simple_proj_delta(ch, ch_j)
-                            if packed > 0 and (packed >> _DB_TAG_SHIFT) != 0:
-                                tag = packed >> _DB_TAG_SHIFT
+                            tag = packed >> _DB_TAG_SHIFT if packed > 0 else 0
+                            if tag == 1 or tag == 2:
                                 if tag == 2:
                                     pm = (packed >> 52) & 0xFF
                                     pb = (packed >> 44) & 0xFF
@@ -806,9 +807,10 @@ class _ProjMixin(object):
                             continue
                     e = store.leaf(cur)
                     if isinstance(e, LitStr):
+                        expanded_str = True
                         cur = self.whnf(store.import_term(e.build_str_expr()))
                         continue
-                if ptop == pbase + 1:
+                if ptop == pbase + 1 and not expanded_str:
                     if is_leaf(raw):
                         store.leaf_whnf[leaf_index(raw)] = _u32(cur)
                     else:

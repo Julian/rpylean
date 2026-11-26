@@ -17,6 +17,8 @@ closed compound term against a `Bool` or `Nat` scalar, so non-looping type
 checking pays negligible JIT bookkeeping overhead.
 """
 
+import sys
+
 from rpython.rlib import jit
 from rpython.rlib.objectmodel import always_inline, r_dict
 from rpython.rlib.rarithmetic import LONG_BIT, ovfcheck
@@ -317,6 +319,8 @@ def _lookup_small(env, idx):
     i = idx
     while i > 0:
         cur = cur.prev
+        if cur is None:
+            raise _EvalBail()
         i -= 1
     return cur.slot
 
@@ -327,12 +331,14 @@ def _lookup_deep(env, idx):
     i = idx
     while i > 0:
         cur = cur.prev
+        if cur is None:
+            raise _EvalBail()
         i -= 1
     return cur.slot
 
 
 def lookup_env(env, idx):
-    if env is None:
+    if env is None or idx < 0:
         raise _EvalBail()
     if idx <= 8:
         return _lookup_small(env, idx)
@@ -368,10 +374,11 @@ class KUpdate(Cont):
 
 
 class KProj(Cont):
-    _attrs_ = ['field_idx', 'args']
-    _immutable_fields_ = ['field_idx', 'args']
+    _attrs_ = ['struct_id', 'field_idx', 'args']
+    _immutable_fields_ = ['struct_id', 'field_idx', 'args']
 
-    def __init__(self, field_idx, args, next):
+    def __init__(self, struct_id, field_idx, args, next):
+        self.struct_id = struct_id
         self.field_idx = field_idx
         self.args = args
         self.next = next
@@ -519,12 +526,13 @@ class CLet(CodeNode):
 
 
 class CProj(CodeNode):
-    _attrs_ = ['struct_code', 'field_idx']
-    _immutable_fields_ = ['struct_code', 'field_idx']
+    _attrs_ = ['struct_code', 'struct_id', 'field_idx']
+    _immutable_fields_ = ['struct_code', 'struct_id', 'field_idx']
 
-    def __init__(self, struct_code, field_idx):
+    def __init__(self, struct_code, struct_id, field_idx):
         self.tag = TAG_PROJ
         self.struct_code = struct_code
+        self.struct_id = struct_id
         self.field_idx = field_idx
         self._bvar_mask = struct_code._bvar_mask
 
@@ -799,10 +807,8 @@ def _eval_nat_op(op_id, v1, v2, cache):
         elif op_id == OP_SHL:
             if a == 0:
                 return _NAT_ZERO_VAL
-            if b < LONG_BIT - 2:
-                res = a << b
-                if res >= 0 and (res >> b) == a:
-                    return mk_small_nat(res)
+            if b < LONG_BIT - 1 and a <= (sys.maxint >> b):
+                return mk_small_nat(a << b)
         elif op_id == OP_GCD:
             return mk_small_nat(_small_gcd(a, b))
     return _eval_nat_op_big(op_id, v1, v2, cache)
@@ -933,6 +939,7 @@ class CodeCache(object):
         'declarations', '_consts', '_induct_ids', '_ctor_ids', '_str_vals',
         'v_true', 'v_false',
         '_ch_stack_h', '_ch_stack_st', '_ch_rev_args', '_ch_memo',
+        '_rec_compiling_depth', '_rec_inserted',
     ]
     _immutable_fields_ = ['declarations', 'v_true?', 'v_false?']
 
@@ -948,6 +955,8 @@ class CodeCache(object):
         self._ch_stack_st = []
         self._ch_rev_args = []
         self._ch_memo = {}
+        self._rec_compiling_depth = 0
+        self._rec_inserted = []
 
     def litstr_val(self, lit):
         val = self._str_vals.get(lit.val, None)
@@ -1011,14 +1020,16 @@ class CodeCache(object):
             return _C_OPAQUE
         if isinstance(kind, Constructor):
             tag_kind = CTOR_NORMAL
-            if name.syntactic_eq(_BOOL_TRUE.name):
-                tag_kind = CTOR_BOOL_TRUE
-            elif name.syntactic_eq(_BOOL_FALSE.name):
-                tag_kind = CTOR_BOOL_FALSE
-            elif name.syntactic_eq(NAT_ZERO.name):
-                tag_kind = CTOR_NAT_ZERO
-            elif name.syntactic_eq(_NAT_SUCC_NAME):
-                tag_kind = CTOR_NAT_SUCC
+            if kind.num_params == 0 and not decl.levels:
+                if kind.num_fields == 0:
+                    if name.syntactic_eq(_BOOL_TRUE.name):
+                        tag_kind = CTOR_BOOL_TRUE
+                    elif name.syntactic_eq(_BOOL_FALSE.name):
+                        tag_kind = CTOR_BOOL_FALSE
+                    elif name.syntactic_eq(NAT_ZERO.name):
+                        tag_kind = CTOR_NAT_ZERO
+                elif kind.num_fields == 1 and name.syntactic_eq(_NAT_SUCC_NAME):
+                    tag_kind = CTOR_NAT_SUCC
             node = CCtor(
                 cidx=kind.cidx,
                 ctor_id=self._intern_id(self._ctor_ids, name),
@@ -1057,12 +1068,23 @@ class CodeCache(object):
                 rules_ctor_ids[i] = self._intern_id(self._ctor_ids, r.ctor_name)
                 rules_nfields[i] = r.num_fields
             keep = kind.num_params + kind.num_motives + kind.num_minors
+            is_nat_rec = (
+                name.syntactic_eq(_NAT_REC_NAME)
+                and keep == 3
+                and kind.num_indices == 0
+                and len(decl.levels) == 1
+                and nrules == 2
+                and kind.rules[0].ctor_name.syntactic_eq(NAT_ZERO.name)
+                and kind.rules[0].num_fields == 0
+                and kind.rules[1].ctor_name.syntactic_eq(_NAT_SUCC_NAME)
+                and kind.rules[1].num_fields == 1
+            )
             node = CRec(
                 name_str=name.str(),
                 induct_id=ind_id,
                 skip=keep + kind.num_indices,
                 keep=keep,
-                is_nat_rec=name.syntactic_eq(_NAT_REC_NAME),
+                is_nat_rec=is_nat_rec,
                 is_simple_cidx=is_simple,
                 rules_rhs=rules_rhs,
                 rules_nfields=rules_nfields,
@@ -1071,21 +1093,34 @@ class CodeCache(object):
             )
             # Register before compiling rule RHSs because recursive recursors
             # (Nat.rec, List.rec, ...) reference themselves inside their rules.
+            # Track all recursors inserted during this top-level compile so an
+            # abort rolls back any mutually-referencing half-built nodes too.
+            is_root = self._rec_compiling_depth == 0
+            self._rec_compiling_depth += 1
             self._consts[const] = node
+            self._rec_inserted.append(const)
             try:
                 for i in range(nrules):
                     r = kind.rules[i]
-                    rhs_node = self.compile_wexpr(r.rhs, level_subst)
+                    rhs_node = self.compile_expr(r.rhs, level_subst)
                     rules_rhs[i] = rhs_node
                     rules_is_rec[i] = _code_has_rec(rhs_node)
             except:
-                del self._consts[const]
+                self._rec_compiling_depth -= 1
+                if is_root:
+                    for key in self._rec_inserted:
+                        if key in self._consts:
+                            del self._consts[key]
+                    del self._rec_inserted[:]
                 raise
+            self._rec_compiling_depth -= 1
+            if is_root:
+                del self._rec_inserted[:]
             return node
         if isinstance(kind, Definition):
             target = kind.get_delta_reduce_target()
             if target is not None:
-                op_id = nat_op_id(name)
+                op_id = nat_op_id(name) if not decl.levels else OP_NONE
                 node = CDef(const, decl, op_id)
                 self._consts[const] = node
                 return node
@@ -1129,18 +1164,18 @@ class CodeCache(object):
             level_subst = {}
             for i in range(len(decl.levels)):
                 level_subst[decl.levels[i]] = const.levels[i]
-        body = self.compile_wexpr(target, level_subst)
+        body = self.compile_expr(target, level_subst)
         def_node.body = body
         def_node.is_compiled = True
         return body
 
     @jit.dont_look_inside
-    def compile_wexpr(self, expr, level_subst):
-        """Iteratively compile a `Expr` DAG into immutable `CodeNode`s."""
+    def compile_expr(self, expr, level_subst):
+        """Iteratively compile an `Expr` DAG into immutable `CodeNode`s."""
         memo = r_dict(_expr_is, _expr_id_hash)
-        return self._compile_wexpr_iter(expr, level_subst, memo)
+        return self._compile_expr_iter(expr, level_subst, memo)
 
-    def _compile_wexpr_iter(self, root, level_subst, memo):
+    def _compile_expr_iter(self, root, level_subst, memo):
         # Explicit post-order stack so deep literal Lists / nested apps
         # never blow the C stack.
         # Frames: (expr, state): state 0 = visit, state 1 = finish
@@ -1235,7 +1270,10 @@ class CodeCache(object):
                     )
                 elif cls is Proj:
                     assert isinstance(e, Proj)
-                    node = CProj(memo[e.struct_expr], e.field_index)
+                    if e.field_index < 0:
+                        raise _EvalBail()
+                    sid = self._intern_id(self._induct_ids, e.struct_name)
+                    node = CProj(memo[e.struct_expr], sid, e.field_index)
                     memo[e] = _wrap_closed(
                         node, e.loose_bvar_range() == 0 and not e.has_fvar(),
                     )
@@ -1348,7 +1386,11 @@ class CodeCache(object):
                         )
                         memo[h] = _wrap_closed(node, closed)
                     elif kind == KIND_PROJ:
-                        node = CProj(memo[store.field_a(h)], store.proj_index(h))
+                        fidx = store.proj_index(h)
+                        if fidx < 0:
+                            raise _EvalBail()
+                        sid = self._intern_id(self._induct_ids, store.name_of(h))
+                        node = CProj(memo[store.field_a(h)], sid, fidx)
                         memo[h] = _wrap_closed(node, closed)
             return memo[root_h]
         finally:
@@ -1427,7 +1469,7 @@ def _expand_litstr(val, cache, tc):
     exp = val.expanded
     if exp is not None:
         return exp
-    code = cache.compile_wexpr(val.lit.build_str_expr(), None)
+    code = cache.compile_expr(val.lit.build_str_expr(), None)
     exp = eval_whnf(code, cache, tc)
     val.expanded = exp
     return exp
@@ -1736,6 +1778,10 @@ def eval_whnf(root_code, cache, tc):
                     env = None
                     slot = arg1
                 elif fn.is_compiled and not rec_edge:
+                    if not jit.we_are_jitted() and tc.has_limits:
+                        steps += 1
+                        if (steps & 16383) == 0:
+                            _check_limits(tc)
                     body = fn.body
                     if body.tag == TAG_LAM:
                         code, env, args = _apply_cargs_to_lam(
@@ -1864,6 +1910,10 @@ def eval_whnf(root_code, cache, tc):
                     rec_edge = False
                     is_backedge = True
                 else:
+                    if not jit.we_are_jitted() and tc.has_limits:
+                        steps += 1
+                        if (steps & 16383) == 0:
+                            _check_limits(tc)
                     continue
 
         elif tag == TAG_NAT_OP:
@@ -1920,7 +1970,7 @@ def eval_whnf(root_code, cache, tc):
 
         elif tag == TAG_PROJ:
             assert isinstance(code, CProj)
-            cont = KProj(code.field_idx, args, cont)
+            cont = KProj(code.struct_id, code.field_idx, args, cont)
             args = None
             code = code.struct_code
             continue
@@ -1978,6 +2028,10 @@ def eval_whnf(root_code, cache, tc):
 
                 if args is not None:
                     if isinstance(val, VClosure):
+                        if not jit.we_are_jitted() and tc.has_limits:
+                            steps += 1
+                            if (steps & 16383) == 0:
+                                _check_limits(tc)
                         lam = jit.promote(val.lam_node)
                         env = _bind_lam_slot(lam, val.env, args.slot)
                         args = args.tail
@@ -2101,7 +2155,7 @@ def eval_whnf(root_code, cache, tc):
                             if nfields != 2:
                                 raise _EvalBail()
                         elif isinstance(val, VCtorN):
-                            if nfields > len(val.fields):
+                            if nfields != len(val.fields):
                                 raise _EvalBail()
                         else:
                             raise _EvalBail()
@@ -2116,11 +2170,17 @@ def eval_whnf(root_code, cache, tc):
 
                 if isinstance(cont, KProj):
                     fidx = jit.promote(cont.field_idx)
+                    sid = jit.promote(cont.struct_id)
                     if isinstance(val, VLitStr):
                         exp = val.expanded
                         if exp is None:
                             exp = _expand_litstr(val, cache, tc)
                         val = exp
+                    if not isinstance(val, VCtor):
+                        raise _EvalBail()
+                    cnode = jit.promote(val.ctor_node)
+                    if cnode.tag_kind == CTOR_QUOT_MK or cnode.induct_id != sid:
+                        raise _EvalBail()
                     if isinstance(val, VCtor1):
                         if fidx != 0:
                             raise _EvalBail()
@@ -2133,7 +2193,7 @@ def eval_whnf(root_code, cache, tc):
                         else:
                             raise _EvalBail()
                     elif isinstance(val, VCtorN):
-                        if fidx >= len(val.fields):
+                        if fidx < 0 or fidx >= len(val.fields):
                             raise _EvalBail()
                         slot = val.fields[fidx]
                     else:
@@ -2222,6 +2282,29 @@ def eval_whnf(root_code, cache, tc):
 
 # ---- Entry point from Machine --------------------------------------------
 
+def _force_nat_succs(val, cache, tc):
+    """Peel a chain of `Nat.succ` constructor wrappers into a Nat scalar."""
+    succs = 0
+    cur = val
+    while isinstance(cur, VCtor1) and cur.ctor_node.tag_kind == CTOR_NAT_SUCC:
+        succs += 1
+        slot = cur.f0
+        if isinstance(slot, Val):
+            cur = slot
+        else:
+            assert isinstance(slot, Thunk)
+            cached = slot.val
+            if cached is not None:
+                cur = cached
+            else:
+                cur = eval_whnf(CThunk(slot), cache, tc)
+    if isinstance(cur, VSmallNat):
+        return _add_small_int(cur.n, succs)
+    if isinstance(cur, VBigNat):
+        return VBigNat(cur.big.add(rbigint.fromint(succs)))
+    return None
+
+
 def eval_closed_scalar(machine, h):
     """
     Evaluate a closed term handle ``h`` to a Bool or Nat scalar handle in
@@ -2236,6 +2319,10 @@ def eval_closed_scalar(machine, h):
     try:
         root = cache.compile_handle(machine.store, h)
         val = eval_whnf(root, cache, machine.tc)
+        if isinstance(val, VCtor1) and val.ctor_node.tag_kind == CTOR_NAT_SUCC:
+            val = _force_nat_succs(val, cache, machine.tc)
+            if val is None:
+                return 0
     except _EvalBail:
         return 0
     if isinstance(val, VSmallNat):
@@ -2248,6 +2335,4 @@ def eval_closed_scalar(machine, h):
             return machine.h_true
         if tk == CTOR_BOOL_FALSE:
             return machine.h_false
-        if tk == CTOR_NAT_ZERO:
-            return machine.h_nat_zero
     return 0
