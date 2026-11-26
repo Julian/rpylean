@@ -1040,7 +1040,7 @@ class TestDiagnosticRenderBudget(object):
             expr = expr.app(expr)
         env = Environment.having([axiom])
         error = TypeMismatch(
-            env, expr, expected_type=NAT, inferred_type=NAT,
+            env.declarations, expr, expected_type=NAT, inferred_type=NAT,
         )
         assert "diagnostic truncated" in FORMAT_PLAIN(error.tokens())
 
@@ -1052,8 +1052,97 @@ class TestDiagnosticRenderBudget(object):
         expr = axiom.const().app(axiom.const())
         env = Environment.having([axiom])
         error = TypeMismatch(
-            env, expr, expected_type=NAT, inferred_type=NAT,
+            env.declarations, expr, expected_type=NAT, inferred_type=NAT,
         )
         rendered = FORMAT_PLAIN(error.tokens())
         assert "a a" in rendered
         assert "truncated" not in rendered
+
+
+class TestWaveB2PrettyFixes(object):
+    def test_nat_arrow_prop_renders_as_arrow(self):
+        expr = forall(i.binder(type=NAT))(PROP)
+        assert FORMAT_PLAIN(render_tokens(expr, constants)) == "Nat → Prop"
+
+    def test_const_level_subst_in_is_prop_type(self):
+        u_name = Name.simple("u")
+        foo_name = Name.simple("Foo")
+        foo_decl = foo_name.axiom(type=u_name.level().sort(), levels=[u_name])
+        local = {Name.simple("Nat"): Nat, foo_name: foo_decl}
+        expr_prop = forall(i.binder(type=NAT))(foo_name.const([LEVEL_ZERO]))
+        expr_type = forall(i.binder(type=NAT))(foo_name.const([LEVEL_ZERO.succ()]))
+        assert FORMAT_PLAIN(render_tokens(expr_prop, local)) == "∀ (i : Nat), Foo"
+        assert FORMAT_PLAIN(render_tokens(expr_type, local)) == "Nat → Foo"
+
+    def test_let_erases_macro_scopes(self):
+        hyg = Name.of(["a", "_@", "_internal", "_hyg", 0])
+        let = hyg.let(type=NAT, value=NAT_ZERO, body=b0)
+        assert FORMAT_PLAIN(render_tokens(let, {})) == "let a := Nat.zero\na"
+
+    def test_format_decl_handles_dropped_theorem_and_opaque(self):
+        thm = Name.simple("t").theorem(type=PROP, value=PROP)
+        thm.kind.drop_checked_value()
+        assert FORMAT_PLAIN(render_tokens(thm, {})) == "theorem t : Prop"
+
+        op = Name.simple("o").opaque(type=NAT, value=NAT_ZERO)
+        op.kind.drop_checked_value()
+        assert FORMAT_PLAIN(render_tokens(op, {})) == "def o : Nat"
+
+    def test_mark_top_level_expr_and_binder(self):
+        from rpylean._pretty import binder_tokens, expr_tokens
+        from rpylean._tokens import NO_SPAN
+
+        sh = [NO_SPAN]
+        expr = a.const()
+        toks = expr_tokens(expr, {}, mark=expr, span_holder=sh)
+        assert sh[0] != NO_SPAN
+        assert FORMAT_PLAIN(toks[sh[0][0]:sh[0][1]]) == "a"
+
+        sh2 = [NO_SPAN]
+        b = x.binder(type=NAT)
+        toks2 = binder_tokens(b, {}, mark=b, span_holder=sh2)
+        assert sh2[0] != NO_SPAN
+        assert FORMAT_PLAIN(toks2[sh2[0][0]:sh2[0][1]]) == "(x : Nat)"
+
+    def test_mark_trailing_lambda_and_explicit_mask_head(self):
+        from rpylean._pretty import expr_tokens
+        from rpylean._tokens import NO_SPAN
+
+        id_name = Name.simple("id")
+        u_name = Name.simple("u")
+        sort_u = u_name.level().sort()
+        id_type = forall(a.implicit_binder(type=sort_u))(forall(h.binder(type=b0))(b1))
+        id_decl = id_name.definition(
+            type=id_type,
+            value=fun(a.implicit_binder(type=sort_u))(fun(h.binder(type=b0))(b0)),
+            levels=[u_name],
+        )
+        head = id_name.const(levels=[LEVEL_ZERO.succ()])
+        lam = fun(x.binder(type=NAT))(b0)
+        expr = head.app(forall(x.binder(type=NAT))(NAT), lam)
+        local = {id_name: id_decl}
+
+        sh_head = [NO_SPAN]
+        toks_h = expr_tokens(expr, local, mark=head, span_holder=sh_head)
+        assert sh_head[0] != NO_SPAN
+        assert FORMAT_PLAIN(toks_h[sh_head[0][0]:sh_head[0][1]]) == "id"
+
+        sh_lam = [NO_SPAN]
+        toks_l = expr_tokens(expr, local, mark=lam, span_holder=sh_lam)
+        assert sh_lam[0] != NO_SPAN
+        assert "fun x ↦ x" in FORMAT_PLAIN(toks_l[sh_lam[0][0]:sh_lam[0][1]])
+
+    def test_dag_bvar_and_shifted_eq_terminate(self):
+        from rpylean._pretty import _shifted_syntactic_eq
+        from rpylean.objects import expr_has_bvar_lt
+
+        e = BVar(1)
+        for _ in range(50):
+            e = e.app(e)
+        assert not expr_has_bvar_lt(e, 1, 0)
+        assert expr_has_bvar_lt(e, 1, 1)
+
+        e2 = BVar(2)
+        for _ in range(50):
+            e2 = e2.app(e2)
+        assert _shifted_syntactic_eq(e, 1, e2, 0)

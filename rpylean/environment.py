@@ -141,7 +141,9 @@ def _check_quotient(quot, type, tc):
     if decl is None:
         return None
     if decl.safety != SAFETY_SAFE:
-        return InvalidQuotient(tc, "quotient declaration must be safe", type)
+        return InvalidQuotient(
+            tc.declarations, "quotient declaration must be safe", type,
+        )
     kind = quot.kind
     if kind == Quotient.KIND_TYPE:
         expected_name = _QUOT_NAME
@@ -156,15 +158,15 @@ def _check_quotient(quot, type, tc):
         expected_name = _QUOT_IND_NAME
         expected_nlevels = 1
     else:
-        return InvalidQuotient(tc, "unknown quotient kind", type)
+        return InvalidQuotient(tc.declarations, "unknown quotient kind", type)
 
     if not name_eq(decl.name, expected_name):
         return InvalidQuotient(
-            tc, "quotient kind does not match declaration name", type,
+            tc.declarations, "quotient kind does not match declaration name", type,
         )
     if len(decl.levels) != expected_nlevels:
         return InvalidQuotient(
-            tc, "unexpected number of universe parameters", type,
+            tc.declarations, "unexpected number of universe parameters", type,
         )
 
     u = decl.levels[0].as_level_param()
@@ -187,16 +189,16 @@ def _check_quotient(quot, type, tc):
         quot_decl = find_decl(tc.declarations, _QUOT_NAME)
         if quot_decl is None:
             return InvalidQuotient(
-                tc, "missing quotient type declaration `Quot`", type,
+                tc.declarations, "missing quotient type declaration `Quot`", type,
             )
-        quot_wk = quot_decl.kind
+        quot_kind = quot_decl.kind
         if (
-            not isinstance(quot_wk, Quotient)
-            or quot_wk.kind != Quotient.KIND_TYPE
+            not isinstance(quot_kind, Quotient)
+            or quot_kind.kind != Quotient.KIND_TYPE
             or len(quot_decl.levels) != 1
         ):
             return InvalidQuotient(
-                tc, "missing quotient type declaration `Quot`", type,
+                tc.declarations, "missing quotient type declaration `Quot`", type,
             )
         quot_u = _QUOT_NAME.const([u])
         tc.check_reference(quot_u, quot_decl)
@@ -212,7 +214,7 @@ def _check_quotient(quot, type, tc):
         elif kind == Quotient.KIND_LIFT:
             eq_err = _check_eq_for_quot(tc)
             if eq_err is not None:
-                return InvalidQuotient(tc, eq_err, type)
+                return InvalidQuotient(tc.declarations, eq_err, type)
             v = decl.levels[1].as_level_param()
             sort_v = v.sort()
             beta = Name.simple("β")
@@ -248,16 +250,16 @@ def _check_quotient(quot, type, tc):
             mk_decl = find_decl(tc.declarations, _QUOT_MK_NAME)
             if mk_decl is None:
                 return InvalidQuotient(
-                    tc, "missing quotient constructor `Quot.mk`", type,
+                    tc.declarations, "missing quotient constructor `Quot.mk`", type,
                 )
-            mk_wk = mk_decl.kind
+            mk_kind = mk_decl.kind
             if (
-                not isinstance(mk_wk, Quotient)
-                or mk_wk.kind != Quotient.KIND_CTOR
+                not isinstance(mk_kind, Quotient)
+                or mk_kind.kind != Quotient.KIND_CTOR
                 or len(mk_decl.levels) != 1
             ):
                 return InvalidQuotient(
-                    tc, "missing quotient constructor `Quot.mk`", type,
+                    tc.declarations, "missing quotient constructor `Quot.mk`", type,
                 )
             quot_mk_u = _QUOT_MK_NAME.const([u])
             tc.check_reference(quot_mk_u, mk_decl)
@@ -289,7 +291,7 @@ def _check_quotient(quot, type, tc):
 
     if not tc.def_eq(type, expected):
         return InvalidQuotient(
-            tc, "quotient type does not match Lean's specification", type,
+            tc.declarations, "quotient type does not match Lean's specification", type,
         )
     return None
 
@@ -491,16 +493,16 @@ class TypeChecker(object):
             return
         if current.group >= 0 and target.group == current.group:
             if self.stage == STAGE_PRE_BLOCK:
-                raise NotYetDeclared(self, const)
+                raise NotYetDeclared(self.declarations, const)
             if (
                 self.stage == STAGE_IND_ONLY
                 and not isinstance(target.kind, Inductive)
             ):
-                raise NotYetDeclared(self, const)
+                raise NotYetDeclared(self.declarations, const)
         elif current.index >= 0 and target.index >= current.index:
-            raise NotYetDeclared(self, const)
+            raise NotYetDeclared(self.declarations, const)
         if target.safety > current.safety:
-            raise UnsafeReference(self, const, target.safety)
+            raise UnsafeReference(self.declarations, const, target.safety)
 
     def whnf(self, expr):
         """The weak head normal form of ``expr``."""
@@ -537,7 +539,9 @@ class TypeChecker(object):
         t = machine.infer(store.import_term(expr), True)
         if store.sort_leaf(t) is not None or store.sort_leaf(machine.whnf(t)) is not None:
             return None
-        return NotASort(self, expr, inferred_type=machine.export(t), name=None)
+        return NotASort(
+            self.declarations, expr, inferred_type=machine.export(t), name=None,
+        )
 
     def def_eq(self, expr1, expr2):
         """Whether ``expr1`` and ``expr2`` are definitionally equal."""
@@ -791,6 +795,8 @@ class Environment(object):
                 bytes_allocated = 0
             recheck = tc.machine.recheck_on_error
             tc.free(error is not None)
+            if self.tracer.recording:
+                self.tracer.reset_decl()
         if (error is not None and recheck
                 and not isinstance(error, WallTimeExceeded)
                 and not isinstance(error, MemoryExceeded)):

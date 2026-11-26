@@ -111,3 +111,19 @@ class TestFormatWith(object):
         tokens = [PLAIN.emit("x "), SORT.emit("Type")]
         d = Diagnostic(tokens, (1, 2), [PLAIN.emit("\nbad")])
         assert "^" in d.format_with(FORMAT_COLOR)
+
+    def test_color_multiline_message_and_tokens_no_split_ansi(self):
+        from rpylean._tokens import MESSAGE
+
+        tokens = [SORT.emit("A\nB"), PLAIN.emit(" "), SORT.emit("Type")]
+        msg = [MESSAGE.emit("\nhas type\n  "), SORT.emit("Prop")]
+        rendered = Diagnostic(tokens, (2, 3), msg).format_with(FORMAT_COLOR)
+        lines = rendered.split("\n")
+        # Expect: "A", "B Type", "  ^^^^", "  has type", "    Prop" (5 lines, no blank line).
+        assert len(lines) == 5
+        for line in lines:
+            assert line.count("\033[0m") == (line.count("\033[") - line.count("\033[0m"))
+
+    def test_out_of_range_span_preserves_message(self):
+        d = Diagnostic([PLAIN.emit("a")], (5, 6), [PLAIN.emit("\nmsg")])
+        assert d.format_with(FORMAT_PLAIN) == "a\nmsg"

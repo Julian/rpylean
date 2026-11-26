@@ -1,3 +1,3 @@
-import py
-
-RPYLEAN_DIR = py.path.local(__file__).dirpath()
+"""
+rpylean — a Lean 4 kernel type checker written in RPython.
+"""

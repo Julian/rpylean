@@ -285,6 +285,16 @@ class TestBinder(object):
     def test_not_default_is_not_default(self):
         assert not Name.simple("x").implicit_binder(type=NAT).is_default()
 
+    def test_eq_distinguishes_style(self):
+        b_def = Binder.default(name=x, type=NAT)
+        b_imp = Binder.implicit(name=x, type=NAT)
+        b_inst = Binder.instance(name=x, type=NAT)
+        b_strict = Binder.strict_implicit(name=x, type=NAT)
+        assert b_def == Binder.default(name=x, type=NAT)
+        assert b_def != b_imp
+        assert b_imp != b_inst
+        assert b_inst != b_strict
+
 
 class TestDeclaration(object):
     def test_const(self):
@@ -386,6 +396,19 @@ class TestLevel(object):
     )
     def test_imax(self, lhs, rhs, expected):
         assert lhs.imax(rhs) == expected
+
+    def test_imax_distributes_over_max_and_imax(self):
+        w = Name.simple("w").level()
+        assert u.imax(v.max(w)).eq(u.imax(v).max(u.imax(w)))
+        assert u.imax(v.max(w)).normalize() == u.imax(v).max(u.imax(w)).normalize()
+        assert u.imax(v.imax(w)).eq(u.imax(w).max(v.imax(w)))
+        assert u.imax(v.imax(w)).normalize() == u.imax(w).max(v.imax(w)).normalize()
+        assert u.imax(v.max(LEVEL_ZERO.succ())).eq(
+            u.max(v).max(LEVEL_ZERO.succ()),
+        )
+        # Direct `leq` without going through `eq`:
+        assert u.imax(v.max(w)).leq(u.imax(v).max(u.imax(w)))
+        assert u.imax(v.imax(w)).leq(u.imax(w).max(v.imax(w)))
 
     @pytest.mark.parametrize(
         "lhs, rhs",

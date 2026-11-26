@@ -93,7 +93,7 @@ class _InferPatMixin(object):
         value_type = self.infer_expected(value, type_h)
         if not self.def_eq(value_type, type_h):
             raise TypeMismatch(
-                self.tc, self.export(value), self.export(type_h),
+                self.tc.declarations, self.export(value), self.export(type_h),
                 inferred_type=self.export(value_type),
             )
         if store.loose_bvar_range(body) > 0:
@@ -276,7 +276,7 @@ class _InferPatMixin(object):
         value_type = self.infer_expected(value, type_h)
         if not self.def_eq(value_type, type_h):
             raise TypeMismatch(
-                self.tc, self.export(value), self.export(type_h),
+                self.tc.declarations, self.export(value), self.export(type_h),
                 inferred_type=self.export(value_type),
             )
         if store.loose_bvar_range(body) > 0:

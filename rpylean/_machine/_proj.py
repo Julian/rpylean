@@ -5,7 +5,6 @@ Structure projection and `_CtorBody` lazy/fused projection mixin for `Machine`.
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
 from rpylean._analyses import (
-    _expr_has_bvar_lt,
     init_ctor_body,
     pack_proj_chain_key,
     simple_proj,
@@ -16,6 +15,7 @@ from rpylean.objects import (
     Constructor,
     Definition,
     LitStr,
+    expr_has_bvar_lt,
 )
 
 from rpylean._machine._ll import (
@@ -201,7 +201,7 @@ class _ProjMixin(object):
         assert uses is not None
         need_mask = uses[raw_idx] & ((1 << nlets) - 1)
         if need_mask != 0 and popped > 1:
-            if not _expr_has_bvar_lt(raw_field, nlets, 0):
+            if not expr_has_bvar_lt(raw_field, nlets, 0):
                 need_mask = 0
         store._spine_top = smark + total
         try:

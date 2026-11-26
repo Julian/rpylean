@@ -17,10 +17,9 @@ class Tracer(object):
     """
     No-op tracer.
 
-    Override any hook to observe the reduction loop. The bodies here
-    are intentionally empty so RPython inlines them away on the default
-    path; hot call sites invoke these unconditionally on `env.tracer`
-    rather than gating on the tracer's identity.
+    Override any hook to observe the reduction loop. Hot call sites gate
+    on `self.recording` (and `self.writes` when term export is needed) so
+    the default `Tracer` incurs only a predicted-not-taken flag check.
     """
 
     _attrs_ = ['_writer', '_depth', 'recording', 'writes']
@@ -39,6 +38,10 @@ class Tracer(object):
         # method is not free at that volume, so they gate on this flag
         # instead of relying on the empty bodies being inlined away.
         self.recording = False
+
+    def reset_decl(self):
+        """Called at the end of each declaration check to unwind any open
+        trace depth or argument-check frames left by an exception."""
 
     def census(self, nrecs, nleaves, inst, shift, bind, eqv, neq, failed):
         """Called as a `Machine` is freed, with the sizes its tables
@@ -62,6 +65,9 @@ class Tracer(object):
     def counted_result(self, result):
         """`result` without rendering, for a tracer that only counts."""
         return result
+
+    def counted_whnf_step(self):
+        """`whnf_step` without exporting the term, for a counting-only tracer."""
 
     def enter(self, expr1, expr2, declarations):
         """Called when entering a def_eq comparison."""
@@ -110,8 +116,8 @@ class Tracer(object):
     def print_summary(self, writer):
         """Called by the progress signal handler (and end-of-run with
         ``--stats``) to dump whatever rolling counters the tracer holds.
-        No-op by default; `StreamTracer` overrides to dump iota / beta /
-        delta / whnf-cache counts.
+        No-op by default; `StreamTracer` overrides to dump def_eq, whnf,
+        beta, iota, delta, and table-census counts.
         """
 
 
@@ -132,12 +138,11 @@ class StreamTracer(Tracer):
         'eqv_hit_count', 'pi_hit_count', 'false_count',
         'identity_hit_count', 'klike_counts',
         'table_max', 'phases', '_phase_mark',
-        'argchecks', '_arg_mark',
+        'argchecks', '_arg_marks',
     ]
 
     def __init__(self, writer):
-        self._writer = writer
-        self._depth = 0
+        Tracer.__init__(self, writer)
         self.recording = True
         self.writes = writer is not None
         self._pending_newline = False
@@ -147,7 +152,7 @@ class StreamTracer(Tracer):
         self.phases = {}
         self._phase_mark = 0
         self.argchecks = {}
-        self._arg_mark = 0
+        self._arg_marks = []
         self.def_eq_count = 0
         self.whnf_step_count = 0
         self.beta_count = 0
@@ -159,6 +164,13 @@ class StreamTracer(Tracer):
         self.false_count = 0
         self.identity_hit_count = 0
         self.klike_counts = [0] * 5
+
+    def reset_decl(self):
+        if self._writer is not None:
+            self._flush_pending()
+        self._depth = 0
+        if self._arg_marks:
+            del self._arg_marks[:]
 
     def _flush_pending(self):
         if self._pending_newline:
@@ -188,12 +200,16 @@ class StreamTracer(Tracer):
             self.false_count += 1
         return value
 
+    def counted_whnf_step(self):
+        self.whnf_step_count += 1
+
     def result(self, value):
         if not value:
             self.false_count += 1
         if self._writer is None:
             return value
-        self._depth -= 1
+        if self._depth > 0:
+            self._depth -= 1
         mark = " ✓" if value else " ✗"
         if self._pending_newline:
             self._writer.write_plain(mark + "\n")
@@ -246,18 +262,32 @@ class StreamTracer(Tracer):
         self.klike_counts[kind] += 1
 
     def census(self, nrecs, nleaves, inst, shift, bind, eqv, neq, failed):
-        sizes = [nrecs, nleaves, inst, shift, bind, eqv, neq, failed]
-        for i in range(8):
-            if sizes[i] > self.table_max[i]:
-                self.table_max[i] = sizes[i]
+        tm = self.table_max
+        if nrecs > tm[0]:
+            tm[0] = nrecs
+        if nleaves > tm[1]:
+            tm[1] = nleaves
+        if inst > tm[2]:
+            tm[2] = inst
+        if shift > tm[3]:
+            tm[3] = shift
+        if bind > tm[4]:
+            tm[4] = bind
+        if eqv > tm[5]:
+            tm[5] = eqv
+        if neq > tm[6]:
+            tm[6] = neq
+        if failed > tm[7]:
+            tm[7] = failed
 
     def begin_argcheck(self):
-        self._arg_mark = self.def_eq_count
+        self._arg_marks.append(self.def_eq_count)
 
     def end_argcheck(self, head, index):
+        mark = self._arg_marks.pop() if self._arg_marks else self.def_eq_count
         key = "%s #%d" % (head, index)
         self.argchecks[key] = (
-            self.argchecks.get(key, 0) + self.def_eq_count - self._arg_mark
+            self.argchecks.get(key, 0) + self.def_eq_count - mark
         )
 
     def phase(self, phase):

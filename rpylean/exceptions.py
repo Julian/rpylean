@@ -13,7 +13,7 @@ from rpylean._tokens import (
     PLAIN,
     PUNCT,
 )
-from rpylean.objects import Name, SAFETY_UNSAFE
+from rpylean.objects import Name, Opaque, SAFETY_UNSAFE, Theorem
 
 
 class ExportError(Exception):
@@ -55,21 +55,27 @@ class AlreadyDeclared(ExportError):
     A declaration already exists in the environment.
     """
 
-    _attrs_ = ['name', 'reason']
+    _attrs_ = ['name', 'existing', 'constants']
 
     def __init__(self, name, constants):
         self.name = name
-        reason = [ERROR.emit("already declared as ")] + (
-            decl_tokens(constants[name], constants)
-        )
-        self.reason = reason
+        self.existing = constants[name]
+        self.constants = constants
 
     def tokens(self):
+        prev = _RENDER_BUDGET.remaining
+        _RENDER_BUDGET.remaining = _DIAGNOSTIC_RENDER_LIMIT
+        try:
+            reason = [ERROR.emit("already declared as ")] + (
+                decl_tokens(self.existing, self.constants)
+            )
+        finally:
+            _RENDER_BUDGET.remaining = prev
         return [
             ERROR.emit("Invalid declaration "),
             DECL_NAME.emit(self.name.str()),
             PLAIN.emit(": "),
-        ] + self.reason
+        ] + reason
 
 
 class DuplicateLevels(ExportError):
@@ -144,11 +150,12 @@ class UnknownQuotient(ExportError):
 
 
 def _render_budgeted(err):
+    prev = _RENDER_BUDGET.remaining
     _RENDER_BUDGET.remaining = _DIAGNOSTIC_RENDER_LIMIT
     try:
         return err.as_diagnostic()
     finally:
-        _RENDER_BUDGET.remaining = -1
+        _RENDER_BUDGET.remaining = prev
 
 
 def _error_diagnostic(declaration, name, expr, prefix, message, declarations):
@@ -337,7 +344,13 @@ class InvalidProjection(KernelError):
                 return Diagnostic(tokens, span_holder[0], message)
             # Exact subexpression not found (e.g. nested lambdas);
             # fall back to marking the whole declaration value.
-            value = declaration.kind.get_delta_reduce_target()
+            kind = declaration.kind
+            value = kind.get_delta_reduce_target()
+            if value is None:
+                if isinstance(kind, Theorem):
+                    value = kind.value
+                elif isinstance(kind, Opaque):
+                    value = kind.value
             if value is not None:
                 span_holder = [NO_SPAN]
                 tokens = decl_tokens(
@@ -491,10 +504,11 @@ class CheckError(KernelError):
     Base class for type-checking errors returned by declaration checking.
     """
 
-    _attrs_ = ['name', 'declaration']
+    _attrs_ = ['name', 'declaration', 'declarations']
 
     name = None
     declaration = None
+    declarations = None
 
     def as_diagnostic(self):
         """Return this error as a ``Diagnostic``."""
@@ -515,10 +529,10 @@ class TypeMismatch(CheckError):
     A term does not type check.
     """
 
-    _attrs_ = ['declarations', 'term', 'expected_type', 'inferred_type']
+    _attrs_ = ['term', 'expected_type', 'inferred_type']
 
-    def __init__(self, environment, term, expected_type, inferred_type, name=None):
-        self.declarations = environment.declarations
+    def __init__(self, declarations, term, expected_type, inferred_type, name=None):
+        self.declarations = declarations
         self.term = term
         self.expected_type = expected_type
         self.inferred_type = inferred_type
@@ -541,10 +555,10 @@ class InvalidConstructorResult(CheckError):
     A constructor's result type is not a valid application of its inductive.
     """
 
-    _attrs_ = ['declarations', 'ctor_type']
+    _attrs_ = ['ctor_type']
 
-    def __init__(self, environment, ctor_type, name=None):
-        self.declarations = environment.declarations
+    def __init__(self, declarations, ctor_type, name=None):
+        self.declarations = declarations
         self.ctor_type = ctor_type
         self.name = name
 
@@ -562,10 +576,10 @@ class InvalidQuotient(CheckError):
     or prerequisites.
     """
 
-    _attrs_ = ['declarations', 'reason', 'quot_type']
+    _attrs_ = ['reason', 'quot_type']
 
-    def __init__(self, environment, reason, quot_type, name=None):
-        self.declarations = environment.declarations
+    def __init__(self, declarations, reason, quot_type, name=None):
+        self.declarations = declarations
         self.reason = reason
         self.quot_type = quot_type
         self.name = name
@@ -583,10 +597,10 @@ class ConstructorFieldCountMismatch(CheckError):
     A constructor's declared num_fields does not match its type's binders.
     """
 
-    _attrs_ = ['declarations', 'ctor_type', 'declared', 'actual']
+    _attrs_ = ['ctor_type', 'declared', 'actual']
 
-    def __init__(self, environment, ctor_type, declared, actual, name=None):
-        self.declarations = environment.declarations
+    def __init__(self, declarations, ctor_type, declared, actual, name=None):
+        self.declarations = declarations
         self.ctor_type = ctor_type
         self.declared = declared
         self.actual = actual
@@ -614,10 +628,10 @@ class InvalidRecursorRule(CheckError):
     inductive, or a mismatched `nfields`.
     """
 
-    _attrs_ = ['declarations', 'summary']
+    _attrs_ = ['summary']
 
-    def __init__(self, environment, summary, name=None):
-        self.declarations = environment.declarations
+    def __init__(self, declarations, summary, name=None):
+        self.declarations = declarations
         self.summary = summary
         self.name = name
 
@@ -634,10 +648,10 @@ class InvalidInductive(CheckError):
     An inductive block is one no recursor can be constructed for.
     """
 
-    _attrs_ = ['declarations', 'summary']
+    _attrs_ = ['summary']
 
-    def __init__(self, environment, summary, name=None):
-        self.declarations = environment.declarations
+    def __init__(self, declarations, summary, name=None):
+        self.declarations = declarations
         self.summary = summary
         self.name = name
 
@@ -655,10 +669,10 @@ class NotYetDeclared(CheckError):
     declaration, or itself.
     """
 
-    _attrs_ = ['declarations', 'const']
+    _attrs_ = ['const']
 
-    def __init__(self, environment, const, name=None):
-        self.declarations = environment.declarations
+    def __init__(self, declarations, const, name=None):
+        self.declarations = declarations
         self.const = const
         self.name = name
 
@@ -679,10 +693,10 @@ class UnsafeReference(CheckError):
     unsafe.
     """
 
-    _attrs_ = ['declarations', 'const', 'target_safety']
+    _attrs_ = ['const', 'target_safety']
 
-    def __init__(self, environment, const, target_safety, name=None):
-        self.declarations = environment.declarations
+    def __init__(self, declarations, const, target_safety, name=None):
+        self.declarations = declarations
         self.const = const
         self.target_safety = target_safety
         self.name = name
@@ -711,10 +725,10 @@ class NonPositiveOccurrence(CheckError):
     A constructor field type has the inductive in a non-positive position.
     """
 
-    _attrs_ = ['declarations', 'field_type', 'field_number']
+    _attrs_ = ['field_type', 'field_number']
 
-    def __init__(self, environment, field_type, field_number, name=None):
-        self.declarations = environment.declarations
+    def __init__(self, declarations, field_type, field_number, name=None):
+        self.declarations = declarations
         self.field_type = field_type
         self.field_number = field_number
         self.name = name
@@ -737,10 +751,10 @@ class NotASort(CheckError):
     An expression does not have a Sort (Type or Prop) as its type.
     """
 
-    _attrs_ = ['declarations', 'expr', 'inferred_type']
+    _attrs_ = ['expr', 'inferred_type']
 
-    def __init__(self, environment, expr, inferred_type, name=None):
-        self.declarations = environment.declarations
+    def __init__(self, declarations, expr, inferred_type, name=None):
+        self.declarations = declarations
         self.expr = expr
         self.inferred_type = inferred_type
         self.name = name
@@ -761,10 +775,10 @@ class NotAProp(CheckError):
     The type of a theorem is not a proposition (Sort 0).
     """
 
-    _attrs_ = ['declarations', 'expr', 'inferred_sort']
+    _attrs_ = ['expr', 'inferred_sort']
 
-    def __init__(self, environment, expr, inferred_sort, name=None):
-        self.declarations = environment.declarations
+    def __init__(self, declarations, expr, inferred_sort, name=None):
+        self.declarations = declarations
         self.expr = expr
         self.inferred_sort = inferred_sort
         self.name = name
@@ -787,10 +801,10 @@ class NotAFunction(CheckError):
     A non-function expression is being applied to an argument.
     """
 
-    _attrs_ = ['declarations', 'expr', 'inferred_type']
+    _attrs_ = ['expr', 'inferred_type']
 
-    def __init__(self, environment, expr, inferred_type, name=None):
-        self.declarations = environment.declarations
+    def __init__(self, declarations, expr, inferred_type, name=None):
+        self.declarations = declarations
         self.expr = expr
         self.inferred_type = inferred_type
         self.name = name
@@ -818,12 +832,16 @@ class DeepRecursion(CheckError):
         self.name = name
 
     def as_diagnostic(self):
-        tokens = []
         if self.name is not None:
             tokens = [PLAIN.emit("in "), DECL_NAME.emit(self.name.str())]
-        message = [MESSAGE.emit(
-            ":\ndeep recursion detected (in %s)" % self.operation,
-        )]
+            message = [MESSAGE.emit(
+                ":\ndeep recursion detected (in %s)" % self.operation,
+            )]
+        else:
+            tokens = []
+            message = [MESSAGE.emit(
+                "deep recursion detected (in %s)" % self.operation,
+            )]
         return Diagnostic(tokens, NO_SPAN, message)
 
 
@@ -886,15 +904,15 @@ class UniverseTooHigh(CheckError):
     """
 
     _attrs_ = [
-        'declarations', 'ctor_type', 'field_type',
+        'ctor_type', 'field_type',
         'field_level', 'inductive_level',
     ]
 
     def __init__(
-        self, environment, ctor_type, field_type,
+        self, declarations, ctor_type, field_type,
         field_level, inductive_level, name=None,
     ):
-        self.declarations = environment.declarations
+        self.declarations = declarations
         self.ctor_type = ctor_type
         self.field_type = field_type
         self.field_level = field_level

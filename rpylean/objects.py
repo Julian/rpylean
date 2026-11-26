@@ -1,7 +1,7 @@
 from rpython.rlib.jit import elidable, unroll_safe
 from rpython.rlib.objectmodel import (
     always_inline, compute_hash, dont_inline, instantiate, newlist_hint,
-    not_rpython, specialize, we_are_translated,
+    not_rpython, r_dict, specialize, we_are_translated,
 )
 from rpython.rlib.rbigint import rbigint
 
@@ -1314,6 +1314,16 @@ class Binder(_Item):
     def __repr__(self):
         return "<Binder %s>" % (self.name.str())
 
+    @not_rpython
+    def __eq__(self, other):
+        if self.__class__ is not other.__class__:
+            return NotImplemented
+        return (
+            self.name == other.name
+            and self.type == other.type
+            and (self._pos_style & 3) == (other._pos_style & 3)
+        )
+
     def to_implicit(self):
         return Binder.implicit(name=self.name, type=self.type)
 
@@ -1609,6 +1619,7 @@ class LevelZero(Level):
         return self
 
     def syntactic_eq(self, other):
+        assert isinstance(other, LevelZero)
         return True
 
     def max(self, other):
@@ -1731,6 +1742,12 @@ class LevelMax(Level):
     def gt(self, other, balance):
         return (
             other.leq(self.lhs, -balance) or other.leq(self.rhs, -balance)
+        )
+
+    def imax_leq(self, imax, other, balance):
+        return (
+            imax.lhs.imax(self.lhs).leq(other, balance)
+            and imax.lhs.imax(self.rhs).leq(other, balance)
         )
 
     def norm_kind(self):
@@ -1868,6 +1885,12 @@ class LevelIMax(Level):
     def gt(self, other, balance):
         return self.rhs.imax_gt(self, other, balance)
 
+    def imax_leq(self, imax, other, balance):
+        return (
+            imax.lhs.imax(self.rhs).leq(other, balance)
+            and self.lhs.imax(self.rhs).leq(other, balance)
+        )
+
     def norm_kind(self):
         return 3
 
@@ -1881,7 +1904,17 @@ class LevelIMax(Level):
         return self.rhs.is_not_zero()
 
     def normalize_at(self, k):
-        result = self.lhs.normalize().imax(self.rhs.normalize())
+        lhs = self.lhs.normalize()
+        rhs = self.rhs.normalize()
+        if isinstance(rhs, LevelMax):
+            return _mk_level_max(
+                lhs.imax(rhs.lhs), lhs.imax(rhs.rhs),
+            ).normalize_at(k)
+        if isinstance(rhs, LevelIMax):
+            return _mk_level_max(
+                lhs.imax(rhs.rhs), rhs.lhs.imax(rhs.rhs),
+            ).normalize_at(k)
+        result = lhs.imax(rhs)
         if not isinstance(result, LevelIMax):
             # The imax turned into a max (or a side) that the flattening
             # and sorting of normal forms still has to reach.
@@ -2294,15 +2327,14 @@ class LitStr(Expr):
         return "".join(result)
 
     def build_str_expr(self):
-        Char = Name.simple("Char").const()
-        cons = Name.from_str("List.cons").const([LEVEL_ZERO]).app(Char)
-        expr = Name.from_str("List.nil").const([LEVEL_ZERO]).app(Char)
-        char_of_nat = Name.from_str("Char.ofNat")
+        cons = _LIST_CONS_CHAR
+        expr = _LIST_NIL_CHAR
+        char_of_nat = _CHAR_OF_NAT
         codepoints = _utf8_codepoints(self.val)
         for i in range(len(codepoints) - 1, -1, -1):
             char_expr = char_of_nat.app(LitNat.int(codepoints[i]))
             expr = cons.app(char_expr).app(expr)
-        return Name.from_str("String.ofList").app(expr)
+        return _STRING_OF_LIST.app(expr)
 
 
     def syntactic_eq(self, other):
@@ -2475,6 +2507,7 @@ _BOOL_TRUE = Name.simple("Bool").child("true").const()
 _BOOL_FALSE = Name.simple("Bool").child("false").const()
 
 _BIG_ZERO = rbigint.fromint(0)
+_BIG_ONE = rbigint.fromint(1)
 # Max exponent for Nat.pow / Nat.shiftLeft to prevent excessive computation
 _REDUCE_POW_MAX_EXP = rbigint.fromint(1 << 24)
 
@@ -2519,9 +2552,9 @@ class LitNat(Expr):
         Used by iota reduction so the inductive step sees a concrete
         constructor without materialising the full Nat.succ chain.
         """
-        if self.val.eq(rbigint.fromint(0)):
+        if self.val.eq(_BIG_ZERO):
             return NAT_ZERO
-        return NAT_SUCC.app(_mk_litnat(self.val.sub(rbigint.fromint(1))))
+        return NAT_SUCC.app(_mk_litnat(self.val.sub(_BIG_ONE)))
 
 
 
@@ -3002,6 +3035,83 @@ class App(Expr):
         if new_fn is self.fn and new_arg is self.arg:
             return self
         return new_fn.app(new_arg)
+
+
+_CHAR_CONST = Name.simple("Char").const()
+_LIST_CONS_CHAR = Name.from_str("List.cons").const([LEVEL_ZERO]).app(_CHAR_CONST)
+_LIST_NIL_CHAR = Name.from_str("List.nil").const([LEVEL_ZERO]).app(_CHAR_CONST)
+_CHAR_OF_NAT = Name.from_str("Char.ofNat")
+_STRING_OF_LIST = Name.from_str("String.ofList")
+
+
+def _bvar_key_eq(a, b):
+    return a[0] is b[0] and a[1] == b[1]
+
+
+def _bvar_key_hash(k):
+    return k[0].hash() ^ (k[1] * 1000003)
+
+
+def _expr_has_bvar_lt_iter(e, k, depth):
+    stack = [(e, depth)]
+    seen = None
+    steps = 0
+    while stack:
+        cur, d = stack.pop()
+        if cur.loose_bvar_range() <= d:
+            continue
+        if d > 256:
+            return True
+        if isinstance(cur, BVar):
+            if d <= cur.id < d + k:
+                return True
+            continue
+        steps += 1
+        if steps > 8:
+            if seen is None:
+                seen = r_dict(_bvar_key_eq, _bvar_key_hash)
+            key = (cur, d)
+            if key in seen:
+                continue
+            if len(seen) >= 8192:
+                return True
+            seen[key] = True
+        if isinstance(cur, App):
+            stack.append((cur.arg, d))
+            stack.append((cur.fn, d))
+        elif isinstance(cur, FunBase):
+            stack.append((cur.body, d + 1))
+            stack.append((cur.type, d))
+        elif isinstance(cur, Let):
+            stack.append((cur.body, d + 1))
+            stack.append((cur.value, d))
+            stack.append((cur.type, d))
+        elif isinstance(cur, Proj):
+            stack.append((cur.struct_expr, d))
+    return False
+
+
+def expr_has_bvar_lt(e, k, depth):
+    """Whether ``e`` contains a bound variable referring to indices
+    ``[depth, depth + k)``."""
+    if k <= 0 or e.loose_bvar_range() <= depth:
+        return False
+    while isinstance(e, Proj):
+        e = e.struct_expr
+        if e.loose_bvar_range() <= depth:
+            return False
+    if isinstance(e, BVar):
+        return depth <= e.id < depth + k
+    if isinstance(e, App):
+        fn = e.fn
+        arg = e.arg
+        if fn.loose_bvar_range() <= depth:
+            if isinstance(arg, BVar):
+                return depth <= arg.id < depth + k
+        elif arg.loose_bvar_range() <= depth:
+            if isinstance(fn, BVar):
+                return depth <= fn.id < depth + k
+    return _expr_has_bvar_lt_iter(e, k, depth)
 
 
 class RecRule(_Item):

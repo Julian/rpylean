@@ -670,7 +670,7 @@ class _Block(object):
         self._occ_gen = 0 if _COW_FLAG.enabled else _next_cache_gen()
 
     def fail(self, summary):
-        return InvalidInductive(self.env, summary)
+        return InvalidInductive(self.env.declarations, summary)
 
     # -- the block's members ------------------------------------------
 
@@ -851,11 +851,11 @@ class _Block(object):
                         and not ctor_kind.induct.syntactic_eq(member.name)
                     ):
                         raise InvalidConstructorResult(
-                            self.env, ctor_decl.type,
+                            self.env.declarations, ctor_decl.type,
                         )
                     if ctor_kind.num_params != self.num_params:
                         raise InvalidConstructorResult(
-                            self.env, ctor_decl.type,
+                            self.env.declarations, ctor_decl.type,
                         )
                     if ctor_kind.cidx != ctor_idx:
                         raise self.fail(
@@ -864,7 +864,7 @@ class _Block(object):
                         )
                     if not _names_eq(ctor_decl.levels, self.level_names):
                         raise InvalidConstructorResult(
-                            self.env, ctor_decl.type,
+                            self.env.declarations, ctor_decl.type,
                         )
                 ctor_idx += 1
                 type = ctor_decl.type
@@ -890,7 +890,7 @@ class _Block(object):
                         if not isinstance(type, ForAll):
                             if declared:
                                 raise InvalidConstructorResult(
-                                    self.env, ctor_decl.type,
+                                    self.env.declarations, ctor_decl.type,
                                 )
                             raise self.fail(
                                 "%s has fewer binders than parameters"
@@ -946,7 +946,9 @@ class _Block(object):
                             ok = False
                             break
                 if not ok:
-                    raise InvalidConstructorResult(self.env, ctor_type)
+                    raise InvalidConstructorResult(
+                        self.env.declarations, ctor_type,
+                    )
                 for i in range(self.num_params, len(args)):
                     self.check_uniform_occurrences(args[i], ctor_type, seen)
                 return
@@ -1201,14 +1203,14 @@ class _Block(object):
                 type = _instantiate_multi_dag(cur, fields) if fields else cur
                 if declared and len(ctor.fields) != ctor_kind.num_fields:
                     raise ConstructorFieldCountMismatch(
-                        self.env, ctor.decl.type,
+                        self.env.declarations, ctor.decl.type,
                         declared=ctor_kind.num_fields,
                         actual=len(ctor.fields),
                     )
                 if self.valid_app(type) != i:
                     if declared:
                         raise InvalidConstructorResult(
-                            self.env, ctor.decl.type,
+                            self.env.declarations, ctor.decl.type,
                         )
                     raise self.fail(
                         "%s does not construct %s"
@@ -1233,7 +1235,7 @@ class _Block(object):
                                     )
                                 if not f_sort.level.leq(self.result_level):
                                     raise UniverseTooHigh(
-                                        self.env, ctor.decl.type,
+                                        self.env.declarations, ctor.decl.type,
                                         field.binder.type,
                                         field_level=f_sort.level,
                                         inductive_level=self.result_level,
@@ -1263,7 +1265,8 @@ class _Block(object):
                 if self.has_occurrence(type.type) and not self.unsafe:
                     if declared:
                         raise NonPositiveOccurrence(
-                            self.env, orig_field_type, field_number=number,
+                            self.env.declarations, orig_field_type,
+                            field_number=number,
                         )
                     raise self.fail(
                         "field #%d of %s has a non-positive occurrence of "
@@ -1286,10 +1289,11 @@ class _Block(object):
                         and self.is_declared_name(head.name)
                     ):
                         raise InvalidConstructorResult(
-                            self.env, ctor.decl.type,
+                            self.env.declarations, ctor.decl.type,
                         )
                     raise NonPositiveOccurrence(
-                        self.env, orig_field_type, field_number=number,
+                        self.env.declarations, orig_field_type,
+                        field_number=number,
                     )
                 raise self.fail(
                     "field #%d of %s has an invalid occurrence of the "
@@ -1482,13 +1486,14 @@ def recursors_of(first, tc):
 
 def check_inductive(kind, type, tc):
     """Type-check an `Inductive` declaration kind."""
+    decls = tc.declarations
     if tc.decl is not None and not kind.name.syntactic_eq(tc.decl.name):
         return InvalidInductive(
-            tc.env,
+            decls,
             "%s does not match its declaration name" % kind.name.str(),
         )
     if not kind.all:
-        return InvalidInductive(tc.env, "inductive block is empty")
+        return InvalidInductive(decls, "inductive block is empty")
     in_block = False
     for name in kind.all:
         if name.syntactic_eq(kind.name):
@@ -1496,29 +1501,29 @@ def check_inductive(kind, type, tc):
             break
     if not in_block:
         return InvalidInductive(
-            tc.env,
+            decls,
             "%s is not listed in its own block" % kind.name.str(),
         )
-    first = find_decl(tc.declarations, kind.all[0])
+    first = find_decl(decls, kind.all[0])
     if first is None or not _decl_visible(tc.decl, first):
         return InvalidInductive(
-            tc.env,
+            decls,
             "%s is not declared" % kind.all[0].str(),
         )
     first_kind = first.kind
     if not isinstance(first_kind, Inductive):
         return InvalidInductive(
-            tc.env,
+            decls,
             "%s is not an inductive type" % kind.all[0].str(),
         )
     if not _names_eq(first_kind.all, kind.all):
         return InvalidInductive(
-            tc.env,
+            decls,
             "%s disagrees with its block" % kind.name.str(),
         )
     if tc.decl is not None and tc.decl.safety != first.safety:
         return InvalidInductive(
-            tc.env,
+            decls,
             "%s differs in safety from its block" % kind.name.str(),
         )
     recursors_of(first, tc)
@@ -1527,67 +1532,68 @@ def check_inductive(kind, type, tc):
 
 def check_constructor(kind, type, tc):
     """Type-check a `Constructor` declaration kind."""
-    ind_decl = find_decl(tc.declarations, kind.induct)
+    decls = tc.declarations
+    ind_decl = find_decl(decls, kind.induct)
     if ind_decl is None or not _decl_visible(tc.decl, ind_decl):
-        return InvalidConstructorResult(tc.env, type)
+        return InvalidConstructorResult(decls, type)
     ind_kind = ind_decl.kind
     if not isinstance(ind_kind, Inductive):
-        return InvalidConstructorResult(tc.env, type)
+        return InvalidConstructorResult(decls, type)
     if not ind_kind.all:
-        return InvalidInductive(tc.env, "inductive block is empty")
-    first = find_decl(tc.declarations, ind_kind.all[0])
+        return InvalidInductive(decls, "inductive block is empty")
+    first = find_decl(decls, ind_kind.all[0])
     if first is None or not _decl_visible(tc.decl, first):
-        return InvalidConstructorResult(tc.env, type)
+        return InvalidConstructorResult(decls, type)
     first_kind = first.kind
     if not isinstance(first_kind, Inductive) or not _names_eq(first_kind.all, ind_kind.all):
-        return InvalidConstructorResult(tc.env, type)
+        return InvalidConstructorResult(decls, type)
     for i in range(len(ind_kind.ctor_names)):
         if ind_kind.ctor_names[i].syntactic_eq(tc.decl.name):
             if kind.cidx != i:
                 return InvalidInductive(
-                    tc.env,
+                    decls,
                     "%s has constructor index %d, expected %d"
                     % (tc.decl.name.str(), kind.cidx, i),
                 )
             return None
-    return InvalidConstructorResult(tc.env, type)
+    return InvalidConstructorResult(decls, type)
 
 
 def check_recursor(kind, type, tc):
     """Type-check a `Recursor` declaration kind."""
-    env = tc.env
+    decls = tc.declarations
     if not kind.all:
         return InvalidRecursorRule(
-            env, "recursor targets no inductive types",
+            decls, "recursor targets no inductive types",
         )
     try:
-        first = get_decl(env.declarations, kind.all[0])
+        first = get_decl(decls, kind.all[0])
     except UnknownDeclaration:
         return InvalidRecursorRule(
-            env,
+            decls,
             "recursor refers to %s which is not declared"
             % kind.all[0].str(),
         )
     if not _decl_visible(tc.decl, first):
         return InvalidRecursorRule(
-            env,
+            decls,
             "recursor refers to %s which is not declared"
             % kind.all[0].str(),
         )
     first_kind = first.kind
     if not isinstance(first_kind, Inductive):
         return InvalidRecursorRule(
-            env,
+            decls,
             "recursor refers to %s which is not an inductive"
             % kind.all[0].str(),
         )
     if tc.decl.safety != first.safety:
         return InvalidRecursorRule(
-            env, "recursor and inductive differ in safety",
+            decls, "recursor and inductive differ in safety",
         )
     if not _names_eq(first_kind.all, kind.all):
         return InvalidRecursorRule(
-            env, "recursor and inductive disagree on their block",
+            decls, "recursor and inductive disagree on their block",
         )
 
     specs = recursors_of(first, tc)
@@ -1598,7 +1604,7 @@ def check_recursor(kind, type, tc):
             break
     if spec is None:
         return InvalidRecursorRule(
-            env,
+            decls,
             "recursor %s is not a name the kernel generates for %s"
             % (tc.decl.name.str(), kind.all[0].str()),
         )
@@ -1610,10 +1616,10 @@ def check_recursor(kind, type, tc):
     if len(specs) > num_declared:
         for i in range(num_declared, len(specs)):
             aux_name = specs[i].name
-            aux = find_decl(env.declarations, aux_name)
+            aux = find_decl(decls, aux_name)
             if aux is None or not _decl_visible(tc.decl, aux):
                 return InvalidRecursorRule(
-                    env,
+                    decls,
                     "nested recursor %s is missing or invalid for %s"
                     % (aux_name.str(), kind.all[0].str()),
                 )
@@ -1623,7 +1629,7 @@ def check_recursor(kind, type, tc):
                     or not _names_eq(aux_kind.all, first_kind.all)
                     or (first.group >= 0 and aux.group != first.group)):
                 return InvalidRecursorRule(
-                    env,
+                    decls,
                     "nested recursor %s is missing or invalid for %s"
                     % (aux_name.str(), kind.all[0].str()),
                 )
@@ -1636,26 +1642,26 @@ def check_recursor(kind, type, tc):
         offset = 1
         if len(levels) != len(first.levels) + 1:
             return InvalidRecursorRule(
-                env,
+                decls,
                 "recursor does not take a universe to eliminate into",
             )
         elim = levels[0]
         for each in first.levels:
             if each.syntactic_eq(elim):
                 return InvalidRecursorRule(
-                    env, "recursor repeats a universe parameter",
+                    decls, "recursor repeats a universe parameter",
                 )
         if not elim.syntactic_eq(spec.elim_name):
             substs = {spec.elim_name: elim.as_level_param()}
             expected_type = expected_type.subst_levels(substs)
     elif len(levels) != len(first.levels):
         return InvalidRecursorRule(
-            env, "recursor may only eliminate into Prop",
+            decls, "recursor may only eliminate into Prop",
         )
     for i in range(len(first.levels)):
         if not levels[i + offset].syntactic_eq(first.levels[i]):
             return InvalidRecursorRule(
-                env,
+                decls,
                 "recursor and inductive differ in universe parameters",
             )
 
@@ -1666,7 +1672,7 @@ def check_recursor(kind, type, tc):
         or kind.num_minors != spec.num_minors
     ):
         return InvalidRecursorRule(
-            env,
+            decls,
             "recursor should have %d param(s), %d index(es), "
             "%d motive(s) and %d minor(s)" % (
                 spec.num_params, spec.num_indices,
@@ -1675,19 +1681,19 @@ def check_recursor(kind, type, tc):
         )
     if kind.k != spec.k:
         return InvalidRecursorRule(
-            env, "recursor is wrong about supporting K-like reduction",
+            decls, "recursor is wrong about supporting K-like reduction",
         )
     if not alpha_eq(type, expected_type):
         if tc.infer_sort(type) is None or not tc.def_eq(
             type, expected_type,
         ):
             return InvalidRecursorRule(
-                env,
+                decls,
                 "recursor type is not the one its inductive gives rise to",
             )
     if len(kind.rules) != len(spec.rules):
         return InvalidRecursorRule(
-            env,
+            decls,
             "recursor has %d rule(s) but should have %d"
             % (len(kind.rules), len(spec.rules)),
         )
@@ -1696,7 +1702,7 @@ def check_recursor(kind, type, tc):
         expected = spec.rules[i]
         if not rule.ctor_name.syntactic_eq(expected.ctor_name):
             return InvalidRecursorRule(
-                env,
+                decls,
                 "rule #%d is for %s but should be for %s" % (
                     i + 1,
                     rule.ctor_name.str(),
@@ -1705,7 +1711,7 @@ def check_recursor(kind, type, tc):
             )
         if rule.num_fields != expected.num_fields:
             return InvalidRecursorRule(
-                env,
+                decls,
                 "rule for %s claims %d fields but the ctor has %d" % (
                     rule.ctor_name.str(),
                     rule.num_fields,
@@ -1721,7 +1727,7 @@ def check_recursor(kind, type, tc):
                 rule.rhs, rhs,
             ):
                 return InvalidRecursorRule(
-                    env,
+                    decls,
                     "rule for %s is not the one its inductive gives "
                     "rise to" % rule.ctor_name.str(),
                 )

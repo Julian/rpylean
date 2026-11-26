@@ -134,3 +134,12 @@ class TestTagSpans(object):
     def test_no_span_when_untagged(self):
         _tokens, span = _format.render(t("plain"), width=80)
         assert span == NO_SPAN
+
+    def test_deep_concat_no_recursion_error(self):
+        f = _format.group(_format.concat([t("a")] * 2000))
+        assert pretty(f, width=80) == "a" * 2000
+
+    def test_hard_newline_emits_no_empty_tokens(self):
+        tokens, _ = _format.render(t("\n"), width=80)
+        for _tag, text in tokens:
+            assert text != ""

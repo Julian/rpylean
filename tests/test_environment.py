@@ -1160,11 +1160,11 @@ class TestDiagnosticTokens(object):
         assert error.as_diagnostic().format_with(FORMAT_PLAIN) == dedent(
             """\
             def bad : Prop :=
-              ∀ (x : Prop) (y : x), y → y
-                                    ^
-                                    has type
-                                      x
-                                    but is expected to be a Sort (Type or Prop)""",
+              (x : Prop) → (y : x) → y → y
+                                     ^
+                                     has type
+                                       x
+                                     but is expected to be a Sort (Type or Prop)""",
         )
 
     def test_not_a_prop_diagnostic(self):
@@ -2359,7 +2359,9 @@ class TestIssue38UniverseLevelArity(object):
 
 class TestP0CrashFixes(object):
     def test_error_diagnostic_handles_none_expr(self):
-        err = InvalidRecursorRule(Environment.EMPTY, "bad rule", Name.simple("R"))
+        err = InvalidRecursorRule(
+            Environment.EMPTY.declarations, "bad rule", Name.simple("R"),
+        )
         diag = err.as_diagnostic()
         assert "bad rule" in diag.format_with(FORMAT_PLAIN)
 
@@ -2592,3 +2594,127 @@ class TestWaveA1SoundnessHardening(object):
         env2 = Environment.having([nat_decl, nat_zero, nat_succ, box_decl, box_mk, nat_add_box])
         proj = Box.proj(0, nat_add_box.const().app(LitNat.int(1)))
         assert not env2.def_eq(proj, LitNat.int(0))
+
+
+class TestWaveB2Fixes(object):
+    def test_deep_recursion_without_name_diagnostic(self):
+        from rpylean.exceptions import DeepRecursion
+
+        err = DeepRecursion("whnf")
+        assert err.as_diagnostic().format_with(FORMAT_PLAIN) == (
+            "deep recursion detected (in whnf)"
+        )
+
+    def test_already_declared_lazy_and_budgeted(self):
+        from rpylean.exceptions import AlreadyDeclared
+
+        ax = a.axiom(type=NAT)
+        expr = ax.const()
+        for _ in range(50):
+            expr = expr.app(expr)
+        big = Name.simple("big").definition(type=NAT, value=expr)
+        env = Environment.having([ax, big])
+        with pytest.raises(AlreadyDeclared) as exc_info:
+            env.register_declaration(big)
+        assert "diagnostic truncated" in str(exc_info.value)
+
+    def test_render_budget_restores_previous_value(self):
+        from rpylean._format import _RENDER_BUDGET
+        from rpylean.exceptions import DeepRecursion, _render_budgeted
+
+        _RENDER_BUDGET.remaining = 42
+        try:
+            _render_budgeted(DeepRecursion("whnf"))
+            assert _RENDER_BUDGET.remaining == 42
+        finally:
+            _RENDER_BUDGET.remaining = -1
+
+    def test_invalid_projection_diagnostic_in_theorem_fallback(self):
+        from rpylean.exceptions import InvalidProjection
+
+        thm = Name.simple("t").theorem(type=PROP, value=PROP)
+        err = InvalidProjection.unknown_structure(
+            Name.simple("Missing"), 0, NAT,
+        )
+        diag = err.diagnostic_in(thm, {})
+        rendered = diag.format_with(FORMAT_PLAIN)
+        assert "^" in rendered
+        assert "unknown structure Missing" in rendered
+
+    def test_stream_tracer_counts_whnf_steps_and_nested_argchecks(self):
+        from rpylean._tracer import StreamTracer
+
+        id_name = Name.simple("id_nat")
+        id_decl = id_name.definition(
+            type=forall(x.binder(type=NAT))(NAT),
+            value=fun(x.binder(type=NAT))(BVar(0)),
+        )
+        val = Name.simple("v").definition(
+            type=fun(x.binder(type=TYPE))(BVar(0)).app(NAT),
+            value=id_name.app(LitNat.int(1)),
+        )
+        Nat = Name.simple("Nat")
+        nat_decl = Nat.inductive(
+            type=TYPE,
+            constructors=[
+                Nat.child("zero").constructor(type=NAT, cidx=0),
+                Nat.child("succ").constructor(
+                    type=forall(x.binder(type=NAT))(NAT), num_fields=1, cidx=1,
+                ),
+            ],
+        )
+        env = Environment.having([nat_decl, id_decl, val])
+        tracer = StreamTracer(None)
+        env.tracer = tracer
+        res = env.type_check_one(val)
+        assert res.error is None
+        assert tracer.whnf_step_count > 0
+
+        # Nested begin_argcheck / end_argcheck stack does not clobber outer mark.
+        tracer.begin_argcheck()
+        tracer.counted_enter()
+        tracer.begin_argcheck()
+        tracer.counted_enter()
+        tracer.counted_enter()
+        tracer.end_argcheck("inner", 0)
+        tracer.end_argcheck("outer", 0)
+        assert tracer.argchecks["inner #0"] == 2
+        assert tracer.argchecks["outer #0"] == 3
+
+        # Error during checking resets depth and argcheck stack.
+        tracer.begin_argcheck()
+        bad = Name.simple("bad_t").definition(type=PROP, value=TYPE)
+        bad_res = env.type_check_one(bad)
+        assert bad_res.error is not None
+        assert tracer._depth == 0
+        assert tracer._arg_marks == []
+
+    def test_init_ctor_body_no_depth_poisoning(self):
+        from rpylean._analyses import init_ctor_body
+
+        Box = Name.simple("Box")
+        box_mk = Box.child("mk").constructor(
+            type=forall(x.binder(type=NAT))(Box.const()), num_fields=1,
+        )
+        box_decl = Box.inductive(type=TYPE, constructors=[box_mk])
+        nat_decl = Name.simple("Nat").inductive(type=TYPE)
+        decls = [nat_decl, box_decl, box_mk]
+        # Chain of 8 wrapper definitions d0 -> d1 -> ... -> d7 -> Box.mk
+        chain = []
+        target = box_mk.const()
+        for i in range(7, -1, -1):
+            d = Name.simple("d%d" % i).definition(
+                type=forall(x.binder(type=NAT))(Box.const()),
+                value=fun(x.binder(type=NAT))(target.app(BVar(0))),
+            )
+            chain.append(d)
+            target = d.const()
+        chain.reverse()
+        env = Environment.having(decls + chain)
+        # Querying d0 exhausts max_depth=6, so d0 gets _NO_CTOR_BODY,
+        # but d2..d7 must NOT be poisoned.
+        cb0 = init_ctor_body(chain[0].kind, env.declarations)
+        assert cb0.m == -1
+        cb2 = init_ctor_body(chain[2].kind, env.declarations)
+        assert cb2.m == 1
+        assert cb2.bvar_field(0) == 0

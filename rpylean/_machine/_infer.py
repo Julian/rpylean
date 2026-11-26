@@ -370,7 +370,7 @@ class _InferMixin(object):
                         tc.tracer.end_argcheck(self._head_label(head), n - 1 - i)
                     if not ok:
                         raise TypeMismatch(
-                            tc,
+                            tc.declarations,
                             self.export(self._materialize(arg, ctx, chain)),
                             self.export(domain),
                             inferred_type=self.export(arg_type),
@@ -434,7 +434,7 @@ class _InferMixin(object):
         sort = store.sort_leaf(self.whnf(t))
         if sort is None:
             raise NotASort(
-                self.tc,
+                self.tc.declarations,
                 self.export(self._materialize(e, ctx, chain)),
                 inferred_type=self.export(t),
             )
@@ -458,7 +458,7 @@ class _InferMixin(object):
                 value_type = self.infer(value, True)
                 if not self.def_eq(value_type, type_h):
                     raise TypeMismatch(
-                        self.tc, self.export(value), self.export(type_h),
+                        self.tc.declarations, self.export(value), self.export(type_h),
                         inferred_type=self.export(value_type),
                     )
             chain = self._push(ctx, chain, value)
@@ -566,7 +566,9 @@ class _InferMixin(object):
         t_whnf = self.whnf(t)
         sort = self.store.sort_leaf(t_whnf)
         if sort is None:
-            raise NotASort(self.tc, self.export(h), inferred_type=self.export(t))
+            raise NotASort(
+                self.tc.declarations, self.export(h), inferred_type=self.export(t),
+            )
         return sort.level
 
     def _infer_app(self, h, check, expected=0, exp_start=0, exp_n=0):
@@ -603,7 +605,8 @@ class _InferMixin(object):
                 fn_type = self.whnf(fn_type)
                 if store.kind(fn_type) != KIND_FORALL:
                     raise NotAFunction(
-                        tc, self.export(fn), inferred_type=self.export(fn_type),
+                        tc.declarations, self.export(fn),
+                        inferred_type=self.export(fn_type),
                     )
             if check:
                 domain = store.field_a(fn_type)
@@ -616,7 +619,7 @@ class _InferMixin(object):
                     tc.tracer.end_argcheck(self._head_label(fn), 0)
                 if not ok:
                     raise TypeMismatch(
-                        tc, self.export(arg), self.export(domain),
+                        tc.declarations, self.export(arg), self.export(domain),
                         inferred_type=self.export(arg_type),
                     )
             body = store.field_b(fn_type)
@@ -772,7 +775,7 @@ class _InferMixin(object):
                 tc.tracer.end_argcheck(self._head_label(head), n - 1 - i)
             if not ok:
                 raise TypeMismatch(
-                    tc, self.export(arg), self.export(domain),
+                    tc.declarations, self.export(arg), self.export(domain),
                     inferred_type=self.export(arg_type),
                 )
             fn_type = store.field_b(fn_type)
@@ -821,7 +824,8 @@ class _InferMixin(object):
             fn_type = self.whnf(fn_type)
             if store.kind(fn_type) != KIND_FORALL:
                 raise NotAFunction(
-                    tc, self.export(fn), inferred_type=self.export(fn_type),
+                    tc.declarations, self.export(fn),
+                    inferred_type=self.export(fn_type),
                 )
             domain = store.field_a(fn_type)
             arg_type = self.infer_expected(arg, domain)
@@ -833,7 +837,7 @@ class _InferMixin(object):
                 tc.tracer.end_argcheck(self._head_label(fn), 0)
             if not ok:
                 raise TypeMismatch(
-                    tc, self.export(arg), self.export(domain),
+                    tc.declarations, self.export(arg), self.export(domain),
                     inferred_type=self.export(arg_type),
                 )
             body = store.field_b(fn_type)
@@ -873,7 +877,7 @@ class _InferMixin(object):
                 tc.tracer.end_argcheck(self._head_label(fn), 0)
             if not ok:
                 raise TypeMismatch(
-                    tc, self.export(arg), self.export(domain),
+                    tc.declarations, self.export(arg), self.export(domain),
                     inferred_type=self.export(arg_type),
                 )
         body_ast = dt.body
@@ -1007,7 +1011,7 @@ class _InferMixin(object):
                 tc.tracer.end_argcheck(self._head_label(head), n - 1 - i)
             if not ok:
                 raise TypeMismatch(
-                    tc, self.export(arg), self.export(domain),
+                    tc.declarations, self.export(arg), self.export(domain),
                     inferred_type=self.export(arg_type),
                 )
             cur = cur.body
@@ -1062,7 +1066,8 @@ class _InferMixin(object):
             fn_type = self.whnf(fn_type)
             if store.kind(fn_type) != KIND_FORALL:
                 raise NotAFunction(
-                    self.tc, self.export(fn), inferred_type=self.export(fn_type),
+                    self.tc.declarations, self.export(fn),
+                    inferred_type=self.export(fn_type),
                 )
         body = store.field_b(fn_type)
         if store.loose_bvar_range(body) == 0:
@@ -1162,7 +1167,8 @@ class _InferMixin(object):
             spine = store.cons_app(spine, store.spine_arg(mark + j))
             j -= 1
         raise NotAFunction(
-            self.tc, self.export(spine), inferred_type=self.export(fn_type),
+            self.tc.declarations, self.export(spine),
+            inferred_type=self.export(fn_type),
         )
 
     def _not_a_function(self, head, args, i, fn_type):
@@ -1173,7 +1179,8 @@ class _InferMixin(object):
             spine = store.cons_app(spine, args[j])
             j -= 1
         raise NotAFunction(
-            self.tc, self.export(spine), inferred_type=self.export(fn_type),
+            self.tc.declarations, self.export(spine),
+            inferred_type=self.export(fn_type),
         )
 
     def _infer_lambda(self, h, check):
@@ -1318,7 +1325,7 @@ class _InferMixin(object):
             value_type = self.infer_expected(value, type_h)
             if not self.def_eq(value_type, type_h):
                 raise TypeMismatch(
-                    self.tc, self.export(value), self.export(type_h),
+                    self.tc.declarations, self.export(value), self.export(type_h),
                     inferred_type=self.export(value_type),
                 )
         return self.infer(store.instantiate(body, value, 0), check)
@@ -1417,7 +1424,7 @@ class _InferMixin(object):
                 ind_sort = store.sort_leaf(st_sort_h)
                 if ind_sort is None:
                     raise NotASort(
-                        tc, self.export(struct_type),
+                        tc.declarations, self.export(struct_type),
                         inferred_type=self.export(st_sort_h),
                     )
                 is_prop_type = ind_sort.level.eq(LEVEL_ZERO)

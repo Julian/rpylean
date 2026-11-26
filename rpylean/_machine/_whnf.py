@@ -126,13 +126,17 @@ class _WhnfMixin(object):
         store = self.store
         tc = self.tc
         tracer = tc.tracer
-        writes = traced and tracer.recording and tracer.writes
+        recording = traced and tracer.recording
+        writes = recording and tracer.writes
         start = h
         while True:
             if tc.has_limits:
                 tc.tick_wall_time()
-            if writes:
-                tracer.whnf_step(self.export(h), tc.declarations)
+            if recording:
+                if writes:
+                    tracer.whnf_step(self.export(h), tc.declarations)
+                else:
+                    tracer.counted_whnf_step()
             next = self._whnf_core_step(h, cheap_proj)
             if next == 0:
                 break

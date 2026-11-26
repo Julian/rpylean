@@ -4,6 +4,8 @@ using `rpylean._format` and a local bound-variable stack (no AST-copying
 `instantiate` walks on printed terms).
 """
 
+from rpython.rlib.objectmodel import r_dict
+
 from rpylean import _format
 from rpylean._format import _RENDER_BUDGET
 from rpylean._tokens import (
@@ -45,6 +47,7 @@ from rpylean.objects import (
     Recursor,
     Sort,
     Theorem,
+    expr_has_bvar_lt,
     syntactic_eq,
 )
 
@@ -202,83 +205,95 @@ def format_binder(binder, constants, marker, bvar_env=None):
 
 def _uses_bvar0(expr, depth):
     """Whether ``BVar(depth)`` occurs free in ``expr``."""
-    if expr.loose_bvar_range() <= depth:
-        return False
-    if depth > 256:
-        return True
-    if isinstance(expr, BVar):
-        return expr.id == depth
-    if isinstance(expr, App):
-        return _uses_bvar0(expr.fn, depth) or _uses_bvar0(expr.arg, depth)
-    if isinstance(expr, FunBase):
-        return (
-            _uses_bvar0(expr.type, depth)
-            or _uses_bvar0(expr.body, depth + 1)
-        )
-    if isinstance(expr, Let):
-        return (
-            _uses_bvar0(expr.type, depth)
-            or _uses_bvar0(expr.value, depth)
-            or _uses_bvar0(expr.body, depth + 1)
-        )
-    if isinstance(expr, Proj):
-        return _uses_bvar0(expr.struct_expr, depth)
-    return False
+    return expr_has_bvar_lt(expr, 1, depth)
+
+
+def _shifted_eq_key_eq(a, b):
+    return a[0] is b[0] and a[1] is b[1] and a[2] == b[2]
+
+
+def _shifted_eq_key_hash(k):
+    return (k[0].hash() * 1000003) ^ (k[1].hash() * 31) ^ k[2]
 
 
 def _shifted_syntactic_eq(e1, shift, e2, depth):
     """Whether ``e1`` (with free BVars >= ``depth`` shifted up by ``shift``)
     is syntactically equal to ``e2``."""
-    if shift == 0 or (e1.loose_bvar_range() <= depth and e2.loose_bvar_range() <= depth):
+    if shift == 0:
         return syntactic_eq(e1, e2)
-    if e1.__class__ is not e2.__class__:
-        return False
-    if isinstance(e1, BVar):
-        assert isinstance(e2, BVar)
-        eid = e1.id + shift if e1.id >= depth else e1.id
-        return eid == e2.id
-    if isinstance(e1, App):
-        assert isinstance(e2, App)
-        return (
-            _shifted_syntactic_eq(e1.fn, shift, e2.fn, depth)
-            and _shifted_syntactic_eq(e1.arg, shift, e2.arg, depth)
-        )
-    if isinstance(e1, FunBase):
-        assert isinstance(e2, FunBase)
-        return (
-            e1.binder_style() == e2.binder_style()
-            and syntactic_eq(e1.name, e2.name)
-            and _shifted_syntactic_eq(e1.type, shift, e2.type, depth)
-            and _shifted_syntactic_eq(e1.body, shift, e2.body, depth + 1)
-        )
-    if isinstance(e1, Let):
-        assert isinstance(e2, Let)
-        return (
-            syntactic_eq(e1.name, e2.name)
-            and _shifted_syntactic_eq(e1.type, shift, e2.type, depth)
-            and _shifted_syntactic_eq(e1.value, shift, e2.value, depth)
-            and _shifted_syntactic_eq(e1.body, shift, e2.body, depth + 1)
-        )
-    if isinstance(e1, Proj):
-        assert isinstance(e2, Proj)
-        return (
-            e1.struct_name.syntactic_eq(e2.struct_name)
-            and e1.field_index == e2.field_index
-            and _shifted_syntactic_eq(e1.struct_expr, shift, e2.struct_expr, depth)
-        )
-    return syntactic_eq(e1, e2)
+    stack = [(e1, e2, depth)]
+    seen = None
+    steps = 0
+    while stack:
+        a, b, d = stack.pop()
+        if a.loose_bvar_range() <= d and b.loose_bvar_range() <= d:
+            if not syntactic_eq(a, b):
+                return False
+            continue
+        if a.__class__ is not b.__class__:
+            return False
+        if isinstance(a, BVar):
+            assert isinstance(b, BVar)
+            aid = a.id + shift if a.id >= d else a.id
+            if aid != b.id:
+                return False
+            continue
+        steps += 1
+        if steps > 16:
+            if seen is None:
+                seen = r_dict(_shifted_eq_key_eq, _shifted_eq_key_hash)
+            key = (a, b, d)
+            if key in seen:
+                continue
+            if len(seen) >= 4096:
+                return False
+            seen[key] = True
+        if isinstance(a, App):
+            assert isinstance(b, App)
+            stack.append((a.arg, b.arg, d))
+            stack.append((a.fn, b.fn, d))
+        elif isinstance(a, FunBase):
+            assert isinstance(b, FunBase)
+            if (a.binder_style() != b.binder_style()
+                    or not syntactic_eq(a.name, b.name)):
+                return False
+            stack.append((a.body, b.body, d + 1))
+            stack.append((a.type, b.type, d))
+        elif isinstance(a, Let):
+            assert isinstance(b, Let)
+            if not syntactic_eq(a.name, b.name):
+                return False
+            stack.append((a.body, b.body, d + 1))
+            stack.append((a.value, b.value, d))
+            stack.append((a.type, b.type, d))
+        elif isinstance(a, Proj):
+            assert isinstance(b, Proj)
+            if (not a.struct_name.syntactic_eq(b.struct_name)
+                    or a.field_index != b.field_index):
+                return False
+            stack.append((a.struct_expr, b.struct_expr, d))
+        else:
+            if not syntactic_eq(a, b):
+                return False
+    return True
 
 
 class _PropEnv(object):
-    """Linked environment frame mapping BVar 0 -> `(expr, parent_env)` for
-    allocation-free `_is_prop_type` checks without AST-copying `instantiate`."""
+    """Linked environment frame mapping BVar 0 -> `(expr, expr_env, is_value)`
+    for allocation-free `_is_prop_type` checks without AST-copying
+    `instantiate`.
 
-    _attrs_ = ['expr', 'expr_env', 'prev']
-    _immutable_fields_ = ['expr', 'expr_env', 'prev']
+    When ``is_value`` is False, ``expr`` is the *type* of the bound variable;
+    when True, ``expr`` is the *value* substituted for it.
+    """
 
-    def __init__(self, expr, expr_env, prev):
+    _attrs_ = ['expr', 'expr_env', 'is_value', 'prev']
+    _immutable_fields_ = ['expr', 'expr_env', 'is_value', 'prev']
+
+    def __init__(self, expr, expr_env, is_value, prev):
         self.expr = expr
         self.expr_env = expr_env
+        self.is_value = is_value
         self.prev = prev
 
 
@@ -286,21 +301,35 @@ def _prop_env_from_binders(bvar_env):
     env = None
     if bvar_env is not None:
         for b in bvar_env:
-            env = _PropEnv(b.type, env, env)
+            env = _PropEnv(b.type, env, False, env)
     return env
 
 
+def _subst_const_levels(expr, decl, const):
+    if decl.levels and len(const.levels) == len(decl.levels):
+        substs = {}
+        for k in range(len(decl.levels)):
+            substs[decl.levels[k]] = const.levels[k]
+        return expr.subst_levels(substs)
+    return expr
+
+
 def _is_prop_type(expr, constants, init_env):
-    stack = [(expr, init_env)]
+    """Whether ``expr`` has type ``Prop`` (``Sort 0``)."""
+    # Stack items are `(current, env, checking_type)`:
+    #   checking_type=False -> test whether `current` has type `Prop`
+    #   checking_type=True  -> test whether `current` reduces to `Sort 0`
+    stack = [(expr, init_env, False)]
     steps = 0
     while stack and steps < 256:
         steps += 1
-        current, env = stack.pop()
+        current, env, checking_type = stack.pop()
         if isinstance(current, Sort):
-            if current.level.eq(LEVEL_ZERO):
+            if checking_type and current.level.eq(LEVEL_ZERO):
                 return True
         elif isinstance(current, FVar):
-            stack.append((current.binder.type, None))
+            if not checking_type:
+                stack.append((current.binder.type, None, True))
         elif isinstance(current, BVar):
             bid = current.id
             cur_env = env
@@ -308,51 +337,62 @@ def _is_prop_type(expr, constants, init_env):
                 cur_env = cur_env.prev
                 bid -= 1
             if cur_env is not None:
-                stack.append((cur_env.expr, cur_env.expr_env))
+                if cur_env.is_value:
+                    stack.append((cur_env.expr, cur_env.expr_env, checking_type))
+                elif not checking_type:
+                    stack.append((cur_env.expr, cur_env.expr_env, True))
         elif isinstance(current, ForAll):
-            # imax(sort_of(A), sort_of(B)) = 0 whenever sort_of(B) = 0,
-            # so ∀ (x : A), B is Prop iff B is Prop.
-            next_env = _PropEnv(current.type, env, env)
-            stack.append((current.body, next_env))
+            if not checking_type:
+                # imax(sort_of(A), sort_of(B)) = 0 whenever sort_of(B) = 0,
+                # so ∀ (x : A), B is Prop iff B is Prop.
+                next_env = _PropEnv(current.type, env, False, env)
+                stack.append((current.body, next_env, False))
         elif isinstance(current, Const):
             decl = constants.get(current.name, None)
             if decl is not None:
-                stack.append((decl.type, None))
+                if checking_type:
+                    val = decl.kind.get_delta_reduce_target()
+                    if val is not None:
+                        val = _subst_const_levels(val, decl, current)
+                        stack.append((val, None, True))
+                else:
+                    decl_type = _subst_const_levels(decl.type, decl, current)
+                    stack.append((decl_type, None, True))
         elif isinstance(current, App):
             head, args = current.unapp()
             if isinstance(head, Const):
                 decl = constants.get(head.name, None)
                 if decl is not None:
                     val = decl.kind.get_delta_reduce_target()
+                    unfolded = False
                     if val is not None:
-                        if decl.levels and len(head.levels) == len(decl.levels):
-                            substs = {}
-                            for k in range(len(decl.levels)):
-                                substs[decl.levels[k]] = head.levels[k]
-                            val = val.subst_levels(substs)
+                        val = _subst_const_levels(val, decl, head)
                         val_env = None
                         j = len(args) - 1
                         while j >= 0 and isinstance(val, Lambda):
-                            val_env = _PropEnv(args[j], env, val_env)
+                            val_env = _PropEnv(args[j], env, True, val_env)
                             val = val.body
                             j -= 1
-                        stack.append((val, val_env))
-                    else:
-                        decl_type = decl.type
+                        if j < 0:
+                            stack.append((val, val_env, checking_type))
+                            unfolded = True
+                    if not unfolded and not checking_type:
+                        decl_type = _subst_const_levels(decl.type, decl, head)
                         dt_env = None
                         j = len(args) - 1
                         while j >= 0 and isinstance(decl_type, ForAll):
-                            dt_env = _PropEnv(args[j], env, dt_env)
+                            dt_env = _PropEnv(args[j], env, True, dt_env)
                             decl_type = decl_type.body
                             j -= 1
-                        stack.append((decl_type, dt_env))
+                        if j < 0:
+                            stack.append((decl_type, dt_env, True))
     return False
 
 
 def _forall_is_quantifier(fa, constants, prop_env):
     """Whether ``fa`` (a ``ForAll``) renders as a ``∀`` quantifier rather
     than an arrow, returning ``(is_forall, body_prop_env)``."""
-    body_env = _PropEnv(fa.type, prop_env, prop_env)
+    body_env = _PropEnv(fa.type, prop_env, False, prop_env)
     rhs_is_prop = _is_prop_type(fa.body, constants, body_env)
     if not rhs_is_prop:
         return False, body_env
@@ -503,7 +543,7 @@ def _format_lambda_parts(lam, constants, marker, bvar_env):
                 current_group = []
             if binder_used[i]:
                 binder_docs.append(
-                    format_binder(binder, constants, marker, bvar_env),
+                    _sub_binder(marker, binder, constants, bvar_env),
                 )
             else:
                 binder_docs.append(_format.concat([
@@ -570,7 +610,7 @@ def _format_let(expr, constants, marker, bvar_env):
     return _format.concat([
         _format.text(KEYWORD, "let"),
         _format.text(PLAIN, " "),
-        _format.text(BINDER_NAME, expr.name.str()),
+        _format.text(BINDER_NAME, expr.name.user_name().str()),
         _format.text(OPERATOR, " :="),
         _format.group(_format.nest(2, _format.append(_format.LINE, val_fmt))),
         _format.text(PLAIN, "\n"),
@@ -645,6 +685,11 @@ def _format_app(expr, constants, marker, bvar_env):
             explicit_mask = _app_explicit_mask(decl.type, args)
             if explicit_mask is not None:
                 head_fmt = _format.text(DECL_NAME, current.name.str())
+                if (marker.mark is not None
+                        and not marker.found
+                        and marker.matches_in_env(current, bvar_env)):
+                    marker.found = True
+                    head_fmt = _format.tag(_format.MARK_TAG, head_fmt)
 
     if head_fmt is None:
         wrap_fn = isinstance(current, Lambda)
@@ -667,10 +712,17 @@ def _format_app(expr, constants, marker, bvar_env):
             if not explicit_mask[mask_idx]:
                 continue
         if idx == 0 and isinstance(arg, Lambda):
-            parts.append(_format.append(
-                _format.LINE,
-                _format_lambda_splice(arg, constants, marker, bvar_env),
-            ))
+            if (marker.mark is not None
+                    and not marker.found
+                    and marker.matches_in_env(arg, bvar_env)):
+                marker.found = True
+                lam_fmt = _format.tag(
+                    _format.MARK_TAG,
+                    _format_lambda_splice(arg, constants, marker, bvar_env),
+                )
+            else:
+                lam_fmt = _format_lambda_splice(arg, constants, marker, bvar_env)
+            parts.append(_format.append(_format.LINE, lam_fmt))
             continue
         needs_parens = (
             (idx == 0 and (isinstance(arg, App) or isinstance(arg, ForAll)))
@@ -767,43 +819,49 @@ def _constructor_format(ctor_decl, inductive, constants, marker):
 
 def format_decl(decl, constants, marker):
     """Build a ``Format`` document for any `Declaration`."""
-    wk = decl.kind
-    if isinstance(wk, Definition):
+    kind = decl.kind
+    if isinstance(kind, Definition):
         return _decl_with_value_format(
-            "def", decl.name, decl.levels, decl.type, wk.value,
+            "def", decl.name, decl.levels, decl.type, kind.value,
             constants, marker,
         )
-    if isinstance(wk, Theorem):
-        value = wk.value
-        assert value is not None
+    if isinstance(kind, Theorem):
+        value = kind.value
+        if value is None:
+            return _decl_signature_format(
+                "theorem", decl.name, decl.levels, decl.type, constants, marker,
+            )
         return _decl_with_value_format(
             "theorem", decl.name, decl.levels, decl.type, value,
             constants, marker,
         )
-    if isinstance(wk, Opaque):
-        value = wk.value
-        assert value is not None
+    if isinstance(kind, Opaque):
+        value = kind.value
+        if value is None:
+            return _decl_signature_format(
+                "def", decl.name, decl.levels, decl.type, constants, marker,
+            )
         return _decl_with_value_format(
             "def", decl.name, decl.levels, decl.type, value,
             constants, marker,
         )
-    if isinstance(wk, Axiom) or isinstance(wk, Quotient):
+    if isinstance(kind, Axiom) or isinstance(kind, Quotient):
         return _decl_signature_format(
             "axiom", decl.name, decl.levels, decl.type, constants, marker,
         )
-    if isinstance(wk, Inductive):
+    if isinstance(kind, Inductive):
         parts = [_decl_signature_format(
             "inductive", decl.name, decl.levels, decl.type, constants, marker,
         )]
-        for each in wk.constructors:
+        for each in kind.constructors:
             parts.append(_format.text(PLAIN, "\n"))
-            parts.append(_constructor_format(each, wk, constants, marker))
+            parts.append(_constructor_format(each, kind, constants, marker))
         return _format.concat(parts)
-    if isinstance(wk, Constructor):
+    if isinstance(kind, Constructor):
         return _decl_signature_format(
             "constructor", decl.name, decl.levels, decl.type, constants, marker,
         )
-    if isinstance(wk, Recursor):
+    if isinstance(kind, Recursor):
         return _decl_signature_format(
             "recursor", decl.name, decl.levels, decl.type, constants, marker,
         )
@@ -818,13 +876,13 @@ def name_tokens(name, constants=None, mark=None, span_holder=None):
 
 def binder_tokens(binder, constants, mark=None, span_holder=None):
     return _tokens_from_format(
-        format_binder(binder, constants, _marker_for(mark)), span_holder,
+        _sub_binder(_marker_for(mark), binder, constants, None), span_holder,
     )
 
 
 def expr_tokens(expr, constants, mark=None, span_holder=None):
     return _tokens_from_format(
-        format_expr(expr, constants, _marker_for(mark)), span_holder,
+        _sub_expr(_marker_for(mark), expr, constants, None), span_holder,
     )
 
 

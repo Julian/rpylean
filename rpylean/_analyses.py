@@ -6,8 +6,7 @@ Static AST analyses used by `rpylean._machine`:
 - Fused cases/recursor wrapper analysis (`init_cases_body`, `_CasesBody`)
 - Lazy constructor-body projection/mask/peel analysis (`init_ctor_body`, `_CtorBody`)
 - Structure projection field-type cache (`init_proj_cache`)
-- Intrusive bound-variable occurrence & bitmask helpers (`_expr_has_bvar_lt`,
-  `_expr_bvar_mask`)
+- Intrusive bound-variable bitmask helper (`_expr_bvar_mask`)
 """
 
 from rpython.rlib.objectmodel import always_inline, dont_inline, r_dict
@@ -35,6 +34,7 @@ from rpylean.objects import (
     Sort,
     _COW_FLAG,
     _next_cache_gen,
+    expr_has_bvar_lt,
 )
 
 
@@ -251,42 +251,33 @@ def _pm_unwrap_id_wrapper(e, declarations):
         if isinstance(fn, Const):
             hd = find_decl(declarations, fn.name)
             if hd is not None:
-                wk = hd.kind
-                if isinstance(wk, Definition):
-                    val = wk.value
-                    if isinstance(val, Lambda):
-                        body = val.body
-                        if isinstance(body, BVar) and body.id == 0:
-                            e = e.arg
-                            depth += 1
-                            continue
+                kind = hd.kind
+                if isinstance(kind, Definition) and simple_proj(kind) == (1 << 10):
+                    e = e.arg
+                    depth += 1
+                    continue
         elif isinstance(fn, App):
             fn2 = fn.fn
             if isinstance(fn2, Const):
                 hd = find_decl(declarations, fn2.name)
                 if hd is not None:
-                    wk = hd.kind
-                    if isinstance(wk, Definition):
-                        val = wk.value
-                        if isinstance(val, Lambda):
-                            b1 = val.body
-                            if isinstance(b1, Lambda):
-                                b2 = b1.body
-                                if isinstance(b2, BVar) and b2.id == 1:
-                                    e = fn.arg
-                                    depth += 1
-                                    continue
+                    kind = hd.kind
+                    if (isinstance(kind, Definition)
+                            and simple_proj(kind) == ((2 << 10) | 1)):
+                        e = fn.arg
+                        depth += 1
+                        continue
         break
     return e
 
 
-def _pm_is_opaque_type_head(wk):
-    if (isinstance(wk, Inductive)
-            or isinstance(wk, Constructor)
-            or isinstance(wk, Axiom)
-            or isinstance(wk, Opaque)):
+def _pm_is_opaque_type_head(kind):
+    if (isinstance(kind, Inductive)
+            or isinstance(kind, Constructor)
+            or isinstance(kind, Axiom)
+            or isinstance(kind, Opaque)):
         return True
-    if isinstance(wk, Quotient) and wk.kind == Quotient.KIND_TYPE:
+    if isinstance(kind, Quotient) and kind.kind == Quotient.KIND_TYPE:
         return True
     return False
 
@@ -295,12 +286,12 @@ def _pm_const_tail_safe(const_e, nargs, declarations, depth, allow_set_alias=Fal
     hd = find_decl(declarations, const_e.name)
     if hd is None:
         return False
-    wk = hd.kind
-    if _pm_is_opaque_type_head(wk):
+    kind = hd.kind
+    if _pm_is_opaque_type_head(kind):
         return True
-    if depth <= 0 or not isinstance(wk, Definition):
+    if depth <= 0 or not isinstance(kind, Definition):
         return False
-    val = wk.value
+    val = kind.value
     m = 0
     while isinstance(val, Lambda):
         val = val.body
@@ -484,37 +475,6 @@ def init_prop_mask(decl, declarations):
 
 # ---- Bound-variable occurrence & bitmask helpers ---------------------------
 
-def _expr_has_bvar_lt(e, k, depth):
-    """Whether ``e`` contains a bound variable referring to indices
-    ``[depth, depth + k)`` (used to test whether a structure field type
-    depends on earlier fields)."""
-    if k <= 0 or e.loose_bvar_range() <= depth:
-        return False
-    if depth > 256:
-        return True
-    if isinstance(e, BVar):
-        return depth <= e.id < depth + k
-    if isinstance(e, App):
-        return (
-            _expr_has_bvar_lt(e.fn, k, depth)
-            or _expr_has_bvar_lt(e.arg, k, depth)
-        )
-    if isinstance(e, FunBase):
-        return (
-            _expr_has_bvar_lt(e.type, k, depth)
-            or _expr_has_bvar_lt(e.body, k, depth + 1)
-        )
-    if isinstance(e, Let):
-        return (
-            _expr_has_bvar_lt(e.type, k, depth)
-            or _expr_has_bvar_lt(e.value, k, depth)
-            or _expr_has_bvar_lt(e.body, k, depth + 1)
-        )
-    if isinstance(e, Proj):
-        return _expr_has_bvar_lt(e.struct_expr, k, depth)
-    return False
-
-
 def _mask_key_eq(a, b):
     return a[0] is b[0] and a[1] == b[1]
 
@@ -630,21 +590,21 @@ def _expr_bvar_mask(e, limit, depth, seen):
 
 # ---- Simple projection / argument-picker encoding --------------------------
 
-def simple_proj(wk):
+def simple_proj(kind):
     """Cached encoding for simple argument-picker (`λ... => BVar(b)`) or
     projection-wrapper (`λ... => Proj(S, fidx, BVar(b))`) definitions.
     Returns ``-1`` otherwise."""
-    v = wk._simple_proj
+    v = kind._simple_proj
     if v != -2:
         return v
-    return _init_simple_proj(wk)
+    return _init_simple_proj(kind)
 
 
 @dont_inline
-def _init_simple_proj(wk):
-    target = wk.get_delta_reduce_target()
+def _init_simple_proj(kind):
+    target = kind.get_delta_reduce_target()
     if target is None:
-        wk._simple_proj = -1
+        kind._simple_proj = -1
         return -1
     m = 0
     cur = target
@@ -656,7 +616,7 @@ def _init_simple_proj(wk):
             bid = cur.id
             if 0 <= bid < m:
                 v = (m << 10) | bid
-                wk._simple_proj = v
+                kind._simple_proj = v
                 return v
         elif isinstance(cur, Proj):
             inner = cur.struct_expr
@@ -665,10 +625,10 @@ def _init_simple_proj(wk):
                 bid = inner.id
                 if 0 <= bid < m:
                     v = (1 << 30) | (fidx << 20) | (m << 10) | bid
-                    wk._simple_proj = v
-                    wk._simple_proj_name = cur.struct_name
+                    kind._simple_proj = v
+                    kind._simple_proj_name = cur.struct_name
                     return v
-    wk._simple_proj = -1
+    kind._simple_proj = -1
     return -1
 
 
@@ -707,12 +667,17 @@ def _match_proj_wrapper(decl):
     """If ``decl`` is a transparent `Definition` of the form
     `λ x_0 ... x_{m-1} => Proj(S, idx, BVar(b))` (with `0 <= b < m`),
     return `(m, b, S, idx)`; otherwise return `(-1, -1, None, -1)`."""
-    wk = decl.kind
-    if not isinstance(wk, Definition):
+    kind = decl.kind
+    if not isinstance(kind, Definition):
         return -1, -1, None, -1
-    sp = simple_proj(wk)
+    sp = simple_proj(kind)
     if sp >= 0 and (sp & (1 << 30)) != 0:
-        return (sp >> 10) & 0x3FF, sp & 0x3FF, wk._simple_proj_name, (sp >> 20) & 0x3FF
+        return (
+            (sp >> 10) & 0x3FF,
+            sp & 0x3FF,
+            kind._simple_proj_name,
+            (sp >> 20) & 0x3FF,
+        )
     return -1, -1, None, -1
 
 
@@ -767,12 +732,12 @@ def _peel_proj_chain(expr, declarations, allow_eta_short, max_depth):
                 h_decl = find_decl(declarations, in_node.name)
                 if h_decl is None or len(in_node.levels) != len(h_decl.levels):
                     break
-                h_wk = h_decl.kind
-                if not isinstance(h_wk, Definition):
+                h_kind = h_decl.kind
+                if not isinstance(h_kind, Definition):
                     break
-                h_cb = h_wk._ctor_body
+                h_cb = h_kind._ctor_body
                 if h_cb is None:
-                    h_cb = init_ctor_body(h_wk, declarations)
+                    h_cb = init_ctor_body(h_kind, declarations)
                 if (h_cb.m < 0
                         or h_cb.delegate_const is not None
                         or h_cb.let_vals is not None
@@ -938,6 +903,10 @@ class _CtorBody(object):
         rule = self._compute_proj_field_rule(fidx, declarations, max_depth)
         if rule is not None:
             pr[fidx] = rule
+        elif max_depth < 4:
+            # Don't poison the cache with a negative result that may have
+            # failed only because a caller's remaining depth budget was small.
+            pr[fidx] = None
         return rule
 
     @dont_inline
@@ -1427,13 +1396,13 @@ def _reverse_args(rev_args):
 
 
 @dont_inline
-def init_ctor_body(wk, declarations, max_depth=6):
-    """Inspect `wk.value` once and cache a `_CtorBody` when it peels via
+def init_ctor_body(kind, declarations, max_depth=6):
+    """Inspect `kind.value` once and cache a `_CtorBody` when it peels via
     leading lambdas (and up to 8 leading lets) to a constructor application
     or to a saturated application of another `_CtorBody` definition."""
-    target = wk.get_delta_reduce_target()
+    target = kind.get_delta_reduce_target()
     if target is None:
-        wk._ctor_body = _NO_CTOR_BODY
+        kind._ctor_body = _NO_CTOR_BODY
         return _NO_CTOR_BODY
     cur = target
     m = 0
@@ -1445,12 +1414,12 @@ def init_ctor_body(wk, declarations, max_depth=6):
         if let_vals is None:
             let_vals = []
         elif len(let_vals) >= 8:
-            wk._ctor_body = _NO_CTOR_BODY
+            kind._ctor_body = _NO_CTOR_BODY
             return _NO_CTOR_BODY
         let_vals.append(cur.value)
         cur = cur.body
     if not isinstance(cur, App):
-        wk._ctor_body = _NO_CTOR_BODY
+        kind._ctor_body = _NO_CTOR_BODY
         return _NO_CTOR_BODY
     rev_args = []
     node = cur
@@ -1458,11 +1427,11 @@ def init_ctor_body(wk, declarations, max_depth=6):
         rev_args.append(node.arg)
         node = node.fn
     if not isinstance(node, Const):
-        wk._ctor_body = _NO_CTOR_BODY
+        kind._ctor_body = _NO_CTOR_BODY
         return _NO_CTOR_BODY
     target_decl = find_decl(declarations, node.name)
     if target_decl is None or len(node.levels) != len(target_decl.levels):
-        wk._ctor_body = _NO_CTOR_BODY
+        kind._ctor_body = _NO_CTOR_BODY
         return _NO_CTOR_BODY
     target_kind = target_decl.kind
     if isinstance(target_kind, Constructor):
@@ -1473,12 +1442,16 @@ def init_ctor_body(wk, declarations, max_depth=6):
             else None
         )
         cb = _CtorBody(m, target_kind.num_params, let_vals, args, uses_lets)
-        wk._ctor_body = cb
+        kind._ctor_body = cb
         return cb
-    if max_depth > 0 and isinstance(target_kind, Definition):
+    if isinstance(target_kind, Definition):
+        if max_depth <= 0:
+            # Depth budget exhausted: leave `kind._ctor_body` unset so a direct
+            # query at full depth can still analyse it.
+            return _NO_CTOR_BODY
         # Install negative sentinel before recursing so self/mutual cycles
         # terminate immediately.
-        wk._ctor_body = _NO_CTOR_BODY
+        kind._ctor_body = _NO_CTOR_BODY
         inner_cb = target_kind._ctor_body
         if inner_cb is None:
             inner_cb = init_ctor_body(target_kind, declarations, max_depth - 1)
@@ -1490,9 +1463,12 @@ def init_ctor_body(wk, declarations, max_depth=6):
                 else None
             )
             cb = _CtorBody(m, 0, let_vals, args, uses_lets, node, target_decl)
-            wk._ctor_body = cb
+            kind._ctor_body = cb
             return cb
-    wk._ctor_body = _NO_CTOR_BODY
+        if target_kind._ctor_body is None and max_depth < 6:
+            kind._ctor_body = None
+        return _NO_CTOR_BODY
+    kind._ctor_body = _NO_CTOR_BODY
     return _NO_CTOR_BODY
 
 
@@ -1520,15 +1496,15 @@ _NO_CASES_BODY = _CasesBody(-1, 0, None, None)
 
 
 @dont_inline
-def init_cases_body(wk, declarations, max_depth=2):
-    """Inspect `wk.value` once and cache a `_CasesBody` when it peels via
+def init_cases_body(kind, declarations, max_depth=2):
+    """Inspect `kind.value` once and cache a `_CasesBody` when it peels via
     leading lambdas to a fully-applied `Recursor` (or another `_CasesBody`
     definition) whose major premise is a lambda `BVar` and at least one
     constructor minor premise maps cleanly to a lambda `BVar` without using
     induction hypotheses."""
-    target = wk.get_delta_reduce_target()
+    target = kind.get_delta_reduce_target()
     if target is None:
-        wk._cases_body = _NO_CASES_BODY
+        kind._cases_body = _NO_CASES_BODY
         return _NO_CASES_BODY
     cur = target
     m = 0
@@ -1536,7 +1512,7 @@ def init_cases_body(wk, declarations, max_depth=2):
         cur = cur.body
         m += 1
     if m < 2 or not isinstance(cur, App):
-        wk._cases_body = _NO_CASES_BODY
+        kind._cases_body = _NO_CASES_BODY
         return _NO_CASES_BODY
     rev_args = []
     node = cur
@@ -1544,11 +1520,11 @@ def init_cases_body(wk, declarations, max_depth=2):
         rev_args.append(node.arg)
         node = node.fn
     if not isinstance(node, Const):
-        wk._cases_body = _NO_CASES_BODY
+        kind._cases_body = _NO_CASES_BODY
         return _NO_CASES_BODY
     target_decl = find_decl(declarations, node.name)
     if target_decl is None or len(node.levels) != len(target_decl.levels):
-        wk._cases_body = _NO_CASES_BODY
+        kind._cases_body = _NO_CASES_BODY
         return _NO_CASES_BODY
     target_kind = target_decl.kind
     n_app = len(rev_args)
@@ -1560,15 +1536,15 @@ def init_cases_body(wk, declarations, max_depth=2):
             + target_kind.num_indices
         )
         if n_app != skip + 1 or target_kind.num_minors <= 0:
-            wk._cases_body = _NO_CASES_BODY
+            kind._cases_body = _NO_CASES_BODY
             return _NO_CASES_BODY
         major_arg = rev_args[0]
         if not isinstance(major_arg, BVar):
-            wk._cases_body = _NO_CASES_BODY
+            kind._cases_body = _NO_CASES_BODY
             return _NO_CASES_BODY
         major_bvar = major_arg.id
         if major_bvar < 0 or major_bvar >= m:
-            wk._cases_body = _NO_CASES_BODY
+            kind._cases_body = _NO_CASES_BODY
             return _NO_CASES_BODY
         minor_bvars = [-1] * target_kind.num_minors
         any_ok = False
@@ -1623,12 +1599,14 @@ def init_cases_body(wk, declarations, max_depth=2):
                 any_ok = True
         if any_ok:
             cb = _CasesBody(m, major_bvar, target_decl, minor_bvars)
-            wk._cases_body = cb
+            kind._cases_body = cb
             return cb
-        wk._cases_body = _NO_CASES_BODY
+        kind._cases_body = _NO_CASES_BODY
         return _NO_CASES_BODY
-    if max_depth > 0 and isinstance(target_kind, Definition):
-        wk._cases_body = _NO_CASES_BODY
+    if isinstance(target_kind, Definition):
+        if max_depth <= 0:
+            return _NO_CASES_BODY
+        kind._cases_body = _NO_CASES_BODY
         inner = target_kind._cases_body
         if inner is None:
             inner = init_cases_body(target_kind, declarations, max_depth - 1)
@@ -1655,9 +1633,12 @@ def init_cases_body(wk, declarations, max_depth=2):
                         r += 1
                     if any_ok:
                         cb = _CasesBody(m, outer_major, inner.rec_decl, out_minors)
-                        wk._cases_body = cb
+                        kind._cases_body = cb
                         return cb
-    wk._cases_body = _NO_CASES_BODY
+        if target_kind._cases_body is None and max_depth < 2:
+            kind._cases_body = None
+        return _NO_CASES_BODY
+    kind._cases_body = _NO_CASES_BODY
     return _NO_CASES_BODY
 
 
@@ -1699,7 +1680,7 @@ def init_proj_cache(ind, struct_decl, ctor_decl):
         while isinstance(cur, ForAll):
             ft = cur.type
             fields.append(ft)
-            uses.append(_expr_has_bvar_lt(ft, fi, 0))
+            uses.append(expr_has_bvar_lt(ft, fi, 0))
             cur = cur.body
             fi += 1
     ind._proj_fields = fields

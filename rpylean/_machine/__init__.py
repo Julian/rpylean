@@ -530,9 +530,13 @@ class Machine(object):
         ty_ty_whnf = self.whnf(ty_ty)
         sort = store.sort_leaf(ty_ty_whnf)
         if sort is None:
-            return NotASort(tc, type, inferred_type=self.export(ty_ty), name=None)
+            return NotASort(
+                tc.declarations, type, inferred_type=self.export(ty_ty), name=None,
+            )
         if prop and not sort.level.eq(LEVEL_ZERO):
-            return NotAProp(tc, type, inferred_sort=sort, name=None)
+            return NotAProp(
+                tc.declarations, type, inferred_sort=sort, name=None,
+            )
         val_ty = self.infer_expected(val, ty)
         if tc.tracer.recording:
             tc.tracer.phase("infer value")
@@ -540,7 +544,9 @@ class Machine(object):
         if tc.tracer.recording:
             tc.tracer.phase("def_eq type")
         if not ok:
-            return TypeMismatch(tc, value, type, inferred_type=self.export(val_ty))
+            return TypeMismatch(
+                tc.declarations, value, type, inferred_type=self.export(val_ty),
+            )
         return None
 
 

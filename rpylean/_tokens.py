@@ -75,6 +75,22 @@ for _token in Token._all:
 NO_SPAN = (-1, -1)
 
 
+def _utf8_width(s):
+    """
+    The number of Unicode code points in the UTF-8 byte string ``s``.
+
+    rpylean strings are UTF-8 bytes, so ``len`` over-counts multi-byte
+    characters (``∀``, ``→``, ``↦`` ...).  Layout and caret decisions
+    are made in display columns, so we count code points by skipping
+    UTF-8 continuation bytes (``0b10xxxxxx``).
+    """
+    n = 0
+    for c in s:
+        if (ord(c) & 0xC0) != 0x80:
+            n += 1
+    return n
+
+
 class Diagnostic(object):
     """
     A token list paired with an optional span and message for diagnostics.
@@ -114,6 +130,8 @@ class Diagnostic(object):
         span_start_idx, span_end_idx = span
 
         # Render line by line, tracking which lines contain the span.
+        # Format each line fragment separately so ANSI codes never cross
+        # newlines or bleed into caret lines.
         lines = []          # completed rendered lines
         current = []        # buffer for the current line
         line_extents = []   # per line: list of (start_col, end_col)
@@ -132,10 +150,7 @@ class Diagnostic(object):
                 in_span = False
                 current_extents.append((span_start_col, col))
 
-            rendered = formatter([(tag, text)])
             plain_parts = text.split("\n")
-            rendered_parts = rendered.split("\n")
-
             for p, plain_part in enumerate(plain_parts):
                 if p > 0:
                     if in_span:
@@ -147,11 +162,9 @@ class Diagnostic(object):
                     col = 0
                     if in_span:
                         span_start_col = 0
-                current.append(rendered_parts[p])
-                try:
-                    col += len(plain_part.decode("utf-8"))
-                except (UnicodeDecodeError, AttributeError):
-                    col += len(plain_part)
+                if plain_part:
+                    current.append(formatter([(tag, plain_part)]))
+                    col += _utf8_width(plain_part)
 
         if in_span:
             current_extents.append((span_start_col, col))
@@ -164,6 +177,8 @@ class Diagnostic(object):
             if line_extents[j]:
                 last_span_line = j
                 break
+        if last_span_line == -1:
+            return formatter(tokens) + formatter(message)
 
         # Build output, inserting caret lines after spanned lines.
         result_parts = []
@@ -186,13 +201,28 @@ class Diagnostic(object):
                 result_parts.append(indent_str)
                 result_parts.append("^" * caret_width)
                 if j == last_span_line:
-                    msg = formatter(message)
-                    if msg.startswith("\n"):
-                        msg = msg[1:]
-                    for msg_line in msg.split("\n"):
-                        result_parts.append("\n")
-                        result_parts.append(indent_str)
-                        result_parts.append(msg_line)
+                    if message:
+                        # Split raw message tokens on newlines before formatting
+                        # so leading "\n" stripping and per-line indentation
+                        # never split ANSI escape sequences.
+                        msg_lines = [[]]
+                        stripped_leading = False
+                        for mtag, mtext in message:
+                            if not stripped_leading and mtext:
+                                stripped_leading = True
+                                if mtext.startswith("\n"):
+                                    mtext = mtext[1:]
+                            parts = mtext.split("\n")
+                            for p, part in enumerate(parts):
+                                if p > 0:
+                                    msg_lines.append([])
+                                if part:
+                                    msg_lines[-1].append((mtag, part))
+                        for msg_line_tokens in msg_lines:
+                            result_parts.append("\n")
+                            result_parts.append(indent_str)
+                            if msg_line_tokens:
+                                result_parts.append(formatter(msg_line_tokens))
                     break
             if j < len(lines) - 1:
                 result_parts.append("\n")

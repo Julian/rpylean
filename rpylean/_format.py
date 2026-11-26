@@ -32,7 +32,7 @@ same representation the rest of rpylean already consumes -- so nothing
 downstream needs to change.
 """
 
-from rpylean._tokens import PLAIN, MESSAGE, NO_SPAN
+from rpylean._tokens import PLAIN, MESSAGE, NO_SPAN, _utf8_width
 
 #: ``group`` behaviors, mirroring Lean's ``Format.FlattenBehavior``.
 ALL_OR_NONE = 0  # every soft line in the group breaks, or none do
@@ -172,8 +172,10 @@ def append(left, right):
 def concat(parts):
     """Concatenate a list of documents."""
     result = NIL
-    for part in parts:
-        result = append(result, part)
+    i = len(parts) - 1
+    while i >= 0:
+        result = append(parts[i], result)
+        i -= 1
     return result
 
 
@@ -197,22 +199,6 @@ def tag(tag_id, inner):
     return _Tag(tag_id, inner)
 
 
-def _utf8_width(s):
-    """
-    The number of Unicode code points in the UTF-8 byte string ``s``.
-
-    rpylean strings are UTF-8 bytes, so ``len`` over-counts multi-byte
-    characters (``∀``, ``→``, ``↦`` ...).  Layout decisions are made in
-    display columns, so we count code points by skipping continuation
-    bytes (``0b10xxxxxx``).
-    """
-    n = 0
-    for c in s:
-        if (ord(c) & 0xC0) != 0x80:
-            n += 1
-    return n
-
-
 # -- Fitting measurement -----------------------------------------------------
 
 class _SpaceResult(object):
@@ -234,39 +220,42 @@ def _space_upto_line(f, flatten, w):
     Columns ``f`` consumes up to its first line break, measured as if its
     enclosing group is ``flatten``ed, stopping once ``w`` is exceeded.
     """
-    if isinstance(f, _Nil):
-        return _SpaceResult()
-    if isinstance(f, _Line):
-        if flatten:
-            return _SpaceResult(space=1)
-        return _SpaceResult(found_line=True)
-    if isinstance(f, _Text):
-        s = f.string
-        nl = s.find("\n")
-        if nl < 0:
-            return _SpaceResult(space=_utf8_width(s))
-        return _SpaceResult(
-            found_line=True,
-            found_flat_hard=flatten,
-            space=_utf8_width(s[:nl]),
-        )
-    if isinstance(f, _Append):
-        r1 = _space_upto_line(f.left, flatten, w)
-        if r1.space > w or r1.found_line:
-            return r1
-        r2 = _space_upto_line(f.right, flatten, w - r1.space)
-        return _SpaceResult(
-            found_line=r2.found_line,
-            found_flat_hard=r2.found_flat_hard,
-            space=r1.space + r2.space,
-        )
-    if isinstance(f, _Nest):
-        return _space_upto_line(f.inner, flatten, w)
-    if isinstance(f, _Group):
-        return _space_upto_line(f.inner, True, w)
-    if isinstance(f, _Tag):
-        return _space_upto_line(f.inner, flatten, w)
-    return _SpaceResult()
+    space = 0
+    stack = [(f, flatten)]
+    while stack:
+        cur, fl = stack.pop()
+        if isinstance(cur, _Nil):
+            continue
+        if isinstance(cur, _Line):
+            if fl:
+                space += 1
+                if space > w:
+                    return _SpaceResult(space=space)
+                continue
+            return _SpaceResult(found_line=True, space=space)
+        if isinstance(cur, _Text):
+            s = cur.string
+            nl = s.find("\n")
+            if nl < 0:
+                space += _utf8_width(s)
+                if space > w:
+                    return _SpaceResult(space=space)
+                continue
+            return _SpaceResult(
+                found_line=True,
+                found_flat_hard=fl,
+                space=space + _utf8_width(s[:nl]),
+            )
+        if isinstance(cur, _Append):
+            stack.append((cur.right, fl))
+            stack.append((cur.left, fl))
+        elif isinstance(cur, _Nest):
+            stack.append((cur.inner, fl))
+        elif isinstance(cur, _Group):
+            stack.append((cur.inner, True))
+        elif isinstance(cur, _Tag):
+            stack.append((cur.inner, fl))
+    return _SpaceResult(space=space)
 
 
 # -- Work lists (cons cells, matching Lean's purely-functional stacks) --------
@@ -465,11 +454,16 @@ class _Renderer(object):
                     gs = self._with_items(g, rest_items, rest_groups)
                     continue
                 # A hard line break embedded in text.
-                self.push_output(f.tag, s[:nl])
+                if nl > 0:
+                    self.push_output(f.tag, s[:nl])
                 self.push_newline(i.indent)
-                tail_text = _Text(f.tag, s[nl + 1:])
-                remainder = _WorkItem(tail_text, i.indent, i.active_tags)
-                new_items = _icons(remainder, rest_items)
+                if nl + 1 < len(s):
+                    tail_text = _Text(f.tag, s[nl + 1:])
+                    remainder = _WorkItem(tail_text, i.indent, i.active_tags)
+                    new_items = _icons(remainder, rest_items)
+                else:
+                    self.end_tags(i.active_tags)
+                    new_items = rest_items
                 if g.fla == _DISALLOW:
                     gs = self._with_items(g, new_items, rest_groups)
                 else:
