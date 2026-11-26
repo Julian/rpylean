@@ -8,11 +8,12 @@ The basic flow:
         ci = ffi.find_constant(env, "Nat")
         ...
 
-`__enter__` initialises Lean's runtime, the Init/Lean modules, and the
-search path (rooted at `prefix` so we are not coupled to `$PATH`'s `lean`).
-It also resolves and caches the function pointers we use on hot paths
-and runs `_layout_self_test`. The first successful `import_modules`
-also runs `_deep_self_test`, which probes the loaded-env shapes
+`__enter__` initialises Lean's runtime, the Init/Lean modules, the search
+path (rooted at `prefix` so we are not coupled to `$PATH`'s `lean`),
+initializer execution, and the task manager. It also resolves and caches
+the function pointers we use on hot paths and runs `_layout_self_test`.
+The first `import_modules` or non-`prelude` `elaborate_source` call also
+runs `_deep_self_test`, which probes the loaded-env shapes
 (ConstantInfo, forallE) we depend on in the walker.
 
 # Lean-side data structures we construct or consume
@@ -24,16 +25,23 @@ also runs `_deep_self_test`, which probes the loaded-env shapes
 - `Lean.OLeanLevel`, `Lean.IO.Error`: see the named constants at the
   top of this module.
 
-- `Lean.SMap Name ConstantInfo` (consumed by `each_constant`): three
-  fields source-level (stage₁ Bool, map₁ Std.HashMap, map₂ PHashMap),
-  but Lean's compiler inlines the HashMap → DHashMap → Raw wrapper
-  chain, so `ctor_get(smap, 0)` is the HashMap and that HashMap
-  directly has `[size:Nat, buckets:Array AssocList]` as its two obj
-  fields. After `importModules` everything we want is in map₁; map₂
-  stays empty until local additions, which we don't make.
+- `Lean.Kernel.Environment` (returned by `import_modules` /
+  `elaborate_source` via `lean_elab_environment_to_kernel_env`): field 0
+  is `constants : ConstMap` (see `Lean/Environment.lean`).
 
-  `AssocList` is the standard `inductive | nil | cons key value tail`;
-  see `Std/Data/DHashMap/Internal/AssocList/Basic.lean`.
+- `Lean.ConstMap` (consumed by `each_constant` / `each_local_constant`):
+  two object fields — `map₁ : ImportedConsts ConstantInfo` and
+  `map₂ : PHashMap Name ConstantInfo` (see `Lean/ConstMap.lean`).
+
+  - `ImportedConsts α` has `[cache? : Option LookupCache, tree : ImportedTree α]`.
+    `ImportedTree α` is `mod(modIdx, ConstTrie)` | `merged(key, entry?, children)` |
+    `lazy(key, entry?, Thunk (Array ImportedTree))` (forced via `lean_thunk_get_core`),
+    and `ConstTrie α` is `leaf(key, val)` | `inner(key, children)` |
+    `node(key, val, children)` (see `Lean/ConstTrie.lean`).
+  - `PHashMap α β` is a 1-field structure unboxed directly to its root `Node`:
+    `entries(Array Entry)` | `collision(keys, vals)` where `Entry` is
+    `entry(key, val)` | `ref(node)` | `null` (scalar `2`)
+    (see `Lean/Data/PersistentHashMap.lean`).
 
 The walker (`rpylean.ffi._runtime`) catalogues the rest of the
 layouts we depend on, ctor by ctor.
@@ -49,6 +57,7 @@ from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean.ffi import _lltypes as _lean
 from rpylean.ffi import _runtime
+from rpylean.ffi._lltypes import FFIError
 from rpylean.objects import NumName, StrName
 
 
@@ -126,13 +135,15 @@ class FFI(object):
 
     _attrs_ = [
         'prefix', 'Init_shared', 'leanshared', 'leanshared_1',
-        '_close', '_deep_self_test_done',
-        '_alloc_object', '_mk_string', '_name_mk_string',
+        '_close', '_deep_self_test_done', '_tm_started',
+        '_alloc_object', '_mk_string_from_bytes', '_name_mk_string',
         '_name_mk_numeral',
-        '_array_empty', '_array_push',
-        '_init_sp', '_import_modules',
-        '_env_find', '_env_constants', '_options_empty',
+        '_array_empty', '_empty_array', '_array_push',
+        '_init_sp', '_enable_init', '_import_modules', '_run_frontend',
+        '_to_kernel_env', '_env_find', '_options_empty',
+        '_options_update_bool', '_thunk_get_core',
         '_dec_ref_cold', '_cstr_to_nat',
+        '_finalize_tm',
         'lean_version', 'lean_githash',
     ]
 
@@ -170,80 +181,117 @@ class FFI(object):
         self.leanshared_1 = leanshared_1
         self._close = close
         self._deep_self_test_done = False
+        self._tm_started = False
 
     def __enter__(self):
         """
-        Initialise the Lean runtime, load Init+Lean, and set the search path.
+        Initialise the Lean runtime, Std/Init/Lean libraries, search path,
+        initializer execution, and task manager.
 
-        After this returns, `import_modules` is callable.
+        Mirrors `lean_main` in `src/util/shell.cpp` so both `import_modules`
+        and `elaborate_source` (`Lean.Elab.runFrontend`) are callable.
         """
-        S = self.leanshared
-        rffi.cast(_lean.initialize_runtime_module,
-                  dlsym(S, "lean_initialize_runtime_module"))()
-        self._dec_ref_cold = rffi.cast(_lean.dec_ref_cold,
-                                       dlsym(S, "lean_dec_ref_cold"))
-        self._cstr_to_nat = rffi.cast(_lean.cstr_to_nat,
-                                      dlsym(S, "lean_cstr_to_nat"))
+        ok = False
+        try:
+            S = self.leanshared
+            rffi.cast(_lean.initialize_lean, dlsym(S, "lean_initialize"))()
+            self._dec_ref_cold = rffi.cast(_lean.dec_ref_cold,
+                                           dlsym(S, "lean_dec_ref_cold"))
+            self._cstr_to_nat = rffi.cast(_lean.cstr_to_nat,
+                                          dlsym(S, "lean_cstr_to_nat"))
 
-        # Module init: Init and Lean must be initialised before importModules.
-        # Each `initialize_<M>(builtin, world)` returns Except IO.Error Unit.
-        self._init_module("initialize_Init")
-        self._init_module("initialize_Lean")
+            # Resolve and cache every function pointer we'll call repeatedly,
+            # so per-call methods avoid re-dlsym'ing on hot paths like
+            # `find_constant` and `each_constant`'s inner loop.
+            self._alloc_object = rffi.cast(_lean.alloc_object,
+                                           dlsym(S, "lean_alloc_object"))
+            self._mk_string_from_bytes = rffi.cast(
+                _lean.mk_string_from_bytes,
+                dlsym(S, "lean_mk_string_from_bytes"),
+            )
+            self._name_mk_string = rffi.cast(_lean.name_mk_string,
+                                             dlsym(S, "lean_name_mk_string"))
+            self._name_mk_numeral = rffi.cast(_lean.name_mk_string,
+                                              dlsym(S, "lean_name_mk_numeral"))
+            self._array_empty = rffi.cast(_lean.array_empty_fn,
+                                          dlsym(S, "l_Array_empty"))
+            self._empty_array = self._array_empty()
+            rffi.cast(
+                _lean.mark_persistent, dlsym(S, "lean_mark_persistent"),
+            )(self._empty_array)
+            self._array_push = rffi.cast(_lean.array_push,
+                                         dlsym(S, "lean_array_push"))
+            self._init_sp = rffi.cast(_lean.init_search_path,
+                                      dlsym(S, "l_Lean_initSearchPath"))
+            self._import_modules = rffi.cast(_lean.import_modules_fn,
+                                             dlsym(S, "l_Lean_importModules"))
+            self._run_frontend = rffi.cast(_lean.run_frontend_fn,
+                                           dlsym(S, "l_Lean_Elab_runFrontend"))
+            self._to_kernel_env = rffi.cast(
+                _lean.to_kernel_env,
+                dlsym(S, "lean_elab_environment_to_kernel_env"),
+            )
+            self._env_find = rffi.cast(_lean.environment_find,
+                                       dlsym(S, "lean_environment_find"))
+            self._options_empty = rffi.cast(rffi.CArrayPtr(_lean.Object),
+                                            dlsym(S, "l_Lean_Options_empty"))[0]
+            self._options_update_bool = rffi.cast(
+                _lean.options_update_bool,
+                dlsym(S, "lean_options_update_bool"),
+            )
+            self._thunk_get_core = rffi.cast(_lean.thunk_get_core,
+                                             dlsym(S, "lean_thunk_get_core"))
+            self._finalize_tm = rffi.cast(
+                _lean.finalize_task_manager,
+                dlsym(S, "lean_finalize_task_manager"),
+            )
 
-        rffi.cast(_lean.io_mark_end_initialization,
-                  dlsym(S, "lean_io_mark_end_initialization"))()
+            # `l_Lean_versionString` and `l_Lean_githash` are static data
+            # symbols holding `lean_object*` pointers to interned Strings.
+            # dlsym returns the address of the slot; deref once to get the
+            # String, then read its C string. They're initialised by
+            # `lean_initialize` which we've already called.
+            self.lean_version = _lean.string_cstr(
+                rffi.cast(rffi.CArrayPtr(_lean.Object),
+                          dlsym(S, "l_Lean_versionString"))[0],
+            )
+            self.lean_githash = _lean.string_cstr(
+                rffi.cast(rffi.CArrayPtr(_lean.Object),
+                          dlsym(S, "l_Lean_githash"))[0],
+            )
 
-        # Resolve and cache every function pointer we'll call repeatedly,
-        # so per-call methods avoid re-dlsym'ing on hot paths like
-        # `find_constant` and `each_constant`'s inner loop.
-        self._alloc_object = rffi.cast(_lean.alloc_object,
-                                       dlsym(S, "lean_alloc_object"))
-        self._mk_string = rffi.cast(_lean.mk_string,
-                                    dlsym(S, "lean_mk_string"))
-        self._name_mk_string = rffi.cast(_lean.name_mk_string,
-                                         dlsym(S, "lean_name_mk_string"))
-        self._name_mk_numeral = rffi.cast(_lean.name_mk_string,
-                                          dlsym(S, "lean_name_mk_numeral"))
-        self._array_empty = rffi.cast(_lean.array_empty_fn,
-                                      dlsym(S, "l_Array_empty"))
-        self._array_push = rffi.cast(_lean.array_push,
-                                     dlsym(S, "lean_array_push"))
-        self._init_sp = rffi.cast(_lean.init_search_path,
-                                  dlsym(S, "l_Lean_initSearchPath"))
-        self._import_modules = rffi.cast(_lean.import_modules_fn,
-                                         dlsym(S, "l_Lean_importModules"))
-        self._env_find = rffi.cast(_lean.environment_find,
-                                   dlsym(S, "l_Lean_Environment_find_x3f"))
-        self._env_constants = rffi.cast(_lean.environment_constants,
-                                        dlsym(S, "l_Lean_Environment_constants"))
-        self._options_empty = rffi.cast(rffi.CArrayPtr(_lean.Object),
-                                        dlsym(S, "l_Lean_Options_empty"))[0]
+            # Search path & initializer execution must be set up while
+            # `IO.initializing == true` (matching `src/util/shell.cpp`).
+            if self.prefix is not None:
+                self._init_search_path(self.prefix)
+            self._enable_init = rffi.cast(
+                _lean.enable_initializer_execution,
+                dlsym(S, "lean_enable_initializer_execution"),
+            )
+            self._enable_initializer_execution()
 
-        # `l_Lean_versionString` and `l_Lean_githash` are static data
-        # symbols holding `lean_object*` pointers to interned Strings.
-        # dlsym returns the address of the slot; deref once to get the
-        # String, then read its C string. They're initialised by
-        # `initialize_Lean` which we've already called.
-        self.lean_version = _lean.string_cstr(
-            rffi.cast(rffi.CArrayPtr(_lean.Object),
-                      dlsym(S, "l_Lean_versionString"))[0],
-        )
-        self.lean_githash = _lean.string_cstr(
-            rffi.cast(rffi.CArrayPtr(_lean.Object),
-                      dlsym(S, "l_Lean_githash"))[0],
-        )
-
-        if self.prefix is not None:
-            self._init_search_path(self.prefix)
-        self._layout_self_test()
-        return self
+            rffi.cast(_lean.io_mark_end_initialization,
+                      dlsym(S, "lean_io_mark_end_initialization"))()
+            rffi.cast(_lean.init_task_manager,
+                      dlsym(S, "lean_init_task_manager"))()
+            self._tm_started = True
+            self._layout_self_test()
+            ok = True
+            return self
+        finally:
+            if not ok:
+                self.__exit__(None, None, None)
 
     def __exit__(self, *args):
         _runtime.reset_walk_caches()
+        if self._tm_started:
+            self._finalize_tm()
+            self._tm_started = False
         if self._close:
-            dlclose(self.Init_shared)
-            dlclose(self.leanshared)
+            self._close = False
             dlclose(self.leanshared_1)
+            dlclose(self.leanshared)
+            dlclose(self.Init_shared)
 
     # ---- helpers --------------------------------------------------------
 
@@ -278,19 +326,21 @@ class FFI(object):
         finally:
             self.release(probe)
 
-    def _deep_self_test(self, env):
+    def _deep_self_test(self, env, require_nat=True):
         """
         Confirm the layouts we depend on for *loaded environments*:
         ConstantInfo's `toConstantVal` field-0 indirection and the
         forallE Expr ctor's slot ordering.
 
-        Runs once per `FFI` session, the first time `import_modules`
-        returns a usable environment. Any module — Init at minimum —
-        will have `Nat` and `Nat.succ`, so we use them as the canary.
+        Runs once per `FFI` session, on the first loaded environment
+        that contains `Nat` (skipped for `prelude` files when
+        `require_nat=False`). Returns True if the probe ran.
         """
         opt = self.find_constant(env, "Nat")
         try:
             if _lean.obj_tag(opt) == 0:
+                if not require_nat:
+                    return False
                 raise FFIError("deep self-test: Nat not found in imported env")
             ci = _lean.ctor_get(opt, 0)
             if _lean.ptr_tag(ci) != 5:
@@ -334,34 +384,69 @@ class FFI(object):
                                "Const (tag 4)")
         finally:
             self.release(opt)
+        return True
 
     def _make_string(self, s):
         with rffi.scoped_str2charp(s) as buf:
-            return self._mk_string(buf)
-
-    def _init_module(self, sym_name):
-        sym = dlsym(self.leanshared, sym_name)
-        init = rffi.cast(_lean.initialize_module, sym)
-        res = init(rffi.cast(rffi.UINT, 1), _lean.io_mk_world())
-        ok = _lean.obj_tag(res) == 0
-        self.release(res)
-        if not ok:
-            raise FFIError("Lean module init failed: %s" % sym_name)
+            return self._mk_string_from_bytes(buf, rffi.cast(rffi.SIZE_T, len(s)))
 
     def _init_search_path(self, prefix):
         """
-        Set Lean's `searchPathRef` so importModules can find olean files.
+        Set Lean's `searchPathRef` so importModules / runFrontend can find
+        olean files (merging `$LEAN_PATH` automatically).
 
         We pass `prefix` directly rather than calling `findSysroot`, which
         would shell out via $PATH and pick up a different toolchain than
         the one we dlopen'd.
         """
         sysroot = self._make_string(prefix)
-        res = self._init_sp(sysroot, _lean.io_mk_world())
+        # Second arg is `sp : SearchPath := []` (List.nil = box(0)).
+        res = self._init_sp(sysroot, _lean.box(0))
         ok = _lean.obj_tag(res) == 0
         self.release(res)
         if not ok:
             raise FFIError("initSearchPath failed for prefix " + prefix)
+
+    def _enable_initializer_execution(self):
+        # `Lean.enableInitializersExecution : BaseIO Unit` (Lean/ImportingFlag.lean)
+        # always returns `Unit.unit` (`box(0)`).
+        res = self._enable_init()
+        self.release(res)
+
+    def _is_empty_imported_consts(self, kenv):
+        """Return True iff `kenv.constants.map₁` has no imported constants."""
+        cmap = _lean.ctor_get(kenv, 0)
+        imported = _lean.ctor_get(cmap, 0)
+        tree = _lean.ctor_get(imported, 1)
+        if _lean.is_scalar(tree):
+            return True
+        tag = _lean.ptr_tag(tree)
+        if tag == 0:  # mod(modIdx, ConstTrie)
+            ct = _lean.ctor_get(tree, 1)
+            return (
+                _lean.ptr_tag(ct) == 1
+                and _lean.array_size(_lean.ctor_get(ct, 1)) == 0
+            )
+        if tag == 1:  # merged(key, entry?, children)
+            return (
+                _lean.obj_tag(_lean.ctor_get(tree, 1)) == 0
+                and _lean.array_size(_lean.ctor_get(tree, 2)) == 0
+            )
+        if tag == 2:  # lazy(key, entry?, Thunk children)
+            if _lean.obj_tag(_lean.ctor_get(tree, 1)) != 0:
+                return False
+            children = self._thunk_get(_lean.ctor_get(tree, 2))
+            return _lean.array_size(children) == 0
+        return False
+
+    def _build_skip_kernel_options(self):
+        """Return a Lean `Options` with `debug.skipKernelTC := true`."""
+        self.inc(self._options_empty)
+        return self._options_update_bool(
+            self._options_empty,
+            self._build_name("debug.skipKernelTC"),
+            rffi.cast(rffi.UCHAR, 1),
+        )
 
     def _alloc_ctor(self, tag, num_objs, scalar_sz):
         """
@@ -433,11 +518,12 @@ class FFI(object):
     def import_modules(self, modules):
         """
         Load `modules` (list of dotted module names) into a fresh
-        Lean.Environment via `Lean.importModules`. Returns the environment
-        as an opaque `lean_object *`.
+        `Lean.Kernel.Environment` via `Lean.importModules`. Returns the
+        kernel environment as an opaque `lean_object *`.
 
-        Caller owns the returned reference. Pass it to `find_constant` to
-        look up declarations.
+        Caller owns the returned reference. Pass it to `find_constant`,
+        `each_constant`, or `each_local_constant`, and drop it with
+        `release`.
         """
         # Any Expr/Level pointers cached from a previous env are now
         # invalid; their addresses may be reused by this fresh env.
@@ -446,11 +532,12 @@ class FFI(object):
         for m in modules:
             arr = self._array_push(arr, self._build_import(m))
 
-        # `self._options_empty` is dlsym'd once in __enter__.
+        # `self._options_empty` is dlsym'd once in __enter__;
+        # `self._empty_array` is persistent so borrowed/owned calls don't leak.
         result = self._import_modules(
             arr, self._options_empty,
             rffi.cast(rffi.UINT, TRUST_LEVEL_BELIEVER),
-            self._array_empty(),
+            self._empty_array,
             rffi.cast(rffi.UCHAR, 0),  # leakEnv
             rffi.cast(rffi.UCHAR, 0),  # loadExts
             rffi.cast(rffi.UCHAR, OLEAN_LEVEL_PRIVATE),
@@ -470,30 +557,135 @@ class FFI(object):
                 msg = "import failed (IO.Error tag=%d)" % _lean.obj_tag(err)
             self.release(result)
             raise FFIError(msg)
-        env = _lean.ctor_get(result, 0)
-        self.inc(env)
+        elab_env = _lean.ctor_get(result, 0)
+        self.inc(elab_env)
         self.release(result)
+        kenv = self._to_kernel_env(elab_env)
         if not self._deep_self_test_done:
             try:
-                self._deep_self_test(env)
+                self._deep_self_test(kenv)
             except Exception:
-                self.release(env)
+                self.release(kenv)
                 raise
             self._deep_self_test_done = True
-        return env
+        return kenv
+
+    def elaborate_source(self, source, file_name="<stdin>",
+                         module_name="_stdin", skip_kernel_tc=True):
+        """
+        Elaborate Lean source text in-process via `Lean.Elab.runFrontend`.
+
+        Returns the resulting `Lean.Kernel.Environment` (`lean_object *`,
+        caller owns the reference), or a NULL pointer (`not env`) if
+        elaboration failed. Lean's diagnostics (errors, warnings, `#check`,
+        etc.) are redirected to stderr so stdout stays clean for machine-
+        readable outputs (`ffi export`, `ffi check --print=jsonl`). Raises
+        `FFIError` on an IO-level failure.
+
+        When `skip_kernel_tc` is True (the default), passes
+        `debug.skipKernelTC := true` and `TRUST_LEVEL_BELIEVER` so Lean
+        skips its own C++ kernel and rpylean is the sole type checker.
+        """
+        _runtime.reset_walk_caches()
+        # `importModules (loadExts := true)` inside `runFrontend` resets the
+        # initializer-execution flag via `withImporting`, so re-enable it
+        # before each call to support elaborating multiple files in one session.
+        self._enable_initializer_execution()
+        if skip_kernel_tc:
+            opts = self._build_skip_kernel_options()
+            trust = TRUST_LEVEL_BELIEVER
+        else:
+            self.inc(self._options_empty)
+            opts = self._options_empty
+            trust = 0
+        none_opt = _lean.box(0)  # Option.none
+        # Redirect fd 1 -> fd 2 around `runFrontend` so Lean's `IO.print`
+        # diagnostics (warnings, info, errors) go to stderr instead of
+        # corrupting stdout streams like `ffi export` NDJSON or `--print=jsonl`.
+        _lean.flush_stdio()
+        saved_stdout = -1
+        try:
+            saved_stdout = os.dup(1)
+            if saved_stdout == 2:
+                # fd 2 (stderr) was closed, so `dup(1)` reused fd 2; skip
+                # redirecting rather than pointing fd 1 back to itself.
+                os.close(saved_stdout)
+                saved_stdout = -1
+            else:
+                os.dup2(2, 1)
+        except OSError:
+            if saved_stdout >= 0:
+                os.close(saved_stdout)
+                saved_stdout = -1
+        try:
+            result = self._run_frontend(
+                self._make_string(source),
+                opts,
+                self._make_string(file_name),
+                self._build_name(module_name),
+                rffi.cast(rffi.UINT, trust),
+                none_opt,                    # oleanFileName?
+                none_opt,                    # ileanFileName?
+                rffi.cast(rffi.UCHAR, 0),    # jsonOutput
+                self._empty_array,           # errorOnKinds
+                self._empty_array,           # plugins
+                rffi.cast(rffi.UCHAR, 0),    # printStats
+                none_opt,                    # setup?
+                none_opt,                    # incrSaveFileName?
+                none_opt,                    # incrLoadFileName?
+                none_opt,                    # incrHeaderSaveFileName?
+            )
+        finally:
+            if saved_stdout >= 0:
+                _lean.flush_stdio()
+                try:
+                    os.dup2(saved_stdout, 1)
+                except OSError:
+                    pass
+                try:
+                    os.close(saved_stdout)
+                except OSError:
+                    pass
+        if _lean.obj_tag(result) != 0:
+            err = _lean.ctor_get(result, 0)
+            if not _lean.is_scalar(err) and _lean.ptr_tag(err) == IO_ERROR_USER:
+                msg = (
+                    "elaboration failed: "
+                    + _lean.string_cstr(_lean.ctor_get(err, 0))
+                )
+            else:
+                msg = "elaboration failed (IO.Error tag=%d)" % _lean.obj_tag(err)
+            self.release(result)
+            raise FFIError(msg)
+        opt_env = _lean.ctor_get(result, 0)
+        if _lean.obj_tag(opt_env) == 0:
+            self.release(result)
+            return lltype.nullptr(_lean.Object.TO)
+        elab_env = _lean.ctor_get(opt_env, 0)
+        self.inc(elab_env)
+        self.release(result)
+        kenv = self._to_kernel_env(elab_env)
+        if not self._deep_self_test_done and not self._is_empty_imported_consts(kenv):
+            try:
+                ran = self._deep_self_test(kenv, require_nat=False)
+            except Exception:
+                self.release(kenv)
+                raise
+            if ran:
+                self._deep_self_test_done = True
+        return kenv
 
     def find_constant(self, env, dotted_name):
         """
-        Look up a constant by name. Returns the `Option ConstantInfo` Lean
-        object: tag 0 means `none`, tag 1 means `some`, with the
-        ConstantInfo at field 0.
+        Look up a constant by name in a `Kernel.Environment`. Returns the
+        `Option ConstantInfo` Lean object: tag 0 means `none`, tag 1 means
+        `some`, with the ConstantInfo at field 0.
 
-        `find?` consumes its env argument; this method `inc`s env so the
-        caller can continue using it.
+        `lean_environment_find` consumes its env argument; this method `inc`s
+        env so the caller can continue using it.
         """
         self.inc(env)
-        return self._env_find(env, self._build_name(dotted_name),
-                              rffi.cast(rffi.UCHAR, 0))
+        return self._env_find(env, self._build_name(dotted_name))
 
     def find_constant_named(self, env, name):
         """
@@ -501,8 +693,7 @@ class FFI(object):
         component so numeric parts survive the round trip.
         """
         self.inc(env)
-        return self._env_find(env, self._build_lean_name(name),
-                              rffi.cast(rffi.UCHAR, 0))
+        return self._env_find(env, self._build_lean_name(name))
 
     def read_constant_named(self, env, name):
         """
@@ -549,45 +740,120 @@ class FFI(object):
             # rc == 1 (ST) or rc < 0 (MT): let Lean's runtime handle it.
             self._dec_ref_cold(o)
 
+    def _thunk_get(self, thunk):
+        """Force a Lean `Thunk` if needed and return its borrowed value."""
+        val = _lean.thunk_get_val(thunk)
+        if not val:
+            val = self._thunk_get_core(thunk)
+        return val
+
+    def _walk_const_trie(self, root, callback):
+        """Walk a `Lean.ConstTrie ConstantInfo`, returning True if stopped early."""
+        stack = [root]
+        while stack:
+            node = stack.pop()
+            tag = _lean.ptr_tag(node)
+            if tag == 0:  # leaf(key, val)
+                if callback.on_constant(_lean.ctor_get(node, 0),
+                                        _lean.ctor_get(node, 1)):
+                    return True
+            elif tag == 1:  # inner(key, children)
+                children = _lean.ctor_get(node, 1)
+                for i in range(_lean.array_size(children) - 1, -1, -1):
+                    stack.append(_lean.array_get(children, i))
+            elif tag == 2:  # node(key, val, children)
+                if callback.on_constant(_lean.ctor_get(node, 0),
+                                        _lean.ctor_get(node, 1)):
+                    return True
+                children = _lean.ctor_get(node, 2)
+                for i in range(_lean.array_size(children) - 1, -1, -1):
+                    stack.append(_lean.array_get(children, i))
+            else:
+                raise FFIError("unexpected ConstTrie tag=%d" % tag)
+        return False
+
+    def _walk_imported_consts(self, imported, callback):
+        """Walk a `Lean.ImportedConsts ConstantInfo`, returning True if stopped early."""
+        # ImportedConsts: [0]=cache?, [1]=tree : ImportedTree ConstantInfo
+        stack = [_lean.ctor_get(imported, 1)]
+        while stack:
+            node = stack.pop()
+            tag = _lean.ptr_tag(node)
+            if tag == 0:  # mod(modIdx, tree)
+                if self._walk_const_trie(_lean.ctor_get(node, 1), callback):
+                    return True
+            elif tag == 1 or tag == 2:  # merged / lazy
+                entry_opt = _lean.ctor_get(node, 1)
+                if _lean.obj_tag(entry_opt) != 0:
+                    # Option.some (val, modIdx)
+                    pair = _lean.ctor_get(entry_opt, 0)
+                    if callback.on_constant(_lean.ctor_get(node, 0),
+                                            _lean.ctor_get(pair, 0)):
+                        return True
+                children = _lean.ctor_get(node, 2)
+                if tag == 2:  # lazy: Thunk (Array (ImportedTree α))
+                    children = self._thunk_get(children)
+                for i in range(_lean.array_size(children) - 1, -1, -1):
+                    stack.append(_lean.array_get(children, i))
+            else:
+                raise FFIError("unexpected ImportedTree tag=%d" % tag)
+        return False
+
+    def _walk_phashmap(self, phm, callback):
+        """Walk a `Lean.PHashMap Name ConstantInfo`, returning True if stopped early."""
+        # PHashMap is a 1-field structure unboxed directly to its root Node.
+        stack = [phm]
+        while stack:
+            node = stack.pop()
+            tag = _lean.ptr_tag(node)
+            if tag == 0:  # Node.entries(es)
+                es = _lean.ctor_get(node, 0)
+                n = _lean.array_size(es)
+                for i in range(n):
+                    e = _lean.array_get(es, i)
+                    if _lean.is_scalar(e):
+                        continue  # Entry.null
+                    etag = _lean.ptr_tag(e)
+                    if etag == 0:  # Entry.entry(key, val)
+                        if callback.on_constant(_lean.ctor_get(e, 0),
+                                                _lean.ctor_get(e, 1)):
+                            return True
+                    elif etag == 1:  # Entry.ref(subnode)
+                        stack.append(_lean.ctor_get(e, 0))
+                    else:
+                        raise FFIError("unexpected PHashMap.Entry tag=%d" % etag)
+            elif tag == 1:  # Node.collision(ks, vs)
+                ks = _lean.ctor_get(node, 0)
+                vs = _lean.ctor_get(node, 1)
+                n = _lean.array_size(ks)
+                for i in range(n):
+                    if callback.on_constant(_lean.array_get(ks, i),
+                                            _lean.array_get(vs, i)):
+                        return True
+            else:
+                raise FFIError("unexpected PHashMap.Node tag=%d" % tag)
+        return False
+
     def each_constant(self, env, callback):
         """
-        Walk every imported (Name, ConstantInfo) pair, calling
-        ``callback.on_constant(name_obj, ci_obj)`` per entry. A truthy
-        return from the callback ends the walk early.
-
-        Reads `Lean.Environment.constants : SMap Name ConstantInfo`
-        directly. The SMap's `map1 : Std.HashMap` holds imported
-        constants (everything we want after `importModules`); `map2 :
-        PHashMap` is for locally-added constants and is empty post-import.
+        Walk every (Name, ConstantInfo) pair in `env` (`Kernel.Environment`) —
+        imported constants (`map₁`) followed by locally declared constants
+        (`map₂`) — calling ``callback.on_constant(name_obj, ci_obj)`` per
+        entry. A truthy return from the callback ends the walk early; returns
+        True iff stopped early.
         """
-        self.inc(env)
-        smap = self._env_constants(env)
-        try:
-            # SMap: ctor_get(0) = map1 (Std.HashMap) — Lean inlines the
-            # HashMap -> DHashMap -> Raw chain so this single ctor has both
-            # `size` (field 0, ignored) and `buckets` (field 1) directly.
-            hashmap = _lean.ctor_get(smap, 0)
-            buckets = _lean.ctor_get(hashmap, 1)
-            n = _lean.array_size(buckets)
-            for i in range(n):
-                cur = _lean.array_get(buckets, i)
-                # AssocList: tag 0 = nil (scalar); tag 1 = cons(key, value, tail).
-                while not _lean.is_scalar(cur) and _lean.ptr_tag(cur) == 1:
-                    if callback.on_constant(_lean.ctor_get(cur, 0),
-                                            _lean.ctor_get(cur, 1)):
-                        return
-                    cur = _lean.ctor_get(cur, 2)
-        finally:
-            self.release(smap)
+        # `Kernel.Environment` slot 0 is `constants : ConstMap` (borrowed).
+        cmap = _lean.ctor_get(env, 0)
+        if self._walk_imported_consts(_lean.ctor_get(cmap, 0), callback):
+            return True
+        return self._walk_phashmap(_lean.ctor_get(cmap, 1), callback)
 
-
-class FFIError(Exception):
-    """An error raised by the FFI when Lean returns a failure."""
-
-    _attrs_ = ['msg']
-
-    def __init__(self, msg):
-        self.msg = msg
-
-    def __str__(self):
-        return self.msg
+    def each_local_constant(self, env, callback):
+        """
+        Walk only locally declared (Name, ConstantInfo) pairs (`map₂`) in
+        `env` (`Kernel.Environment`), calling
+        ``callback.on_constant(name_obj, ci_obj)`` per entry. A truthy return
+        from the callback ends the walk early; returns True iff stopped early.
+        """
+        cmap = _lean.ctor_get(env, 0)
+        return self._walk_phashmap(_lean.ctor_get(cmap, 1), callback)

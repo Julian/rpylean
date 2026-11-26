@@ -5,6 +5,7 @@ Interactive REPL for rpylean.
 from __future__ import print_function
 from rpython.rlib.rfile import create_stdio
 
+from rpylean._lookup import find_decl
 from rpylean._pretty import decl_tokens, name_tokens
 from rpylean._rlib import rlineedit
 from rpylean._tokens import (
@@ -89,7 +90,7 @@ def command(names, nargs=0, help=None):
 
 def _lookup_decl(env, name_str, stderrw):
     name = Name.from_str(name_str)
-    declaration = env.declarations.get(name, None)
+    declaration = find_decl(env.declarations, name)
     if declaration is None:
         stderrw.write_plain("%s does not exist in the environment.\n" % name.str())
     return declaration
@@ -108,13 +109,16 @@ def dump(env, _, __, stdoutw, ___):
 )
 def check(env, args, _, stdoutw, stderrw):
     if not args:
-        succeeded, result = True, env.type_check(env.all())
-        for error in result:
-            succeeded = False
-            error.write_to(stderrw)
+        decls = env.declarations.values()
+        succeeded = True
+        for each in decls:
+            error = env.type_check_one(each, measure=False).error
+            if error is not None:
+                succeeded = False
+                error.write_to(stderrw)
         if succeeded:
             stdoutw.write_plain(
-                "Checked %d declarations.\n" % len(env.declarations),
+                "Checked %d declarations.\n" % len(decls),
             )
         return
 

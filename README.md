@@ -40,16 +40,23 @@ The argument you pass should be a file exported via [`lean4export`](https://gith
 
 #### Directly against a Lean toolchain
 
-The `ffi` subcommand talks to a real Lean toolchain via FFI, skipping the `lean4export` round trip:
+The `ffi` subcommand talks to a real Lean toolchain via FFI, elaborating `.lean` source files in-process (skipping Lean's kernel so `rpylean` is the sole type checker) or importing compiled modules directly:
 
 ```sh
-rpylean ffi check Init                     # type-check every constant in `Init`
-rpylean ffi check --filter Nat.succ Init   # only specific declarations
-rpylean ffi export Init                    # emit lean4export-format NDJSON
-rpylean ffi repl Init                      # REPL with `Init` loaded
+rpylean ffi check foo.lean                     # elaborate & type-check local decls in foo.lean
+rpylean ffi check --check-deps foo.lean        # also check transitively referenced imports
+rpylean ffi check --check-imports foo.lean     # also check all imported declarations
+rpylean ffi check --stdin < foo.lean           # read Lean source from stdin (or `-`)
+rpylean ffi export foo.lean                    # emit lean4export-format NDJSON for foo.lean
+rpylean ffi repl foo.lean                      # REPL on foo.lean (demand-loading imports)
+
+rpylean ffi check -m Init                      # type-check every constant in module `Init`
+rpylean ffi check -m --filter Nat.succ Init    # only specific declarations from `Init`
+rpylean ffi export -m Init                     # emit lean4export-format NDJSON for `Init`
+rpylean ffi repl -m Init                       # REPL with `Init` loaded
 ```
 
-The Lean prefix is auto-detected from `$LEAN_PREFIX` or `lean --print-prefix`. Pass `--prefix /path/to/lean` to override.
+The Lean prefix is auto-detected from `$LEAN_PREFIX` or `lean --print-prefix`. Pass `--prefix /path/to/lean` to override. For Lake projects with dependencies, run under `lake env rpylean ffi check ...` so `$LEAN_PATH` is populated.
 
 ### Translating
 

@@ -8,12 +8,13 @@ from time import time
 import errno
 import os
 
+from rpython.rlib.objectmodel import compute_identity_hash, r_dict
 from rpython.rlib.rarithmetic import intmask
 from rpython.rlib.rdynload import DLOpenError
 from rpython.rlib.streamio import fdopen_as_stream, open_file_as_stream
 
 from rpylean import _format, _gcstats, _progress, parser
-from rpylean._checker import _CheckRun
+from rpylean._checker import _BaseChecker, _CheckRun
 from rpylean._lookup import Resolver, set_resolver
 from rpylean._pretty import decl_tokens
 from rpylean._rlib.rcli import CLI, UsageError
@@ -23,7 +24,23 @@ from rpylean.environment import Environment
 from rpylean.exceptions import ExportError
 from rpylean.exporter import Exporter
 from rpylean.ffi import FFI, FFIError, detect_prefix, read_constant_info, read_name
-from rpylean.objects import Name, name_dict
+from rpylean.objects import (
+    App,
+    Const,
+    Constructor,
+    Definition,
+    FunBase,
+    Inductive,
+    Let,
+    LitNat,
+    LitStr,
+    Name,
+    Opaque,
+    Proj,
+    Recursor,
+    Theorem,
+    name_dict,
+)
 from rpylean.parser import EnvironmentBuilder, from_export
 
 
@@ -404,16 +421,86 @@ ffi = cli.subcli(
     ],
 )
 
+FFI_SHARED_FLAGS = [
+    (
+        "module",
+        "treat arguments as Lean module names to import instead of .lean files",
+        "",
+        "yes",
+    ),
+    (
+        "stdin",
+        "read Lean source from standard input",
+        "",
+        "yes",
+    ),
+]
+FFI_SHORT_OPTIONS = [
+    ("m", "module"),
+]
+FFI_CHECK_FLAGS = CHECK_FLAGS + FFI_SHARED_FLAGS + [
+    (
+        "check-deps",
+        "also type-check imported declarations transitively referenced by "
+        "checked declarations",
+        "",
+        "yes",
+    ),
+    (
+        "check-imports",
+        "also type-check all imported declarations, not just local ones",
+        "",
+        "yes",
+    ),
+]
 
-def _resolve_ffi_args(cmd, args, stderr):
-    """Validate ``*MODULES`` and resolve ``--prefix`` / ``$LEAN_PREFIX`` / ``lean``.
 
-    Raises ``UsageError`` when no modules were given; returns ``(modules, None)``
-    (after writing a hint to ``stderr``) if no Lean prefix can be found.
+def _resolve_ffi_targets(
+    cmd, args, stderr, allow_multiple_files=True, allow_stdin=True,
+):
+    """Validate FFI target arguments and resolve the Lean toolchain prefix.
+
+    By default positional arguments are ``.lean`` source files (or ``-`` /
+    ``--stdin`` for standard input). With ``-m``/``--module``, positional
+    arguments are Lean module names to import.
+
+    Returns ``(is_module, targets, prefix)``. Raises ``UsageError`` on invalid
+    arguments; returns ``prefix=None`` (after writing a hint to ``stderr``)
+    if no Lean prefix can be found.
     """
-    modules = args.varargs
-    if not modules:
-        cmd.usage_error("Expected a MODULE")
+    is_module = bool(args.options["module"])
+    use_stdin = bool(args.options["stdin"])
+    targets = args.varargs
+
+    if is_module and use_stdin:
+        cmd.usage_error("Cannot combine --module with --stdin")
+    if is_module:
+        if not targets:
+            cmd.usage_error("Expected a MODULE")
+    elif use_stdin:
+        if targets:
+            cmd.usage_error("Cannot pass file paths with --stdin")
+        targets = ["-"]
+    else:
+        if not targets:
+            cmd.usage_error("Expected a LEAN_FILE")
+        if not allow_multiple_files and len(targets) > 1:
+            cmd.usage_error("Expected a single LEAN_FILE")
+        stdin_count = 0
+        for each in targets:
+            if each == "-":
+                stdin_count += 1
+        if stdin_count > 1:
+            cmd.usage_error("Cannot specify stdin (`-`) more than once")
+
+    if not is_module and not allow_stdin:
+        for each in targets:
+            if each == "-":
+                cmd.usage_error(
+                    "Cannot start interactive REPL when reading Lean source "
+                    "from stdin; pass --command"
+                )
+
     prefix = args.options["prefix"]
     if prefix is None:
         prefix = detect_prefix()
@@ -421,97 +508,515 @@ def _resolve_ffi_args(cmd, args, stderr):
         stderr.write(
             "no --prefix, no $LEAN_PREFIX, and `lean` not on PATH\n"
         )
-    return modules, prefix
+    return is_module, targets, prefix
+
+
+# Matches `checkComponentPortability` in `Lean/Elab/Import.lean`.
+_FORBIDDEN_MODULE_CHARS = '<>"|?*!'
+_FORBIDDEN_MODULE_NAMES = {
+    "CON": True, "PRN": True, "AUX": True, "NUL": True,
+    "COM1": True, "COM2": True, "COM3": True, "COM4": True, "COM5": True,
+    "COM6": True, "COM7": True, "COM8": True, "COM9": True,
+    "COM\xc2\xb9": True, "COM\xc2\xb2": True, "COM\xc2\xb3": True,
+    "LPT1": True, "LPT2": True, "LPT3": True, "LPT4": True, "LPT5": True,
+    "LPT6": True, "LPT7": True, "LPT8": True, "LPT9": True,
+    "LPT\xc2\xb9": True, "LPT\xc2\xb2": True, "LPT\xc2\xb3": True,
+}
+
+
+def _is_portable_module_part(part):
+    if part.upper() in _FORBIDDEN_MODULE_NAMES:
+        return False
+    for ch in part:
+        if ch in _FORBIDDEN_MODULE_CHARS:
+            return False
+    return True
+
+
+def _module_name_from_path(path):
+    """Derive a portable Lean module name for ``runFrontend`` from ``path``."""
+    if path == "-":
+        return "_stdin"
+    slash = path.rfind("/")
+    bslash = path.rfind("\\")
+    sep = slash if slash > bslash else bslash
+    base = path[sep + 1:] if sep >= 0 else path
+    if base.endswith(".lean"):
+        end = len(base) - 5
+        assert end >= 0
+        base = base[:end]
+    parts = [p for p in base.split(".") if p]
+    if not parts:
+        return "_stdin"
+    for p in parts:
+        if not _is_portable_module_part(p):
+            return "_stdin"
+    return ".".join(parts)
+
+
+def _read_lean_source(path, stdin):
+    """Read Lean source text from ``path`` (or ``stdin`` when ``path == "-"``).
+
+    Returns ``(source, file_name, module_name)``.
+    """
+    stream = _open_export(path, stdin)
+    try:
+        chunks = []
+        try:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        except OSError as err:
+            raise UsageError(
+                "Could not read `%s`: %s" % (path, os.strerror(err.errno))
+            )
+    finally:
+        if path != "-":
+            stream.close()
+    file_name = "<stdin>" if path == "-" else path
+    return "".join(chunks), file_name, _module_name_from_path(path)
+
+
+def _check_ffi_env(
+    ffi_obj, env_obj, env, checker, run, local_only, check_deps, stderr,
+):
+    """Type-check declarations from an FFI ``Lean.Kernel.Environment``.
+
+    Returns the number of explicitly requested ``--filter`` names that were
+    not found in ``env_obj``.
+    """
+    # When walking all constants with no filter, every constant is already
+    # visited — collecting a duplicate `dep_queue` is unnecessary.
+    need_dep_queue = check_deps and (
+        local_only
+        or run.filter_names is not None
+        or run.filter_match is not None
+    )
+    dep_queue = [] if need_dep_queue else None
+    collector = _FFICollector(env, checker)
+    missing = 0
+    set_resolver(_FFIResolver(ffi_obj, env_obj, env, loaded=dep_queue))
+    try:
+        aborted = False
+        if run.filter_names is not None:
+            # Fast path: look up each filtered name individually rather than
+            # walking the ConstMap.
+            for fname in run.filter_names:
+                decl = ffi_obj.read_constant_named(env_obj, fname)
+                if decl is None:
+                    stderr.write("%s: not found\n" % fname.str())
+                    missing += 1
+                    continue
+                if collector._handle(decl):
+                    aborted = True
+                    break
+        elif local_only:
+            aborted = ffi_obj.each_local_constant(env_obj, collector)
+        else:
+            aborted = ffi_obj.each_constant(env_obj, collector)
+
+        if need_dep_queue and not aborted and dep_queue is not None:
+            # Check every imported/referenced declaration that was demand-loaded
+            # while checking the roots, bypassing root-level filters.
+            checker.filter_names = None
+            checker.filter_match = None
+            i = 0
+            while i < len(dep_queue):
+                dep = dep_queue[i]
+                i += 1
+                if collector._handle(dep):
+                    break
+    finally:
+        set_resolver(None)
+    return missing
+
+
+def _ffi_check_modules(prefix, targets, run, check_deps, stderr):
+    start = time()
+    abort_at = run.max_fail if run.max_fail > 0 else 0
+    with FFI.from_prefix(prefix) as ffi_obj:
+        env_obj = ffi_obj.import_modules(targets)
+        env, checker, tracer = run.start(abort_at)
+        bytes_at_start = _gcstats.bytes_allocated()
+        missing = 0
+        try:
+            try:
+                missing = _check_ffi_env(
+                    ffi_obj, env_obj, env, checker, run,
+                    local_only=False,
+                    check_deps=check_deps,
+                    stderr=stderr,
+                )
+            finally:
+                ffi_obj.release(env_obj)
+        finally:
+            run.summarize(checker, tracer, bytes_at_start)
+    stderr.write("checked in %fs\n" % (time() - start,))
+    return 1 if (checker.failures or missing) else 0
+
+
+def _ffi_check_files(prefix, sources, run, check_deps, check_imports, stderr):
+    failures = 0
+    with FFI.from_prefix(prefix) as ffi_obj:
+        for source, file_name, module_name in sources:
+            start = time()
+            if run.max_fail > 0:
+                abort_at = run.max_fail - failures
+                if abort_at < 1:
+                    abort_at = 1
+            else:
+                abort_at = 0
+            env_obj = ffi_obj.elaborate_source(
+                source, file_name=file_name, module_name=module_name,
+            )
+            if not env_obj:
+                failures += 1
+                if 0 < run.max_fail <= failures:
+                    break
+                continue
+            env, checker, tracer = run.start(abort_at)
+            bytes_at_start = _gcstats.bytes_allocated()
+            missing = 0
+            try:
+                try:
+                    missing = _check_ffi_env(
+                        ffi_obj, env_obj, env, checker, run,
+                        local_only=not check_imports,
+                        check_deps=check_deps,
+                        stderr=stderr,
+                    )
+                finally:
+                    ffi_obj.release(env_obj)
+            finally:
+                run.summarize(checker, tracer, bytes_at_start)
+            stderr.write("checked in %fs\n" % (time() - start,))
+            failures += checker.failures + missing
+            if 0 < run.max_fail <= failures:
+                break
+    return 1 if failures else 0
 
 
 @ffi.subcommand(
-    ["*MODULES"],
+    ["*TARGETS"],
     name="check",
-    help="Type-check declarations from a Lean toolchain via FFI.",
+    help=(
+        "Type-check Lean source files (or imported modules with -m/--module) "
+        "via FFI."
+    ),
     options=CHECK_OPTIONS,
-    flags=CHECK_FLAGS,
+    flags=FFI_CHECK_FLAGS,
+    short_options=FFI_SHORT_OPTIONS,
 )
 def ffi_check(self, args, stdin, stdout, stderr):
-    modules, prefix = _resolve_ffi_args(self, args, stderr)
+    is_module, targets, prefix = _resolve_ffi_targets(
+        self, args, stderr, allow_multiple_files=True,
+    )
     if prefix is None:
         return 1
 
     stdoutw, stderrw = _setup_writers(args, stdout, stderr)
-
     _progress.install()
 
     run = _CheckRun(args, stdoutw, stderrw)
-    start = time()
-    abort_at = run.max_fail if run.max_fail > 0 else 0
-    env, checker, tracer = run.start(abort_at)
-    collector = _FFICollector(env, checker)
-    bytes_at_start = _gcstats.bytes_allocated()
-    try:
+    check_deps = bool(args.options["check-deps"])
+    check_imports = bool(args.options["check-imports"])
+
+    if is_module:
         try:
-            with FFI.from_prefix(prefix) as ffi_obj:
-                env_obj = ffi_obj.import_modules(modules)
-                set_resolver(_FFIResolver(ffi_obj, env_obj, env))
-                try:
-                    if run.filter_names is not None:
-                        # Fast path: look up each filtered name individually
-                        # rather than walking the entire SMap.
-                        for fname in run.filter_names:
-                            decl = ffi_obj.read_constant_named(env_obj, fname)
-                            if decl is None:
-                                stderr.write("%s: not found\n" % fname.str())
-                                continue
-                            if collector._handle(decl):
-                                break
-                    else:
-                        ffi_obj.each_constant(env_obj, collector)
-                finally:
-                    set_resolver(None)
-                    ffi_obj.release(env_obj)
+            return _ffi_check_modules(
+                prefix, targets, run, check_deps, stderr,
+            )
         except DLOpenError as err:
-            stderr.write("error: failed to load Lean libraries: %s\n" % (err.msg,))
+            stderr.write(
+                "error: failed to load Lean libraries: %s\n" % (err.msg,)
+            )
             return 1
         except FFIError as err:
             stderr.write("error: %s\n" % (err.msg,))
             return 1
-    finally:
-        run.summarize(checker, tracer, bytes_at_start)
-    stderr.write("checked in %fs\n" % (time() - start,))
-    return 1 if checker.failures else 0
 
+    # File mode: read source files before loading Lean so missing files fail
+    # immediately, then elaborate and check each file in a shared FFI session.
+    sources = []
+    for path in targets:
+        sources.append(_read_lean_source(path, stdin))
 
-@ffi.subcommand(
-    ["*MODULES"],
-    name="repl",
-    help="Open a REPL with a Lean toolchain's environment loaded via FFI.",
-    options=REPL_OPTIONS,
-)
-def ffi_repl(self, args, stdin, stdout, stderr):
-    modules, prefix = _resolve_ffi_args(self, args, stderr)
-    if prefix is None:
-        return 1
-
-    env = Environment(declarations=name_dict())
-    collector = _FFILoader(env)
     try:
-        with FFI.from_prefix(prefix) as ffi_obj:
-            env_obj = ffi_obj.import_modules(modules)
-            try:
-                ffi_obj.each_constant(env_obj, collector)
-            finally:
-                ffi_obj.release(env_obj)
+        return _ffi_check_files(
+            prefix, sources, run, check_deps, check_imports, stderr,
+        )
     except DLOpenError as err:
         stderr.write("error: failed to load Lean libraries: %s\n" % (err.msg,))
         return 1
     except FFIError as err:
         stderr.write("error: %s\n" % (err.msg,))
         return 1
-    return _run_repl(env, args, stdin, stdout, stderr)
+
+
+def _ffi_repl_modules(prefix, targets):
+    env = Environment(declarations=name_dict())
+    collector = _FFILoader(env)
+    with FFI.from_prefix(prefix) as ffi_obj:
+        env_obj = ffi_obj.import_modules(targets)
+        try:
+            ffi_obj.each_constant(env_obj, collector)
+        finally:
+            ffi_obj.release(env_obj)
+    return env
+
+
+def _ffi_repl_file(prefix, source, file_name, module_name, args, stdin, stdout, stderr):
+    with FFI.from_prefix(prefix) as ffi_obj:
+        env_obj = ffi_obj.elaborate_source(
+            source, file_name=file_name, module_name=module_name,
+        )
+        if not env_obj:
+            return 1
+        env = Environment(declarations=name_dict())
+        try:
+            ffi_obj.each_local_constant(env_obj, _FFILoader(env))
+            set_resolver(_FFIResolver(ffi_obj, env_obj, env))
+            try:
+                return _run_repl(env, args, stdin, stdout, stderr)
+            finally:
+                set_resolver(None)
+        finally:
+            ffi_obj.release(env_obj)
 
 
 @ffi.subcommand(
-    ["*MODULES"],
+    ["*TARGETS"],
+    name="repl",
+    help=(
+        "Open a REPL on a Lean source file (or imported modules with "
+        "-m/--module) via FFI."
+    ),
+    options=REPL_OPTIONS,
+    flags=FFI_SHARED_FLAGS,
+    short_options=FFI_SHORT_OPTIONS,
+)
+def ffi_repl(self, args, stdin, stdout, stderr):
+    is_module, targets, prefix = _resolve_ffi_targets(
+        self, args, stderr, allow_multiple_files=False,
+        allow_stdin=args.options["command"] is not None,
+    )
+    if prefix is None:
+        return 1
+
+    if is_module:
+        try:
+            env = _ffi_repl_modules(prefix, targets)
+        except DLOpenError as err:
+            stderr.write(
+                "error: failed to load Lean libraries: %s\n" % (err.msg,)
+            )
+            return 1
+        except FFIError as err:
+            stderr.write("error: %s\n" % (err.msg,))
+            return 1
+        return _run_repl(env, args, stdin, stdout, stderr)
+
+    source, file_name, module_name = _read_lean_source(targets[0], stdin)
+    try:
+        return _ffi_repl_file(
+            prefix, source, file_name, module_name, args, stdin, stdout, stderr,
+        )
+    except DLOpenError as err:
+        stderr.write("error: failed to load Lean libraries: %s\n" % (err.msg,))
+        return 1
+    except FFIError as err:
+        stderr.write("error: %s\n" % (err.msg,))
+        return 1
+
+
+_NAT_NAME = Name.simple("Nat")
+_STRING_NAME = Name.simple("String")
+_STRING_OF_LIST_NAME = _STRING_NAME.child("ofList")
+_LIST_NAME = Name.simple("List")
+_CHAR_NAME = Name.simple("Char")
+_CHAR_OF_NAT_NAME = _CHAR_NAME.child("ofNat")
+
+
+def _expr_is(a, b):
+    return a is b
+
+
+def _expr_id_hash(a):
+    return compute_identity_hash(a)
+
+
+def _enqueue_name(name, queue, seen):
+    if name not in seen:
+        seen[name] = True
+        queue.append(name)
+
+
+def _collect_export_expr_deps(expr, queue, seen, lit_flags):
+    """Enqueue constants reachable from ``expr``, including kernel-reduction
+    dependencies of `LitNat` (`Nat`) and `LitStr` (`String`, `String.ofList`,
+    `List`, `Char`, `Char.ofNat`)."""
+    visited = r_dict(_expr_is, _expr_id_hash)
+    stack = [expr]
+    while stack:
+        cur = stack.pop()
+        if cur in visited:
+            continue
+        visited[cur] = True
+        if isinstance(cur, Const):
+            _enqueue_name(cur.name, queue, seen)
+        elif isinstance(cur, App):
+            stack.append(cur.arg)
+            stack.append(cur.fn)
+        elif isinstance(cur, FunBase):
+            stack.append(cur.body)
+            stack.append(cur.type)
+        elif isinstance(cur, Let):
+            stack.append(cur.body)
+            stack.append(cur.value)
+            stack.append(cur.type)
+        elif isinstance(cur, Proj):
+            _enqueue_name(cur.struct_name, queue, seen)
+            stack.append(cur.struct_expr)
+        elif isinstance(cur, LitNat):
+            lit_flags[0] = True
+            _enqueue_name(_NAT_NAME, queue, seen)
+        elif isinstance(cur, LitStr):
+            lit_flags[1] = True
+            _enqueue_name(_STRING_NAME, queue, seen)
+            _enqueue_name(_STRING_OF_LIST_NAME, queue, seen)
+            _enqueue_name(_LIST_NAME, queue, seen)
+            _enqueue_name(_CHAR_NAME, queue, seen)
+            _enqueue_name(_CHAR_OF_NAT_NAME, queue, seen)
+
+
+def _enqueue_decl_deps(decl, queue, seen, lit_flags):
+    _collect_export_expr_deps(decl.type, queue, seen, lit_flags)
+    kind = decl.kind
+    if isinstance(kind, Definition):
+        _collect_export_expr_deps(kind.value, queue, seen, lit_flags)
+        if kind.all is not None:
+            for n in kind.all:
+                _enqueue_name(n, queue, seen)
+    elif isinstance(kind, Theorem):
+        if kind.value is not None:
+            _collect_export_expr_deps(kind.value, queue, seen, lit_flags)
+    elif isinstance(kind, Opaque):
+        if kind.value is not None:
+            _collect_export_expr_deps(kind.value, queue, seen, lit_flags)
+    elif isinstance(kind, Inductive):
+        for n in kind.all:
+            _enqueue_name(n, queue, seen)
+            _enqueue_name(n.child("rec"), queue, seen)
+        if kind.num_nested > 0 and kind.all:
+            first_ind = kind.all[0]
+            for k in range(1, kind.num_nested + 1):
+                _enqueue_name(first_ind.child("rec_%d" % k), queue, seen)
+        for cname in kind.ctor_names:
+            _enqueue_name(cname, queue, seen)
+    elif isinstance(kind, Constructor):
+        if kind.induct is not None:
+            _enqueue_name(kind.induct, queue, seen)
+    elif isinstance(kind, Recursor):
+        for n in kind.all:
+            _enqueue_name(n, queue, seen)
+        for rule in kind.rules:
+            _enqueue_name(rule.ctor_name, queue, seen)
+            _collect_export_expr_deps(rule.rhs, queue, seen, lit_flags)
+
+
+def _load_export_closure(ffi_obj, env_obj, exporter, root_names):
+    """Demand-load ``root_names`` and their transitive dependencies into
+    ``exporter``.
+
+    Returns extra prefix roots (e.g. `Nat`, `String.ofList`, `Char.ofNat`)
+    that must be emitted ahead of ``root_names`` whenever `LitNat` / `LitStr`
+    terms appear in the closure.
+    """
+    queue = []
+    seen = name_dict()
+    lit_flags = [False, False]  # [has_lit_nat, has_lit_str]
+    for name in root_names:
+        _enqueue_name(name, queue, seen)
+    i = 0
+    while i < len(queue):
+        name = queue[i]
+        i += 1
+        decl = exporter.decls.get(name, None)
+        if decl is None:
+            decl = ffi_obj.read_constant_named(env_obj, name)
+            if decl is None:
+                continue
+            exporter.register(decl)
+        _enqueue_decl_deps(decl, queue, seen, lit_flags)
+    extra_roots = []
+    if lit_flags[0] and _NAT_NAME in exporter.decls:
+        extra_roots.append(_NAT_NAME)
+    if lit_flags[1]:
+        for name in [
+            _STRING_NAME, _LIST_NAME, _CHAR_NAME,
+            _CHAR_OF_NAT_NAME, _STRING_OF_LIST_NAME,
+        ]:
+            if name in exporter.decls:
+                extra_roots.append(name)
+    return extra_roots
+
+
+def _ffi_export_load(
+    prefix, is_module, targets, source, file_name, module_name,
+    filter_names, exporter, stderr,
+):
+    """Populate ``exporter`` from an FFI session; returns ``(ok, emit_names)``."""
+    emit_names = filter_names
+    with FFI.from_prefix(prefix) as ffi_obj:
+        exporter.set_lean_meta(ffi_obj.lean_version, ffi_obj.lean_githash)
+        if is_module:
+            env_obj = ffi_obj.import_modules(targets)
+        else:
+            env_obj = ffi_obj.elaborate_source(
+                source, file_name=file_name, module_name=module_name,
+            )
+            if not env_obj:
+                return False, None
+        try:
+            if filter_names is not None:
+                extra_roots = _load_export_closure(
+                    ffi_obj, env_obj, exporter, filter_names,
+                )
+                missing = False
+                for fname in filter_names:
+                    if fname not in exporter.decls:
+                        stderr.write(
+                            "%s does not exist in the environment.\n"
+                            % fname.str()
+                        )
+                        missing = True
+                if missing:
+                    return False, None
+                emit_names = extra_roots + filter_names
+            elif is_module:
+                collector = _ExportCollector(exporter)
+                ffi_obj.each_constant(env_obj, collector)
+            else:
+                local = _LocalExportCollector(exporter)
+                ffi_obj.each_local_constant(env_obj, local)
+                extra_roots = _load_export_closure(
+                    ffi_obj, env_obj, exporter, local.roots,
+                )
+                emit_names = extra_roots + local.roots
+        finally:
+            ffi_obj.release(env_obj)
+    return True, emit_names
+
+
+@ffi.subcommand(
+    ["*TARGETS"],
     name="export",
-    help="Emit lean4export-format NDJSON for a Lean toolchain via FFI.",
+    help=(
+        "Emit lean4export-format NDJSON for a Lean source file (or imported "
+        "modules with -m/--module) via FFI."
+    ),
     options=[
         (
             "filter",
@@ -519,9 +1024,13 @@ def ffi_repl(self, args, stdin, stdout, stderr):
             "dependencies), separated by commas",
         ),
     ],
+    flags=FFI_SHARED_FLAGS,
+    short_options=FFI_SHORT_OPTIONS,
 )
 def ffi_export(self, args, stdin, stdout, stderr):
-    modules, prefix = _resolve_ffi_args(self, args, stderr)
+    is_module, targets, prefix = _resolve_ffi_targets(
+        self, args, stderr, allow_multiple_files=False,
+    )
     if prefix is None:
         return 1
 
@@ -530,28 +1039,32 @@ def ffi_export(self, args, stdin, stdout, stderr):
         filter_names = [Name.from_str(each)
                         for each in args.options["filter"].split(",")]
 
+    source = ""
+    file_name = ""
+    module_name = ""
+    if not is_module:
+        source, file_name, module_name = _read_lean_source(targets[0], stdin)
+
     exporter = Exporter(stdout)
     try:
-        with FFI.from_prefix(prefix) as ffi_obj:
-            exporter.set_lean_meta(ffi_obj.lean_version, ffi_obj.lean_githash)
-            env_obj = ffi_obj.import_modules(modules)
-            try:
-                collector = _ExportCollector(exporter)
-                ffi_obj.each_constant(env_obj, collector)
-            finally:
-                ffi_obj.release(env_obj)
+        ok, emit_names = _ffi_export_load(
+            prefix, is_module, targets, source, file_name, module_name,
+            filter_names, exporter, stderr,
+        )
     except DLOpenError as err:
         stderr.write("error: failed to load Lean libraries: %s\n" % (err.msg,))
         return 1
     except FFIError as err:
         stderr.write("error: %s\n" % (err.msg,))
         return 1
-    _emit_export(exporter, filter_names)
+    if not ok:
+        return 1
+    _emit_export(exporter, emit_names)
     return 0
 
 
 class _FFICollectorBase(object):
-    """Common base for ``FFI.each_constant`` callbacks."""
+    """Common base for ``FFI.each_constant`` / ``each_local_constant`` callbacks."""
 
     _attrs_ = []
 
@@ -575,6 +1088,22 @@ class _ExportCollector(_FFICollectorBase):
         return False
 
 
+class _LocalExportCollector(_FFICollectorBase):
+    """Register local constants with the Exporter and collect non-internal roots."""
+
+    _attrs_ = ['exporter', 'roots']
+
+    def __init__(self, exporter):
+        self.exporter = exporter
+        self.roots = []
+
+    def _handle(self, decl):
+        self.exporter.register(decl)
+        if not decl.name.is_internal and not decl.is_unsafe():
+            self.roots.append(decl.name)
+        return False
+
+
 class _FFILoader(_FFICollectorBase):
     """Register every walked constant into an environment (for ``ffi repl``)."""
 
@@ -589,44 +1118,77 @@ class _FFILoader(_FFICollectorBase):
 
 
 class _FFICollector(_FFICollectorBase):
-    """Register -> stream-check, one declaration at a time."""
+    """Register -> stream-check, one declaration at a time, deduplicated."""
 
-    _attrs_ = ['env', 'checker']
+    _attrs_ = ['env', 'checker', 'checked', 'skipped']
 
     def __init__(self, env, checker):
         self.env = env
         self.checker = checker
+        self.checked = name_dict()
+        self.skipped = name_dict()
 
     def on_constant(self, name_obj, ci_obj):
         name = read_name(name_obj)
+        if name in self.checked:
+            return False
         existing = self.env.declarations.get(name, None)
         if existing is not None:
-            return self.checker.on_declaration(existing)
+            return self._check_decl(existing)
         return self._handle(read_constant_info(ci_obj))
 
+    def _should_skip(self, decl):
+        return (
+            isinstance(self.checker, _BaseChecker)
+            and self.checker._should_skip(decl)
+        )
+
     def _handle(self, decl):
+        name = decl.name
+        if name in self.checked:
+            return False
+        if self._should_skip(decl):
+            self.skipped[name] = True
+            return self.checker.on_declaration(decl)
         declarations = self.env.declarations
-        if decl.name in declarations:
-            decl = declarations[decl.name]
+        if name in declarations:
+            decl = declarations[name]
         else:
             self.env.register_declaration(decl, ordered=False)
+        if name in self.skipped and isinstance(self.checker, _BaseChecker):
+            # Avoid double-counting `n_seen` when a previously-skipped local
+            # decl is later checked as a transitive dependency.
+            self.checker.n_seen -= 1
+        self.checked[name] = True
+        return self.checker.on_declaration(decl)
+
+    def _check_decl(self, decl):
+        if self._should_skip(decl):
+            self.skipped[decl.name] = True
+            return self.checker.on_declaration(decl)
+        if decl.name in self.skipped and isinstance(self.checker, _BaseChecker):
+            self.checker.n_seen -= 1
+        self.checked[decl.name] = True
         return self.checker.on_declaration(decl)
 
 
 class _FFIResolver(Resolver):
     """Demand-load missing declarations from the Lean environment."""
 
-    _attrs_ = ['ffi', 'env_obj', 'env']
+    _attrs_ = ['ffi', 'env_obj', 'env', 'loaded']
 
-    def __init__(self, ffi, env_obj, env):
+    def __init__(self, ffi, env_obj, env, loaded=None):
         self.ffi = ffi
         self.env_obj = env_obj
         self.env = env
+        self.loaded = loaded
 
     def resolve(self, name):
         decl = self.ffi.read_constant_named(self.env_obj, name)
         if decl is not None:
             self.env.register_declaration(decl, ordered=False)
+            if self.loaded is not None:
+                self.loaded.append(decl)
 
 
 def _open_export(path, stdin):

@@ -10,7 +10,7 @@ from rpylean._checker import (
 from rpylean._printers import Printer, _HEAT_LEVELS, _heat_level
 from rpylean._rlib.rcli import CLI, Args, UsageError
 from rpylean._tokens import FORMAT_COLOR, FORMAT_PLAIN, TokenWriter
-from rpylean.cli import cli as rpylean_cli
+from rpylean.cli import _module_name_from_path, cli as rpylean_cli
 from rpylean.exporter import json_escape as _json_escape
 from rpylean.environment import CheckResult, Environment
 from rpylean.objects import TYPE, Name
@@ -325,6 +325,75 @@ class TestFlag(object):
         assert out == ""
 
 
+class TestShortFlag(object):
+    cli = CLI()
+    grp = cli.subcli("grp", help="Group.")
+
+    @cli.subcommand(
+        ["*ARGS"],
+        options=[("opt", "Option with argument.")],
+        flags=[("module", "Treat args as modules.", "", "yes")],
+        short_options=[("m", "module")],
+        help="Command with short flag.",
+    )
+    def cmd(self, args, stdin, stdout, stderr):
+        stdout.write("module=%r opt=%r varargs=%r\n" % (
+            args.options["module"], args.options["opt"], args.varargs,
+        ))
+        return 0
+
+    @grp.subcommand(
+        ["*ARGS"],
+        flags=[("module", "Treat args as modules.", "", "yes")],
+        short_options=[("m", "module")],
+        help="Subcommand with short flag.",
+    )
+    def leaf(self, args, stdin, stdout, stderr):
+        stdout.write("module=%r varargs=%r\n" % (
+            args.options["module"], args.varargs,
+        ))
+        return 0
+
+    def test_short_flag_sets_value(self):
+        out, err = run(self.cli, ["prog", "cmd", "-m", "Init"])
+        assert out == "module='yes' opt=None varargs=['Init']\n"
+        assert err == ""
+
+    def test_short_flag_after_positional(self):
+        out, err = run(self.cli, ["prog", "cmd", "Init", "-m"])
+        assert out == "module='yes' opt=None varargs=['Init']\n"
+        assert err == ""
+
+    def test_short_flag_rejects_argument(self):
+        out, err = run(self.cli, ["prog", "cmd", "-m=yes", "Init"], exit=1)
+        assert "Flag -m does not take an argument" in err
+        assert out == ""
+
+        out, err = run(self.cli, ["prog", "cmd", "-mx", "Init"], exit=1)
+        assert "Flag -m does not take an argument" in err
+        assert out == ""
+
+    def test_short_flag_not_consumed_as_option_value(self):
+        out, err = run(self.cli, ["prog", "cmd", "--opt", "-m", "Init"], exit=1)
+        assert "Option --opt requires an argument" in err
+        assert out == ""
+
+    def test_short_flag_help_lists_short_and_long(self):
+        out, err = run(self.cli, ["prog", "cmd", "--help"], exit=0)
+        assert "-m, --module: Treat args as modules." in err
+        assert out == ""
+
+    def test_subcli_forwards_short_flag(self):
+        out, err = run(self.cli, ["prog", "grp", "leaf", "-m", "Init"])
+        assert out == "module='yes' varargs=['Init']\n"
+        assert err == ""
+
+        # Short flag before the subcommand name is forwarded to the child too.
+        out, err = run(self.cli, ["prog", "grp", "-m", "leaf", "Init"])
+        assert out == "module='yes' varargs=['Init']\n"
+        assert err == ""
+
+
 class TestJitOption(object):
     cli = CLI()
 
@@ -563,11 +632,110 @@ class TestCheckCLI(object):
         else:
             assert False, "expected UsageError on overflow"
 
-    def test_ffi_subcommands_require_module(self):
+    def test_ffi_subcommands_target_validation(self):
         for sub in ["check", "repl", "export"]:
             out, err = run(rpylean_cli, ["rpylean", "ffi", sub], exit=1)
             assert out == ""
+            assert "Expected a LEAN_FILE" in err
+
+            out, err = run(rpylean_cli, ["rpylean", "ffi", sub, "-m"], exit=1)
+            assert out == ""
             assert "Expected a MODULE" in err
+
+            out, err = run(
+                rpylean_cli, ["rpylean", "ffi", sub, "--module"], exit=1,
+            )
+            assert out == ""
+            assert "Expected a MODULE" in err
+
+            out, err = run(
+                rpylean_cli,
+                ["rpylean", "ffi", sub, "-m", "--stdin"],
+                exit=1,
+            )
+            assert out == ""
+            assert "Cannot combine --module with --stdin" in err
+
+            out, err = run(
+                rpylean_cli,
+                ["rpylean", "ffi", sub, "--stdin", "foo.lean"],
+                exit=1,
+            )
+            assert out == ""
+            assert "Cannot pass file paths with --stdin" in err
+
+        for sub in ["repl", "export"]:
+            out, err = run(
+                rpylean_cli,
+                ["rpylean", "ffi", sub, "a.lean", "b.lean"],
+                exit=1,
+            )
+            assert out == ""
+            assert "Expected a single LEAN_FILE" in err
+
+        out, err = run(
+            rpylean_cli, ["rpylean", "ffi", "check", "-", "-"], exit=1,
+        )
+        assert out == ""
+        assert "more than once" in err
+
+        for extra in [["--stdin"], ["-"]]:
+            out, err = run(
+                rpylean_cli, ["rpylean", "ffi", "repl"] + extra, exit=1,
+            )
+            assert out == ""
+            assert "pass --command" in err
+
+    def test_ffi_check_help_lists_new_flags(self):
+        out, err = run(rpylean_cli, ["rpylean", "ffi", "check", "--help"], exit=0)
+        assert out == ""
+        assert "-m, --module:" in err
+        assert "--stdin:" in err
+        assert "--check-deps:" in err
+        assert "--check-imports:" in err
+
+    def test_module_name_from_path(self):
+        assert _module_name_from_path("-") == "_stdin"
+        assert _module_name_from_path("foo.lean") == "foo"
+        assert _module_name_from_path("a/b/Bar.lean") == "Bar"
+        assert _module_name_from_path("a\\b\\Baz.lean") == "Baz"
+        assert _module_name_from_path(".hidden.lean") == "hidden"
+        assert _module_name_from_path(".lean") == "_stdin"
+        assert _module_name_from_path("aux.lean") == "_stdin"
+        assert _module_name_from_path("CON.lean") == "_stdin"
+        assert _module_name_from_path("dir/com1.lean") == "_stdin"
+        assert _module_name_from_path("test!.lean") == "_stdin"
+        assert _module_name_from_path("a?b.lean") == "_stdin"
+
+    def test_ffi_collector_skipped_then_dep_checked_no_double_n_seen(self):
+        from rpylean._checker import _StreamingChecker
+        from rpylean.cli import _FFICollector
+        from rpylean.objects import name_dict
+
+        A = Name.simple("A")
+        B = Name.simple("B")
+        env = Environment(declarations=name_dict())
+        decl_a = A.axiom(type=TYPE)
+        decl_b = B.axiom(type=TYPE)
+        outw = TokenWriter(StringIO(), FORMAT_PLAIN)
+        errw = TokenWriter(StringIO(), FORMAT_PLAIN)
+        checker = _StreamingChecker(
+            env=env, stdoutw=outw, stderrw=errw, printer=None,
+            slow_secs=-1.0, filter_match="B", filter_names=None,
+            abort_at=0, break_at=None,
+        )
+        collector = _FFICollector(env, checker)
+        assert not collector._handle(decl_a)  # skipped
+        assert not collector._handle(decl_b)  # checked
+        assert checker.n_seen == 2 and checker.n_checked == 1
+        # Now simulate `--check-deps` drain with filter cleared: A is checked,
+        # and `n_seen` must remain 2 rather than incrementing to 3.
+        checker.filter_match = None
+        assert not collector._handle(decl_a)
+        assert checker.n_seen == 2 and checker.n_checked == 2
+        # Duplicate call on A is a no-op.
+        assert not collector._handle(decl_a)
+        assert checker.n_seen == 2 and checker.n_checked == 2
 
 
 class TestPrinter(object):

@@ -149,19 +149,19 @@ class Command(_CommandLike):
         self._help = help
         self._metavars = metavars
         self._options = dict(options)
+        self._flags = {}
+        for flag_name, flag_help, if_false, if_true in flags:
+            self._flags[flag_name] = flag_help, if_false, if_true
+
         self._short_options = {}
         self._long_to_short = {}
         if short_options is not None:
             for short_name, long_name in short_options:
                 assert len(short_name) == 1
-                assert long_name in self._options
+                assert long_name in self._options or long_name in self._flags
                 self._short_options[short_name] = long_name
                 self._long_to_short[long_name] = short_name
         self._run = run
-
-        self._flags = {}
-        for flag_name, flag_help, if_false, if_true in flags:
-            self._flags[flag_name] = flag_help, if_false, if_true
 
     def run(self, executable, args, stdin, stdout, stderr):
         expected, parsed_args, varargs = len(self._metavars), [], []
@@ -212,7 +212,14 @@ class Command(_CommandLike):
                 if short not in self._short_options:
                     self.usage_error("Unknown option: -%s" % short)
                 opt = self._short_options[short]
-                if len(arg) > 2:
+                if opt in self._flags:
+                    if len(arg) > 2:
+                        self.usage_error(
+                            "Flag -%s does not take an argument" % short
+                        )
+                    options[opt] = self._flags[opt][2]
+                    i += 1
+                elif len(arg) > 2:
                     if arg[2] == "=":
                         options[opt] = arg[3:]
                     else:
@@ -267,7 +274,11 @@ class Command(_CommandLike):
         if self._flags:
             options.append("")
             for flag, (desc, _, _) in self._flags.iteritems():
-                options.append("  --%s: %s" % (flag, desc))
+                short = self._long_to_short.get(flag, None)
+                if short is not None:
+                    options.append("  -%s, --%s: %s" % (short, flag, desc))
+                else:
+                    options.append("  --%s: %s" % (flag, desc))
             options.append("")
 
         options.append("  --help: Show this help message")
@@ -415,7 +426,10 @@ class SubCLI(_CommandLike):
         self._options = options  # list of (name, desc) tuples
         self._commands = {}
 
-    def subcommand(self, metavars, help, options=None, flags=None, name=None):
+    def subcommand(
+        self, metavars, help, options=None, flags=None, name=None,
+        short_options=None,
+    ):
         def _subcommand(fn):
             sub_name = fn.__name__.replace("_", "-") if name is None else name
             assert sub_name not in self._commands, sub_name
@@ -428,6 +442,7 @@ class SubCLI(_CommandLike):
                 flags=flags or [],
                 run=fn,
                 executable=self._executable,
+                short_options=short_options,
             )
             return command
 
@@ -459,6 +474,10 @@ class SubCLI(_CommandLike):
                     i += 1
                 else:
                     i += 2
+            elif len(a) >= 2 and a[0] == "-" and a[1] != "-":
+                # Short flags (e.g. `-m`) before the subcommand belong to the
+                # child; skip past them to locate the subcommand name.
+                i += 1
             else:
                 sub_name = a
                 sub_idx = i

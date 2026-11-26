@@ -144,7 +144,10 @@ def read_nat_int(o):
     """Decode a small Lean.Nat into a machine int without allocating an rbigint."""
     if _lean.is_scalar(o):
         return intmask(_lean.unbox(o))
-    return _read_mpz(o).toint()
+    try:
+        return _read_mpz(o).toint()
+    except OverflowError:
+        raise _lean.FFIError("read_nat_int: Nat overflows machine int")
 
 
 def read_nat(o):
@@ -175,7 +178,7 @@ def _read_mpz(o):
         return rbigint.fromint(0)
     if n_limbs < 0:
         # `Nat` is non-negative; a negative mpz would be a kernel bug.
-        raise RuntimeError("read_nat: negative LeanMPZ")
+        raise _lean.FFIError("read_nat: negative LeanMPZ")
     limbs_pp = rffi.cast(rffi.CArrayPtr(rffi.ULONGP),
                          rffi.ptradd(base, _lean.OBJ_HDR_SIZE + 8))
     limbs = limbs_pp[0]
@@ -217,7 +220,7 @@ def _read_name_uncached(o):
         parent = read_name(_lean.ctor_get(o, 0))
         idx = read_nat(_lean.ctor_get(o, 1))
         return parent.num_child(idx)
-    raise RuntimeError("read_name: unexpected tag")
+    raise _lean.FFIError("read_name: unexpected tag=%d" % tag)
 
 
 def read_level(o):
@@ -251,7 +254,9 @@ def _read_level_uncached(o):
         )
     if tag == 4:  # param
         return read_name(_lean.ctor_get(o, 0)).as_level_param()
-    raise RuntimeError("read_level: unexpected tag")
+    if tag == 5:  # mvar
+        raise _lean.FFIError("read_level: unexpected Level.mvar in kernel term")
+    raise _lean.FFIError("read_level: unexpected tag=%d" % tag)
 
 
 # `List α` walkers, specialised per element type and per call location.
@@ -290,7 +295,7 @@ def _binder_style(scalar_byte):
 
 def read_expr(o):
     if _lean.is_scalar(o):
-        raise RuntimeError("read_expr: unexpected scalar")
+        raise _lean.FFIError("read_expr: unexpected scalar")
     key = _ptr_key(o)
     cached = _WALK.exprs.get(key, None)
     if cached is not None:
@@ -304,6 +309,10 @@ def _read_expr_uncached(o):
     tag = _lean.ptr_tag(o)
     if tag == 0:  # bvar(deBruijnIndex)
         return _mk_bvar(read_nat_int(_lean.ctor_get(o, 0)))
+    if tag == 1:  # fvar
+        raise _lean.FFIError("read_expr: unexpected Expr.fvar in kernel term")
+    if tag == 2:  # mvar
+        raise _lean.FFIError("read_expr: unexpected Expr.mvar in kernel term")
     if tag == 3:  # sort(u)
         return read_level(_lean.ctor_get(o, 0)).sort()
     if tag == 4:  # const(name, us : List Level)
@@ -334,7 +343,7 @@ def _read_expr_uncached(o):
             return _mk_litnat(read_nat(_lean.ctor_get(lit, 0)))
         if ltag == 1:  # strVal
             return _mk_litstr(_lean.string_cstr(_lean.ctor_get(lit, 0)))
-        raise RuntimeError("read_expr: unexpected literal tag")
+        raise _lean.FFIError("read_expr: unexpected literal tag=%d" % ltag)
     if tag == 10:  # mdata: drop the metadata, walk the inner expr
         return read_expr(_lean.ctor_get(o, 1))
     if tag == 11:  # proj(typeName, idx, struct)
@@ -342,7 +351,7 @@ def _read_expr_uncached(o):
         idx = read_nat_int(_lean.ctor_get(o, 1))
         struct = read_expr(_lean.ctor_get(o, 2))
         return struct_name.proj(idx, struct)
-    raise RuntimeError("read_expr: unexpected tag")
+    raise _lean.FFIError("read_expr: unexpected tag=%d" % tag)
 
 
 def _read_hints(o):
@@ -356,7 +365,7 @@ def _read_hints(o):
             return HINT_ABBREV
         return HINT_OPAQUE
     if _lean.ptr_tag(o) != 2:
-        raise RuntimeError("_read_hints: unexpected tag")
+        raise _lean.FFIError("_read_hints: unexpected tag=%d" % _lean.ptr_tag(o))
     # tag 2 = regular(_ : UInt32). The UInt32 lives in the ctor's scalar
     # area at offset 0 (no obj fields, no `data` prefix on non-Expr ctors).
     return _lean.ctor_get_uint32(o, 0, 0)
@@ -403,7 +412,9 @@ def read_constant_info(ci):
         all_names = _read_name_list(_lean.ctor_get(val, 3))
         safety_byte = _lean.ctor_get_byte(val, 4, 0)
         if safety_byte < 0 or safety_byte >= len(_SAFETY_FROM_LEAN):
-            raise RuntimeError("read_constant_info: unexpected safety byte")
+            raise _lean.FFIError(
+                "read_constant_info: unexpected safety byte=%d" % safety_byte
+            )
         safety = _SAFETY_FROM_LEAN[safety_byte]
         return name.definition(
             type=type_expr, value=value, hint=hint, levels=levels,
@@ -501,4 +512,4 @@ def read_constant_info(ci):
             levels=levels,
             is_unsafe=is_unsafe,
         )
-    raise RuntimeError("read_constant_info: unexpected tag")
+    raise _lean.FFIError("read_constant_info: unexpected tag=%d" % tag)
