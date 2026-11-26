@@ -1,0 +1,686 @@
+"""
+Lean kernel `Declaration` & `DeclarationKind` classes (`Inductive`,
+`Constructor`, `Recursor`, `RecRule`, `Definition`, `Opaque`, `Theorem`,
+`Axiom`, `Quotient`) and `Name` declaration builders.
+"""
+
+from rpython.rlib.jit import unroll_safe
+from rpython.rlib.objectmodel import not_rpython
+
+from rpylean._exprs import Const, ForAll
+from rpylean._names import (
+    Name,
+    SAFETY_PARTIAL,
+    SAFETY_SAFE,
+    SAFETY_UNSAFE,
+    _Item,
+    _attach_methods,
+    _safety_of,
+    name_dict,
+)
+
+
+_EMPTY_LEVEL_NAMES = []    # shared empty list[Name] for monomorphic Declaration
+
+
+class RecRule(_Item):
+    _attrs_ = ['ctor_name', 'num_fields', 'rhs', '_simple_minor', '_rec_fields']
+    _immutable_fields_ = ['ctor_name', 'num_fields', 'rhs']
+
+    def __init__(self, ctor_name, num_fields, rhs):
+        self.ctor_name = ctor_name
+        self.num_fields = num_fields
+        self.rhs = rhs
+        #: Cached 0-based minor index when `rhs` has the standard shape
+        #: `λ params... motives... minors... fields... =>
+        #:    minor_i f0..f{nf-1} (rec params... motives... minors... f_{r0})...`,
+        #: -2 = unchecked, -1 = general.
+        self._simple_minor = -2
+        #: List of 0-based recursive field indices for standard non-indexed
+        #: recursive rules (e.g. `[1]` for `List.cons`, `[0]` for `Nat.succ`),
+        #: or `None` when non-recursive / general.
+        self._rec_fields = None
+
+
+#: How much of an inductive block is already in scope during a check.
+STAGE_ALL = 0
+STAGE_PRE_BLOCK = 1
+STAGE_IND_ONLY = 2
+
+class Declaration(_Item):
+    _attrs_ = [
+        'name', 'type', 'kind', 'levels', 'safety', 'index', 'group',
+        '_prop_mask',
+    ]
+    _immutable_fields_ = ['name', 'type', 'kind', 'levels', 'safety']
+
+    def __init__(self, name, type, kind, levels, safety=SAFETY_SAFE):
+        self.name = name
+        self.type = type
+        self.kind = kind
+        for each in levels:
+            assert isinstance(each, Name), "%s is not a level name" % (each,)
+        self.levels = levels
+        #: One of the `SAFETY_*` constants: `DefinitionVal.safety` for a
+        #: definition, `isUnsafe` (unsafe or safe) for every other kind.
+        self.safety = safety
+        #: Position in declaration order, or -1 when the order is unknown.
+        #: A declaration may use only constants declared before it, so
+        #: nothing can rest on itself or on something not yet checked.
+        self.index = -1
+        #: Members of one inductive block, or of one unsafe or partial
+        #: mutual block, share a group and may use each other regardless
+        #: of `index`. -1 when the declaration belongs to no block.
+        self.group = -1
+        #: Cached prop-argument bitmask across store resets:
+        #:   0   = uncomputed
+        #:   >0  = permanent level-independent `_PROP_MASK_DONE | mask`
+        #:   -1  = requires dynamic computation
+        #:   <=-2 = level-dependent static plan at `_PROP_MASK_PLANS[(-m) - 2]`
+        self._prop_mask = 0
+
+    @not_rpython
+    def __eq__(self, other):
+        # Where a declaration sits (`index`, `group`) is a property of
+        # the environment it was registered in, not of the declaration.
+        if self.__class__ is not other.__class__:
+            return NotImplemented
+        return (
+            self.name == other.name
+            and self.type == other.type
+            and self.kind == other.kind
+            and self.levels == other.levels
+            and self.safety == other.safety
+        )
+
+    def is_unsafe(self):
+        return self.safety == SAFETY_UNSAFE
+
+    def group_key(self):
+        """
+        The name identifying this declaration's block, or ``None`` when
+        it may only use what precedes it.
+        """
+        return self.kind.group_key(self.name, self.safety)
+
+    def const(self, levels=None):
+        """
+        Create a constant referring to this declaration by name.
+        """
+        return self.name.const(levels=levels)
+
+    @unroll_safe
+    def app(self, arg, *more):
+        """
+        Apply a monomorphic constant referring to this declaration to the given
+        argument(s). Universe-polymorphic declarations should use
+        ``decl.const(levels).app(...)``.
+        """
+        return self.const().app(arg, *more)
+
+    def proj(self, field_index, struct_expr):
+        """
+        Construct a projection for this structure declaration.
+        """
+        return self.name.proj(field_index, struct_expr)
+
+    def const_with_level_params(self):
+        """
+        Create a constant referring to this declaration at its level params.
+
+        The returned const carries one ``LevelParam`` per declared level
+        parameter, so substituting the declaration's value through this const
+        leaves the value unchanged (the identity reference to this decl).
+        """
+        levels = []
+        for param in self.levels:
+            # Narrow the type for RPython's annotator: other classes (e.g.
+            # Sort) also expose a ``.level`` member, and without this the
+            # loop variable would unify to a wider type than Name.
+            assert isinstance(param, Name)
+            levels.append(param.as_level_param())
+        return self.name.const(levels=levels)
+
+
+class DeclarationKind(_Item):
+    _attrs_ = []
+
+    def group_key(self, name, safety):
+        """
+        The name identifying the block a declaration of this kind with
+        the given name and safety belongs to (see `Declaration.group`),
+        or ``None`` when it belongs to none.
+        """
+        return None
+
+    # Returns the value associated with this declaration kind.
+    # This is the def value for a Definition, and `None` for things like Inductive
+    def get_delta_reduce_target(self):
+        return None
+
+    def drop_checked_value(self):
+        """
+        Release any value expression that is dead once this declaration
+        has been type-checked, so its (often large) sub-tree can be
+        reclaimed mid-run. No-op by default; only kinds that are never
+        delta-unfolded — whose value the checker therefore never touches
+        again — override it (see ``Theorem``). A no-op for definitions,
+        whose value must survive for delta-reduction.
+        """
+
+    def is_constructor(self):
+        """Polymorphic predicate: `Constructor` overrides to True."""
+        return False
+
+    def allows_warm_cache(self):
+        """Whether checking a declaration of this kind may reuse a warm
+        `Machine` across consecutive declarations (the declaration only calls
+        `check_value` and never modifies inductive-block `stage`)."""
+        return False
+
+    def field_name(self, index):
+        """The name of the field at ``index``, or None."""
+        return None
+
+
+#: Reducibility hints. For regular we use positive ints.
+HINT_OPAQUE = -2
+HINT_ABBREV = -1
+
+
+class Definition(DeclarationKind):
+    _attrs_ = [
+        'value', 'hint', 'all', '_ctor_body', '_cases_body',
+        '_simple_proj', '_simple_proj_name',
+    ]
+    _immutable_fields_ = ['value', 'hint', 'all']
+
+    def __init__(self, value, hint, all=None):
+        self.value = value
+        self.hint = hint
+        #: The members of this definition's mutual block (`DefinitionVal.
+        #: all`), or ``None`` when it stands alone.
+        self.all = all
+        self._ctor_body = None
+        self._cases_body = None
+        self._simple_proj = -2
+        self._simple_proj_name = None
+
+    def group_key(self, name, safety):
+        # An unsafe definition enters the environment before its value is
+        # checked, so it may use itself and its mutual block; a partial
+        # one may use only a mutual block it shares.
+        if safety == SAFETY_UNSAFE:
+            return name if self.all is None else self.all[0]
+        if safety == SAFETY_PARTIAL and self.all is not None:
+            return self.all[0]
+        return None
+
+    def get_delta_reduce_target(self):
+        return self.value
+
+    def allows_warm_cache(self):
+        return True
+
+
+class Opaque(DeclarationKind):
+    """
+    An Opaque definition.
+
+    Like a definition with hint 'opaque', except the kernel will never unfold
+    it — so just like `Theorem`, its value is dead once checked and can be
+    dropped via `drop_checked_value`.
+    """
+
+    _attrs_ = ['value']
+    _immutable_fields_ = ['value?']
+
+    def __init__(self, value):
+        self.value = value
+
+    def drop_checked_value(self):
+        self.value = None
+
+    def allows_warm_cache(self):
+        return True
+
+
+class Theorem(DeclarationKind):
+    # `value` is `None` once `drop_checked_value` has run: a theorem is
+    # never delta-unfolded, so nothing reads its proof term after its own
+    # check, and `None` (impossible for a real expr) is a value the reader
+    # sites below must — and do — prove absent before use. It is also
+    # quasi-immutable (`?`): set once, read only during this theorem's
+    # check, then dropped.
+    _attrs_ = ['value']
+    _immutable_fields_ = ['value?']
+
+    def __init__(self, value):
+        self.value = value
+
+    def drop_checked_value(self):
+        # The proof term is dead now: a theorem is never a delta-reduce
+        # target, so no later declaration's check can reach it. Drop the
+        # reference so its sub-tree becomes collectable. `None` — not a
+        # stand-in expr — so that any read after the drop is a loud crash
+        # (or the assertions below), never a silently-wrong expression.
+        self.value = None
+
+    def allows_warm_cache(self):
+        return True
+
+
+class Axiom(DeclarationKind):
+    _attrs_ = []
+
+
+class Quotient(DeclarationKind):
+    """
+    A Quot kernel axiom. Lean's `Quot`, `Quot.mk`, `Quot.lift`, `Quot.ind`
+    are kernel-builtin constants; the kernel treats them specially for
+    `Quot.lift` reduction. ``kind`` distinguishes which of the four.
+    """
+
+    _attrs_ = ['kind']
+    _immutable_fields_ = ['kind']
+
+    KIND_TYPE = 0  # `Quot`
+    KIND_CTOR = 1  # `Quot.mk`
+    KIND_LIFT = 2  # `Quot.lift`
+    KIND_IND = 3   # `Quot.ind`
+
+    def __init__(self, kind):
+        # `kind` is one of the `KIND_*` constants above; the integer values
+        # match Lean's `QuotKind` ctor tags so the FFI walker can pass the
+        # raw byte through.
+        self.kind = kind
+
+    def kind_str(self):
+        if self.kind == Quotient.KIND_TYPE:
+            return "type"
+        if self.kind == Quotient.KIND_CTOR:
+            return "ctor"
+        if self.kind == Quotient.KIND_LIFT:
+            return "lift"
+        if self.kind == Quotient.KIND_IND:
+            return "ind"
+        raise ValueError("unknown quot kind: %d" % self.kind)
+
+    @staticmethod
+    def kind_from_str(s):
+        if s == "type":
+            return Quotient.KIND_TYPE
+        if s == "ctor":
+            return Quotient.KIND_CTOR
+        if s == "lift":
+            return Quotient.KIND_LIFT
+        if s == "ind":
+            return Quotient.KIND_IND
+        raise ValueError("unknown quot kind: %s" % s)
+
+
+
+class Inductive(DeclarationKind):
+    _attrs_ = [
+        'name', 'all', 'constructors', 'recursors',
+        'num_nested', 'num_params', 'num_indices',
+        'is_reflexive', 'is_recursive', 'ctor_names',
+        '_proj_ctor', '_proj_fields', '_proj_field_uses_earlier',
+        '_proj_result_sort',
+    ]
+
+    def group_key(self, name, safety):
+        return self.all[0] if self.all else None
+    # `constructors` is appended to by the parser when registering
+    # mutual-inductive blocks; everything else is set-once at construction.
+    _immutable_fields_ = [
+        'name', 'all', 'recursors',
+        'num_nested', 'num_params', 'num_indices',
+        'is_reflexive', 'is_recursive', 'ctor_names',
+    ]
+
+    def __init__(
+        self,
+        name,
+        all,
+        constructors,
+        recursors,
+        num_nested,
+        num_params,
+        num_indices,
+        is_reflexive,
+        is_recursive,
+        ctor_names=None,
+    ):
+        #: This inductive's own name. NOT `all[0]`: in a mutual block
+        #: every member shares the same `all` list, so constructor
+        #: validation keyed on `all[0]` would reject every member but
+        #: the first.
+        self.name = name
+        #: All inductives in this mutual block (just `[self]` for a
+        #: non-mutual inductive). Matches Lean's `InductiveVal.all`.
+        self.all = all
+        self.constructors = constructors
+        self.recursors = recursors
+        self.num_nested = num_nested
+        self.num_params = num_params
+        self.num_indices = num_indices
+        self.is_reflexive = is_reflexive
+        self.is_recursive = is_recursive
+        #: The constructor names in their source-declaration order, as
+        #: stored on Lean's `InductiveVal.ctors`. This is authoritative
+        #: for "what constructors does this inductive have, in what
+        #: order?". `self.constructors` is the same set but as walked
+        #: `Declaration`s (and is sometimes empty for the FFI walker
+        #: path, since ctors arrive as separate `each_constant` items).
+        if ctor_names is None:
+            ctor_names = [c.name for c in constructors]
+        self.ctor_names = ctor_names
+        self._proj_ctor = None
+        self._proj_fields = None
+        self._proj_field_uses_earlier = None
+        self._proj_result_sort = None
+
+    def is_non_recursive_structure(self):
+        """
+        Whether this inductive is a *structure* whose recursor admits
+        struct-eta reduction on a stuck major: exactly one constructor,
+        no indices, and not (mutually) recursive.
+        """
+        return (
+            len(self.ctor_names) == 1
+            and self.num_indices == 0
+            and not self.is_recursive
+        )
+
+    def field_name(self, index):
+        if len(self.constructors) != 1:
+            return None
+        return self.constructors[0].type.binder_name(self.num_params + index)
+
+
+class Constructor(DeclarationKind):
+    _attrs_ = ['induct', 'num_params', 'num_fields', 'cidx']
+    _immutable_fields_ = ['induct', 'num_params', 'num_fields', 'cidx']
+
+    def __init__(self, num_params, num_fields, cidx=0, induct=Name.ANONYMOUS):
+        self.induct = induct
+        self.num_params = num_params
+        self.num_fields = num_fields
+        #: This constructor's index within its parent inductive's
+        #: source-order ctor list. From `ConstructorVal.cidx`.
+        self.cidx = cidx
+
+    def is_constructor(self):
+        return True
+
+
+class Recursor(DeclarationKind):
+    _attrs_ = [
+        'k', 'num_params', 'num_indices', 'num_motives', 'num_minors',
+        '_rules_by_ctor', 'all', 'rules',
+    ]
+
+    def group_key(self, name, safety):
+        return self.all[0] if self.all else None
+    _immutable_fields_ = [
+        'k', 'num_params', 'num_indices', 'num_motives', 'num_minors',
+        'all', 'rules',
+    ]
+
+    def __init__(
+        self,
+        all,
+        rules,
+        num_motives,
+        num_params,
+        num_indices,
+        num_minors,
+        k,
+    ):
+        self.k = k
+        self.num_params = num_params
+        self.num_indices = num_indices
+        self.num_motives = num_motives
+        self.num_minors = num_minors
+        # Lazy {ctor_name → RecRule} index, populated on first
+        # `rule_for_ctor` call so iota lookup is O(1) instead of a
+        # linear scan over `rules`.
+        self._rules_by_ctor = None
+        #: The inductives this recursor targets (just `[parent]` for a
+        #: non-mutual recursor like `Foo.rec` → `[Foo]`). Matches
+        #: Lean's `RecursorVal.all`.
+        self.all = all
+        self.rules = rules
+
+    def major_induct_name(self, rec_type):
+        """
+        The name of this recursor's major-premise inductive, read off
+        the recursor's type: skip the params/motives/minors/indices
+        binders, then take the head constant of the major's domain.
+        Mirrors lean4's ``recursor_val::get_major_induct``
+        (declaration.cpp). ``None`` if the type isn't the expected pi
+        chain (malformed exports).
+
+        For an ordinary recursor this is `all[0]`; for the split
+        recursors of a nested block it's the nested container (e.g.
+        `Lean.Syntax.rec_1`'s major is an `Array Lean.Syntax`).
+        """
+        n = (
+            self.num_params
+            + self.num_motives
+            + self.num_minors
+            + self.num_indices
+        )
+        t = rec_type
+        for _ in range(n):
+            if not isinstance(t, ForAll):
+                return None
+            t = t.body
+        if not isinstance(t, ForAll):
+            return None
+        head = t.type.head()
+        if not isinstance(head, Const):
+            return None
+        return head.name
+
+    def rule_for_ctor(self, ctor_name):
+        """The rec rule matching ``ctor_name``, or None if no rule does.
+
+        Populates an internal ctor-name-keyed index on first call so
+        subsequent lookups during iota reduction are O(1).
+        """
+        if self._rules_by_ctor is None:
+            index = name_dict()
+            for r in self.rules:
+                index[r.ctor_name] = r
+            self._rules_by_ctor = index
+        return self._rules_by_ctor.get(ctor_name, None)
+
+
+class _NameDeclMethods(object):
+    def declaration(self, type, kind, levels=None, safety=SAFETY_SAFE):
+        """
+        Make a declaration with this name.
+        """
+        return Declaration(
+            name=self,
+            type=type,
+            levels=_EMPTY_LEVEL_NAMES if (levels is None or len(levels) == 0) else levels,
+            kind=kind,
+            safety=safety,
+        )
+
+    def constructor(self, type, num_params=0, num_fields=-1, cidx=0,
+                    levels=None, is_unsafe=False, induct=None):
+        """
+        Make a constructor declaration with this name.
+
+        When ``num_fields`` is omitted (``-1``), counts the leading
+        ``ForAll`` binders in ``type`` past ``num_params`` (stopping at any
+        non-``ForAll`` node such as a ``Let``).
+        """
+        if num_fields == -1:
+            n = 0
+            cur = type
+            while isinstance(cur, ForAll):
+                n += 1
+                cur = cur.body
+            num_fields = n - num_params
+            if num_fields < 0:
+                num_fields = 0
+        constructor = Constructor(
+            num_params=num_params,
+            num_fields=num_fields,
+            cidx=cidx,
+            induct=self.parent if induct is None else induct,
+        )
+        return self.declaration(
+            type=type, kind=constructor, levels=levels,
+            safety=_safety_of(is_unsafe),
+        )
+
+    def inductive(
+        self,
+        type,
+        all=None,
+        constructors=None,
+        recursors=None,
+        num_nested=0,
+        num_params=0,
+        num_indices=0,
+        is_reflexive=False,
+        is_recursive=False,
+        levels=None,
+        ctor_names=None,
+        is_unsafe=False,
+    ):
+        """
+        Make an inductive type declaration with this name.
+
+        ``all`` is the list of inductives in the mutual block; defaults
+        to ``[self]`` for a non-mutual inductive. Matches Lean's
+        ``InductiveVal.all``.
+        """
+        inductive = Inductive(
+            name=self,
+            all=[self] if all is None else all,
+            constructors=[] if constructors is None else constructors,
+            recursors=[] if recursors is None else recursors,
+            num_nested=num_nested,
+            num_params=num_params,
+            num_indices=num_indices,
+            is_reflexive=is_reflexive,
+            is_recursive=is_recursive,
+            ctor_names=ctor_names,
+        )
+        return self.declaration(
+            type=type, kind=inductive, levels=levels,
+            safety=_safety_of(is_unsafe),
+        )
+
+    def structure(self, type, constructor, levels=None, num_params=-1,
+                  recursors=None):
+        """
+        Make a structure declaration with this name.
+
+        Structures are inductive types that have only a single constructor and
+        no indices. ``num_params`` defaults to the constructor's
+        ``num_params``.
+        """
+        if num_params == -1:
+            ck = constructor.kind
+            assert isinstance(ck, Constructor)
+            num_params = ck.num_params
+        return self.inductive(
+            type=type,
+            constructors=[constructor],
+            recursors=recursors,
+            num_params=num_params,
+            num_indices=0,
+            levels=levels,
+        )
+
+    def definition(self, type, value, hint=1, levels=None,
+                   safety=SAFETY_SAFE, all=None):
+        """
+        Make a definition of the given type and value with this name.
+
+        ``all`` lists the members of the definition's mutual block when
+        it has one (`DefinitionVal.all`).
+        """
+        definition = Definition(value=value, hint=hint, all=all)
+        return self.declaration(type=type, kind=definition, levels=levels,
+                                safety=safety)
+
+    def opaque(self, type, value, levels=None, is_unsafe=False):
+        """
+        Make an opaque declaration with this name.
+        """
+        opaque = Opaque(value=value)
+        return self.declaration(type=type, kind=opaque, levels=levels,
+                                safety=_safety_of(is_unsafe))
+
+    def axiom(self, type, levels=None, is_unsafe=False):
+        """
+        Make an axiom with this name.
+        """
+        return self.declaration(type=type, kind=Axiom(), levels=levels,
+                                safety=_safety_of(is_unsafe))
+
+    def quotient(self, type, kind, levels=None):
+        """
+        Make a Quot kernel-axiom declaration with this name.
+        ``kind`` is one of the ``Quotient.KIND_*`` constants
+        (type/ctor/lift/ind).
+        """
+        return self.declaration(type=type, kind=Quotient(kind=kind),
+                                levels=levels)
+
+    def theorem(self, type, value, levels=None):
+        """
+        Make a theorem with this name.
+        """
+        theorem = Theorem(value=value)
+        return self.declaration(type=type, kind=theorem, levels=levels)
+
+    def recursor(
+        self,
+        type,
+        rules=None,
+        num_motives=1,
+        num_params=0,
+        num_indices=0,
+        num_minors=0,
+        k=False,
+        all=None,
+        levels=None,
+        is_unsafe=False,
+    ):
+        """
+        Make a recursor with this name.
+
+        ``all`` is the list of inductives this recursor is for (Lean's
+        ``RecursorVal.all``). For a non-mutual recursor named
+        ``Foo.rec``, the default is ``[Foo]`` — the recursor's parent
+        name. Mutual recursors must pass ``all`` explicitly.
+        """
+        if all is None:
+            all = [self.parent]
+        recursor = Recursor(
+            all=all,
+            rules=[] if rules is None else rules,
+            k=k,
+            num_params=num_params,
+            num_indices=num_indices,
+            num_motives=num_motives,
+            num_minors=num_minors,
+        )
+        return self.declaration(
+            type=type, kind=recursor, levels=levels,
+            safety=_safety_of(is_unsafe),
+        )
+
+
+
+_attach_methods(Name, _NameDeclMethods)

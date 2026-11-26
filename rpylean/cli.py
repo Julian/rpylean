@@ -8,7 +8,7 @@ from time import time
 import errno
 import os
 
-from rpython.rlib.objectmodel import compute_identity_hash, r_dict
+from rpython.rlib.objectmodel import r_dict
 from rpython.rlib.rarithmetic import intmask
 from rpython.rlib.rdynload import DLOpenError
 from rpython.rlib.streamio import fdopen_as_stream, open_file_as_stream
@@ -39,6 +39,8 @@ from rpylean.objects import (
     Proj,
     Recursor,
     Theorem,
+    _expr_id_hash,
+    _expr_is,
     name_dict,
 )
 from rpylean.parser import EnvironmentBuilder, from_export
@@ -820,14 +822,6 @@ _STRING_OF_LIST_NAME = _STRING_NAME.child("ofList")
 _LIST_NAME = Name.simple("List")
 _CHAR_NAME = Name.simple("Char")
 _CHAR_OF_NAT_NAME = _CHAR_NAME.child("ofNat")
-
-
-def _expr_is(a, b):
-    return a is b
-
-
-def _expr_id_hash(a):
-    return compute_identity_hash(a)
 
 
 def _enqueue_name(name, queue, seen):
