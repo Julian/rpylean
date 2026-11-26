@@ -683,3 +683,65 @@ def test_read_uint_overflow_returns_minus_one():
     assert val == -1
     val, pos = parser._read_uint("9223372036854775807", 0, 19)
     assert val == 9223372036854775807 and pos == 19
+
+
+def test_rc_shared_bit_and_dead_expr_skip():
+    from rpylean.objects import App, ForAll, Lambda
+
+    # Build a compact stream exercising:
+    # - single-use App/Lambda/ForAll (rc == 1 -> is_shared() is False)
+    # - shared App/Lambda/ForAll (rc >= 2 -> is_shared() is True)
+    # - dead/unreferenced App (rc == 0 -> not retained in builder.exprs)
+    lines = [
+        '{"in":1,"str":{"pre":0,"str":"f"}}',
+        '{"in":2,"str":{"pre":0,"str":"x"}}',
+        '{"in":3,"str":{"pre":0,"str":"T"}}',
+        '{"ie":0,"sort":0}',
+        '{"bvar":0,"ie":1}',
+        '{"const":{"name":1,"us":[]},"ie":2}',
+        # ie 3: shared App (used twice below -> rc == 2)
+        '{"app":{"arg":1,"fn":2},"ie":3}',
+        # ie 4: single-use App consuming ie 3 (rc == 1)
+        '{"app":{"arg":3,"fn":2},"ie":4}',
+        # ie 5: single-use App consuming ie 3 (rc == 1)
+        '{"app":{"arg":3,"fn":2},"ie":5}',
+        # ie 6: single-use App consuming ie 5 and ie 4
+        '{"app":{"arg":5,"fn":4},"ie":6}',
+        # ie 7: shared Lambda (rc == 2)
+        '{"ie":7,"lam":{"binderInfo":"default","body":6,"name":2,"type":0}}',
+        # ie 8: single-use App using ie 7 twice (rc == 1)
+        '{"app":{"arg":7,"fn":7},"ie":8}',
+        # ie 9: single-use ForAll (rc == 1)
+        '{"forallE":{"binderInfo":"default","body":8,"name":2,"type":0},"ie":9}',
+        # ie 10: unreferenced App (rc == 0)
+        '{"app":{"arg":0,"fn":2},"ie":10}',
+        '{"axiom":{"isUnsafe":false,"levelParams":[],"name":3,"type":9}}',
+    ]
+    body = "\n".join(lines) + "\n"
+    with parser.prescan_refcounts(StringIO(body)) as rc:
+        b_rc = EnvironmentBuilder()
+        b_rc.set_refcount(rc)
+        b_rc.consume(StringIO(body))
+    b_plain = EnvironmentBuilder()
+    b_plain.consume(StringIO(body))
+
+    ty_rc = b_rc.declarations[0].type
+    ty_plain = b_plain.declarations[0].type
+    assert ty_rc == ty_plain
+    assert b_rc.exprs[10] is None
+    # Direct / plain constructors default to shared=True
+    assert ty_plain.is_shared() is True
+    assert App(ty_plain, ty_plain).is_shared() is True
+    # RC-parsed unique vs shared nodes
+    assert isinstance(ty_rc, ForAll) and ty_rc.is_shared() is False
+    app8 = ty_rc.body
+    assert isinstance(app8, App) and app8.is_shared() is False
+    lam7 = app8.fn
+    assert lam7 is app8.arg
+    assert isinstance(lam7, Lambda) and lam7.is_shared() is True
+    app6 = lam7.body
+    assert isinstance(app6, App) and app6.is_shared() is False
+    assert app6.fn.is_shared() is False and app6.arg.is_shared() is False
+    shared_app3 = app6.fn.arg
+    assert shared_app3 is app6.arg.arg
+    assert shared_app3.is_shared() is True

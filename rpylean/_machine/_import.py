@@ -22,6 +22,7 @@ from rpylean.objects import (
     LevelParam,
     Proj,
     Sort,
+    _SHARED_BIT,
     _next_cache_gen,
     syntactic_eq,
 )
@@ -241,9 +242,10 @@ class _ImportMixin(object):
         if self._cow_mode:
             return self._import_term_fvars_cow(e, fvars, nf, fgen)
         if fgen > 0:
-            c = e._cache
-            if (c >> 32) == fgen:
-                return c & _TABLE_SLOT_MASK
+            if (e._packed & _SHARED_BIT) != 0:
+                c = e._cache
+                if (c >> 32) == fgen:
+                    return c & _TABLE_SLOT_MASK
             if self._fvar_base_gen == 0:
                 self._fvar_base_gen = fgen
         mark = self._import_spine_len
@@ -258,12 +260,13 @@ class _ImportMixin(object):
         if fgen > 0:
             if self._fvar_base_gen == 0:
                 self._fvar_base_gen = fgen
-            cow_t = self._cow_t
-            assert cow_t is not None
-            floor = self._fvar_base_gen
-            h = cow_t.get(e, fgen, floor if floor > 0 else fgen)
-            if h != 0:
-                return h
+            if (e._packed & _SHARED_BIT) != 0:
+                cow_t = self._cow_t
+                assert cow_t is not None
+                floor = self._fvar_base_gen
+                h = cow_t.get(e, fgen, floor if floor > 0 else fgen)
+                if h != 0:
+                    return h
         mark = self._import_spine_len
         try:
             return self._import_fvars_rec_cow(e, fvars, nf, 0, fgen, 0)
@@ -544,7 +547,7 @@ def _install_import_family(store_cls, cow):
 
     @always_inline
     def _fvar_get_fast(self, e, dgen):
-        if dgen <= 0:
+        if dgen <= 0 or (e._packed & _SHARED_BIT) == 0:
             return 0
         if cow:
             cow_t = self._cow_t
@@ -558,7 +561,7 @@ def _install_import_family(store_cls, cow):
 
     @always_inline
     def _fvar_get_full(self, e, depth, dgen):
-        if dgen <= 0:
+        if dgen <= 0 or (e._packed & _SHARED_BIT) == 0:
             return 0
         if cow:
             cow_t = self._cow_t
@@ -574,7 +577,7 @@ def _install_import_family(store_cls, cow):
 
     @always_inline
     def _fvar_put(self, e, depth, dgen, h):
-        if dgen > 0:
+        if dgen > 0 and (e._packed & _SHARED_BIT) != 0:
             if cow:
                 cow_t = self._cow_t
                 assert cow_t is not None
@@ -591,7 +594,7 @@ def _install_import_family(store_cls, cow):
 
     @always_inline
     def _cs_get_fast(self, e, dgen):
-        if dgen <= 0:
+        if dgen <= 0 or (e._packed & _SHARED_BIT) == 0:
             return 0
         if cow:
             cow_t = self._cow_t
@@ -606,7 +609,7 @@ def _install_import_family(store_cls, cow):
 
     @always_inline
     def _cs_get_full(self, e, depth, dgen):
-        if dgen <= 0:
+        if dgen <= 0 or (e._packed & _SHARED_BIT) == 0:
             return 0
         if cow:
             cow_t = self._cow_t
@@ -623,7 +626,7 @@ def _install_import_family(store_cls, cow):
 
     @always_inline
     def _cs_put(self, e, depth, dgen, h):
-        if dgen > 0:
+        if dgen > 0 and (e._packed & _SHARED_BIT) != 0:
             if cow:
                 cow_t = self._cow_t
                 assert cow_t is not None
@@ -859,16 +862,19 @@ def _install_import_family(store_cls, cow):
                 if self.record_nodes:
                     self.set_node(head, e)
                 return head
+            assert isinstance(fn, App)
             spine = self._import_spine
             mark = self._import_spine_len
             top = mark
             assert top >= 0
-            if top < len(spine):
+            if top + 1 < len(spine):
                 spine[top] = e
+                spine[top + 1] = fn
             else:
                 self._grow_import_spine(top, e)
-            top += 1
-            cur = fn
+                spine[top + 1] = fn
+            top += 2
+            cur = fn.fn
             head = 0
             while True:
                 if not isinstance(cur, App):
@@ -1000,7 +1006,7 @@ def _install_import_family(store_cls, cow):
                 rel = fn.id - depth
                 fn_h = fvars[nf - 1 - rel] if rel < nf else self.bvar(fn.id - nf)
             else:
-                fn_h = _fvar_get_fast(self, fn, dgen)
+                fn_h = _fvar_get_full(self, fn, depth, dgen)
                 if fn_h == 0 and not isinstance(fn, App):
                     if not cow and fn.__class__ is BVar:
                         assert isinstance(fn, BVar)
@@ -1023,16 +1029,19 @@ def _install_import_family(store_cls, cow):
                 head = self.cons_app(fn_h, arg_h)
                 _fvar_put(self, e, depth, dgen, head)
                 return head
+            assert isinstance(fn, App)
             spine = self._import_spine
             mark = self._import_spine_len
             top = mark
             assert top >= 0
-            if top < len(spine):
+            if top + 1 < len(spine):
                 spine[top] = e
+                spine[top + 1] = fn
             else:
                 self._grow_import_spine(top, e)
-            top += 1
-            cur = fn
+                spine[top + 1] = fn
+            top += 2
+            cur = fn.fn
             head = 0
             while True:
                 if cur.loose_bvar_range() <= depth:
@@ -1175,16 +1184,19 @@ def _install_import_family(store_cls, cow):
                 head = self.cons_app(fn_h, arg_h)
                 _p_put(self, e, lgen, head)
                 return head
+            assert isinstance(fn, App)
             spine = self._import_spine
             mark = self._import_spine_len
             top = mark
             assert top >= 0
-            if top < len(spine):
+            if top + 1 < len(spine):
                 spine[top] = e
+                spine[top + 1] = fn
             else:
                 self._grow_import_spine(top, e)
-            top += 1
-            cur = fn
+                spine[top + 1] = fn
+            top += 2
+            cur = fn.fn
             head = 0
             while True:
                 if not cur.has_level_param():
@@ -1343,7 +1355,7 @@ def _install_import_family(store_cls, cow):
             elif cow and fn.__class__ is BVar:
                 fn_h = _import_bvar_cs(self, fn, depth)
             else:
-                fn_h = _cs_get_fast(self, fn, dgen)
+                fn_h = _cs_get_full(self, fn, depth, dgen)
                 if fn_h == 0 and not isinstance(fn, App):
                     if not cow and fn.__class__ is BVar:
                         fn_h = _import_bvar_cs(self, fn, depth)
@@ -1362,16 +1374,19 @@ def _install_import_family(store_cls, cow):
                 head = self.cons_app(fn_h, arg_h)
                 _cs_put(self, e, depth, dgen, head)
                 return head
+            assert isinstance(fn, App)
             spine = self._import_spine
             mark = self._import_spine_len
             top = mark
             assert top >= 0
-            if top < len(spine):
+            if top + 1 < len(spine):
                 spine[top] = e
+                spine[top + 1] = fn
             else:
                 self._grow_import_spine(top, e)
-            top += 1
-            cur = fn
+                spine[top + 1] = fn
+            top += 2
+            cur = fn.fn
             head = 0
             while True:
                 if cur.loose_bvar_range() <= depth:

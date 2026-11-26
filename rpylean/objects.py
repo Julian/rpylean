@@ -133,6 +133,7 @@ from rpylean._exprs import (  # noqa: F401
     _NAT_SUCC_NAME,
     _NON_STYLE_UPPER_MASK,
     _REDUCE_POW_MAX_EXP,
+    _SHARED_BIT,
     _STRING_OF_LIST,
     _STYLE_SHIFT,
     _arrow,

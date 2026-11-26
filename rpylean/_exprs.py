@@ -194,17 +194,31 @@ def _mk_forall(binder, body):
     return ForAll(binder, body)
 
 
+_LP_BIT = 1 << 62
+_STYLE_SHIFT = 60
+_CANON_BIT = 1 << 59
+#: Reuses bit 59 on compound AST nodes (`App`/`Lambda`/`ForAll`/`Let`/`Proj`),
+#: where `_CANON_BIT` is unused: set by default, cleared only by the RC parser
+#: for newly constructed nodes with refcount == 1 (unique AST parent). Single-
+#: call import passes (`_import_fvars_rec` / `_import_const_subst_rec`) skip
+#: cache lookups and writes on unshared nodes since no DAG path can revisit
+#: them at the same depth.
+_SHARED_BIT = _CANON_BIT
+_LOOSE_MASK = 0x03FFFFFF
+_NON_STYLE_UPPER_MASK = (_LOOSE_MASK << 33) | (1 << 32) | _LP_BIT
+
+
 @always_inline
-def _mk_lambda_flat(name, style, btype, body):
+def _mk_lambda_flat(name, style, btype, body, shared_bit=_SHARED_BIT):
     e = instantiate(Lambda)
-    e._init_flat(name, btype, body, style, None)
+    e._init_flat(name, btype, body, style, None, shared_bit)
     return e
 
 
 @always_inline
-def _mk_forall_flat(name, style, btype, body):
+def _mk_forall_flat(name, style, btype, body, shared_bit=_SHARED_BIT):
     e = instantiate(ForAll)
-    e._init_flat(name, btype, body, style, None)
+    e._init_flat(name, btype, body, style, None, shared_bit)
     return e
 
 
@@ -355,20 +369,14 @@ class Binder(_Item):
 
 
 
-_LP_BIT = 1 << 62
-_STYLE_SHIFT = 60
-_CANON_BIT = 1 << 59
-_LOOSE_MASK = 0x03FFFFFF
-_NON_STYLE_UPPER_MASK = (_LOOSE_MASK << 33) | (1 << 32) | _LP_BIT
-
-
 class Expr(_Item):
     # Five per-node immutable scalars are packed into one `_packed` word:
     #
     #   bits  0-31 : the content `hash()` (already masked to 32 bits)
     #   bit     32 : `has_fvar` (does any free variable occur)
     #   bits 33-58 : `loose_bvar_range` (largest loose de-Bruijn index + 1)
-    #   bit     59 : `_CANON_BIT` (on `Const`/`Sort`: levels already normal)
+    #   bit     59 : `_CANON_BIT` on `Const`/`Sort` (levels already normal);
+    #                `_SHARED_BIT` on compound nodes (may have in-degree > 1)
     #   bits 60-61 : `binder_style` (0..3 on `FunBase`, 0 elsewhere)
     #   bit     62 : `has_level_param` (does any universe level param occur)
     #
@@ -407,6 +415,11 @@ class Expr(_Item):
     def has_level_param(self):
         """Whether any universe level parameter (`LevelParam`) occurs."""
         return (self._packed & _LP_BIT) != 0
+
+    @always_inline
+    def is_shared(self):
+        """Whether this compound AST node may be shared (in-degree != 1)."""
+        return (self._packed & _SHARED_BIT) != 0
 
 
     def instantiate(self, expr, depth=0):
@@ -1086,6 +1099,7 @@ class Proj(Expr):
         self._packed = (
             (((h * 1000003) ^ 0x9709) & 0xFFFFFFFF)
             | (sp & _NON_STYLE_UPPER_MASK)
+            | _SHARED_BIT
         )
 
 
@@ -1139,7 +1153,7 @@ class FunBase(Expr):
         )
 
     @always_inline
-    def _init_flat(self, name, btype, body, style, binder):
+    def _init_flat(self, name, btype, body, style, binder, shared_bit=_SHARED_BIT):
         self._cache = 0
         self.name = name
         self.type = btype
@@ -1161,6 +1175,7 @@ class FunBase(Expr):
             | (loose << 33)
             | ((style & 3) << _STYLE_SHIFT)
             | flags
+            | shared_bit
         )
 
     @always_inline
@@ -1278,7 +1293,12 @@ class Let(Expr):
         h = (name.hash() * 1000003) ^ type.hash()
         h = (h * 1000003) ^ value.hash()
         h = (h * 1000003) ^ body.hash()
-        self._packed = (((h * 1000003) ^ 0x1ED7) & 0xFFFFFFFF) | (bf << 32) | lp
+        self._packed = (
+            (((h * 1000003) ^ 0x1ED7) & 0xFFFFFFFF)
+            | (bf << 32)
+            | lp
+            | _SHARED_BIT
+        )
 
     def instantiate(self, expr, depth=0):
         if self.loose_bvar_range() <= depth:
@@ -1328,7 +1348,7 @@ class App(Expr):
     _immutable_fields_ = ['fn', 'arg']
 
     @always_inline
-    def __init__(self, fn, arg):
+    def __init__(self, fn, arg, shared_bit=_SHARED_BIT):
         self.fn = fn
         self.arg = arg
         fp = fn._packed
@@ -1338,7 +1358,12 @@ class App(Expr):
         loose = fn_range if fn_range > arg_range else arg_range
         flags = (fp | ap) & ((1 << 32) | _LP_BIT)
         h = ((fp & 0xFFFFFFFF) * 1000003) ^ (ap & 0xFFFFFFFF)
-        self._packed = (((h * 1000003) ^ 0xAB30) & 0xFFFFFFFF) | (loose << 33) | flags
+        self._packed = (
+            (((h * 1000003) ^ 0xAB30) & 0xFFFFFFFF)
+            | (loose << 33)
+            | flags
+            | shared_bit
+        )
 
 
     def __repr__(self):

@@ -2564,3 +2564,101 @@ class TestJointCheckAndInferExpected(object):
             assert store._spine_cap > 16384
             store.reset()
             assert store._spine_cap == 4096
+
+    def test_shared_bit_and_cow_cache_split_in_fvars_and_const_subst(self):
+        from StringIO import StringIO
+        from rpylean import parser
+        from rpylean._machine._ll import _CowTCache, _u32
+        from rpylean.objects import App, _next_cache_gen
+
+        # Stream with a multi-depth shared subterm (ie 3 appears at depth 0 and
+        # under a Lambda at depth 1) inside an unshared App spine (ie 4, 5, 7, 8).
+        lines = [
+            '{"in":1,"str":{"pre":0,"str":"f"}}',
+            '{"in":2,"str":{"pre":0,"str":"x"}}',
+            '{"in":3,"str":{"pre":0,"str":"D"}}',
+            '{"ie":0,"sort":0}',
+            '{"bvar":0,"ie":1}',
+            '{"const":{"name":1,"us":[]},"ie":2}',
+            # ie 3: shared App(f, #0), used at depth 0 (in ie 4) and depth 1 (in ie 6)
+            '{"app":{"arg":1,"fn":2},"ie":3}',
+            # ie 4: unshared App(f, ie 3)
+            '{"app":{"arg":3,"fn":2},"ie":4}',
+            # ie 5: unshared App(ie 4, ie 3) -> spine length 2
+            '{"app":{"arg":3,"fn":4},"ie":5}',
+            # ie 6: unshared Lambda(x : Prop, ie 3) -> uses shared ie 3 at depth 1
+            '{"ie":6,"lam":{"binderInfo":"default","body":3,"name":2,"type":0}}',
+            # ie 7: unshared App(ie 5, ie 6) -> spine length 3
+            '{"app":{"arg":6,"fn":5},"ie":7}',
+            '{"axiom":{"isUnsafe":false,"levelParams":[],"name":3,"type":7}}',
+        ]
+        body = "\n".join(lines) + "\n"
+        with parser.prescan_refcounts(StringIO(body)) as rc:
+            b_rc = parser.EnvironmentBuilder()
+            b_rc.set_refcount(rc)
+            b_rc.consume(StringIO(body))
+        b_plain = parser.EnvironmentBuilder()
+        b_plain.consume(StringIO(body))
+
+        ast_rc = b_rc.declarations[0].type
+        ast_plain = b_plain.declarations[0].type
+        assert ast_rc.is_shared() is False
+        assert ast_rc.fn.is_shared() is False
+        assert ast_rc.arg.body.is_shared() is True  # ie 3 shared across depths
+        assert ast_plain.is_shared() is True
+
+        for cow in (False, True):
+            with TermStore(None, capacity=32) as store:
+                if cow:
+                    store._enable_cow_mode()
+                h_arg = store.import_term(NAT_ZERO)
+                # 1. import_term_fvars: RC (unshared spine) vs plain (all shared)
+                fgen1 = _next_cache_gen()
+                h_rc = store.import_term_fvars(ast_rc, [h_arg], 1, fgen1)
+                store.clear_fvar_gens()
+                fgen2 = _next_cache_gen()
+                h_plain = store.import_term_fvars(ast_plain, [h_arg], 1, fgen2)
+                store.clear_fvar_gens()
+                assert h_rc == h_plain
+                # Verify unshared nodes did not dirty _cache in non-COW mode.
+                if not cow:
+                    assert ast_rc._cache == 0
+                    assert ast_rc.fn._cache == 0
+
+                # 2. import_const_subst_buf: RC vs plain
+                decl = Name.simple("D").axiom(type=PROP)
+                const = decl.const()
+                mark = store._spine_top
+                store.ensure_spine_room(1)
+                store._spine_buf[mark] = _u32(h_arg)
+                store._spine_top = mark + 1
+                try:
+                    c_rc = store.import_const_subst_buf(const, decl, ast_rc, mark, 1)
+                    c_plain = store.import_const_subst_buf(const, decl, ast_plain, mark, 1)
+                finally:
+                    store.unapp_pop(mark)
+                assert c_rc == c_plain == h_plain
+
+        # 3. Exercise _CowTCache ways 0..3 + overflow (_get_rest, _put_rest, _ovf_put/get)
+        cache = _CowTCache()
+        try:
+            # 6 distinct App instances with the same content hash collide into one set!
+            nodes = [App(PROP, PROP) for _ in range(6)]
+            gen = 10
+            for idx, node in enumerate(nodes):
+                cache.put(node, gen, gen, idx + 1)
+            for idx, node in enumerate(nodes):
+                assert cache.get(node, gen, gen) == idx + 1
+            # Overwrite way 0 and a later way, verify update preserves overflow bit
+            cache.put(nodes[0], gen, gen, 100)
+            cache.put(nodes[2], gen, gen, 200)
+            assert cache.get(nodes[0], gen, gen) == 100
+            assert cache.get(nodes[2], gen, gen) == 200
+            assert cache.get(nodes[5], gen, gen) == 6
+            assert cache.get(App(PROP, PROP), gen, gen) == 0
+            # Floor advance invalidates without clearing
+            assert cache.get(nodes[0], gen + 1, gen + 1) == 0
+            cache.clear()
+            assert cache.ovf is None
+        finally:
+            cache.free()

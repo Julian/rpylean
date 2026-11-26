@@ -441,6 +441,10 @@ def _make_cow_cache_class(name, cap, set_mask, dirty_cap, shift):
                 ovf = self.ovf = {}
             d = ovf.get(gen, None)
             if d is None:
+                # Keep `r_dict` even when translated: plain `{}` invokes
+                # `incminimark.identityhash`, which allocates old-gen shadows
+                # and sets `GCFLAG_HAS_SHADOW` on shared nursery COW pages in
+                # forked workers, adding ~200K COW page reclaims on Mathlib.
                 d = ovf[gen] = r_dict(_expr_is, _expr_id_hash)
             d[e] = h
 

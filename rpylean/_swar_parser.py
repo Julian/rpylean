@@ -553,16 +553,22 @@ def _ref_expr_rc(exprs, exprs_len, rc_data, eidx):
 
 
 @dont_inline
-def _reg_expr_slow(builder, eidx, expr):
-    builder.register_expr(eidx, expr)
+def _reg_app_slow(builder, eidx, fn_expr, arg_expr):
+    builder.register_expr(eidx, objects.App(fn_expr, arg_expr))
 
 
-@always_inline
-def _reg_expr_rc(builder, exprs, exprs_len, eidx, expr):
-    if eidx >= 0 and eidx < exprs_len:
-        exprs[eidx] = expr
-    else:
-        _reg_expr_slow(builder, eidx, expr)
+@dont_inline
+def _reg_lam_slow(builder, eidx, bname, bcode, type_expr, body_expr):
+    builder.register_expr(
+        eidx, objects._mk_lambda_flat(bname, bcode, type_expr, body_expr),
+    )
+
+
+@dont_inline
+def _reg_forall_slow(builder, eidx, bname, bcode, type_expr, body_expr):
+    builder.register_expr(
+        eidx, objects._mk_forall_flat(bname, bcode, type_expr, body_expr),
+    )
 
 
 @always_inline
@@ -1197,13 +1203,24 @@ def _make_chunk_fast(mode):
                                         eidx, fn_eidx, arg_eidx,
                                     )
                                 elif is_rc:
-                                    _reg_expr_rc(
-                                        target, exprs, exprs_len, eidx,
-                                        objects.App(
-                                            _ref_expr_rc(exprs, exprs_len, rc_data, fn_eidx),
-                                            _ref_expr_rc(exprs, exprs_len, rc_data, arg_eidx),
-                                        ),
+                                    fn_expr = _ref_expr_rc(
+                                        exprs, exprs_len, rc_data, fn_eidx,
                                     )
+                                    arg_expr = _ref_expr_rc(
+                                        exprs, exprs_len, rc_data, arg_eidx,
+                                    )
+                                    if r_uint(eidx) < r_uint(exprs_len):
+                                        assert eidx >= 0
+                                        c = rffi.cast(lltype.Signed, rc_data[eidx])
+                                        if c != 0:
+                                            exprs[eidx] = objects.App(
+                                                fn_expr, arg_expr,
+                                                0 if c == 1 else objects._SHARED_BIT,
+                                            )
+                                    else:
+                                        _reg_app_slow(target, eidx, fn_expr, arg_expr)
+                                        exprs = target.exprs
+                                        exprs_len = len(exprs)
                                 else:
                                     target.register_expr(
                                         eidx,
@@ -1242,15 +1259,29 @@ def _make_chunk_fast(mode):
                                         eidx, type_eidx, body_eidx,
                                     )
                                 elif is_rc:
-                                    _reg_expr_rc(
-                                        target, exprs, exprs_len, eidx,
-                                        objects._mk_lambda_flat(
-                                            _get_name(names, name_idx),
-                                            bcode,
-                                            _ref_expr_rc(exprs, exprs_len, rc_data, type_eidx),
-                                            _ref_expr_rc(exprs, exprs_len, rc_data, body_eidx),
-                                        ),
+                                    bname = _get_name(names, name_idx)
+                                    type_expr = _ref_expr_rc(
+                                        exprs, exprs_len, rc_data, type_eidx,
                                     )
+                                    body_expr = _ref_expr_rc(
+                                        exprs, exprs_len, rc_data, body_eidx,
+                                    )
+                                    if r_uint(eidx) < r_uint(exprs_len):
+                                        assert eidx >= 0
+                                        c = rffi.cast(lltype.Signed, rc_data[eidx])
+                                        if c != 0:
+                                            exprs[eidx] = objects._mk_lambda_flat(
+                                                bname, bcode,
+                                                type_expr, body_expr,
+                                                0 if c == 1 else objects._SHARED_BIT,
+                                            )
+                                    else:
+                                        _reg_lam_slow(
+                                            target, eidx, bname, bcode,
+                                            type_expr, body_expr,
+                                        )
+                                        exprs = target.exprs
+                                        exprs_len = len(exprs)
                                 else:
                                     target.register_expr(
                                         eidx,
@@ -1288,15 +1319,29 @@ def _make_chunk_fast(mode):
                                         eidx, type_eidx, body_eidx,
                                     )
                                 elif is_rc:
-                                    _reg_expr_rc(
-                                        target, exprs, exprs_len, eidx,
-                                        objects._mk_forall_flat(
-                                            _get_name(names, name_idx),
-                                            bcode,
-                                            _ref_expr_rc(exprs, exprs_len, rc_data, type_eidx),
-                                            _ref_expr_rc(exprs, exprs_len, rc_data, body_eidx),
-                                        ),
+                                    bname = _get_name(names, name_idx)
+                                    type_expr = _ref_expr_rc(
+                                        exprs, exprs_len, rc_data, type_eidx,
                                     )
+                                    body_expr = _ref_expr_rc(
+                                        exprs, exprs_len, rc_data, body_eidx,
+                                    )
+                                    if r_uint(eidx) < r_uint(exprs_len):
+                                        assert eidx >= 0
+                                        c = rffi.cast(lltype.Signed, rc_data[eidx])
+                                        if c != 0:
+                                            exprs[eidx] = objects._mk_forall_flat(
+                                                bname, bcode,
+                                                type_expr, body_expr,
+                                                0 if c == 1 else objects._SHARED_BIT,
+                                            )
+                                    else:
+                                        _reg_forall_slow(
+                                            target, eidx, bname, bcode,
+                                            type_expr, body_expr,
+                                        )
+                                        exprs = target.exprs
+                                        exprs_len = len(exprs)
                                 else:
                                     target.register_expr(
                                         eidx,
