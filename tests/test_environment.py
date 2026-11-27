@@ -1656,7 +1656,7 @@ class TestSafety(object):
 
 class TestWarmCacheSoundness(object):
     """
-    Warm cross-declaration `Machine` reuse must never bypass reference
+    Warm cross-declaration `KernelChecker` reuse must never bypass reference
     ordering, safety checks, universe-parameter checks, or error formatting.
     """
 
@@ -2033,7 +2033,7 @@ class TestEnvironmentAPI(object):
         expr = NAT_ADD.app(LitNat.int(2), LitNat.int(3))
         assert syntactic_eq(env.eval_scalar(expr), LitNat.int(5))
         with env.checker() as tc:
-            assert syntactic_eq(tc.eval_scalar(expr), LitNat.int(5))
+            assert syntactic_eq(tc.eval_scalar_expr(expr), LitNat.int(5))
         assert tc._released is True
 
         with pytest.raises(RuntimeError):
@@ -2124,19 +2124,18 @@ class TestEnvironmentAPI(object):
         assert urecs[0].index == -1
         assert urecs[0].group == -1
 
-    def test_checker_exit_resets_warm_machine_on_exception(self):
-        from rpylean.environment import TypeChecker
-        from rpylean.machine import _SPARE, reset_spare
+    def test_checker_exit_resets_warm_checker_on_exception(self):
+        from rpylean.kernel import _SPARE, reset_spare
 
         d = Name.simple("warm_decl").definition(type=TYPE, value=PROP)
         env = Environment.having([d])
         reset_spare()
         with pytest.raises(RuntimeError):
-            with TypeChecker(env, d, allow_warm=True) as tc:
-                tc.machine.store.import_term(PROP)
+            with env.checker(d, allow_warm=True) as kc:
+                kc.arena.import_expr(PROP)
                 raise RuntimeError("abort mid-check")
-        assert tc._released is True
-        assert _SPARE.machine is None or _SPARE.machine._is_clean is True
+        assert kc._released is True
+        assert _SPARE.checker is None or _SPARE.checker._is_clean is True
 
 
 class TestInductiveDagMemos(object):

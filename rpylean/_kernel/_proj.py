@@ -1,5 +1,5 @@
 """
-Structure projection and `_CtorBody` lazy/fused projection mixin for `Machine`.
+Structure projection and `_CtorBody` lazy/fused projection mixin for `KernelChecker`.
 """
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
@@ -18,7 +18,7 @@ from rpylean.objects import (
     expr_has_bvar_lt,
 )
 
-from rpylean._machine._ll import (
+from rpylean._kernel._ll import (
     KIND_APP,
     KIND_LET,
     KIND_PROJ,
@@ -41,7 +41,7 @@ from rpylean._machine._ll import (
 
 
 class _ProjMixin(object):
-    """Projection and lazy constructor-body reduction for `Machine`."""
+    """Projection and lazy constructor-body reduction for `KernelChecker`."""
 
     @always_inline
     def _pack_proj_cache_key(self, j, popped, fidxs, ptop):
@@ -74,51 +74,51 @@ class _ProjMixin(object):
 
     @always_inline
     def _emit_proj_chain(self, res, names, indices):
-        store = self.store
+        arena = self.arena
         i = 0
         nchain = len(names)
         while i < nchain:
-            res = store.proj(names[i], indices[i], res)
+            res = arena.proj(names[i], indices[i], res)
             i += 1
         return res
 
     def _eval_cb_let_vals(self, const, decl, let_vals, need_mask, base, nlets, m):
-        store = self.store
+        arena = self.arena
         if need_mask == 0:
             li = 0
             while li < nlets:
-                store._spine_buf[base + li] = _u32(self.h_prop)
+                arena._spine_buf[base + li] = _u32(self.h_prop)
                 li += 1
             return
         li = 0
         while li < nlets:
             if (need_mask & (1 << li)) == 0:
-                store._spine_buf[base + nlets - 1 - li] = _u32(self.h_prop)
+                arena._spine_buf[base + nlets - 1 - li] = _u32(self.h_prop)
                 li += 1
                 continue
-            vh = store.import_const_term(const, decl, let_vals[li])
+            vh = arena.import_const_expr(const, decl, let_vals[li])
             cnt = li + m
-            if cnt > 0 and store.loose_bvar_range(vh) > 0:
+            if cnt > 0 and arena.loose_bvar_range(vh) > 0:
                 if cnt == 1:
-                    vh = store.instantiate(
-                        vh, store.spine_arg(base + nlets - li), 0,
+                    vh = arena.instantiate(
+                        vh, arena.spine_arg(base + nlets - li), 0,
                     )
                 else:
-                    vh = store.instantiate_multi_buf(
+                    vh = arena.instantiate_multi_buf(
                         vh, base + nlets - li, cnt, 0,
                     )
-            store._spine_buf[base + nlets - 1 - li] = _u32(vh)
+            arena._spine_buf[base + nlets - 1 - li] = _u32(vh)
             li += 1
 
     def _import_proj_field(self, j, popped, fidxs, ptop, const, decl, raw_field):
         """Import ``raw_field`` instantiated at ``const.levels``, memoized per
-        `(const_leaf_index, projection_chain)` for the current store epoch."""
+        `(const_leaf_index, projection_chain)` for the current arena epoch."""
         key = self._pack_proj_cache_key(j, popped, fidxs, ptop)
         if key != 0:
             fh = self._proj_field_cache.get(key, 0)
             if 0 < fh < _LEAF_INFER_SEEN:
                 return fh
-        fh = self.store.import_const_term(const, decl, raw_field)
+        fh = self.arena.import_const_expr(const, decl, raw_field)
         if key != 0:
             self._proj_field_cache.set(key, fh)
         return fh
@@ -126,30 +126,30 @@ class _ProjMixin(object):
     def _extract_ctor_field(self, struct, head, fidx):
         """Extract field ``fidx`` from an already-materialized constructor
         application ``struct`` with head ``head``, or return 0."""
-        store = self.store
-        decl = store.leaf_decl[leaf_index(head)]
+        arena = self.arena
+        decl = arena.leaf_decl[leaf_index(head)]
         assert decl is not None
         kind = decl.kind
         assert isinstance(kind, Constructor)
-        mark = store._spine_top
-        store.unapp_push(struct)
+        mark = arena._spine_top
+        arena.unapp_push(struct)
         try:
             if fidx < 0:
                 return 0
-            n = store._spine_top - mark
+            n = arena._spine_top - mark
             idx = kind.num_params + fidx
             if idx < n:
-                return store.spine_arg(mark + n - 1 - idx)
+                return arena.spine_arg(mark + n - 1 - idx)
             return 0
         finally:
-            store.unapp_pop(mark)
+            arena.unapp_pop(mark)
 
     def _eval_raw_field(self, j, const, decl, cb, raw_idx, raw_field,
                         popped, arg_base, m, ptop, cur_nlets=-1):
         """Import and instantiate ``raw_field`` (originally ``cb.args[raw_idx]``,
         after ``popped`` projection peels) in ``cb``'s environment with ``m``
         lambda arguments at `_spine_buf[arg_base:arg_base+m]`."""
-        store = self.store
+        arena = self.arena
         fidxs = self._proj_fidxs
         let_vals = cb.let_vals
         nlets = 0 if let_vals is None else (len(let_vals) if cur_nlets < 0 else cur_nlets)
@@ -157,42 +157,42 @@ class _ProjMixin(object):
             if isinstance(raw_field, BVar):
                 bid = raw_field.id
                 if 0 <= bid < m:
-                    return store.spine_arg(arg_base + bid)
+                    return arena.spine_arg(arg_base + bid)
             if m > 0 and raw_field.loose_bvar_range() > 0:
                 key = self._pack_proj_cache_key(j, popped, fidxs, ptop)
                 if key != 0:
                     fh = self._proj_field_cache.get(key, 0)
                     if fh == 0:
                         self._proj_field_cache.set(key, _LEAF_INFER_SEEN)
-                        return store.import_const_subst_buf(
+                        return arena.import_const_subst_buf(
                             const, decl, raw_field, arg_base, m,
                         )
                     if fh == _LEAF_INFER_SEEN:
-                        fh = store.import_const_term(const, decl, raw_field)
+                        fh = arena.import_const_expr(const, decl, raw_field)
                         self._proj_field_cache.set(key, fh)
                     if m == 1:
-                        return store.instantiate(fh, store.spine_arg(arg_base), 0)
-                    return store.instantiate_multi_buf(fh, arg_base, m, 0)
-                return store.import_const_subst_buf(
+                        return arena.instantiate(fh, arena.spine_arg(arg_base), 0)
+                    return arena.instantiate_multi_buf(fh, arg_base, m, 0)
+                return arena.import_const_subst_buf(
                     const, decl, raw_field, arg_base, m,
                 )
             fh = self._import_proj_field(
                 j, popped, fidxs, ptop, const, decl, raw_field,
             )
-            if m == 0 or store.loose_bvar_range(fh) == 0:
+            if m == 0 or arena.loose_bvar_range(fh) == 0:
                 return fh
             if m == 1:
-                return store.instantiate(fh, store.spine_arg(arg_base), 0)
-            return store.instantiate_multi_buf(fh, arg_base, m, 0)
+                return arena.instantiate(fh, arena.spine_arg(arg_base), 0)
+            return arena.instantiate_multi_buf(fh, arg_base, m, 0)
         assert let_vals is not None
         if isinstance(raw_field, BVar):
             bid = raw_field.id
             if nlets <= bid < nlets + m:
-                return store.spine_arg(arg_base + (bid - nlets))
-        smark = store._spine_top
+                return arena.spine_arg(arg_base + (bid - nlets))
+        smark = arena._spine_top
         total = nlets + m
-        store.ensure_spine_room(total)
-        buf = store._spine_buf
+        arena.ensure_spine_room(total)
+        buf = arena._spine_buf
         k = 0
         while k < m:
             buf[smark + nlets + k] = buf[arg_base + k]
@@ -203,7 +203,7 @@ class _ProjMixin(object):
         if need_mask != 0 and popped > 1:
             if not expr_has_bvar_lt(raw_field, nlets, 0):
                 need_mask = 0
-        store._spine_top = smark + total
+        arena._spine_top = smark + total
         try:
             self._eval_cb_let_vals(
                 const, decl, let_vals, need_mask, smark, nlets, m,
@@ -211,20 +211,20 @@ class _ProjMixin(object):
             fh = self._import_proj_field(
                 j, popped, fidxs, ptop, const, decl, raw_field,
             )
-            if total == 0 or store.loose_bvar_range(fh) == 0:
+            if total == 0 or arena.loose_bvar_range(fh) == 0:
                 return fh
             if is_leaf(fh):
-                bid = (_s32(store.leaf_meta[leaf_index(fh)]) >> 1) - 1
+                bid = (_s32(arena.leaf_meta[leaf_index(fh)]) >> 1) - 1
                 return (
-                    store.spine_arg(smark + bid)
+                    arena.spine_arg(smark + bid)
                     if bid < total
-                    else store.bvar(bid - total)
+                    else arena.bvar(bid - total)
                 )
             if total == 1:
-                return store.instantiate(fh, store.spine_arg(smark), 0)
-            return store.instantiate_multi_buf(fh, smark, total, 0)
+                return arena.instantiate(fh, arena.spine_arg(smark), 0)
+            return arena.instantiate_multi_buf(fh, smark, total, 0)
         finally:
-            store.unapp_pop(smark)
+            arena.unapp_pop(smark)
 
     @dont_inline
     def _try_proj_app_rule(self, raw, fidx, mark, extra):
@@ -235,7 +235,7 @@ class _ProjMixin(object):
         `ContinuousLinearMap.funLike`, `instHAdd`, `instHSMul`,
         `EquivLike.toFunLike`), emit that projection chain directly without
         instantiating the wrapper body or unfolding intermediate projections."""
-        store = self.store
+        arena = self.arena
         cur = raw
         cur_fidx = fidx
         cur_extra = extra
@@ -245,11 +245,11 @@ class _ProjMixin(object):
         hops = 0
         while hops < 8:
             hops += 1
-            head = cur if is_leaf(cur) else store.head(cur)
+            head = cur if is_leaf(cur) else arena.head(cur)
             if (self._leaf_flags(head) & _LF_DELTA) == 0:
                 break
             j = leaf_index(head)
-            const = store.leaves[j]
+            const = arena.leaves[j]
             assert isinstance(const, Const)
             decl = self._leaf_decl(head, const)
             if decl is None or len(const.levels) != len(decl.levels):
@@ -259,36 +259,36 @@ class _ProjMixin(object):
                 break
             cb = kind._ctor_body
             if cb is None:
-                cb = init_ctor_body(kind, self.tc.declarations)
+                cb = init_ctor_body(kind, self.declarations)
             cm = cb.m
             if cm < 0 or cb.delegate_const is not None or cb.let_vals is not None:
                 break
-            rule = cb.proj_field_rule(cur_fidx, self.tc.declarations)
+            rule = cb.proj_field_rule(cur_fidx, self.declarations)
             if rule is None or cur_extra < rule.req_extra:
                 break
             if rule.target_bvar >= 0:
                 if is_leaf(cur):
                     break
-                amark = store._spine_top
-                store.unapp_push(cur)
-                na = store._spine_top - amark
+                amark = arena._spine_top
+                arena.unapp_push(cur)
+                na = arena._spine_top - amark
                 if na < cm:
-                    store.unapp_pop(amark)
+                    arena.unapp_pop(amark)
                     break
-                base = store.spine_arg(amark + na - cm + rule.target_bvar)
-                store.unapp_pop(amark)
+                base = arena.spine_arg(amark + na - cm + rule.target_bvar)
+                arena.unapp_pop(amark)
             else:
                 if cm > 0:
                     if is_leaf(cur):
                         break
                     na = 0
                     t = cur
-                    while na < cm and store.kind(t) == KIND_APP:
-                        t = store.field_a(t)
+                    while na < cm and arena.kind(t) == KIND_APP:
+                        t = arena.field_a(t)
                         na += 1
                     if na < cm:
                         break
-                base = store.spine_arg(mark + cur_extra - 1 - rule.target_extra)
+                base = arena.spine_arg(mark + cur_extra - 1 - rule.target_extra)
             cur_extra -= rule.tail_start
             names = rule.struct_names
             indices = rule.field_indices
@@ -301,11 +301,11 @@ class _ProjMixin(object):
                 matched = True
                 continue
             res = self._emit_proj_chain(base, names, indices)
-            return store.apply_buf_rev(res, mark, cur_extra - 1)
+            return arena.apply_buf_rev(res, mark, cur_extra - 1)
         if matched:
             assert last_name is not None
-            res = store.proj(last_name, last_idx, cur)
-            return store.apply_buf_rev(res, mark, cur_extra - 1)
+            res = arena.proj(last_name, last_idx, cur)
+            return arena.apply_buf_rev(res, mark, cur_extra - 1)
         return 0
 
     def _eval_direct_ctor_proj(self, j, const, decl, cb, arg_base, m, pbase, ptop):
@@ -321,11 +321,11 @@ class _ProjMixin(object):
         raw = cb.args[idx]
         let_vals = cb.let_vals
         if let_vals is None and ptop == pbase + 1:
-            rule = cb.proj_field_rule(fidx, self.tc.declarations)
+            rule = cb.proj_field_rule(fidx, self.declarations)
             if rule is not None and rule.req_extra == 0 and rule.target_bvar >= 0:
                 self._proj_popped = 1
                 return self._emit_proj_chain(
-                    self.store.spine_arg(arg_base + rule.target_bvar),
+                    self.arena.spine_arg(arg_base + rule.target_bvar),
                     rule.struct_names, rule.field_indices,
                 )
             self._proj_popped = 1
@@ -335,7 +335,7 @@ class _ProjMixin(object):
         ckey = pack_proj_chain_key(fidxs, pbase, ptop)
         if ckey != 0:
             peel = cb.get_peel_result(
-                ckey, fidxs, ptop - (ckey & 7), ptop, self.tc.declarations,
+                ckey, fidxs, ptop - (ckey & 7), ptop, self.declarations,
             )
             raw_field = peel.raw_field
             if raw_field is None:
@@ -343,21 +343,21 @@ class _ProjMixin(object):
             popped = peel.popped
             if peel.bvar_id >= 0 and peel.bvar_id < m:
                 self._proj_popped = popped
-                return self.store.spine_arg(arg_base + peel.bvar_id)
+                return self.arena.spine_arg(arg_base + peel.bvar_id)
             cur_nlets = peel.cur_nlets
             extra = popped - 1
         else:
             cur_nlets = 0 if let_vals is None else len(let_vals)
             raw_field, cur_nlets, extra = cb._peel_ast_expr(
-                raw, cur_nlets, fidxs, pbase, ptop - 1, self.tc.declarations,
+                raw, cur_nlets, fidxs, pbase, ptop - 1, self.declarations,
             )
             popped = 1 + extra
         if extra == 0 and let_vals is None:
-            rule = cb.proj_field_rule(fidx, self.tc.declarations)
+            rule = cb.proj_field_rule(fidx, self.declarations)
             if rule is not None and rule.req_extra == 0 and rule.target_bvar >= 0:
                 self._proj_popped = 1
                 return self._emit_proj_chain(
-                    self.store.spine_arg(arg_base + rule.target_bvar),
+                    self.arena.spine_arg(arg_base + rule.target_bvar),
                     rule.struct_names, rule.field_indices,
                 )
         self._proj_popped = popped
@@ -369,9 +369,9 @@ class _ProjMixin(object):
     def _eval_delegate_ctor_proj(self, j, const, decl, cb, arg_base, m, pbase, ptop):
         """Evaluate a delegating `_CtorBody` (`Outer := Inner a_0 ... a_{k-1}`)
         using cached static projection-chain peel/mask analysis on `_CtorBody`."""
-        store = self.store
+        arena = self.arena
         fidxs = self._proj_fidxs
-        decls = self.tc.declarations
+        decls = self.declarations
         inner_decl = cb.delegate_decl
         assert inner_decl is not None
         inner_kind = inner_decl.kind
@@ -388,7 +388,7 @@ class _ProjMixin(object):
                 popped = peel.popped
                 self._proj_popped = popped
                 if peel.bvar_id >= 0 and peel.bvar_id < m:
-                    return store.spine_arg(arg_base + peel.bvar_id)
+                    return arena.spine_arg(arg_base + peel.bvar_id)
                 return self._eval_raw_field(
                     j, const, decl, cb, peel.arg_idx, raw_field,
                     popped, arg_base, m, ptop, peel.cur_nlets,
@@ -431,12 +431,12 @@ class _ProjMixin(object):
         if inner_head == 0:
             del_const = cb.delegate_const
             assert del_const is not None
-            inner_head = store.import_const_term(const, decl, del_const)
+            inner_head = arena.import_const_expr(const, decl, del_const)
             self._proj_field_cache.set(dkey, inner_head)
         inner_j = leaf_index(inner_head)
-        inner_const = store.leaves[inner_j]
+        inner_const = arena.leaves[inner_j]
         assert isinstance(inner_const, Const)
-        save_top = store._spine_top
+        save_top = arena._spine_top
         try:
             let_vals = cb.let_vals
             if let_vals is None:
@@ -453,25 +453,25 @@ class _ProjMixin(object):
                     if inner_mask < 0 or (inner_mask & (1 << bid)) != 0:
                         need_mask |= uses[inner_m - 1 - bid]
                     bid += 1
-                env_base = store._spine_top
-                store.ensure_spine_room(env_total)
-                buf = store._spine_buf
+                env_base = arena._spine_top
+                arena.ensure_spine_room(env_total)
+                buf = arena._spine_buf
                 k = 0
                 while k < m:
                     buf[env_base + nlets + k] = buf[arg_base + k]
                     k += 1
-                store._spine_top = env_base + env_total
+                arena._spine_top = env_base + env_total
                 self._eval_cb_let_vals(
                     const, decl, let_vals, need_mask, env_base, nlets, m,
                 )
-            imark = store._spine_top
-            store.ensure_spine_room(inner_m)
-            buf = store._spine_buf
+            imark = arena._spine_top
+            arena.ensure_spine_room(inner_m)
+            buf = arena._spine_buf
             k = 0
             while k < inner_m:
                 buf[imark + k] = _u32(self.h_prop)
                 k += 1
-            store._spine_top = imark + inner_m
+            arena._spine_top = imark + inner_m
             args = cb.args
             bid = 0
             while bid < inner_m:
@@ -482,28 +482,28 @@ class _ProjMixin(object):
                 if isinstance(arg_ast, BVar):
                     obid = arg_ast.id
                     if 0 <= obid < env_total:
-                        ah = store.spine_arg(env_base + obid)
+                        ah = arena.spine_arg(env_base + obid)
                     else:
-                        ah = store.bvar(obid - env_total)
+                        ah = arena.bvar(obid - env_total)
                 else:
                     if bid < 1023:
                         akey = ((j + 1) << 28) | bid
                         ah = self._proj_field_cache.get(akey, 0)
                         if ah == 0:
-                            ah = store.import_const_term(const, decl, arg_ast)
+                            ah = arena.import_const_expr(const, decl, arg_ast)
                             self._proj_field_cache.set(akey, ah)
                     else:
-                        ah = store.import_const_term(const, decl, arg_ast)
-                    if env_total > 0 and store.loose_bvar_range(ah) > 0:
+                        ah = arena.import_const_expr(const, decl, arg_ast)
+                    if env_total > 0 and arena.loose_bvar_range(ah) > 0:
                         if env_total == 1:
-                            ah = store.instantiate(
-                                ah, store.spine_arg(env_base), 0,
+                            ah = arena.instantiate(
+                                ah, arena.spine_arg(env_base), 0,
                             )
                         else:
-                            ah = store.instantiate_multi_buf(
+                            ah = arena.instantiate_multi_buf(
                                 ah, env_base, env_total, 0,
                             )
-                store._spine_buf[imark + bid] = _u32(ah)
+                arena._spine_buf[imark + bid] = _u32(ah)
                 bid += 1
             if inner_cb.delegate_const is not None:
                 return self._eval_delegate_ctor_proj(
@@ -515,7 +515,7 @@ class _ProjMixin(object):
                 imark, inner_m, pbase_eff, ptop,
             )
         finally:
-            store.unapp_pop(save_top)
+            arena.unapp_pop(save_top)
 
     def _try_lazy_ctor_proj(self, cur, head, pbase, ptop):
         """When ``cur`` is an application (or nullary leaf) of a `_LF_DELTA`
@@ -523,11 +523,11 @@ class _ProjMixin(object):
         (directly or via delegating `_CtorBody` wrappers), peel pending
         projection layers on the AST and import/instantiate only the final
         projected field and the arguments it actually depends on."""
-        store = self.store
+        arena = self.arena
         fidxs = self._proj_fidxs
         fidx = fidxs[ptop - 1]
         j = leaf_index(head)
-        const = store.leaves[j]
+        const = arena.leaves[j]
         assert isinstance(const, Const)
         decl = self._leaf_decl(head, const)
         if decl is None or len(const.levels) != len(decl.levels):
@@ -537,7 +537,7 @@ class _ProjMixin(object):
             return 0
         cb = kind._ctor_body
         if cb is None:
-            cb = init_ctor_body(kind, self.tc.declarations)
+            cb = init_ctor_body(kind, self.declarations)
         m = cb.m
         if m < 0:
             return 0
@@ -551,10 +551,10 @@ class _ProjMixin(object):
             return self._eval_direct_ctor_proj(
                 j, const, decl, cb, 0, 0, pbase, ptop,
             )
-        mark = store._spine_top
-        store.unapp_push(cur)
+        mark = arena._spine_top
+        arena.unapp_push(cur)
         try:
-            n = store._spine_top - mark
+            n = arena._spine_top - mark
             if n < m:
                 return 0
             if cb.delegate_const is not None:
@@ -571,50 +571,50 @@ class _ProjMixin(object):
                 return 0
             if idx >= nargs:
                 self._proj_popped = 1
-                return store.spine_arg(mark + (nargs + n - m - 1 - idx))
+                return arena.spine_arg(mark + (nargs + n - m - 1 - idx))
             return self._eval_direct_ctor_proj(
                 j, const, decl, cb, mark + n - m, m, pbase, ptop,
             )
         finally:
-            store.unapp_pop(mark)
+            arena.unapp_pop(mark)
 
     def try_proj(self, h, cheap_proj=False):
         """Projection of a constructor application, or 0."""
-        store = self.store
-        raw = store.field_a(h)
-        if cheap_proj or self.tc.tracer.recording:
+        arena = self.arena
+        raw = arena.field_a(h)
+        if cheap_proj or self.tracer.recording:
             if cheap_proj:
                 struct = self.whnf_core(raw, True)
             else:
                 struct = self.whnf(raw)
         else:
             if is_leaf(raw):
-                struct = _s32(store.leaf_whnf[leaf_index(raw)])
+                struct = _s32(arena.leaf_whnf[leaf_index(raw)])
             else:
-                struct = store.memo(raw, M_WHNF)
+                struct = arena.memo(raw, M_WHNF)
             if struct == 0:
-                return self._try_proj_fused(raw, store.proj_index(h))
+                return self._try_proj_fused(raw, arena.proj_index(h))
         lit = None
         if is_leaf(struct):
-            e = store.leaf(struct)
+            e = arena.leaf(struct)
             if isinstance(e, LitStr):
                 lit = e
         if lit is not None:
-            struct = self.whnf(store.import_term(lit.build_str_expr()))
-        if store.kind(struct) != KIND_APP:
+            struct = self.whnf(arena.import_expr(lit.build_str_expr()))
+        if arena.kind(struct) != KIND_APP:
             return 0
-        head = store.head(struct)
+        head = arena.head(struct)
         if (self._leaf_flags(head) & _LF_CTOR) == 0:
             return 0
-        return self._extract_ctor_field(struct, head, store.proj_index(h))
+        return self._extract_ctor_field(struct, head, arena.proj_index(h))
 
     @dont_inline
     def _try_init_simple_proj_delta(self, ch, ch_j):
-        """Populate `store.leaf_delta_body[ch_j]` on first sight inside
+        """Populate `arena.leaf_delta_body[ch_j]` on first sight inside
         `_try_proj_fused` when ``ch`` is a simple argument-picker or
         projection-wrapper definition, returning the packed tag word or 0."""
-        store = self.store
-        const = store.leaves[ch_j]
+        arena = self.arena
+        const = arena.leaves[ch_j]
         assert isinstance(const, Const)
         decl = self._leaf_decl(ch, const)
         if decl is None or len(const.levels) != len(decl.levels):
@@ -629,15 +629,15 @@ class _ProjMixin(object):
         pb = sp & 0x3FF
         if (sp & (1 << 30)) == 0:
             packed = _DB_BVAR_TAG | (pm << 32) | pb
-            store.leaf_delta_body[ch_j] = packed
+            arena.leaf_delta_body[ch_j] = packed
             return packed
         if pm >= 256:
             return 0
         sname = wk._simple_proj_name
         assert sname is not None
         fidx = (sp >> 20) & 0x3FF
-        name_id = store._name_index(sname)
-        proj_packed = store._proj_pack(name_id, fidx)
+        name_id = arena._name_index(sname)
+        proj_packed = arena._proj_pack(name_id, fidx)
         if name_id < (1 << 20) and proj_packed < (1 << 24):
             packed = (
                 _DB_PROJ_TAG
@@ -646,7 +646,7 @@ class _ProjMixin(object):
                 | (name_id << 24)
                 | proj_packed
             )
-            store.leaf_delta_body[ch_j] = packed
+            arena.leaf_delta_body[ch_j] = packed
             return packed
         return 0
 
@@ -654,7 +654,8 @@ class _ProjMixin(object):
         """Evaluate a projection (or chain of nested projections / projection
         wrappers) lazily, deferring intermediate `KIND_PROJ` materialization so
         `_try_lazy_ctor_proj` can peel nested constructor bodies on the AST."""
-        store = self.store
+        arena = self.arena
+        has_limits = self.has_limits
         pbase = self._proj_fidx_top
         ptop = pbase
         fidxs = self._proj_fidxs
@@ -668,16 +669,16 @@ class _ProjMixin(object):
         expanded_str = False
         try:
             while True:
-                if self.tc.has_limits:
-                    self.tc.tick_wall_time()
+                if has_limits:
+                    self.tick_wall_time()
                 # Peel uncached nested `KIND_PROJ` records onto `fidxs` instead
                 # of calling `whnf_core` on them and forcing intermediate ctors.
-                while store.kind(cur) == KIND_PROJ:
-                    c_whnf = store.memo(cur, M_WHNF)
+                while arena.kind(cur) == KIND_PROJ:
+                    c_whnf = arena.memo(cur, M_WHNF)
                     if c_whnf != 0:
                         cur = c_whnf
                         break
-                    c_core = store.memo(cur, M_WHNF_CORE)
+                    c_core = arena.memo(cur, M_WHNF_CORE)
                     if c_core != 0:
                         if c_core == cur:
                             return 0
@@ -687,25 +688,25 @@ class _ProjMixin(object):
                     if ptop == len(fidxs):
                         fidxs = fidxs + ([0] * len(fidxs))
                         self._proj_fidxs = fidxs
-                    fidxs[ptop] = store.proj_index(cur)
+                    fidxs[ptop] = arena.proj_index(cur)
                     ptop += 1
                     self._proj_fidx_top = ptop
-                    cur = store.field_a(cur)
+                    cur = arena.field_a(cur)
                 cached = 0
                 if cur != raw:
                     cached = (
-                        _s32(store.leaf_whnf[leaf_index(cur)])
+                        _s32(arena.leaf_whnf[leaf_index(cur)])
                         if is_leaf(cur)
-                        else store.memo(cur, M_WHNF)
+                        else arena.memo(cur, M_WHNF)
                     )
                     if cached != 0:
                         cur = cached
-                k = store.kind(cur)
+                k = arena.kind(cur)
                 if k == KIND_LET:
                     cur = self.whnf_core(cur)
                     continue
                 if k == KIND_APP:
-                    ch = store.head(cur)
+                    ch = arena.head(cur)
                     if not is_leaf(ch):
                         if cached == 0:
                             next_cur = self.whnf_core(cur)
@@ -728,9 +729,9 @@ class _ProjMixin(object):
                         if (flags & _LF_CTOR) != 0:
                             if ptop == pbase + 1 and cur != raw and not expanded_str:
                                 if is_leaf(raw):
-                                    store.leaf_whnf[leaf_index(raw)] = _u32(cur)
+                                    arena.leaf_whnf[leaf_index(raw)] = _u32(cur)
                                 else:
-                                    store.set_memo(raw, M_WHNF, cur)
+                                    arena.set_memo(raw, M_WHNF, cur)
                             fld = self._extract_ctor_field(
                                 cur, ch, self._proj_fidxs[ptop - 1],
                             )
@@ -744,7 +745,7 @@ class _ProjMixin(object):
                             continue
                         if cached == 0 and (flags & _LF_DELTA) != 0:
                             ch_j = leaf_index(ch)
-                            packed = store.leaf_delta_body[ch_j]
+                            packed = arena.leaf_delta_body[ch_j]
                             if packed == 0:
                                 packed = self._try_init_simple_proj_delta(ch, ch_j)
                             tag = packed >> _DB_TAG_SHIFT if packed > 0 else 0
@@ -755,25 +756,25 @@ class _ProjMixin(object):
                                 else:
                                     pm = (packed >> 32) & 0xFFFFFFF
                                     pb = packed & 0xFFFFFFFF
-                                fn = store.field_a(cur)
+                                fn = arena.field_a(cur)
                                 parg = 0
-                                if pm == 2 and store.kind(fn) == KIND_APP and store.field_a(fn) == ch:
-                                    parg = store.field_b(cur) if pb == 0 else store.field_b(fn)
+                                if pm == 2 and arena.kind(fn) == KIND_APP and arena.field_a(fn) == ch:
+                                    parg = arena.field_b(cur) if pb == 0 else arena.field_b(fn)
                                 elif pm == 1 and fn == ch:
-                                    parg = store.field_b(cur)
+                                    parg = arena.field_b(cur)
                                 else:
-                                    pmark = store._spine_top
-                                    store.unapp_push(cur)
-                                    if store._spine_top - pmark == pm:
-                                        parg = store.spine_arg(pmark + pb)
-                                    store.unapp_pop(pmark)
+                                    pmark = arena._spine_top
+                                    arena.unapp_push(cur)
+                                    if arena._spine_top - pmark == pm:
+                                        parg = arena.spine_arg(pmark + pb)
+                                    arena.unapp_pop(pmark)
                                 if parg != 0:
                                     if tag == 2:
                                         fidxs = self._proj_fidxs
                                         if ptop == len(fidxs):
                                             fidxs = fidxs + ([0] * len(fidxs))
                                             self._proj_fidxs = fidxs
-                                        fidxs[ptop] = store.proj_index_from_packed(packed & 0xFFFFFF)
+                                        fidxs[ptop] = arena.proj_index_from_packed(packed & 0xFFFFFF)
                                         ptop += 1
                                         self._proj_fidx_top = ptop
                                     cur = parg
@@ -805,16 +806,16 @@ class _ProjMixin(object):
                         if unfolded != 0:
                             cur = unfolded
                             continue
-                    e = store.leaf(cur)
+                    e = arena.leaf(cur)
                     if isinstance(e, LitStr):
                         expanded_str = True
-                        cur = self.whnf(store.import_term(e.build_str_expr()))
+                        cur = self.whnf(arena.import_expr(e.build_str_expr()))
                         continue
                 if ptop == pbase + 1 and not expanded_str:
                     if is_leaf(raw):
-                        store.leaf_whnf[leaf_index(raw)] = _u32(cur)
+                        arena.leaf_whnf[leaf_index(raw)] = _u32(cur)
                     else:
-                        store.set_memo(raw, M_WHNF, cur)
+                        arena.set_memo(raw, M_WHNF, cur)
                 return 0
         finally:
             self._proj_fidx_top = pbase

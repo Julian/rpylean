@@ -8,14 +8,14 @@
 # ///
 """Diagnostic profiler ("X-ray") for `rpylean`.
 
-Four complementary modes for discovering where time, TermStore records,
+Four complementary modes for discovering where time, ExprArena records,
 RPython GC heap allocations, and RPython JIT traces/bridges go:
 
   1. `native`: samples the translated `./rpylean-c` binary (via macOS `sample`)
      on one or more corpora and summarizes subsystem share, top self-time C
-     functions, and direct/Machine-level call-graph callers of hot primitives.
+     functions, and direct/KernelChecker-level call-graph callers of hot primitives.
   2. `allocs`: runs untranslated `pypy` over a declaration window `[start, end)`
-     and attributes TermStore record allocations (and optionally `cons_app`
+     and attributes ExprArena record allocations (and optionally `cons_app`
      counts) by call site, unfolded declaration + AST shape, leaf inference,
      and internal cache hit/miss rates.
   3. `gc-allocs`: attributes translated RPython GC nursery allocations by
@@ -115,6 +115,20 @@ def find_pypy_repo(explicit: Path | None) -> Path | None:
 # ---- Native sampling mode -------------------------------------------------
 
 CALLGRAPH_TARGETS = [
+    "pypy_g_ExprArena_cons_app",
+    "pypy_g_ExprArena__cons_app_miss",
+    "pypy_g_ExprArena__cons_app_wide",
+    "pypy_g_ExprArena__import_with_levels",
+    "pypy_g_ExprArena__import_rec",
+    "pypy_g_ExprArena__import_fvars_rec",
+    "pypy_g_ExprArena__import_const_subst_rec",
+    "pypy_g_ExprArena__inst_multi_buf_d0",
+    "pypy_g_ExprArena__inst_multi_buf_closed",
+    "pypy_g_ExprArena__inst_multi_rev_d0",
+    "pypy_g_ExprArena__inst_multi_rev_closed",
+    "pypy_g_ExprArena__inst_d0",
+    "pypy_g_KernelChecker__infer_app",
+    "pypy_g_KernelChecker_try_unfold_head",
     "pypy_g_TermStore_cons_app",
     "pypy_g_TermStore__cons_app_miss",
     "pypy_g_TermStore__cons_app_wide",
@@ -140,13 +154,13 @@ def _short_sym(sym: str) -> str:
 
 def _classify_sym(sym: str) -> str:
     s = _short_sym(sym)
-    if any(k in s for k in ("_import", "import_term", "import_const", "leaf_for", "_const_leaf", "_new_leaf", "_subst_level")):
+    if any(k in s for k in ("_import", "import_term", "import_expr", "import_const", "leaf_for", "_const_leaf", "_new_leaf", "_subst_level")):
         return "Import"
     if any(k in s for k in ("_inst", "instantiate", "bind_fvar", "shift")):
         return "Instantiate / Subst"
-    if any(k in s for k in ("cons_app", "cons_general", "_new_rec", "unapp_push", "TermStore_head", "IntMap", "IntSet", "PairMap", "U32Map")):
-        return "Store / Tables"
-    if any(k in s for k in ("infer", "_ensure_sort", "check_value", "_check_value", "_check_leaf")):
+    if any(k in s for k in ("cons_app", "cons_general", "_new_rec", "unapp_push", "TermStore_head", "ExprArena_head", "IntMap", "IntSet", "PairMap", "U32Map")):
+        return "Arena / Tables"
+    if any(k in s for k in ("infer", "_ensure_sort", "check_value", "_check_value", "_check_leaf", "check_reference", "check_level")):
         return "Infer / Check"
     if any(k in s for k in ("def_eq", "_proj_lazy", "_try_lazy_delta", "_find", "_union")):
         return "DefEq"
@@ -155,9 +169,10 @@ def _classify_sym(sym: str) -> str:
     if any(k in s for k in (
         "portal", "handle_jitexception", "execute_nonspec", "MetaInterp", "Blackhole",
         "Jit", "Assembler", "Regalloc", "OptHeap", "Optimizer_", "eval_whnf",
-        "eval_closed_scalar", "CodeCache", "compile_handle", "dispatch_loop",
+        "eval_closed_scalar", "ScalarVM", "CodeCache", "compile_handle", "compile_expr_id",
+        "dispatch_loop",
     )):
-        return "JIT / Eval"
+        return "JIT / ScalarVM"
     if any(k in s for k in ("parse", "prescan", "read_", "EnvironmentBuilder", "Stream", "FDFile", "read")):
         return "Parser / IO"
     if any(k in s for k in (
@@ -207,7 +222,8 @@ def _parse_sample_output(txt: str) -> tuple[int, list[tuple[str, int]], dict[str
                     direct_callers[fn][caller] += cnt
                 for _, _, pfn in reversed(stack):
                     if (
-                        pfn.startswith("pypy_g_Machine_")
+                        pfn.startswith("pypy_g_KernelChecker_")
+                        or pfn.startswith("pypy_g_Machine_")
                         or pfn.startswith("pypy_g_Environment")
                         or pfn.startswith("pypy_g_W_")
                         or pfn.startswith("pypy_g_Expr_")
@@ -311,7 +327,7 @@ def _run_native_sample(binary: Path, corpus_name: str, corpus_path: Path, top_n:
     cg_tbl.add_column("Target", style="bold magenta", no_wrap=True)
     cg_tbl.add_column("Incl", justify="right", no_wrap=True)
     cg_tbl.add_column("Top Direct Callers")
-    cg_tbl.add_column("Top Machine Callers")
+    cg_tbl.add_column("Top Checker Callers")
     for target in CALLGRAPH_TARGETS:
         dc = direct_callers.get(target)
         if not dc:
@@ -351,7 +367,7 @@ from rpylean.objects import (
     App, Const, Constructor, Definition, Lambda, Let,
     Proj, Recursor,
 )
-from rpylean.machine import TermStore, Machine, is_leaf, leaf_index
+from rpylean.kernel import ExprArena, KernelChecker, is_leaf, leaf_index
 
 stream = open_file_as_stream(corpus_path)
 parser.validate_export_metadata(stream)
@@ -364,18 +380,18 @@ actual_end = len(decls) if end <= 0 or end > len(decls) else end
 
 cons_app_cnt = [0]
 if count_cons_app:
-    orig_cons_app = TermStore.cons_app
+    orig_cons_app = ExprArena.cons_app
     def wrap_cons_app(self, fn, arg):
         cons_app_cnt[0] += 1
         return orig_cons_app(self, fn, arg)
-    TermStore.cons_app = wrap_cons_app
+    ExprArena.cons_app = wrap_cons_app
 
 total_recs_reset = [0]
-orig_reset = TermStore.reset
+orig_reset = ExprArena.reset
 def wrap_reset(self):
     total_recs_reset[0] += self.nrecs
     return orig_reset(self)
-TermStore.reset = wrap_reset
+ExprArena.reset = wrap_reset
 
 op_stats = {}
 def record_op(cat, caller, da, dr):
@@ -388,8 +404,8 @@ def record_op(cat, caller, da, dr):
         v[1] += da
         v[2] += dr
 
-def hook_store_op(method_name, cat):
-    orig = getattr(TermStore, method_name, None)
+def hook_arena_op(method_name, cat):
+    orig = getattr(ExprArena, method_name, None)
     if orig is None:
         return
     def wrapped(self, *args, **kw):
@@ -400,35 +416,35 @@ def hook_store_op(method_name, cat):
         res = orig(self, *args, **kw)
         record_op(cat, caller, cons_app_cnt[0] - c0, self.nrecs - r0)
         return res
-    setattr(TermStore, method_name, wrapped)
+    setattr(ExprArena, method_name, wrapped)
 
 for mname, cat in [
-    ("import_term", "import_term"),
-    ("import_term_fvars", "import_fvars"),
-    ("import_const_term", "import_const"),
+    ("import_expr", "import_expr"),
+    ("import_expr_fvars", "import_fvars"),
+    ("import_const_expr", "import_const"),
     ("import_const_subst_buf", "import_const_subst"),
     ("instantiate_multi_buf", "inst_multi_buf"),
     ("instantiate_multi_rev", "inst_multi_rev"),
     ("instantiate", "instantiate"),
 ]:
-    hook_store_op(mname, cat)
+    hook_arena_op(mname, cat)
 
 # Hook _infer_leaf
 infer_leaf_totals = {"true": [0, 0, 0], "false": [0, 0, 0]}
 infer_leaf_decls = {}
-orig_il = getattr(Machine, "_infer_leaf", None)
+orig_il = getattr(KernelChecker, "_infer_leaf", None)
 if orig_il is not None:
     def wrap_il(self, h, check):
         c0 = cons_app_cnt[0]
-        r0 = self.store.nrecs
+        r0 = self.arena.nrecs
         res = orig_il(self, h, check)
         da = cons_app_cnt[0] - c0
-        dr = self.store.nrecs - r0
+        dr = self.arena.nrecs - r0
         tk = "true" if check else "false"
         infer_leaf_totals[tk][0] += 1
         infer_leaf_totals[tk][1] += da
         infer_leaf_totals[tk][2] += dr
-        e = self.store.leaves[leaf_index(h)]
+        e = self.arena.leaves[leaf_index(h)]
         if isinstance(e, Const):
             dk = tk + "|" + e.name.str()
             v = infer_leaf_decls.get(dk)
@@ -437,7 +453,7 @@ if orig_il is not None:
             else:
                 v[0] += 1; v[1] += da; v[2] += dr
         return res
-    Machine._infer_leaf = wrap_il
+    KernelChecker._infer_leaf = wrap_il
 
 # Hook _try_unfold_app_miss
 def shape_of_def(d, declarations):
@@ -472,26 +488,26 @@ def shape_of_def(d, declarations):
 
 unfold_by_caller = {}
 unfold_by_decl = {}
-orig_unf = getattr(Machine, "_try_unfold_app_miss", None)
+orig_unf = getattr(KernelChecker, "_try_unfold_app_miss", None)
 if orig_unf is not None:
     def wrap_unf(self, h):
         c0 = cons_app_cnt[0]
-        r0 = self.store.nrecs
+        r0 = self.arena.nrecs
         f = sys._getframe(1)
         f2 = f.f_back
         caller = "%s<-%s" % (f.f_code.co_name, f2.f_code.co_name if f2 else "?")
         res = orig_unf(self, h)
         if res != 0:
             da = cons_app_cnt[0] - c0
-            dr = self.store.nrecs - r0
-            hd = self.store.head(h)
+            dr = self.arena.nrecs - r0
+            hd = self.arena.head(h)
             nm = "?"
             sh = "other"
             if is_leaf(hd):
-                e = self.store.leaves[leaf_index(hd)]
+                e = self.arena.leaves[leaf_index(hd)]
                 if isinstance(e, Const):
                     nm = e.name.str()
-                    sh = shape_of_def(find_decl(self.tc.declarations, e.name), self.tc.declarations)
+                    sh = shape_of_def(find_decl(self.declarations, e.name), self.declarations)
             ck = caller + "|" + sh
             v = unfold_by_caller.get(ck)
             if v is None: unfold_by_caller[ck] = [1, da, dr]
@@ -501,7 +517,7 @@ if orig_unf is not None:
             if v2 is None: unfold_by_decl[dk] = [1, da, dr]
             else: v2[0] += 1; v2[1] += da; v2[2] += dr
         return res
-    Machine._try_unfold_app_miss = wrap_unf
+    KernelChecker._try_unfold_app_miss = wrap_unf
 
 # Cache counters
 caches = {
@@ -511,16 +527,16 @@ caches = {
     "proj_cache_hit": 0, "proj_cache_miss": 0,
 }
 
-orig_ie = getattr(TermStore, "inst_eq_buf", None)
+orig_ie = getattr(ExprArena, "inst_eq_buf", None)
 if orig_ie is not None:
     def wrap_ie(self, pat, s, n, target):
         ok = orig_ie(self, pat, s, n, target)
         if ok: caches["inst_eq_hit"] += 1
         else: caches["inst_eq_miss"] += 1
         return ok
-    TermStore.inst_eq_buf = wrap_ie
+    ExprArena.inst_eq_buf = wrap_ie
 
-orig_iwl = getattr(TermStore, "_import_with_levels", None)
+orig_iwl = getattr(ExprArena, "_import_with_levels", None)
 if orig_iwl is not None:
     def wrap_iwl(self, e, params, clevels, lgen, rdepth):
         if e.has_level_param():
@@ -529,9 +545,9 @@ if orig_iwl is not None:
             elif g == 0: caches["iwl_lgen_zero"] += 1
             else: caches["iwl_lgen_evict"] += 1
         return orig_iwl(self, e, params, clevels, lgen, rdepth)
-    TermStore._import_with_levels = wrap_iwl
+    ExprArena._import_with_levels = wrap_iwl
 
-orig_tf = getattr(Machine, "_top_fvar", None)
+orig_tf = getattr(KernelChecker, "_top_fvar", None)
 if orig_tf is not None:
     def wrap_tf(self, idx, binder, dom):
         s0 = self._top_fvars.size
@@ -539,20 +555,20 @@ if orig_tf is not None:
         if self._top_fvars.size == s0: caches["top_fvar_hit"] += 1
         else: caches["top_fvar_miss"] += 1
         return r
-    Machine._top_fvar = wrap_tf
+    KernelChecker._top_fvar = wrap_tf
 
-orig_ipf = getattr(Machine, "_import_proj_field", None)
+orig_ipf = getattr(KernelChecker, "_import_proj_field", None)
 if orig_ipf is not None:
     def wrap_ipf(self, j, popped, fidxs, ptop, const, decl, raw_field):
         s0 = self._proj_field_cache.size
-        r0 = self.store.nrecs
+        r0 = self.arena.nrecs
         r = orig_ipf(self, j, popped, fidxs, ptop, const, decl, raw_field)
-        if self._proj_field_cache.size == s0 and self.store.nrecs == r0:
+        if self._proj_field_cache.size == s0 and self.arena.nrecs == r0:
             caches["proj_cache_hit"] += 1
         else:
             caches["proj_cache_miss"] += 1
         return r
-    Machine._import_proj_field = wrap_ipf
+    KernelChecker._import_proj_field = wrap_ipf
 
 checked = 0
 errors = []
@@ -564,9 +580,9 @@ for d in decls[start:actual_end]:
         if len(errors) >= 5:
             break
 
-from rpylean.machine import _SPARE
-if _SPARE.machine is not None:
-    total_recs_reset[0] += _SPARE.machine.store.nrecs
+from rpylean.kernel import _SPARE
+if _SPARE.checker is not None:
+    total_recs_reset[0] += _SPARE.checker.arena.nrecs
 
 payload = {
     "total_decls": len(decls),
@@ -1224,7 +1240,7 @@ def native(
 @click.option(
     "--count-cons-app",
     is_flag=True,
-    help="Also hook every TermStore.cons_app call (more detail, ~5x slower).",
+    help="Also hook every ExprArena.cons_app call (more detail, ~5x slower).",
 )
 @click.option("--top", default=20, show_default=True, help="Rows per table.")
 @click.option("--tests-dir", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)

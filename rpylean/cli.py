@@ -14,7 +14,7 @@ from rpython.rlib.rdynload import DLOpenError
 from rpython.rlib.streamio import fdopen_as_stream, open_file_as_stream
 
 from rpylean import _format, parser
-from rpylean._checker import _BaseChecker, _CheckRun
+from rpylean._runner import _BaseRunner, _CheckRun
 from rpylean._lookup import Resolver, using_resolver
 from rpylean._pretty import decl_tokens
 from rpylean._rlib import rgcstats, rsignal
@@ -1124,7 +1124,7 @@ class _FFICollector(_FFICollectorBase):
 
     def _should_skip(self, decl):
         return (
-            isinstance(self.checker, _BaseChecker)
+            isinstance(self.checker, _BaseRunner)
             and self.checker._should_skip(decl)
         )
 
@@ -1140,7 +1140,7 @@ class _FFICollector(_FFICollectorBase):
             decl = declarations[name]
         else:
             self.env.register_declaration(decl, ordered=False)
-        if name in self.skipped and isinstance(self.checker, _BaseChecker):
+        if name in self.skipped and isinstance(self.checker, _BaseRunner):
             # Avoid double-counting `n_seen` when a previously-skipped local
             # decl is later checked as a transitive dependency.
             self.checker.n_seen -= 1
@@ -1151,7 +1151,7 @@ class _FFICollector(_FFICollectorBase):
         if self._should_skip(decl):
             self.skipped[decl.name] = True
             return self.checker.on_declaration(decl)
-        if decl.name in self.skipped and isinstance(self.checker, _BaseChecker):
+        if decl.name in self.skipped and isinstance(self.checker, _BaseRunner):
             self.checker.n_seen -= 1
         self.checked[decl.name] = True
         return self.checker.on_declaration(decl)

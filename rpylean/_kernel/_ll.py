@@ -1,6 +1,6 @@
 """
 Low-level handle layout, unmanaged C array primitives, level helpers,
-COW caches, and open-addressed hash tables for `rpylean._machine`.
+COW caches, and open-addressed hash tables for `rpylean._kernel`.
 """
 
 from rpython.rlib.objectmodel import (
@@ -45,16 +45,16 @@ from rpylean.objects import (
 
 INVALID = 0
 
-#: Shared placeholder binder used by `TermStore` / `Machine` during warm
+#: Shared placeholder binder used by `ExprArena` / `KernelChecker` during warm
 #: checking (`record_nodes=False`), where binder names and styles do not affect
 #: soundness and any error re-checks cold with `record_nodes=True` for exact
-#: diagnostics. Keeps `TermStore.infos` and `store.leaves` from pinning dead
+#: diagnostics. Keeps `ExprArena.infos` and `store.leaves` from pinning dead
 #: theorem AST subtrees across warm epochs.
 _ANON_BINDER = Binder.default(Name.ANONYMOUS, PROP)
 
-#: Shared sentinel `FVar` stored in `TermStore.leaves` for anonymous binder
+#: Shared sentinel `FVar` stored in `ExprArena.leaves` for anonymous binder
 #: openings when `record_nodes=False`, avoiding per-binder `FVar` allocations
-#: and `_fvar_uid` hash insertions; `export_term` lazily materializes a unique
+#: and `_fvar_uid` hash insertions; `export_expr` lazily materializes a unique
 #: `FVar` if ever exported.
 _ANON_FVAR = FVar(_ANON_BINDER)
 
@@ -75,12 +75,12 @@ def rec_index(h):
 
 
 @always_inline
-def rec_handle(i):
+def rec_id(i):
     return (i + 1) << 1
 
 
 @always_inline
-def leaf_handle(j):
+def leaf_id(j):
     return (j << 1) | 1
 
 
@@ -188,7 +188,7 @@ _LGEN_MASK = _LGEN_SIZE - 1
 
 
 @dont_inline
-def _check_stack_store(label):
+def _check_stack_arena(label):
     if stack_almost_full():
         raise DeepRecursion(label)
 
@@ -319,19 +319,19 @@ _LF_QUOT_MK = 4096
 _LF_FVAR_OPEN = 8192
 _LF_HINT_SHIFT = 16
 _LF_HINT_OVF = 65535
-#: Tag bits (60..61) of `TermStore.leaf_delta_body[j]` for fast unfolds that
-#: bypass `import_const_term` and `instantiate`:
+#: Tag bits (60..61) of `ExprArena.leaf_delta_body[j]` for fast unfolds that
+#: bypass `import_const_expr` and `instantiate`:
 #:   0 = generic stripped body `(arity << 32) | body_handle`
 #:   1 = identity/arg-picker `λ... => BVar(b)`: `_DB_BVAR_TAG | (m << 32) | b`
 #:   2 = projection `λ... => Proj(S, idx, BVar(b))`:
 #:       `_DB_PROJ_TAG | (m << 52) | (b << 44) | (name_id << 24) | proj_packed`
 #:   3 = seen once via fused AST-subst unfold (`_DB_SEEN_TAG`); a second
-#:       unfold promotes the stripped body into `TermStore`.
+#:       unfold promotes the stripped body into `ExprArena`.
 _DB_TAG_SHIFT = 60
 _DB_BVAR_TAG = 1 << 60
 _DB_PROJ_TAG = 2 << 60
 _DB_SEEN_TAG = 3 << 60
-_STORE_KEEP_CAP = 1 << 18
+_ARENA_KEEP_CAP = 1 << 18
 _WARM_MAX_RECS = 196608
 _WARM_MAX_LEAVES = 1 << 16
 _WARM_MAX_EQV = 1 << 17
@@ -342,18 +342,18 @@ _WARM_MAX_FAILED = 1 << 17
 #: `LevelParam`s, and `decl.index < current.index`. Valid across all
 #: subsequent monotonic warm declarations even after `check_gen` bumps.
 _CHECKED_PERM = 0x7FFFFFFF
-#: Sentinels stored in `TermStore.leaf_infer[j]` while a `Const` leaf stays
+#: Sentinels stored in `ExprArena.leaf_infer[j]` while a `Const` leaf stays
 #: on the AST-direct `_infer_app` path. Constants used <= 2 times per warm
 #: epoch never import their `decl.type` (`KIND_FORALL` wrappers and matched
 #: binder domains), while the 3rd application promotes the constant into
-#: `TermStore` for flat `u32` checking and `_infer_app_expected_pat` reuse.
+#: `ExprArena` for flat `u32` checking and `_infer_app_expected_pat` reuse.
 #: Values in `[0x7FFFFFF0 .. 0x7FFFFFFF]` are reserved sentinels (well above
 #: any valid handle `< 2^25`). `_proj_field_cache` also uses `_LEAF_INFER_SEEN`.
 _LEAF_INFER_SEEN = 0x7FFFFFF0
 _LEAF_INFER_PROMOTE = 0x7FFFFFF1
 
 #: Worker-private 4-way set-associative caches for COW-free parallel checking
-#: (`TermStore._cow_mode`), replacing intrusive `Expr._cache` writes so
+#: (`ExprArena._cow_mode`), replacing intrusive `Expr._cache` writes so
 #: forked workers never dirty shared parent heap pages.
 _COW_P_CAP = 1 << 17
 _COW_P_SET_MASK = _COW_P_CAP - 4

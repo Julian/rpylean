@@ -1,5 +1,6 @@
 """
-`TermStore`: hash-consed record arena, leaf table, spines, and mixin assembly.
+`ExprArena`: packed raw-memory `Expr` scratchpad, hash-consing tables, leaf
+table, parallel SoA memo arrays, and `Expr <-> ExprId` boundary mixins.
 """
 
 from rpython.rlib.objectmodel import (
@@ -25,8 +26,8 @@ from rpylean.objects import (
     name_dict,
 )
 
-from rpylean._machine._import import _ImportMixin, _install_import_family
-from rpylean._machine._ll import (
+from rpylean._kernel._import import _ImportMixin, _install_import_family
+from rpylean._kernel._ll import (
     F_A,
     F_B,
     F_INFO,
@@ -63,7 +64,7 @@ from rpylean._machine._ll import (
     _PROJ_SHIFT,
     _SIGNED_ARRAY,
     _SIZE_SHIFT,
-    _STORE_KEEP_CAP,
+    _ARENA_KEEP_CAP,
     _TABLE_SLOT_MASK,
     _TABLE_TAG_MASK,
     _U32_ARRAY,
@@ -88,24 +89,24 @@ from rpylean._machine._ll import (
     _zero_u32,
     _zero_words,
     is_leaf,
-    leaf_handle,
+    leaf_id,
     leaf_index,
-    rec_handle,
+    rec_id,
     rec_index,
 )
-from rpylean._machine._pateq import (
+from rpylean._kernel._pateq import (
     _PatEqMixin,
     _install_ast_inst_eq,
     _install_inst_eq_family,
 )
-from rpylean._machine._subst import (
+from rpylean._kernel._subst import (
     _SubstMixin,
     _install_bind_fvar_family,
     _install_inst_family,
 )
 
 
-class TermStore(object):
+class ExprArena(object):
     """
     The record arena for one declaration's check: records, the consing
     table over them, the leaf table, and the memoised boundary to and
@@ -125,7 +126,7 @@ class TermStore(object):
         'nleaves', 'leaf_cap',
         'infos', 'ninfos', 'names', 'nnames', '_name_ids', '_proj_overflow',
         '_bvar_arr', '_bvar_max', '_bvar_leaves', '_fvar_uid', '_content_head',
-        '_store_gen', '_import_spine', '_import_spine_len',
+        '_arena_gen', '_import_spine', '_import_spine_len',
         '_fvar_gens', '_fvar_gens_len', '_fvar_base_gen', '_fvar_multi',
         '_cs_gens', '_cs_gens_len', '_cs_base_gen', '_cs_multi',
         '_cs_params', '_cs_clevels', '_cs_has_lp', '_cs_lgen',
@@ -144,7 +145,7 @@ class TermStore(object):
     import_from_mixin(_PatEqMixin)
     import_from_mixin(_ImportMixin)
 
-    def __init__(self, tc=None, capacity=1 << 14):
+    def __init__(self, capacity=1 << 14, cow_mode=False):
         cap = 1
         while cap < capacity:
             cap <<= 1
@@ -176,12 +177,12 @@ class TermStore(object):
         self._bvar_arr = _alloc_words(_BVAR_ARR_LEN)
         self._bvar_max = 0
         #: Per-store `FVar._uid -> leaf handle` map (preserves FVar identity
-        #: even when multiple `TermStore`s coexist).
+        #: even when multiple `ExprArena`s coexist).
         self._fvar_uid = U32Map(1 << 8, keep_cap=1 << 12)
         #: `(e.hash() & 0x7FFFFFFF or 1) -> first canonical leaf handle`.
         self._content_head = U32Map(1 << 11, keep_cap=1 << 15)
         #: Unique generation tag stamping `Expr._cache` for this store epoch.
-        self._store_gen = _next_cache_gen()
+        self._arena_gen = _next_cache_gen()
         self._import_spine = [None] * 64
         self._import_spine_len = 0
         self._fvar_gens = [0] * 64
@@ -244,8 +245,14 @@ class TermStore(object):
         self._cow_mode = False
         self._cow_p = None
         self._cow_t = None
-        if tc is not None and tc.env.cow_mode:
+        if cow_mode:
             self._enable_cow_mode()
+
+    def set_cow_mode(self, enabled):
+        if enabled:
+            self._enable_cow_mode()
+        else:
+            self._cow_mode = False
 
     @dont_inline
     def _enable_cow_mode(self):
@@ -266,7 +273,7 @@ class TermStore(object):
         self.recs = _alloc_u32_uninit(cap << 2)
         self.memos = _alloc_u32(cap * MEMO_SLOTS)
         #: record index -> 1 + its index in `nodes`, or 0: lazily allocated
-        #: only when `record_nodes` or `export_term` actually records a node.
+        #: only when `record_nodes` or `export_expr` actually records a node.
         self.rec_node = lltype.nullptr(_U32_ARRAY)
         self._rec_node_dirty = False
         #: Single-word generation-stamped scratch memo for one-shot
@@ -419,7 +426,7 @@ class TermStore(object):
         What is cleared is what was used, not what there is room for.
         """
         n = self.nrecs
-        keep_cap = _STORE_KEEP_CAP if _STORE_KEEP_CAP >= self.initial_cap else self.initial_cap
+        keep_cap = _ARENA_KEEP_CAP if _ARENA_KEEP_CAP >= self.initial_cap else self.initial_cap
         if (self._app_limit == 0
                 or self._other_limit == 0
                 or self.cap > keep_cap
@@ -471,7 +478,7 @@ class TermStore(object):
             self._bvar_max = 0
         self._fvar_uid.clear()
         self._content_head.clear()
-        self._store_gen = _next_cache_gen()
+        self._arena_gen = _next_cache_gen()
         self.clear_fvar_gens()
         self._clear_cs_state()
         if self._lgen1_dirty:
@@ -784,7 +791,7 @@ class TermStore(object):
             self._rehash_apps()
         else:
             self.app_table[i] = (pair << 21) | (idx + 1)
-        return rec_handle(idx)
+        return rec_id(idx)
 
     @dont_inline
     def _rebuild_app_wide(self, wcap):
@@ -802,7 +809,7 @@ class TermStore(object):
                     i = (i + 1) & wmask
                 p = i << 1
                 app_wide[p] = key
-                app_wide[p + 1] = rec_handle(idx)
+                app_wide[p + 1] = rec_id(idx)
             idx += 1
         self.app_wide = app_wide
         self.app_wide_mask = wmask
@@ -882,7 +889,7 @@ class TermStore(object):
         recs[base + F_B] = _u32(arg)
         recs[base + F_INFO] = _u32(sz << _SIZE_SHIFT)
         self.nrecs = idx + 1
-        h = rec_handle(idx)
+        h = rec_id(idx)
         napps = self.napps + 1
         self.napps = napps
         if napps * 2 > self.app_wide_mask + 1:
@@ -962,7 +969,7 @@ class TermStore(object):
             self._rehash()
         else:
             self.table[i] = (key << 20) | (idx + 1)
-        return rec_handle(idx)
+        return rec_id(idx)
 
     @dont_inline
     def _rebuild_other_wide(self, cap):
@@ -1015,7 +1022,7 @@ class TermStore(object):
                 if ((_s32(recs[base]) & _KIND_MASK) == kind
                         and _s32(recs[base + F_A]) == a
                         and _s32(recs[base + F_B]) == b):
-                    return rec_handle(slot - 1)
+                    return rec_id(slot - 1)
             i = (i + 1) & tmask
         idx = self.nrecs
         self._append_general_rec(idx, kind, a, b, info, binder)
@@ -1025,7 +1032,7 @@ class TermStore(object):
             self._rebuild_other_wide((tmask + 1) * 2)
         else:
             table[i] = (tag << 32) | (idx + 1)
-        return rec_handle(idx)
+        return rec_id(idx)
 
     def _grow_records(self):
         n = self.nrecs
@@ -1243,7 +1250,7 @@ class TermStore(object):
             0 if e.__class__ is Const else _LF_CLASSIFIED,
         )
         self.nleaves = j + 1
-        return leaf_handle(j)
+        return leaf_id(j)
 
     def bvar(self, id):
         if 0 <= id < _BVAR_ARR_LEN:
@@ -1289,18 +1296,18 @@ class TermStore(object):
         return self._bvar_leaf_slow(e)
 
     @dont_inline
-    def _cached_handle_cow(self, e):
-        gen = self._store_gen
+    def _cached_id_cow(self, e):
+        gen = self._arena_gen
         cow_p = self._cow_p
         assert cow_p is not None
         return cow_p.get(e, gen, gen)
 
-    def cached_handle(self, e):
-        """Return the cached handle for ``e`` at `_store_gen`, or 0."""
+    def cached_id(self, e):
+        """Return the cached handle for ``e`` at `_arena_gen`, or 0."""
         if self._cow_mode:
-            return self._cached_handle_cow(e)
+            return self._cached_id_cow(e)
         c = e._cache
-        if (c >> 32) == self._store_gen:
+        if (c >> 32) == self._arena_gen:
             return c & _TABLE_SLOT_MASK
         return 0
 
@@ -1308,7 +1315,7 @@ class TermStore(object):
     def has_fvar_leaf(self, fvar):
         """Whether the free variable ``fvar`` already has a leaf."""
         assert isinstance(fvar, FVar)
-        if not self._cow_mode and (fvar._cache >> 32) == self._store_gen:
+        if not self._cow_mode and (fvar._cache >> 32) == self._arena_gen:
             return True
         return self._fvar_uid.get(fvar._uid, 0) != 0
 
@@ -1317,7 +1324,7 @@ class TermStore(object):
         assert isinstance(fvar, FVar)
         h = self._new_leaf(fvar)
         self._fvar_uid.set(fvar._uid, h)
-        gen = self._store_gen
+        gen = self._arena_gen
         if gen > 0 and not self._cow_mode:
             fvar._cache = (gen << 32) | h
         return h
@@ -1334,7 +1341,7 @@ class TermStore(object):
         self.leaf_meta[j] = _u32(1)
         self.leaf_head_kind[j] = _u32(_LF_CLASSIFIED)
         self.nleaves = j + 1
-        return leaf_handle(j)
+        return leaf_id(j)
 
     def leaf_for(self, e):
         """
@@ -1344,7 +1351,7 @@ class TermStore(object):
         """
         if e.__class__ is BVar:
             return self._bvar_leaf_fast(e)
-        gen = self._store_gen
+        gen = self._arena_gen
         c = e._cache
         if (c >> 32) == gen:
             return c & _TABLE_SLOT_MASK
@@ -1384,7 +1391,7 @@ class TermStore(object):
                 new_lvls[i] = nl
             i += 1
         leaf_e = e.name.const(new_lvls) if new_lvls is not None else e
-        h = self.cached_handle(leaf_e)
+        h = self.cached_id(leaf_e)
         if h != 0:
             return h
         return self.leaf_for(leaf_e)
@@ -1513,8 +1520,8 @@ class TermStore(object):
         return None
 
 
-def _install_const_leaf_probes(store_cls):
-    """Import-time factory installing `_const_leaf1..4` onto `TermStore`."""
+def _install_const_leaf_probes(arena_cls):
+    """Import-time factory installing `_const_leaf1..4` onto `ExprArena`."""
     @always_inline
     def _norm_lvl(l):
         nl = l._normal
@@ -1590,17 +1597,17 @@ def _install_const_leaf_probes(store_cls):
             return cur
         return self._const_leaf4_miss(name, nl0, nl1, nl2, nl3)
 
-    store_cls._const_leaf1 = _const_leaf1
-    store_cls._const_leaf2 = _const_leaf2
-    store_cls._const_leaf3 = _const_leaf3
-    store_cls._const_leaf4 = _const_leaf4
+    arena_cls._const_leaf1 = _const_leaf1
+    arena_cls._const_leaf2 = _const_leaf2
+    arena_cls._const_leaf3 = _const_leaf3
+    arena_cls._const_leaf4 = _const_leaf4
 
 
-_install_const_leaf_probes(TermStore)
-_install_import_family(TermStore, False)
-_install_import_family(TermStore, True)
-_install_ast_inst_eq(TermStore, False)
-_install_ast_inst_eq(TermStore, True)
-_install_inst_eq_family(TermStore)
-_install_inst_family(TermStore)
-_install_bind_fvar_family(TermStore)
+_install_const_leaf_probes(ExprArena)
+_install_import_family(ExprArena, False)
+_install_import_family(ExprArena, True)
+_install_ast_inst_eq(ExprArena, False)
+_install_ast_inst_eq(ExprArena, True)
+_install_inst_eq_family(ExprArena)
+_install_inst_family(ExprArena)
+_install_bind_fvar_family(ExprArena)

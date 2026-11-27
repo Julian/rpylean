@@ -389,7 +389,7 @@ class Expr(_Item):
     _attrs_ = ['_packed', '_cache']
     _immutable_fields_ = ['_packed']
     #: Intrusive generation-stamped handle cache `(gen << 32) | handle` for
-    #: `TermStore.import_term`, `leaf_for`, and `_import_with_levels` (0 = empty).
+    #: `ExprArena.import_expr`, `leaf_for`, and `_import_with_levels` (0 = empty).
     _cache = 0
 
     @always_inline

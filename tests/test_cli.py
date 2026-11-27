@@ -3,8 +3,8 @@ import os
 import threading
 
 from rpylean import exporter
-from rpylean._checker import (
-    MIN_FORK_DECLS, _DeclChunkRunner, _ParallelChecker, _parse_bytes,
+from rpylean._runner import (
+    MIN_FORK_DECLS, _DeclChunkRunner, _ParallelRunner, _parse_bytes,
     _parse_seconds, _write_progress_heap_dump,
 )
 from rpylean._printers import Printer, _HEAT_LEVELS, _heat_level
@@ -701,7 +701,7 @@ class TestCheckCLI(object):
         assert _module_name_from_path("a?b.lean") == "_stdin"
 
     def test_ffi_collector_skipped_then_dep_checked_no_double_n_seen(self):
-        from rpylean._checker import _StreamingChecker
+        from rpylean._runner import _StreamingRunner
         from rpylean.cli import _FFICollector
 
         A = Name.simple("A")
@@ -711,7 +711,7 @@ class TestCheckCLI(object):
         decl_b = B.axiom(type=TYPE)
         outw = BufferTokenWriter()
         errw = BufferTokenWriter()
-        checker = _StreamingChecker(
+        checker = _StreamingRunner(
             env=env, stdoutw=outw, stderrw=errw, printer=None,
             slow_secs=-1.0, filter_match="B", filter_names=None,
             abort_at=0, break_at=None,
@@ -1238,7 +1238,7 @@ class TestShortOptionsAndJobs(object):
         export.write(src.to_export_str())
         env = Environment()
         stdoutw, stderrw = BufferTokenWriter(), BufferTokenWriter()
-        checker = _ParallelChecker(
+        checker = _ParallelRunner(
             env=env,
             stdoutw=stdoutw,
             stderrw=stderrw,
@@ -1302,7 +1302,7 @@ class TestShortOptionsAndJobs(object):
 
     def test_cow_mode_never_mutates_expr_cache(self):
         from rpylean.objects import App, BVar
-        from rpylean.machine import reset_spare
+        from rpylean.kernel import reset_spare
 
         reset_spare()
         u = Name.simple("u")

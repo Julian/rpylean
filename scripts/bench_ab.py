@@ -110,9 +110,28 @@ STATS_KEYS = (
     "def_eq eqv",
     "def_eq proof-irrel",
     "def_eq identity",
+    "max per decl:",
+    "k-like fired/bail",
+    "whnf steps:",
     "beta reductions:",
     "iota fires:",
     "delta unfolds:",
+    "native nat reductions:",
+)
+
+STATS_PARITY_PREFIXES = (
+    "def_eq calls:",
+    "def_eq false:",
+    "def_eq eqv hits:",
+    "def_eq proof-irrelevance hits:",
+    "def_eq identity hits:",
+    "max per decl:",
+    "k-like fired/bail",
+    "whnf steps:",
+    "beta reductions:",
+    "iota fires:",
+    "delta unfolds:",
+    "native nat reductions:",
 )
 
 _term = shutil.get_terminal_size((184, 25))
@@ -690,6 +709,101 @@ def style_gc_delta(old_p: int | None, new_p: int | None, old_a: int | None, new_
     if dp <= -3 or da <= -3:
         return f"[green]{text}[/green]"
     return f"[dim]{text}[/dim]"
+
+
+def _parse_stats_parity_map(summary_lines: list[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for line in summary_lines:
+        for pref in STATS_PARITY_PREFIXES:
+            if line.startswith(pref):
+                out[pref] = line[len(pref):].strip()
+                break
+    return out
+
+
+def run_stats_parity_check(
+    baseline: Path,
+    candidate: Path,
+    corpus_name: str,
+    corpus_path: Path,
+) -> list[str]:
+    """Run `-j 1 --stats` on baseline and candidate and require exact parity
+    of every deterministic kernel reduction counter and max table census."""
+    old_extra: tuple[str, ...] = ("-j", "1", "--stats") if binary_supports_jobs(baseline) else ("--stats",)
+    new_extra: tuple[str, ...] = ("-j", "1", "--stats") if binary_supports_jobs(candidate) else ("--stats",)
+    om = run_one(baseline.name, baseline, corpus_name, corpus_path, extra=old_extra, quiet=True, track_jit=False)
+    nm = run_one(candidate.name, candidate, corpus_name, corpus_path, extra=new_extra, quiet=True, track_jit=False)
+    regressions: list[str] = []
+    prefix = f"stats-parity/{corpus_name}"
+    _check_decl_counts(prefix, om, nm, regressions)
+    old_map = _parse_stats_parity_map(om.summary_lines)
+    new_map = _parse_stats_parity_map(nm.summary_lines)
+    if not old_map or not new_map:
+        regressions.append(f"{prefix}: missing --stats output (baseline={len(old_map)}, candidate={len(new_map)})")
+    else:
+        for key in STATS_PARITY_PREFIXES:
+            ov = old_map.get(key)
+            nv = new_map.get(key)
+            if ov != nv:
+                regressions.append(f"{prefix}: `{key}` drifted `{ov}` -> `{nv}`")
+    if not regressions:
+        deq = new_map.get("def_eq calls:", "?")
+        whnf = new_map.get("whnf steps:", "?")
+        beta = new_map.get("beta reductions:", "?")
+        console.print(
+            f"[green]Stats parity ({corpus_name}):[/green] EXACT MATCH "
+            f"[dim](def_eq={deq}, whnf={whnf}, beta={beta})[/dim]"
+        )
+    else:
+        console.print(f"[red]Stats parity ({corpus_name}):[/red] DRIFT DETECTED")
+    return regressions
+
+
+def run_limits_check(
+    baseline: Path,
+    candidate: Path,
+    corpus_name: str,
+    corpus_path: Path,
+    jit_fixture: Path | None = None,
+) -> list[str]:
+    """Verify the `has_limits=True` / `def_eq_hooked=True` path via
+    `--max-wall-time-per-decl 60s` on a corpus and (optionally) a JIT fixture."""
+    old_j1: tuple[str, ...] = ("-j", "1") if binary_supports_jobs(baseline) else ()
+    new_j1: tuple[str, ...] = ("-j", "1") if binary_supports_jobs(candidate) else ()
+    limit_args = ("--max-wall-time-per-decl", "60s")
+    regressions: list[str] = []
+    notes: list[str] = []
+
+    targets: list[tuple[str, Path, float, bool]] = [(corpus_name, corpus_path, 1.5, False)]
+    if jit_fixture is not None and jit_fixture.is_file():
+        targets.append((jit_fixture.stem, jit_fixture, 2.5, True))
+
+    for tname, tpath, inst_lim, check_jit in targets:
+        om = run_one(
+            baseline.name, baseline, tname, tpath,
+            extra=old_j1 + limit_args, quiet=True, track_jit=check_jit,
+        )
+        nm = run_one(
+            candidate.name, candidate, tname, tpath,
+            extra=new_j1 + limit_args, quiet=True, track_jit=check_jit,
+        )
+        prefix = f"limits/{tname}"
+        _check_decl_counts(prefix, om, nm, regressions)
+        if check_jit:
+            _check_jit_invariants(prefix, om, nm, regressions, max_opt_ops_reg=15.0, min_opt_ops_for_gate=500)
+        if om.inst is not None and nm.inst is not None and om.inst > 0:
+            di = pct_delta(float(om.inst), float(nm.inst))
+            notes.append(f"{tname} inst={di:+.2f}%")
+            if di > inst_lim:
+                regressions.append(
+                    f"{prefix}: instructions regressed {om.inst / 1e9:.2f}G -> "
+                    f"{nm.inst / 1e9:.2f}G ({di:+.2f}%, limit +{inst_lim:.1f}%)"
+                )
+        else:
+            notes.append(f"{tname} wall={om.real_s:.2f}s->{nm.real_s:.2f}s")
+    status = "[green]Limits check (--max-wall-time-per-decl 60s):[/green] PASSED" if not regressions else "[red]Limits check (--max-wall-time-per-decl 60s):[/red] REGRESSED"
+    console.print(f"{status}  [dim]({', '.join(notes)})[/dim]")
+    return regressions
 
 
 def run_perf_fixtures(
@@ -1384,6 +1498,16 @@ def render_summary(
     help="Also run candidate with `--stats` on the last corpus.",
 )
 @click.option(
+    "--stats-parity",
+    is_flag=True,
+    help="Verify exact kernel reduction-counter parity (`-j 1 --stats`) between baseline and candidate.",
+)
+@click.option(
+    "--skip-stats-parity",
+    is_flag=True,
+    help="Skip `--stats` parity check in `--refactor-gate`.",
+)
+@click.option(
     "--max-inst-regression",
     type=float,
     default=None,
@@ -1464,6 +1588,8 @@ def main(
     refactor_gate: bool,
     jit_ab: bool,
     stats: bool,
+    stats_parity: bool,
+    skip_stats_parity: bool,
     max_inst_regression: float | None,
     max_cyc_regression: float | None,
     max_wall_regression: float | None,
@@ -1542,11 +1668,14 @@ def main(
     if only_bench:
         skip_perf = True
         skip_translated = True
+        skip_stats_parity = True
 
     skipped_notes: list[str] = []
     if refactor_gate:
         if skip_perf:
-            skipped_notes.append("perf/ JIT+COW fixtures")
+            skipped_notes.append("perf/ JIT+COW+limits fixtures")
+        if skip_stats_parity:
+            skipped_notes.append("--stats parity")
         if skip_translated:
             skipped_notes.append("translated-tests/")
         elif translated_k:
@@ -1577,6 +1706,19 @@ def main(
 
     corpus_specs = corpora if corpora else DEFAULT_CORPORA
     resolved_corpora = [resolve_corpus(spec, resolved_tests_dir) for spec in corpus_specs]
+
+    if (stats_parity or (refactor_gate and not skip_stats_parity)) and resolved_corpora:
+        sp_name, sp_path = resolved_corpora[0]
+        if resolved_tests_dir is not None and (resolved_tests_dir / "init.ndjson").is_file() and not corpora:
+            sp_name, sp_path = "init", resolved_tests_dir / "init.ndjson"
+        regressions.extend(run_stats_parity_check(old_bin, new_bin, sp_name, sp_path))
+
+    if refactor_gate and not skip_perf and resolved_corpora:
+        lim_name, lim_path = resolved_corpora[0]
+        if resolved_tests_dir is not None and (resolved_tests_dir / "init.ndjson").is_file() and not corpora:
+            lim_name, lim_path = "init", resolved_tests_dir / "init.ndjson"
+        jit_fix = (resolved_tests_dir / "perf" / "grind-ring-5.ndjson") if resolved_tests_dir is not None else None
+        regressions.extend(run_limits_check(old_bin, new_bin, lim_name, lim_path, jit_fixture=jit_fix))
 
     results: dict[str, tuple[AggregateMetrics, AggregateMetrics]] = {}
     for corpus_name, corpus_path in resolved_corpora:

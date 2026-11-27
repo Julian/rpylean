@@ -7,269 +7,36 @@ from traceback import print_exc
 
 from rpython.rlib import rgc
 from rpython.rlib.listsort import make_timsort_class
-from rpython.rlib.objectmodel import dont_inline, not_rpython, we_are_translated
+from rpython.rlib.objectmodel import not_rpython, we_are_translated
 
-from rpylean._eval import eval_closed_scalar
-from rpylean._inductive import (
-    check_constructor,
-    check_inductive,
-    check_recursor,
-    recursors_of,
-)
-from rpylean._lookup import find_decl, get_decl
+from rpylean._inductive import recursors_of
+from rpylean._lookup import get_decl
 from rpylean._rlib import r_dict_eq, rgcstats
 from rpylean._tracer import StreamTracer, Tracer  # noqa: F401 (re-exported)
 from rpylean.exceptions import (
     AlreadyDeclared,
-    DuplicateLevels,
-    IncorrectLevelCount,
-    LooseBoundVariable,
-    UndeclaredLevelParam,
     CheckError,
-    KernelError,
+    DuplicateLevels,
     InvalidDeclaration,
     InvalidInductive,
-    InvalidQuotient,
+    KernelError,
     MemoryExceeded,
-    NotASort,
-    NotYetDeclared,
-    UnsafeReference,
     WallTimeExceeded,
 )
 from rpylean.exporter import Exporter
-from rpylean.machine import acquire, release
+from rpylean.kernel import acquire
 from rpylean.objects import (
-    PROP,
-    SAFETY_SAFE,
-    STAGE_IND_ONLY,
-    STAGE_PRE_BLOCK,
-    Name,
-    Axiom,
     Constructor,
-    Definition,
     Inductive,
-    Opaque,
-    Quotient,
-    Recursor,
-    Theorem,
-    _arrow,
-    forall_fvars,
+    Name,
     name_dict,
-    name_eq,
 )
 
-
-_QUOT_NAME = Name.simple("Quot")
-_QUOT_MK_NAME = _QUOT_NAME.child("mk")
-_QUOT_LIFT_NAME = _QUOT_NAME.child("lift")
-_QUOT_IND_NAME = _QUOT_NAME.child("ind")
-_EQ_NAME = Name.simple("Eq")
 
 #: Sentinel passed as ``group=`` to `Environment.register_declaration` to
 #: keep a declaration ungrouped (``decl.group = -1``) without consulting or
 #: updating `Environment._groups`.
 NO_GROUP = -2
-
-
-def _check_eq_for_quot(tc):
-    """Verify ``Eq`` and its single constructor match Lean's prelude ``Eq``,
-    as required by Lean's kernel before introducing ``Quot.lift``."""
-    eq_decl = find_decl(tc.declarations, _EQ_NAME)
-    if eq_decl is None:
-        return "missing inductive `Eq`"
-    eq_ind = eq_decl.kind
-    if not isinstance(eq_ind, Inductive):
-        return "missing inductive `Eq`"
-    if len(eq_decl.levels) != 1:
-        return "`Eq` must have 1 universe parameter"
-    eq_u = eq_decl.levels[0].as_level_param()
-    tc.check_reference(_EQ_NAME.const([eq_u]), eq_decl)
-    if len(eq_ind.ctor_names) != 1:
-        return "`Eq` must have 1 constructor"
-    alpha = Name.simple("α").implicit_binder(eq_u.sort()).fvar()
-    expected_eq_type = forall_fvars([alpha], _arrow(alpha, _arrow(alpha, PROP)))
-    if not tc.def_eq(eq_decl.type, expected_eq_type):
-        return "`Eq` does not have the expected type"
-    eq_refl = find_decl(tc.declarations, eq_ind.ctor_names[0])
-    if (
-        eq_refl is None
-        or not isinstance(eq_refl.kind, Constructor)
-        or (
-            tc.decl is not None
-            and (
-                (tc.decl.index >= 0 and eq_refl.index >= tc.decl.index)
-                or eq_refl.safety > tc.decl.safety
-            )
-        )
-    ):
-        return "missing constructor for `Eq`"
-    if len(eq_refl.levels) != 1:
-        return "`Eq` constructor must have 1 universe parameter"
-    refl_u = eq_refl.levels[0].as_level_param()
-    refl_alpha = Name.simple("α").implicit_binder(refl_u.sort()).fvar()
-    a = Name.simple("a").binder(refl_alpha).fvar()
-    expected_refl_type = forall_fvars(
-        [refl_alpha, a], _EQ_NAME.const([refl_u]).app(refl_alpha, a, a),
-    )
-    if not tc.def_eq(eq_refl.type, expected_refl_type):
-        return "`Eq` constructor does not have the expected type"
-    return None
-
-
-def _check_quotient(quot, type, tc):
-    err = tc.ensure_sort(type)
-    if err is not None:
-        return err
-    decl = tc.decl
-    if decl is None:
-        return None
-    if decl.safety != SAFETY_SAFE:
-        return InvalidQuotient(
-            tc.declarations, "quotient declaration must be safe", type,
-        )
-    kind = quot.kind
-    if kind == Quotient.KIND_TYPE:
-        expected_name = _QUOT_NAME
-        expected_nlevels = 1
-    elif kind == Quotient.KIND_CTOR:
-        expected_name = _QUOT_MK_NAME
-        expected_nlevels = 1
-    elif kind == Quotient.KIND_LIFT:
-        expected_name = _QUOT_LIFT_NAME
-        expected_nlevels = 2
-    elif kind == Quotient.KIND_IND:
-        expected_name = _QUOT_IND_NAME
-        expected_nlevels = 1
-    else:
-        return InvalidQuotient(tc.declarations, "unknown quotient kind", type)
-
-    if not name_eq(decl.name, expected_name):
-        return InvalidQuotient(
-            tc.declarations, "quotient kind does not match declaration name", type,
-        )
-    if len(decl.levels) != expected_nlevels:
-        return InvalidQuotient(
-            tc.declarations, "unexpected number of universe parameters", type,
-        )
-
-    u = decl.levels[0].as_level_param()
-    sort_u = u.sort()
-    alpha = Name.simple("α").implicit_binder(sort_u).fvar()
-    r_type = _arrow(alpha, _arrow(alpha, PROP))
-
-    if kind == Quotient.KIND_TYPE:
-        r = Name.simple("r").binder(r_type).fvar()
-        expected = forall_fvars([alpha, r], sort_u)
-    else:
-        quot_decl = find_decl(tc.declarations, _QUOT_NAME)
-        if quot_decl is None:
-            return InvalidQuotient(
-                tc.declarations, "missing quotient type declaration `Quot`", type,
-            )
-        quot_kind = quot_decl.kind
-        if (
-            not isinstance(quot_kind, Quotient)
-            or quot_kind.kind != Quotient.KIND_TYPE
-            or len(quot_decl.levels) != 1
-        ):
-            return InvalidQuotient(
-                tc.declarations, "missing quotient type declaration `Quot`", type,
-            )
-        quot_u = _QUOT_NAME.const([u])
-        tc.check_reference(quot_u, quot_decl)
-        if kind == Quotient.KIND_CTOR:
-            r = Name.simple("r").binder(r_type).fvar()
-            a = Name.simple("a").binder(alpha).fvar()
-            expected = forall_fvars([alpha, r, a], quot_u.app(alpha, r))
-        elif kind == Quotient.KIND_LIFT:
-            eq_err = _check_eq_for_quot(tc)
-            if eq_err is not None:
-                return InvalidQuotient(tc.declarations, eq_err, type)
-            v = decl.levels[1].as_level_param()
-            r = Name.simple("r").implicit_binder(r_type).fvar()
-            beta = Name.simple("β").implicit_binder(v.sort()).fvar()
-            f = Name.simple("f").binder(_arrow(alpha, beta)).fvar()
-            a = Name.simple("a").binder(alpha).fvar()
-            b = Name.simple("b").binder(alpha).fvar()
-            eq_v = _EQ_NAME.const([v])
-            sanity = forall_fvars(
-                [a, b], _arrow(r.app(a, b), eq_v.app(beta, f.app(a), f.app(b))),
-            )
-            expected = forall_fvars(
-                [alpha, r, beta, f],
-                _arrow(sanity, _arrow(quot_u.app(alpha, r), beta)),
-            )
-        else:
-            mk_decl = find_decl(tc.declarations, _QUOT_MK_NAME)
-            if mk_decl is None:
-                return InvalidQuotient(
-                    tc.declarations, "missing quotient constructor `Quot.mk`", type,
-                )
-            mk_kind = mk_decl.kind
-            if (
-                not isinstance(mk_kind, Quotient)
-                or mk_kind.kind != Quotient.KIND_CTOR
-                or len(mk_decl.levels) != 1
-            ):
-                return InvalidQuotient(
-                    tc.declarations, "missing quotient constructor `Quot.mk`", type,
-                )
-            quot_mk_u = _QUOT_MK_NAME.const([u])
-            tc.check_reference(quot_mk_u, mk_decl)
-            r = Name.simple("r").implicit_binder(r_type).fvar()
-            quot_a_r = quot_u.app(alpha, r)
-            beta = Name.simple("β").implicit_binder(_arrow(quot_a_r, PROP)).fvar()
-            a = Name.simple("a").binder(alpha).fvar()
-            mk_hyp = forall_fvars([a], beta.app(quot_mk_u.app(alpha, r, a)))
-            q = Name.simple("q").binder(quot_a_r).fvar()
-            expected = forall_fvars(
-                [alpha, r, beta],
-                _arrow(mk_hyp, forall_fvars([q], beta.app(q))),
-            )
-
-    if not tc.def_eq(type, expected):
-        return InvalidQuotient(
-            tc.declarations, "quotient type does not match Lean's specification", type,
-        )
-    return None
-
-
-def check_declaration(decl, tc):
-    """Type-check ``decl`` using ``tc``; returns a `CheckError` or ``None``."""
-    if decl.type.loose_bvar_range() > 0:
-        raise LooseBoundVariable(decl.type.loose_bvar_range() - 1)
-    wk = decl.kind
-    try:
-        if isinstance(wk, Definition):
-            error = tc.machine.check_value(decl.type, wk.value, False)
-        elif isinstance(wk, Theorem):
-            value = wk.value
-            assert value is not None
-            error = tc.machine.check_value(decl.type, value, True)
-        elif isinstance(wk, Opaque):
-            value = wk.value
-            assert value is not None
-            error = tc.machine.check_value(decl.type, value, False)
-        elif isinstance(wk, Axiom):
-            error = tc.ensure_sort(decl.type)
-        elif isinstance(wk, Quotient):
-            error = _check_quotient(wk, decl.type, tc)
-        elif isinstance(wk, Inductive):
-            error = check_inductive(wk, decl.type, tc)
-        elif isinstance(wk, Constructor):
-            error = check_constructor(wk, decl.type, tc)
-        elif isinstance(wk, Recursor):
-            error = check_recursor(wk, decl.type, tc)
-        else:
-            error = None
-    except CheckError as error:
-        error.name = decl.name
-        error.declaration = decl
-        return error
-    if error is not None:
-        error.name = decl.name
-        error.declaration = decl
-    return error
 
 
 def _check_duplicate_levels(name, levels):
@@ -334,222 +101,6 @@ def _link_inductive_groups(env, declarations):
                 each.group = group
 
 
-class TypeChecker(object):
-    """
-    The checker for one declaration: the machine reducing, inferring
-    and comparing that declaration's terms, plus the per-declaration
-    limits (wall time, memory) and the reference rules its position
-    and safety impose.
-    """
-
-    _attrs_ = [
-        'env', 'decl', 'machine',
-        'declarations', 'tracer',
-        'max_wall_time', 'max_memory', 'has_limits', 'def_eq_hooked', 'start_time', 'start_peak',
-        '_whnf_tick', '_released', '_keep_warm', 'stage_block',
-        'allowed_levels',
-    ]
-    _immutable_fields_ = [
-        'env', 'decl', 'machine', 'declarations', 'tracer',
-        'max_wall_time', 'max_memory',
-        'has_limits', 'def_eq_hooked', 'start_time', 'start_peak',
-    ]
-
-    # Mask for the wall-time sampling: `clock()` is read every 1024th
-    # tick so the per-tick cost stays a counter bump and a mask test.
-    _WALL_TIME_SAMPLE_MASK = 1023
-
-    def __init__(self, env, decl=None, allow_warm=False):
-        self.env = env
-        self.decl = decl
-        self.declarations = env.declarations
-        self.tracer = env.tracer
-        self.max_wall_time = env.max_wall_time
-        self.max_memory = env.max_memory
-        self.has_limits = env.max_wall_time > 0.0 or env.max_memory > 0
-        self.def_eq_hooked = self.has_limits or self.tracer.recording
-        self.start_time = clock() if env.max_wall_time > 0.0 else 0.0
-        self.start_peak = rgcstats.peak_memory() if env.max_memory > 0 else 0
-        self._whnf_tick = 0
-        self._keep_warm = allow_warm
-        self.machine = acquire(self, allow_warm)
-        self._released = False
-        self.stage_block = None
-        self.allowed_levels = decl.levels if decl is not None else None
-
-    def check_level(self, level):
-        """Verify every universe parameter in ``level`` is declared on the
-        declaration currently under check."""
-        if not level.has_param:
-            return
-        allowed = self.allowed_levels
-        if allowed is None:
-            return
-        bad = level.check_params(allowed)
-        if bad is not None:
-            raise UndeclaredLevelParam(bad)
-
-    def free(self, failed=False):
-        """Release the machine once the check is over."""
-        if self._released:
-            return
-        self._released = True
-        release(self.machine, failed, self._keep_warm and not failed)
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        self.free(exc_type is not None)
-
-    def tick_wall_time(self):
-        """
-        Count a reduction step; every 1024th one, check whether
-        `max_wall_time` or `max_memory` has been exceeded.
-        """
-        self._whnf_tick += 1
-        if (self._whnf_tick & self._WALL_TIME_SAMPLE_MASK) != 0:
-            return
-        max_wall_time = self.max_wall_time
-        max_memory = self.max_memory
-        if max_wall_time <= 0.0 and max_memory <= 0:
-            return
-        if max_wall_time > 0.0:
-            elapsed = clock() - self.start_time
-            if elapsed > max_wall_time:
-                name = self.decl.name if self.decl is not None else Name.ANONYMOUS
-                raise WallTimeExceeded(name, elapsed, max_wall_time)
-        if max_memory > 0:
-            # Two triggers: live heap above the cap (even a major
-            # collection can't shrink below this), or this decl pushing
-            # the process-wide footprint high-water mark up by more
-            # than the cap (`TOTAL_MEMORY` oscillates with the major
-            # collection cycle, so it alone misses footprint spikes —
-            # the thing that actually drives the machine into swap).
-            live = rgcstats.live_memory()
-            if live > max_memory:
-                name = self.decl.name if self.decl is not None else Name.ANONYMOUS
-                raise MemoryExceeded(name, live, max_memory)
-            growth = rgcstats.peak_memory() - self.start_peak
-            if growth > max_memory:
-                name = self.decl.name if self.decl is not None else Name.ANONYMOUS
-                raise MemoryExceeded(name, growth, max_memory)
-
-    @dont_inline
-    def _raise_level_count(self, const, target):
-        raise IncorrectLevelCount(
-            const.name, len(target.levels), len(const.levels),
-        )
-
-    @dont_inline
-    def _raise_not_yet_declared(self, const):
-        raise NotYetDeclared(self.declarations, const)
-
-    @dont_inline
-    def _raise_unsafe_reference(self, const, target):
-        raise UnsafeReference(self.declarations, const, target.safety)
-
-    @dont_inline
-    def _check_grouped_reference(self, const, current, target):
-        block = self.stage_block
-        if target.group == current.group:
-            if block is not None:
-                if block.stage == STAGE_PRE_BLOCK:
-                    raise NotYetDeclared(self.declarations, const)
-                if block.stage == STAGE_IND_ONLY:
-                    if not isinstance(target.kind, Inductive):
-                        raise NotYetDeclared(self.declarations, const)
-                    if not block.is_declared_name(target.name):
-                        raise NotYetDeclared(self.declarations, const)
-            return
-        if block is not None and block.block_min_index >= 0:
-            if target.index >= block.block_min_index:
-                raise NotYetDeclared(self.declarations, const)
-        elif current.index >= 0 and target.index >= current.index:
-            raise NotYetDeclared(self.declarations, const)
-
-    def check_reference(self, const, target):
-        """
-        ``const``, occurring in the declaration under check, names the
-        declaration ``target``: verify the declaration may use it.
-
-        It must supply the exact number of universe levels ``target``
-        declares; it may not use anything declared after it, nor itself,
-        except within its own block (and only what is already in scope at
-        the current stage of checking an inductive block); and it may not
-        use anything less safe than it is.
-        """
-        if len(const.levels) != len(target.levels):
-            self._raise_level_count(const, target)
-        current = self.decl
-        if current is None:
-            return
-        if current.group >= 0:
-            self._check_grouped_reference(const, current, target)
-        elif current.index >= 0 and target.index >= current.index:
-            self._raise_not_yet_declared(const)
-        if target.safety > current.safety:
-            self._raise_unsafe_reference(const, target)
-
-    def whnf(self, expr):
-        """The weak head normal form of ``expr``."""
-        machine = self.machine
-        h = machine.store.import_term(expr)
-        result = machine.whnf(h)
-        if result == h:
-            return expr
-        return machine.export(result)
-
-    def infer(self, expr):
-        """The type of ``expr``, checking it along the way."""
-        machine = self.machine
-        return machine.export(
-            machine.infer(machine.store.import_term(expr), True),
-        )
-
-    def infer_sort(self, expr):
-        """Infer the type of ``expr`` and WHNF it inside the machine without an
-        intermediate export/import round-trip, returning its `Sort` or ``None``."""
-        machine = self.machine
-        store = machine.store
-        t = machine.infer(store.import_term(expr), True)
-        s = store.sort_leaf(t)
-        if s is not None:
-            return s
-        return store.sort_leaf(machine.whnf(t))
-
-    def ensure_sort(self, expr):
-        """Verify ``expr`` has a `Sort` type, returning ``None`` on success
-        or a `NotASort` error without an intermediate export/import round-trip."""
-        machine = self.machine
-        store = machine.store
-        t = machine.infer(store.import_term(expr), True)
-        if store.sort_leaf(t) is not None or store.sort_leaf(machine.whnf(t)) is not None:
-            return None
-        return NotASort(
-            self.declarations, expr, inferred_type=machine.export(t), name=None,
-        )
-
-    def def_eq(self, expr1, expr2):
-        """Whether ``expr1`` and ``expr2`` are definitionally equal."""
-        machine = self.machine
-        store = machine.store
-        return machine.def_eq(
-            store.import_term(expr1), store.import_term(expr2),
-        )
-
-    def eval_scalar(self, expr):
-        """Evaluate a closed expression to a `LitNat` or `Bool` constant
-        via the call-by-need evaluator, or return ``None`` if evaluation
-        bails or yields a non-scalar."""
-        machine = self.machine
-        h = machine.store.import_term(expr)
-        res = eval_closed_scalar(machine, h)
-        if res == 0:
-            return None
-        return machine.export(res)
-
-
 class CheckResult(object):
     """
     The outcome of type-checking a single declaration.
@@ -602,7 +153,7 @@ class Environment(object):
         'declarations', 'tracer',
         'max_wall_time', 'max_memory',
         'cow_mode',
-        '_code_cache', '_groups',
+        '_scalar_vm', '_groups',
         '_inductive_cache_first', '_inductive_cache_specs',
     ]
     # `declarations` is fully immutable: the reference is set in
@@ -616,7 +167,7 @@ class Environment(object):
         'max_wall_time?',
         'max_memory?',
         'cow_mode?',
-        '_code_cache?',
+        '_scalar_vm?',
     ]
 
     def __init__(self, declarations=None, tracer=None):
@@ -625,7 +176,7 @@ class Environment(object):
         self.max_wall_time = 0.0
         self.max_memory = 0
         self.cow_mode = False
-        self._code_cache = None
+        self._scalar_vm = None
         # Block name (see `Declaration.group_key`) -> group id, created
         # lazily when ordered registration encounters a block member.
         self._groups = None
@@ -734,9 +285,9 @@ class Environment(object):
             _link_inductive_groups(env, decls)
         return env
 
-    def checker(self, decl=None):
-        """Return a `TypeChecker` for this environment (use as a context manager)."""
-        return TypeChecker(self, decl)
+    def checker(self, decl=None, allow_warm=False):
+        """Acquire a pooled `KernelChecker` for this environment (use as a context manager)."""
+        return acquire(self, decl, allow_warm=allow_warm)
 
     def _first_inductive(self, ind_decl):
         kind = ind_decl.kind
@@ -811,8 +362,8 @@ class Environment(object):
         scripts that want a one-shot check; production paths should
         use `type_check_one`.
         """
-        with self.checker(decl) as tc:
-            return check_declaration(decl, tc)
+        with self.checker(decl) as checker:
+            return checker.check_declaration(decl)
 
     def type_check_one(self, decl, printer=None, measure=True):
         """
@@ -846,10 +397,12 @@ class Environment(object):
             peak_start = 0
             start = 0.0
 
-        tc = TypeChecker(self, decl, allow_warm=allow_warm)
+        checker = acquire(self, decl, allow_warm=allow_warm)
         error = None
+        failed = True
         try:
-            error = check_declaration(decl, tc)
+            error = checker.check_declaration(decl)
+            failed = error is not None
         except CheckError as err:
             if err.name is None:
                 err.name = decl.name
@@ -865,7 +418,6 @@ class Environment(object):
                 if os.environ.get("RPYLEAN_PDB"):
                     import pdb
                     pdb.post_mortem()
-            tc.free(True)
             raise
         finally:
             if measure:
@@ -876,21 +428,21 @@ class Environment(object):
                 elapsed = 0.0
                 gc_elapsed = 0.0
                 bytes_allocated = 0
-            recheck = tc.machine.recheck_on_error
-            tc.free(error is not None)
+            recheck = checker.recheck_on_error
+            checker.release(failed)
             if self.tracer.recording:
                 self.tracer.reset_decl()
         if (error is not None and recheck
                 and not isinstance(error, WallTimeExceeded)
                 and not isinstance(error, MemoryExceeded)):
-            # Re-check on a clean cold machine so error diagnostics keep exact
+            # Re-check on a clean cold checker so error diagnostics keep exact
             # binder names and original Expr highlight spans.
             return self._run_type_check_one(decl, measure, False)
         if isinstance(error, MemoryExceeded):
             # The decl blew the memory cap: clear persistent caches and
             # collect now so the next decl starts from a shrunken heap
             # instead of riding the high-water mark into swap.
-            self._code_cache = None
+            self._scalar_vm = None
             self._inductive_cache_first = None
             self._inductive_cache_specs = None
             rgc.collect()
@@ -927,39 +479,39 @@ class Environment(object):
 
     def def_eq(self, expr1, expr2):
         """
-        Definitional equality, with a transient `TypeChecker`.
+        Definitional equality, with a pooled `KernelChecker`.
 
-        Each call gets its own checker, outside any declaration, so
+        Each call gets a fresh checker session, outside any declaration, so
         nothing accumulates across calls: for tests and REPL paths that
-        need a single comparison. A declaration's check constructs one
-        checker and uses it throughout, so its memos are scoped to the
-        declaration.
+        need a single comparison. A declaration's check acquires one
+        checker session and uses it throughout, so its memos are scoped to
+        the declaration.
         """
-        with self.checker() as tc:
-            return tc.def_eq(expr1, expr2)
+        with self.checker() as checker:
+            return checker.def_eq_expr(expr1, expr2)
 
     def infer(self, expr):
         """
-        Type inference, with a transient `TypeChecker`. See `def_eq`.
+        Type inference, with a pooled `KernelChecker`. See `def_eq`.
         """
-        with self.checker() as tc:
-            return tc.infer(expr)
+        with self.checker() as checker:
+            return checker.infer_expr(expr)
 
     def whnf(self, expr):
         """
-        Weak head normal form, with a transient `TypeChecker`. See
+        Weak head normal form, with a pooled `KernelChecker`. See
         `def_eq`.
         """
-        with self.checker() as tc:
-            return tc.whnf(expr)
+        with self.checker() as checker:
+            return checker.whnf_expr(expr)
 
     def eval_scalar(self, expr):
         """
         Evaluate a closed expression to a `LitNat` or `Bool` constant, with a
-        transient `TypeChecker`, or return ``None``. See `def_eq`.
+        pooled `KernelChecker`, or return ``None``. See `def_eq`.
         """
-        with self.checker() as tc:
-            return tc.eval_scalar(expr)
+        with self.checker() as checker:
+            return checker.eval_scalar_expr(expr)
 
 
 #: The empty environment.

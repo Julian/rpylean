@@ -1,5 +1,5 @@
 """
-Static AST analyses used by `rpylean._machine`:
+Static AST analyses used by `rpylean._kernel`:
 - Prop-argument bitmasks (`init_prop_mask`, `_PROP_MASK_DONE`, `_PROP_MASK_PLANS`)
 - Recursor rule simple-minor detection (`simple_minor`)
 - Fast projection/argument-picker definition encoding (`simple_proj`)
@@ -349,8 +349,8 @@ def _pm_tail_has_no_prop_args(cur, declarations, depth):
 @dont_inline
 def init_prop_mask(decl, declarations):
     """Statically analyze `decl.type` once to cache which argument positions
-    (0..61) live in `Prop`, avoiding `TermStore` instantiation and type
-    inference in `Machine._compute_prop_mask`."""
+    (0..61) live in `Prop`, avoiding `ExprArena` instantiation and type
+    inference in `KernelChecker._compute_prop_mask`."""
     cur = decl.type
     mask = 0
     cond_bits = None

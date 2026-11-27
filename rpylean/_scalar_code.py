@@ -1,7 +1,7 @@
 """
 Persistent immutable CodeNode representation, value/continuation types,
-native Nat arithmetic helpers, and AST/TermStore -> CodeNode compiler
-for rpylean's JIT-traced call-by-need evaluator (`rpylean._eval`).
+native Nat arithmetic helpers, and AST/ExprArena -> CodeNode compiler
+for rpylean's JIT-traced scalar VM (`rpylean._scalar_vm`).
 """
 
 import sys
@@ -11,6 +11,13 @@ from rpython.rlib.objectmodel import always_inline, r_dict
 from rpython.rlib.rarithmetic import LONG_BIT, ovfcheck
 from rpython.rlib.rbigint import rbigint
 
+from rpylean._kernel._ll import (
+    KIND_APP,
+    KIND_LAMBDA,
+    KIND_LET,
+    KIND_PROJ,
+    is_leaf,
+)
 from rpylean._lookup import find_decl
 from rpylean.objects import (
     BOOL_FALSE,
@@ -61,7 +68,7 @@ from rpylean.objects import (
 class _EvalBail(Exception):
     """Raised when evaluation encounters a stuck neutral, K-like recursor on
     a non-constructor, or unsupported construct; the caller falls back to
-    `Machine`'s general reduction/def_eq."""
+    `KernelChecker`'s general reduction/def_eq."""
 
 
 # ---- Constructor tags ----------------------------------------------------
@@ -1246,16 +1253,13 @@ class CodeCache(object):
         return memo[root]
 
     @jit.dont_look_inside
-    def compile_handle(self, store, root_h):
-        """Iteratively compile a `TermStore` handle DAG into `CodeNode`s."""
-        from rpylean._machine._ll import (
-            KIND_APP, KIND_LAMBDA, KIND_LET, KIND_PROJ, is_leaf,
-        )
+    def compile_expr_id(self, arena, root_id):
+        """Iteratively compile an `ExprArena` `ExprId` DAG into `CodeNode`s."""
         memo = self._ch_memo
         stack_h = self._ch_stack_h
         stack_st = self._ch_stack_st
         rev_args = self._ch_rev_args
-        stack_h.append(root_h)
+        stack_h.append(root_id)
         stack_st.append(0)
         try:
             while stack_h:
@@ -1265,15 +1269,15 @@ class CodeCache(object):
                     continue
                 if st == 0:
                     if is_leaf(h):
-                        memo[h] = self._compile_leaf(store.leaf(h), None)
+                        memo[h] = self._compile_leaf(arena.leaf(h), None)
                         continue
-                    kind = store.kind(h)
+                    kind = arena.kind(h)
                     if kind == KIND_APP:
                         cur = h
                         del rev_args[:]
-                        while store.kind(cur) == KIND_APP:
-                            rev_args.append(store.field_b(cur))
-                            cur = store.field_a(cur)
+                        while arena.kind(cur) == KIND_APP:
+                            rev_args.append(arena.field_b(cur))
+                            cur = arena.field_a(cur)
                         stack_h.append(h)
                         stack_st.append(1)
                         if cur not in memo:
@@ -1284,16 +1288,16 @@ class CodeCache(object):
                                 stack_h.append(a)
                                 stack_st.append(0)
                     elif kind == KIND_LAMBDA:
-                        body = store.field_b(h)
+                        body = arena.field_b(h)
                         stack_h.append(h)
                         stack_st.append(1)
                         if body not in memo:
                             stack_h.append(body)
                             stack_st.append(0)
                     elif kind == KIND_LET:
-                        pair = store.field_b(h)
-                        val_h = store.field_a(pair)
-                        body_h = store.field_b(pair)
+                        pair = arena.field_b(h)
+                        val_h = arena.field_a(pair)
+                        body_h = arena.field_b(pair)
                         stack_h.append(h)
                         stack_st.append(1)
                         if val_h not in memo:
@@ -1303,7 +1307,7 @@ class CodeCache(object):
                             stack_h.append(body_h)
                             stack_st.append(0)
                     elif kind == KIND_PROJ:
-                        s_h = store.field_a(h)
+                        s_h = arena.field_a(h)
                         stack_h.append(h)
                         stack_st.append(1)
                         if s_h not in memo:
@@ -1312,18 +1316,18 @@ class CodeCache(object):
                     else:
                         memo[h] = _C_ATOM
                 else:
-                    kind = store.kind(h)
+                    kind = arena.kind(h)
                     closed = (
-                        h != root_h
-                        and store.loose_bvar_range(h) == 0
-                        and not store.has_fvar(h)
+                        h != root_id
+                        and arena.loose_bvar_range(h) == 0
+                        and not arena.has_fvar(h)
                     )
                     if kind == KIND_APP:
                         cur = h
                         del rev_args[:]
-                        while store.kind(cur) == KIND_APP:
-                            rev_args.append(store.field_b(cur))
-                            cur = store.field_a(cur)
+                        while arena.kind(cur) == KIND_APP:
+                            rev_args.append(arena.field_b(cur))
+                            cur = arena.field_a(cur)
                         fn_node = memo[cur]
                         n = len(rev_args)
                         cargs = [None] * n
@@ -1334,8 +1338,8 @@ class CodeCache(object):
                             np = fn_node.num_params
                             for i in range(np, n):
                                 ah = rev_args[n - 1 - i]
-                                if (store.loose_bvar_range(ah) != 0
-                                        or store.has_fvar(ah)):
+                                if (arena.loose_bvar_range(ah) != 0
+                                        or arena.has_fvar(ah)):
                                     fields_closed = False
                                     break
                             memo[h] = _compile_full_ctor(
@@ -1344,21 +1348,21 @@ class CodeCache(object):
                         else:
                             memo[h] = _wrap_closed(CApp(fn_node, cargs), closed)
                     elif kind == KIND_LAMBDA:
-                        memo[h] = CLam(memo[store.field_b(h)])
+                        memo[h] = CLam(memo[arena.field_b(h)])
                     elif kind == KIND_LET:
-                        pair = store.field_b(h)
+                        pair = arena.field_b(h)
                         node = CLet(
-                            memo[store.field_a(pair)], memo[store.field_b(pair)],
+                            memo[arena.field_a(pair)], memo[arena.field_b(pair)],
                         )
                         memo[h] = _wrap_closed(node, closed)
                     elif kind == KIND_PROJ:
-                        fidx = store.proj_index(h)
+                        fidx = arena.proj_index(h)
                         if fidx < 0:
                             raise _EvalBail()
-                        sid = self._intern_id(self._induct_ids, store.name_of(h))
-                        node = CProj(memo[store.field_a(h)], sid, fidx)
+                        sid = self._intern_id(self._induct_ids, arena.name_of(h))
+                        node = CProj(memo[arena.field_a(h)], sid, fidx)
                         memo[h] = _wrap_closed(node, closed)
-            return memo[root_h]
+            return memo[root_id]
         finally:
             if len(memo) > 2048:
                 self._ch_memo = {}

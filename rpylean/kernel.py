@@ -1,19 +1,21 @@
 """
-The kernel: terms as flat records in unmanaged memory, addressed by
-integer handles, and the checker that reduces, infers and compares them.
+The kernel: packed `Expr` records in unmanaged memory (`ExprArena`), addressed
+by unboxed `ExprId` integers, and the pooled checker that reduces, infers,
+and compares them.
 
-Implementation lives in the `rpylean._machine` package; this module
-re-exports the public and test-visible symbols.
+Implementation lives in the `rpylean._kernel` package; this module re-exports
+the public and test-visible symbols.
 """
 
-from rpylean._machine import (
+from rpylean._kernel._checker import (
     _SPARE,
-    Machine,
+    KernelChecker,
     acquire,
+    check_declaration,
     release,
     reset_spare,
 )
-from rpylean._machine._ll import (
+from rpylean._kernel._ll import (
     _ANON_FVAR,
     _CHECKED_PERM,
     _DB_SEEN_TAG,
@@ -44,12 +46,12 @@ from rpylean._machine._ll import (
     _s32,
     _u32,
     is_leaf,
-    leaf_handle,
+    leaf_id,
     leaf_index,
-    rec_handle,
+    rec_id,
     rec_index,
 )
-from rpylean._machine._store import TermStore
+from rpylean._kernel._arena import ExprArena
 
 __all__ = [
     "INVALID",
@@ -68,16 +70,17 @@ __all__ = [
     "M_WHNF_CORE_CHEAP",
     "IntMap",
     "IntSet",
-    "Machine",
+    "KernelChecker",
     "PairMap",
     "SubstMemo",
-    "TermStore",
+    "ExprArena",
     "U32Map",
     "acquire",
+    "check_declaration",
     "is_leaf",
-    "leaf_handle",
+    "leaf_id",
     "leaf_index",
-    "rec_handle",
+    "rec_id",
     "rec_index",
     "release",
     "reset_spare",

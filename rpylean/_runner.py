@@ -1,5 +1,5 @@
 """
-Streaming and parallel declaration checkers plus CLI check-run configuration.
+Streaming and parallel declaration runners plus CLI check-run configuration.
 """
 
 from __future__ import print_function
@@ -18,7 +18,7 @@ from rpylean._rlib.rcli import UsageError
 from rpylean._tokens import BufferTokenWriter
 from rpylean._tracer import StreamTracer
 from rpylean.environment import Environment
-from rpylean.machine import reset_spare
+from rpylean.kernel import reset_spare
 from rpylean.objects import Name, _COW_FLAG, name_dict
 from rpylean.parser import DeclarationHook
 
@@ -148,7 +148,7 @@ def _check_one_traced(env, decl, printer, measure):
     return result
 
 
-class _BaseChecker(DeclarationHook):
+class _BaseRunner(DeclarationHook):
     """Shared progress reporting, filtering, and counters for check hooks."""
 
     _attrs_ = [
@@ -200,7 +200,7 @@ class _BaseChecker(DeclarationHook):
         return False
 
 
-class _StreamingChecker(_BaseChecker):
+class _StreamingRunner(_BaseRunner):
     """Per-declaration filter + type-check, accumulating errors and failures."""
 
     _attrs_ = ['printer', 'break_at']
@@ -209,7 +209,7 @@ class _StreamingChecker(_BaseChecker):
         self, env, stdoutw, stderrw, printer, slow_secs,
         filter_match, filter_names, abort_at, break_at,
     ):
-        _BaseChecker.__init__(
+        _BaseRunner.__init__(
             self, env=env, stdoutw=stdoutw, stderrw=stderrw,
             slow_secs=slow_secs, filter_match=filter_match,
             filter_names=filter_names, abort_at=abort_at,
@@ -250,7 +250,7 @@ class _StreamingChecker(_BaseChecker):
 
 
 class _DeclChunkRunner(_parallel.ChunkRunner):
-    """Per-worker declaration checker for ``_ParallelChecker``."""
+    """Per-worker declaration checker for ``_ParallelRunner``."""
 
     _attrs_ = [
         'env', 'batch', 'stdout_formatter', 'stderr_formatter',
@@ -304,8 +304,8 @@ class _DeclChunkRunner(_parallel.ChunkRunner):
             i += 1
 
 
-class _ParallelChecker(_BaseChecker):
-    """Pipelined batched fork-pool checker preserving deterministic order."""
+class _ParallelRunner(_BaseRunner):
+    """Pipelined batched fork-pool runner preserving deterministic order."""
 
     _attrs_ = [
         'jobs', 'min_fork_decls', 'print_mode', '_batch', '_batch_size',
@@ -317,7 +317,7 @@ class _ParallelChecker(_BaseChecker):
         self, env, stdoutw, stderrw, slow_secs, filter_match, filter_names,
         abort_at, jobs, print_mode, batch_size=0, min_fork_decls=0,
     ):
-        _BaseChecker.__init__(
+        _BaseRunner.__init__(
             self, env=env, stdoutw=stdoutw, stderrw=stderrw,
             slow_secs=slow_secs, filter_match=filter_match,
             filter_names=filter_names, abort_at=abort_at,
@@ -652,7 +652,7 @@ class _CheckRun(object):
             else 1
         )
         if effective_jobs > 1:
-            checker = _ParallelChecker(
+            runner = _ParallelRunner(
                 env=env,
                 stdoutw=self.stdoutw,
                 stderrw=self.stderrw,
@@ -665,7 +665,7 @@ class _CheckRun(object):
                 min_fork_decls=self.min_fork_decls,
             )
         else:
-            checker = _StreamingChecker(
+            runner = _StreamingRunner(
                 env=env,
                 stdoutw=self.stdoutw,
                 stderrw=self.stderrw,
@@ -676,7 +676,7 @@ class _CheckRun(object):
                 abort_at=abort_at,
                 break_at=self.break_at,
             )
-        return env, checker, tracer
+        return env, runner, tracer
 
     def summarize(self, checker, tracer, bytes_at_start):
         if self.stats and tracer is not None:

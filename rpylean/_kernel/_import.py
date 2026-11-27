@@ -1,5 +1,5 @@
 """
-AST import/export mixin and COW/non-COW import factory for `TermStore`.
+AST import/export mixin and COW/non-COW import factory for `ExprArena`.
 """
 
 from rpython.rlib.objectmodel import (
@@ -27,7 +27,7 @@ from rpylean.objects import (
     syntactic_eq,
 )
 
-from rpylean._machine._ll import (
+from rpylean._kernel._ll import (
     KIND_APP,
     KIND_FORALL,
     KIND_LAMBDA,
@@ -40,7 +40,7 @@ from rpylean._machine._ll import (
     _alloc_u32,
     _canonical_const,
     _canonical_sort,
-    _check_stack_store,
+    _check_stack_arena,
     _expr_id_hash,
     _expr_is,
     _s32,
@@ -66,7 +66,7 @@ def _is_identity_levels(params, clevels, n):
 
 
 class _ImportMixin(object):
-    """AST import/export and depth-generation caches for `TermStore`."""
+    """AST import/export and depth-generation caches for `ExprArena`."""
 
     def sort_leaf(self, h):
         """The `Sort` a leaf handle names, or ``None``."""
@@ -117,14 +117,14 @@ class _ImportMixin(object):
             spine[top] = None
         self._import_spine_len = mark
 
-    def import_term(self, e):
+    def import_expr(self, e):
         """The handle for the term ``e``, memoised intrusively on `Expr._cache`."""
-        gen = self._store_gen
+        gen = self._arena_gen
         c = e._cache
         if (c >> 32) == gen:
             return c & _TABLE_SLOT_MASK
         if self._cow_mode:
-            return self._import_term_cow(e)
+            return self._import_expr_cow(e)
         mark = self._import_spine_len
         try:
             return self._import_rec(e, gen, 0)
@@ -133,10 +133,10 @@ class _ImportMixin(object):
                 self._clear_import_spine(mark)
 
     @dont_inline
-    def _import_term_cow(self, e):
+    def _import_expr_cow(self, e):
         if e.__class__ is BVar:
             return self._bvar_leaf_fast(e)
-        gen = self._store_gen
+        gen = self._arena_gen
         cow_p = self._cow_p
         assert cow_p is not None
         h = cow_p.get(e, gen, gen)
@@ -229,18 +229,18 @@ class _ImportMixin(object):
     def _fvar_multi_get(self, e, depth):
         return self._depth_multi_get(self._fvar_multi, e, depth)
 
-    def import_term_fvars(self, e, fvars, nf, fgen):
+    def import_expr_fvars(self, e, fvars, nf, fgen):
         """Import ``e`` while substituting outer telescope bound variables
         ``BVar(k) -> fvars[nf - 1 - k]`` (all closed `FVar` leaves) directly
         on the AST, avoiding allocating throwaway `BVar`-bearing records."""
         if nf == 0 or e.loose_bvar_range() == 0:
-            return self.import_term(e)
+            return self.import_expr(e)
         if e.__class__ is BVar:
             assert isinstance(e, BVar)
             bid = e.id
             return fvars[nf - 1 - bid] if bid < nf else self.bvar(bid - nf)
         if self._cow_mode:
-            return self._import_term_fvars_cow(e, fvars, nf, fgen)
+            return self._import_expr_fvars_cow(e, fvars, nf, fgen)
         if fgen > 0:
             if (e._packed & _SHARED_BIT) != 0:
                 c = e._cache
@@ -256,7 +256,7 @@ class _ImportMixin(object):
                 self._clear_import_spine(mark)
 
     @dont_inline
-    def _import_term_fvars_cow(self, e, fvars, nf, fgen):
+    def _import_expr_fvars_cow(self, e, fvars, nf, fgen):
         if fgen > 0:
             if self._fvar_base_gen == 0:
                 self._fvar_base_gen = fgen
@@ -340,7 +340,7 @@ class _ImportMixin(object):
             self._lgenN_dirty = True
         return lgen
 
-    def import_const_term(self, const, decl, target):
+    def import_const_expr(self, const, decl, target):
         """Import ``target`` (a declaration's type, body, or recursor rule)
         instantiated with ``const.levels`` directly into record handles,
         avoiding intermediate `Expr` tree allocation."""
@@ -350,11 +350,11 @@ class _ImportMixin(object):
         if len(clevels) != n:
             raise IncorrectLevelCount(const.name, n, len(clevels))
         if n == 0 or not target.has_level_param():
-            return self.import_term(target)
+            return self.import_expr(target)
         # Identity instantiation (e.g. polymorphic decl referring to another
-        # at the same universe params): reuse `_store_gen` directly.
+        # at the same universe params): reuse `_arena_gen` directly.
         if _is_identity_levels(params, clevels, n):
-            return self.import_term(target)
+            return self.import_expr(target)
         lgen = self._level_cache_gen(params, clevels)
         mark = self._import_spine_len
         try:
@@ -420,7 +420,7 @@ class _ImportMixin(object):
         if len(clevels) != np:
             raise IncorrectLevelCount(const.name, np, len(clevels))
         if m == 0 or target.loose_bvar_range() == 0:
-            return self.import_const_term(const, decl, target)
+            return self.import_const_expr(const, decl, target)
         if target.__class__ is BVar:
             assert isinstance(target, BVar)
             bid = target.id
@@ -452,7 +452,7 @@ class _ImportMixin(object):
                 self._clear_import_spine(mark)
             self._clear_cs_state()
 
-    def export_term(self, h):
+    def export_expr(self, h):
         """The `Expr` for ``h``, memoised per record."""
         if is_leaf(h):
             j = leaf_index(h)
@@ -466,7 +466,7 @@ class _ImportMixin(object):
         if cached is not None:
             return cached
         if stack_almost_full():
-            raise DeepRecursion("export_term")
+            raise DeepRecursion("export_expr")
         kind = self.kind(h)
         if kind == KIND_APP:
             args = []
@@ -474,7 +474,7 @@ class _ImportMixin(object):
             head = None
             while True:
                 if self.kind(cur) != KIND_APP:
-                    head = self.export_term(cur)
+                    head = self.export_expr(cur)
                     break
                 cached = self.node_of(cur)
                 if cached is not None:
@@ -486,15 +486,15 @@ class _ImportMixin(object):
             i = len(args) - 1
             while i >= 0:
                 app = args[i]
-                head = App(head, self.export_term(self.field_b(app)))
+                head = App(head, self.export_expr(self.field_b(app)))
                 self.set_node(app, head)
                 i -= 1
             return head
         if kind == KIND_LAMBDA or kind == KIND_FORALL:
             binder = self.binder_of(h).with_type(
-                self.export_term(self.field_a(h)),
+                self.export_expr(self.field_a(h)),
             )
-            body = self.export_term(self.field_b(h))
+            body = self.export_expr(self.field_b(h))
             if kind == KIND_LAMBDA:
                 e = Lambda(binder, body)
             else:
@@ -502,24 +502,24 @@ class _ImportMixin(object):
         elif kind == KIND_PROJ:
             e = Proj(
                 self.name_of(h), self.proj_index(h),
-                self.export_term(self.field_a(h)),
+                self.export_expr(self.field_a(h)),
             )
         else:
             assert kind == KIND_LET
             pair = self.field_b(h)
             e = Let(
                 self.name_of(h),
-                self.export_term(self.field_a(h)),
-                self.export_term(self.field_a(pair)),
-                self.export_term(self.field_b(pair)),
+                self.export_expr(self.field_a(h)),
+                self.export_expr(self.field_a(pair)),
+                self.export_expr(self.field_b(pair)),
             )
         self.set_node(h, e)
         return e
 
 
-def _install_import_family(store_cls, cow):
+def _install_import_family(arena_cls, cow):
     """Import-time factory installing either the intrusive-`_cache` (`cow=False`)
-    or COW-free worker-private (`cow=True`) AST import family onto `TermStore`.
+    or COW-free worker-private (`cow=True`) AST import family onto `ExprArena`.
     Because `cow` is a compile-time closure constant, RPython flowspace strips
     every opposite-mode branch before annotation, producing identical monomorphic
     C code for both modes without hand-duplicating ~1,350 lines."""
@@ -530,7 +530,7 @@ def _install_import_family(store_cls, cow):
         if cow:
             cow_p = self._cow_p
             assert cow_p is not None
-            return cow_p.get(e, gen, self._store_gen)
+            return cow_p.get(e, gen, self._arena_gen)
         c = e._cache
         if (c >> 32) == gen:
             return c & _TABLE_SLOT_MASK
@@ -541,7 +541,7 @@ def _install_import_family(store_cls, cow):
         if cow:
             cow_p = self._cow_p
             assert cow_p is not None
-            cow_p.put(e, gen, self._store_gen, h)
+            cow_p.put(e, gen, self._arena_gen, h)
         elif gen > 0:
             e._cache = (gen << 32) | h
 
@@ -643,7 +643,7 @@ def _install_import_family(store_cls, cow):
                     e._cache = (dgen << 32) | h
 
     def _leaf_miss(self, e):
-        gen = self._store_gen
+        gen = self._arena_gen
         if cow:
             cow_p = self._cow_p
             assert cow_p is not None
@@ -736,7 +736,7 @@ def _install_import_family(store_cls, cow):
         elif nlvls > 4:
             h = self._const_leaf_many(e, params, clevels)
         if h == 0:
-            h = _p_get(self, e, self._store_gen)
+            h = _p_get(self, e, self._arena_gen)
             if h == 0:
                 h = _leaf_miss(self, e)
         _p_put(self, e, lgen, h)
@@ -751,7 +751,7 @@ def _install_import_family(store_cls, cow):
             nl = _subst_lvl_inline(lvl, params, clevels, len(params))
             if nl is not lvl:
                 leaf_e = nl.sort()
-        h = _p_get(self, leaf_e, self._store_gen)
+        h = _p_get(self, leaf_e, self._arena_gen)
         if h == 0:
             h = _leaf_miss(self, leaf_e)
         _p_put(self, e, lgen, h)
@@ -840,7 +840,7 @@ def _install_import_family(store_cls, cow):
         if cls is Const:
             return _leaf_miss(self, e)
         if (rdepth & 31) == 31:
-            _check_stack_store("import_term")
+            _check_stack_arena("import_expr")
         nr = rdepth + 1
         if cls is App:
             assert isinstance(e, App)
@@ -939,7 +939,7 @@ def _install_import_family(store_cls, cow):
     @dont_inline
     def _import_let_fvars(self, e, fvars, nf, depth, dgen, nr):
         assert isinstance(e, Let)
-        sgen = self._store_gen
+        sgen = self._arena_gen
         et = e.type
         if et.loose_bvar_range() <= depth:
             th = _p_get(self, et, sgen)
@@ -970,7 +970,7 @@ def _install_import_family(store_cls, cow):
         return h
 
     def _import_fvars_rec(self, e, fvars, nf, depth, dgen, rdepth):
-        sgen = self._store_gen
+        sgen = self._arena_gen
         if e.loose_bvar_range() <= depth:
             if cow and e.__class__ is BVar:
                 return self._bvar_leaf_fast(e)
@@ -988,7 +988,7 @@ def _install_import_family(store_cls, cow):
         if h != 0:
             return h
         if (rdepth & 31) == 31:
-            _check_stack_store("import_term")
+            _check_stack_arena("import_expr")
         cls = e.__class__
         nr = rdepth + 1
         if not cow and cls is BVar:
@@ -1142,7 +1142,7 @@ def _install_import_family(store_cls, cow):
         return h
 
     def _import_with_levels(self, e, params, clevels, lgen, rdepth):
-        sgen = self._store_gen
+        sgen = self._arena_gen
         if not e.has_level_param():
             h = _p_get(self, e, sgen)
             if h != 0:
@@ -1159,7 +1159,7 @@ def _install_import_family(store_cls, cow):
         if cls is Sort:
             return _import_sort_levels(self, e, params, clevels, lgen)
         if (rdepth & 31) == 31:
-            _check_stack_store("import_term")
+            _check_stack_arena("import_expr")
         nr = rdepth + 1
         if cls is App:
             assert isinstance(e, App)
@@ -1307,7 +1307,7 @@ def _install_import_family(store_cls, cow):
     @dont_inline
     def _import_let_cs(self, e, depth, dgen, nr):
         assert isinstance(e, Let)
-        sgen = self._store_gen
+        sgen = self._arena_gen
         has_lp = self._cs_has_lp
         et = e.type
         if et.loose_bvar_range() <= depth:
@@ -1331,7 +1331,7 @@ def _install_import_family(store_cls, cow):
         return h
 
     def _import_const_subst_rec(self, e, depth, dgen, rdepth):
-        sgen = self._store_gen
+        sgen = self._arena_gen
         has_lp = self._cs_has_lp
         if e.loose_bvar_range() <= depth:
             return _import_cs_closed(self, e, sgen, has_lp, rdepth, -1)
@@ -1341,7 +1341,7 @@ def _install_import_family(store_cls, cow):
         if h != 0:
             return h
         if (rdepth & 31) == 31:
-            _check_stack_store("import_term")
+            _check_stack_arena("import_expr")
         cls = e.__class__
         nr = rdepth + 1
         if not cow and cls is BVar:
@@ -1477,4 +1477,4 @@ def _install_import_family(store_cls, cow):
     ]
     for name, fn in methods:
         fn.__name__ = name
-        setattr(store_cls, name, fn)
+        setattr(arena_cls, name, fn)

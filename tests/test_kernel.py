@@ -1,11 +1,11 @@
 """
-Tests for the term store: records, canonical leaves, and the boundary
-to and from `Expr`.
+Tests for the kernel: `ExprArena` records, canonical leaves, `Expr` import/export,
+and `KernelChecker` lifecycle, inference, reduction, and definitional equality.
 """
 
 import pytest
 
-from rpylean.machine import (
+from rpylean.kernel import (
     KIND_APP,
     KIND_FORALL,
     KIND_LAMBDA,
@@ -14,7 +14,7 @@ from rpylean.machine import (
     IntMap,
     PairMap,
     SubstMemo,
-    TermStore,
+    ExprArena,
     is_leaf,
 )
 from rpylean.objects import (
@@ -44,14 +44,14 @@ u = Name.simple("u").level()
 
 @pytest.fixture
 def store(request):
-    s = TermStore(None, capacity=16)
+    s = ExprArena(capacity=16)
     request.addfinalizer(s.free)
     return s
 
 
 def roundtrip(store, e):
-    h = store.import_term(e)
-    back = store.export_term(h)
+    h = store.import_expr(e)
+    back = store.export_expr(h)
     assert syntactic_eq(back, e), (back, e)
     return h
 
@@ -76,7 +76,7 @@ class TestIntMap(object):
         m.free()
 
     def test_context_managers_free_on_exception(self):
-        from rpylean.machine import IntSet, U32Map
+        from rpylean.kernel import IntSet, U32Map
 
         for cls in (IntMap, IntSet, PairMap, U32Map, SubstMemo):
             with pytest.raises(RuntimeError):
@@ -85,8 +85,8 @@ class TestIntMap(object):
             assert table.mask == -1
 
         with pytest.raises(RuntimeError):
-            with TermStore(None, capacity=8) as s:
-                s.import_term(f.app(x.const()))
+            with ExprArena(capacity=8) as s:
+                s.import_expr(f.app(x.const()))
                 raise RuntimeError("boom")
         assert s._freed is True
 
@@ -137,17 +137,17 @@ class TestLeaves(object):
     def test_content_leaves_are_canonical(self, store):
         c1 = Name.simple("Nat").const()
         c2 = Name.simple("Nat").const()
-        assert store.import_term(c1) == store.import_term(c2)
-        assert store.import_term(LitNat.int(5)) == store.import_term(LitNat.int(5))
-        assert store.import_term(LitNat.int(5)) != store.import_term(LitNat.int(6))
-        assert store.import_term(LitStr("a")) == store.import_term(LitStr("a"))
-        assert store.import_term(TYPE) == store.import_term(u.succ().sort()) or True
-        assert store.import_term(PROP) != store.import_term(TYPE)
+        assert store.import_expr(c1) == store.import_expr(c2)
+        assert store.import_expr(LitNat.int(5)) == store.import_expr(LitNat.int(5))
+        assert store.import_expr(LitNat.int(5)) != store.import_expr(LitNat.int(6))
+        assert store.import_expr(LitStr("a")) == store.import_expr(LitStr("a"))
+        assert store.import_expr(TYPE) == store.import_expr(u.succ().sort()) or True
+        assert store.import_expr(PROP) != store.import_expr(TYPE)
 
     def test_bvars_by_index(self, store):
-        assert store.import_term(BVar(3)) == store.import_term(BVar(3))
-        assert store.import_term(BVar(3)) != store.import_term(BVar(4))
-        h = store.import_term(BVar(3))
+        assert store.import_expr(BVar(3)) == store.import_expr(BVar(3))
+        assert store.import_expr(BVar(3)) != store.import_expr(BVar(4))
+        h = store.import_expr(BVar(3))
         assert is_leaf(h)
         assert store.bvar_id(h) == 3
         assert store.bvar(3) == h
@@ -156,13 +156,13 @@ class TestLeaves(object):
     def test_fvars_by_identity(self, store):
         fv1 = x.binder(type=NAT).fvar()
         fv2 = x.binder(type=NAT).fvar()
-        assert store.import_term(fv1) == store.import_term(fv1)
-        assert store.import_term(fv1) != store.import_term(fv2)
-        assert store.has_fvar(store.import_term(fv1))
+        assert store.import_expr(fv1) == store.import_expr(fv1)
+        assert store.import_expr(fv1) != store.import_expr(fv2)
+        assert store.has_fvar(store.import_expr(fv1))
 
     def test_leaf_exports_to_itself(self, store):
         c = Name.simple("Nat").const()
-        assert store.export_term(store.import_term(c)) is c
+        assert store.export_expr(store.import_expr(c)) is c
 
 
 class TestRecords(object):
@@ -173,8 +173,8 @@ class TestRecords(object):
         h2 = roundtrip(store, e2)
         assert h1 == h2
         assert store.kind(h1) == KIND_APP
-        assert store.field_b(h1) == store.import_term(y.const())
-        assert store.field_a(h1) == store.import_term(f.const().app(x.const()))
+        assert store.field_b(h1) == store.import_expr(y.const())
+        assert store.field_a(h1) == store.import_expr(f.const().app(x.const()))
 
     def test_lambda_forall_roundtrip(self, store):
         lam = fun(x.binder(type=NAT))(f.const().app(b0))
@@ -190,7 +190,7 @@ class TestRecords(object):
     def test_alpha_equal_binders_share_a_record(self, store):
         lam_x = fun(x.binder(type=NAT))(f.const().app(b0))
         lam_y = fun(y.binder(type=NAT))(f.const().app(b0))
-        assert store.import_term(lam_x) == store.import_term(lam_y)
+        assert store.import_expr(lam_x) == store.import_expr(lam_y)
 
     def test_proj_and_let_roundtrip(self, store):
         p = S.proj(1, x.const())
@@ -215,39 +215,39 @@ class TestRecords(object):
             x.let(type=NAT, value=NAT, body=b0),
         ]
         for e in cases:
-            h = store.import_term(e)
+            h = store.import_expr(e)
             assert store.loose_bvar_range(h) == e.loose_bvar_range(), e
             assert store.has_fvar(h) == e.has_fvar(), e
         fv = x.binder(type=NAT).fvar()
         e = fun(y.binder(type=NAT))(f.const().app(fv, b0))
-        assert store.has_fvar(store.import_term(e))
+        assert store.has_fvar(store.import_expr(e))
 
     def test_import_memo_reuses_shared_nodes(self, store):
         shared = f.const().app(x.const())
         e = g.const().app(shared, shared)
-        h = store.import_term(e)
+        h = store.import_expr(e)
         assert store.field_b(h) == store.field_b(store.field_a(h))
         assert store.nrecs == 3  # f x, g (f x), g (f x) (f x)
 
     def test_export_memo(self, store):
         e = fun(x.binder(type=NAT))(f.const().app(b0, b0))
-        h = store.import_term(e)
-        assert store.export_term(h) is store.export_term(h)
+        h = store.import_expr(e)
+        assert store.export_expr(h) is store.export_expr(h)
 
     def test_growth(self):
-        with TermStore(None, capacity=4) as store:
+        with ExprArena(capacity=4) as store:
             # A 20000-argument spine: deep in the direction both the
             # import and the export walk iteratively.
             e = x.const()
             for i in range(20000):
                 e = e.app(y.const())
-            h = store.import_term(e)
+            h = store.import_expr(e)
             assert store.nrecs == 20000
             # Consing still finds every existing record after the grows.
-            h2 = store.import_term(e)
+            h2 = store.import_expr(e)
             assert h == h2
             assert store.nrecs == 20000
-            back = store.export_term(h)
+            back = store.export_expr(h)
             depth = 0
             cur = back
             while cur is not x.const():
@@ -256,23 +256,23 @@ class TestRecords(object):
             assert depth == 20000
 
     def test_free_is_idempotent(self):
-        store = TermStore(None)
-        store.import_term(f.const().app(x.const()))
+        store = ExprArena()
+        store.import_expr(f.const().app(x.const()))
         store.free()
         store.free()
 
 
 def check_instantiate(store, e, sub, depth=0):
     expected = e.instantiate(sub, depth)
-    got = store.export_term(
-        store.instantiate(store.import_term(e), store.import_term(sub), depth),
+    got = store.export_expr(
+        store.instantiate(store.import_expr(e), store.import_expr(sub), depth),
     )
     assert syntactic_eq(got, expected), (got, expected)
 
 
 def check_shift(store, e, count, depth=0):
     expected = e.incr_free_bvars(count, depth)
-    got = store.export_term(store.shift(store.import_term(e), count, depth))
+    got = store.export_expr(store.shift(store.import_expr(e), count, depth))
     assert syntactic_eq(got, expected), (got, expected)
 
 
@@ -287,8 +287,8 @@ class TestSubstitution(object):
 
     def test_closed_terms_are_identical(self, store):
         e = f.const().app(x.const(), fun(y.binder(type=NAT))(b0))
-        h = store.import_term(e)
-        assert store.instantiate(h, store.import_term(x.const()), 0) == h
+        h = store.import_expr(e)
+        assert store.instantiate(h, store.import_expr(x.const()), 0) == h
         assert store.shift(h, 3, 0) == h
 
     def test_under_binders_shifts_the_substitute(self, store):
@@ -319,12 +319,12 @@ class TestSubstitution(object):
         check_shift(store, b0, 4, depth=1)
 
     def test_memo_returns_same_handle(self, store):
-        sub = store.import_term(f.const().app(x.const()))
-        e = store.import_term(fun(x.binder(type=NAT))(g.const().app(b1, b0)))
+        sub = store.import_expr(f.const().app(x.const()))
+        e = store.import_expr(fun(x.binder(type=NAT))(g.const().app(b1, b0)))
         r1 = store.instantiate(e, sub, 0)
         r2 = store.instantiate(e, sub, 0)
         assert r1 == r2
-        assert store.export_term(r1) is store.export_term(r2)
+        assert store.export_expr(r1) is store.export_expr(r2)
 
     def test_deep_spine(self, store):
         e = b0
@@ -337,8 +337,8 @@ class TestSubstitution(object):
         shared = g.const().app(b0)
         e = f.const().app(shared, shared, shared)
         before = store.nrecs
-        h = store.import_term(e)
-        store.instantiate(h, store.import_term(x.const()), 0)
+        h = store.import_expr(e)
+        store.instantiate(h, store.import_expr(x.const()), 0)
         # g x, f (g x), f (g x) (g x), f (g x) (g x) (g x): four new records.
         assert store.nrecs - before == 4 + 4
 
@@ -348,10 +348,10 @@ class TestProjectionIdentity(object):
         T = Name.simple("T")
         p1 = S.proj(0, b0)
         p2 = T.proj(0, b0)
-        h1 = store.import_term(p1)
-        h2 = store.import_term(p2)
+        h1 = store.import_expr(p1)
+        h2 = store.import_expr(p2)
         assert h1 != h2
-        sub = store.import_term(x.const())
+        sub = store.import_expr(x.const())
         r1 = store.instantiate(h1, sub, 0)
         r2 = store.instantiate(h2, sub, 0)
         assert r1 != r2
@@ -359,9 +359,9 @@ class TestProjectionIdentity(object):
         s1 = store.shift(h1, 1, 0)
         s2 = store.shift(h2, 1, 0)
         assert s1 != s2 and store.name_of(s2) is T
-        fv = store.import_term(x.binder(type=NAT).fvar())
-        q1 = store.import_term(S.proj(0, store.export_term(fv)))
-        q2 = store.import_term(T.proj(0, store.export_term(fv)))
+        fv = store.import_expr(x.binder(type=NAT).fvar())
+        q1 = store.import_expr(S.proj(0, store.export_expr(fv)))
+        q2 = store.import_expr(T.proj(0, store.export_expr(fv)))
         assert store.bind_fvar(q1, fv, 0) != store.bind_fvar(q2, fv, 0)
 
     def test_large_proj_index_overflow_roundtrip(self, store):
@@ -372,16 +372,16 @@ class TestProjectionIdentity(object):
         assert h1 != h2
         assert store.proj_index(h1) == 100000
         assert store.proj_index(h2) == 100001
-        assert store.import_term(S.proj(100000, x.const())) == h1
+        assert store.import_expr(S.proj(100000, x.const())) == h1
 
 
 class TestInstantiateMulti(object):
     def test_matches_sequential(self, store):
         e = fun(x.binder(type=b2))(g.const().app(b0, b1, b2, b3_))
-        h = store.import_term(e)
-        s0 = store.import_term(x.const())
-        s1 = store.import_term(f.const().app(y.const()))
-        s2 = store.import_term(b0)
+        h = store.import_expr(e)
+        s0 = store.import_expr(x.const())
+        s1 = store.import_expr(f.const().app(y.const()))
+        s2 = store.import_expr(b0)
         multi = store.instantiate_multi(h, [s0, s1, s2], 0)
         # substs[i] replaces bvar i: apply innermost-first sequentially.
         seq = store.instantiate(store.instantiate(store.instantiate(h, s0, 0), s1, 0), s2, 0)
@@ -394,16 +394,16 @@ class TestInstantiateMulti(object):
         # exercising the multi-depth collision fallback of `call_gen`.
         shared = g.const().app(b0, b1)
         e = f.const().app(shared, fun(x.binder(type=NAT))(shared))
-        h = store.import_term(e)
-        s0 = store.import_term(x.const())
-        s1 = store.import_term(y.const())
+        h = store.import_expr(e)
+        s0 = store.import_expr(x.const())
+        s1 = store.import_expr(y.const())
         multi = store.instantiate_multi(h, [s0, s1], 0)
         seq = store.instantiate(store.instantiate(h, s0, 0), s1, 0)
         assert multi == seq
         # Also verify `instantiate_multi_buf` matches `instantiate_multi`.
         app_e = f.const().app(y.const(), x.const())
         mark = store._spine_top
-        store.unapp_push(store.import_term(app_e))
+        store.unapp_push(store.import_expr(app_e))
         try:
             n = store._spine_top - mark
             assert n == 2
@@ -426,16 +426,16 @@ class TestImportConstTerm(object):
         )
         decl = g.axiom(levels=[u_name, u1_name], type=target)
         const = g.const([PROP.level, u_lvl])
-        h = store.import_const_term(const, decl, target)
+        h = store.import_const_expr(const, decl, target)
         expected = forall(x.binder(u_lvl.sort()))(
             f.const([u_lvl]).app(PROP, f.const([PROP.level])),
         )
-        assert syntactic_eq(store.export_term(h), expected)
+        assert syntactic_eq(store.export_expr(h), expected)
 
 
 class TestU32Map(object):
     def test_basic_grow_clear_and_overflow(self):
-        from rpylean.machine import U32Map
+        from rpylean.kernel import U32Map
         with U32Map(capacity=4, keep_cap=8) as m:
             for k in range(1, 100):
                 m.set(k, k * 3)
@@ -463,9 +463,9 @@ class TestU32Map(object):
             assert m.get(10, -1) == -1
 
     def test_app_table_promote_wide_and_reset(self, store):
-        fh = store.import_term(f.const())
-        xh = store.import_term(x.const())
-        yh = store.import_term(y.const())
+        fh = store.import_expr(f.const())
+        xh = store.import_expr(x.const())
+        yh = store.import_expr(y.const())
         h1 = store.cons_app(fh, xh)
         h2 = store.cons_app(h1, yh)
         # Force promotion to wide 16-byte app_wide table and verify hash-consing.
@@ -486,31 +486,31 @@ class TestU32Map(object):
         # Reset restores compact packed app_table cleanly.
         store.reset()
         assert store._app_limit > 0
-        fh2 = store.import_term(f.const())
-        xh2 = store.import_term(x.const())
+        fh2 = store.import_expr(f.const())
+        xh2 = store.import_expr(x.const())
         assert store.cons_app(fh2, xh2) == store.cons_app(fh2, xh2)
 
     def test_concurrent_stores_intrusive_cache_and_fvar_identity(self):
-        with TermStore(None, capacity=16) as s1, TermStore(None, capacity=16) as s2:
+        with ExprArena(capacity=16) as s1, ExprArena(capacity=16) as s2:
             fv = x.binder(type=NAT).fvar()
             term = f.app(fv, y.const())
-            h1_term = s1.import_term(term)
+            h1_term = s1.import_expr(term)
             h1_fv = s1.leaf_for(fv)
             assert s1.has_fvar_leaf(fv)
             # Importing into a second store overwrites Expr._cache,
             # but s1 must still preserve canonical handles and FVar identity!
-            h2_term = s2.import_term(term)
+            h2_term = s2.import_expr(term)
             h2_fv = s2.leaf_for(fv)
             assert s2.has_fvar_leaf(fv)
             assert s1.has_fvar_leaf(fv)
             assert s1.leaf_for(fv) == h1_fv
-            assert s1.import_term(term) == h1_term
+            assert s1.import_expr(term) == h1_term
             assert s2.leaf_for(fv) == h2_fv
-            assert s2.import_term(term) == h2_term
+            assert s2.import_expr(term) == h2_term
 
     def test_cons_general_wide_promotion_and_proj_overflow(self):
-        with TermStore(None, capacity=16) as store:
-            xh = store.import_term(x.const())
+        with ExprArena(capacity=16) as store:
+            xh = store.import_expr(x.const())
             s = Name.simple("S")
             # Normal packed projection
             p0 = store.proj(s, 0, xh)
@@ -533,7 +533,7 @@ class TestU32Map(object):
             # Reset restores packed mode cleanly
             store.reset()
             assert store._other_limit > 0
-            xh2 = store.import_term(x.const())
+            xh2 = store.import_expr(x.const())
             p2 = store.proj(s, 7, xh2)
             assert store.proj(s, 7, xh2) == p2
             assert store.proj_index(p2) == 7
@@ -550,31 +550,31 @@ class TestU32Map(object):
             levels=[u, v],
             type=f.const([u_lvl, v_lvl]).app(v_lvl.sort()),
         )
-        with TermStore(None, capacity=16) as store:
-            h1_0 = store.import_const_term(d1.const([LEVEL_ZERO]), d1, d1.type)
-            h1_1 = store.import_const_term(d1.const([LEVEL_ONE]), d1, d1.type)
+        with ExprArena(capacity=16) as store:
+            h1_0 = store.import_const_expr(d1.const([LEVEL_ZERO]), d1, d1.type)
+            h1_1 = store.import_const_expr(d1.const([LEVEL_ONE]), d1, d1.type)
             assert h1_0 != h1_1
-            h2_0 = store.import_const_term(d2.const([LEVEL_ZERO]), d2, d2.type)
+            h2_0 = store.import_const_expr(d2.const([LEVEL_ZERO]), d2, d2.type)
             assert store.field_b(h2_0) == h1_0
-            h2_1 = store.import_const_term(d2.const([LEVEL_ONE]), d2, d2.type)
+            h2_1 = store.import_const_expr(d2.const([LEVEL_ONE]), d2, d2.type)
             assert store.field_b(h2_1) == h1_1
-            h3_01 = store.import_const_term(d3.const([LEVEL_ZERO, LEVEL_ONE]), d3, d3.type)
-            h3_10 = store.import_const_term(d3.const([LEVEL_ONE, LEVEL_ZERO]), d3, d3.type)
+            h3_01 = store.import_const_expr(d3.const([LEVEL_ZERO, LEVEL_ONE]), d3, d3.type)
+            h3_10 = store.import_const_expr(d3.const([LEVEL_ONE, LEVEL_ZERO]), d3, d3.type)
             assert h3_01 != h3_10
-            assert store.import_const_term(d3.const([LEVEL_ZERO, LEVEL_ONE]), d3, d3.type) == h3_01
+            assert store.import_const_expr(d3.const([LEVEL_ZERO, LEVEL_ONE]), d3, d3.type) == h3_01
             # Reset invalidates _lgen1/_lgen2 cleanly
             store.reset()
-            h1_0_after = store.import_const_term(d1.const([LEVEL_ZERO]), d1, d1.type)
-            assert store.export_term(h1_0_after).syntactic_eq(
+            h1_0_after = store.import_const_expr(d1.const([LEVEL_ZERO]), d1, d1.type)
+            assert store.export_expr(h1_0_after).syntactic_eq(
                 f.const([LEVEL_ZERO]).app(PROP),
             )
 
     def test_inst_eq_buf_matches_instantiate_multi_buf(self):
-        with TermStore(None, capacity=32) as store:
-            fh = store.import_term(f.const())
-            gh = store.import_term(g.const())
-            xh = store.import_term(x.const())
-            yh = store.import_term(y.const())
+        with ExprArena(capacity=32) as store:
+            fh = store.import_expr(f.const())
+            gh = store.import_expr(g.const())
+            xh = store.import_expr(x.const())
+            yh = store.import_expr(y.const())
             b0 = store.bvar(0)
             b1 = store.bvar(1)
             b2 = store.bvar(2)
@@ -705,17 +705,16 @@ class TestJointCheckAndInferExpected(object):
         env = Environment.having(
             [nat_decl, box_decl, mk_decl, mk1_decl, a_decl, b_decl, av_decl],
         )
-        with env.checker() as tc:
-            m = tc.machine
-            store = m.store
-            box_a = store.import_term(box_decl.app(a_decl.const()))
-            app2 = store.import_term(mk_decl.app(a_decl.const(), av_decl.const()))
-            app1 = store.import_term(mk1_decl.app(a_decl.const()))
+        with env.checker() as m:
+            store = m.arena
+            box_a = store.import_expr(box_decl.app(a_decl.const()))
+            app2 = store.import_expr(mk_decl.app(a_decl.const(), av_decl.const()))
+            app1 = store.import_expr(mk1_decl.app(a_decl.const()))
             # Pre-import mk/mk1 types so only return-type instantiation could allocate.
-            m.infer(store.import_term(mk_decl.const()), True)
-            m.infer(store.import_term(mk1_decl.const()), True)
-            m.infer(store.import_term(a_decl.const()), True)
-            m.infer(store.import_term(av_decl.const()), True)
+            m.infer(store.import_expr(mk_decl.const()), True)
+            m.infer(store.import_expr(mk1_decl.const()), True)
+            m.infer(store.import_expr(a_decl.const()), True)
+            m.infer(store.import_expr(av_decl.const()), True)
             before = store.nrecs
             assert m.infer_expected(app2, box_a) == box_a
             assert m.infer_expected(app1, box_a) == box_a
@@ -723,11 +722,11 @@ class TestJointCheckAndInferExpected(object):
 
             # Wrong expected hint falls back cleanly to the true instantiated type.
             m.reset()
-            store = m.store
-            box_b = store.import_term(box_decl.app(b_decl.const()))
-            app2 = store.import_term(mk_decl.app(a_decl.const(), av_decl.const()))
+            store = m.arena
+            box_b = store.import_expr(box_decl.app(b_decl.const()))
+            app2 = store.import_expr(mk_decl.app(a_decl.const(), av_decl.const()))
             inferred = m.infer_expected(app2, box_b)
-            assert inferred == store.import_term(box_decl.app(a_decl.const()))
+            assert inferred == store.import_expr(box_decl.app(a_decl.const()))
 
     def test_check_value_joint_accepts_and_fallbacks(self):
         from rpylean.environment import Environment
@@ -736,8 +735,7 @@ class TestJointCheckAndInferExpected(object):
         nat_decl = NAT.name.inductive(type=TYPE)
         mynat_decl = Name.simple("MyNat").definition(type=TYPE, value=NAT)
         env = Environment.having([nat_decl, mynat_decl])
-        with env.checker() as tc:
-            m = tc.machine
+        with env.checker() as m:
             # Dependent matching telescope
             id_ty = forall(x.binder(type=TYPE))(forall(y.binder(type=b0))(b1))
             id_val = fun(x.binder(type=TYPE))(fun(y.binder(type=b0))(b0))
@@ -786,12 +784,12 @@ class TestJointCheckAndInferExpected(object):
         from rpylean.environment import Environment
         from rpylean.exceptions import TypeMismatch
 
-        # 1. Unit test TermStore.inst_eq_inst_buf across apps, binders, proj, let
-        with TermStore(None, capacity=32) as store:
-            fh = store.import_term(f.const())
-            gh = store.import_term(g.const())
-            xh = store.import_term(x.const())
-            yh = store.import_term(y.const())
+        # 1. Unit test ExprArena.inst_eq_inst_buf across apps, binders, proj, let
+        with ExprArena(capacity=32) as store:
+            fh = store.import_expr(f.const())
+            gh = store.import_expr(g.const())
+            xh = store.import_expr(x.const())
+            yh = store.import_expr(y.const())
             b0h = store.bvar(0)
             b1h = store.bvar(1)
             b2h = store.bvar(2)
@@ -858,18 +856,17 @@ class TestJointCheckAndInferExpected(object):
         h23 = Name.simple("h23").axiom(type=eq_decl.app(A, v2, v3))
         h11 = Name.simple("h11").axiom(type=eq_decl.app(A, v1, v1))
         env = Environment.having([eq_decl, trans_decl, a_ty, a1, a2, a3, h12, h23, h11])
-        with env.checker() as tc:
-            m = tc.machine
+        with env.checker() as m:
             step1 = trans_decl.app(A, v1, v1, v2, h11.const(), h12.const())
             # Outer trans takes step1 (whose intermediate MyEq A a1 a2 is never needed!)
             chain = trans_decl.app(A, v1, v2, v3, step1, h23.const())
             goal = eq_decl.app(A, v1, v3)
             # Pre-import leaves & terms so we can count purely type-checking allocations.
-            s = m.store
-            chain_h = s.import_term(chain)
-            goal_h = s.import_term(goal)
+            s = m.arena
+            chain_h = s.import_expr(chain)
+            goal_h = s.import_expr(goal)
             for c in [trans_decl.const(), A, v1, v2, v3, h11.const(), h12.const(), h23.const()]:
-                m.infer(s.import_term(c), True)
+                m.infer(s.import_expr(c), True)
             before = s.nrecs
             assert m.infer_expected(chain_h, goal_h) == goal_h
             # Zero new records allocated for step1's intermediate type OR chain's return type!
@@ -877,13 +874,13 @@ class TestJointCheckAndInferExpected(object):
 
             # Shared DAG: step1 was checked with M_INFER == 0; now infer(step1, True)
             # must materialize its exact type cleanly without re-checking args.
-            step1_h = s.import_term(step1)
-            assert m.infer(step1_h, True) == s.import_term(eq_decl.app(A, v1, v2))
+            step1_h = s.import_expr(step1)
+            assert m.infer(step1_h, True) == s.import_expr(eq_decl.app(A, v1, v2))
 
             # Mismatched proof still raises TypeMismatch.
             bad = trans_decl.app(A, v1, v2, v3, step1, h12.const())
             with pytest.raises(TypeMismatch):
-                m.infer(s.import_term(bad), True)
+                m.infer(s.import_expr(bad), True)
 
     def test_warm_check_gen_reuse_and_soundness_boundaries(self):
         from rpylean.environment import Environment
@@ -893,7 +890,7 @@ class TestJointCheckAndInferExpected(object):
             NotYetDeclared,
             UnsafeReference,
         )
-        from rpylean.machine import M_CHECKED_GEN, MEMO_SLOTS, _CHECKED_PERM, rec_index, _s32
+        from rpylean.kernel import M_CHECKED_GEN, MEMO_SLOTS, _CHECKED_PERM, rec_index, _s32
         from rpylean.objects import (
             SAFETY_SAFE,
             SAFETY_UNSAFE,
@@ -965,17 +962,17 @@ class TestJointCheckAndInferExpected(object):
 
         # Safe cohort reuse & _CHECKED_PERM preservation across check_gen bump
         assert env.type_check_one(d3, measure=False).error is None
-        from rpylean.machine import _SPARE
-        m = _SPARE.machine
+        from rpylean.kernel import _SPARE
+        m = _SPARE.checker
         assert m is not None
         g_after_d3 = m.check_gen
-        h_ground = m.store.import_term(shared_ground)
-        assert _s32(m.store.memos[rec_index(h_ground) * MEMO_SLOTS + M_CHECKED_GEN]) == _CHECKED_PERM
+        h_ground = m.arena.import_expr(shared_ground)
+        assert _s32(m.arena.memos[rec_index(h_ground) * MEMO_SLOTS + M_CHECKED_GEN]) == _CHECKED_PERM
         assert env.type_check_one(d4, measure=False).error is None
-        assert _SPARE.machine.check_gen == g_after_d3  # Same [u] cohort kept check_gen!
+        assert _SPARE.checker.check_gen == g_after_d3  # Same [u] cohort kept check_gen!
         assert env.type_check_one(d5_mono, measure=False).error is None
-        assert _SPARE.machine.check_gen == g_after_d3 + 1  # [u] -> [] bumped check_gen
-        assert _s32(_SPARE.machine.store.memos[rec_index(h_ground) * MEMO_SLOTS + M_CHECKED_GEN]) == _CHECKED_PERM
+        assert _SPARE.checker.check_gen == g_after_d3 + 1  # [u] -> [] bumped check_gen
+        assert _s32(_SPARE.checker.arena.memos[rec_index(h_ground) * MEMO_SLOTS + M_CHECKED_GEN]) == _CHECKED_PERM
 
         # Unsafe -> Safe boundary must reject UnsafeReference
         assert env.type_check_one(d6_unsafe, measure=False).error is None
@@ -1020,11 +1017,10 @@ class TestJointCheckAndInferExpected(object):
             value=fun(x.binder(type=NAT), y.binder(type=NAT))(f.app(b0, b1)),
         )
         env = Environment.having([nat_decl, a_decl, b_decl, fn_decl, g_decl])
-        with env.checker() as tc:
-            m = tc.machine
-            store = m.store
-            h_app = store.import_term(g_decl.app(a_decl.const(), b_decl.const()))
-            h_expected = store.import_term(fn_decl.app(b_decl.const(), a_decl.const()))
+        with env.checker() as m:
+            store = m.arena
+            h_app = store.import_expr(g_decl.app(a_decl.const(), b_decl.const()))
+            h_expected = store.import_expr(fn_decl.app(b_decl.const(), a_decl.const()))
             # 1. whnf_core (cheap and full) before unfold returns h_app
             assert m.whnf_core(h_app, True) == h_app
             assert m.whnf_core(h_app, False) == h_app
@@ -1042,16 +1038,16 @@ class TestJointCheckAndInferExpected(object):
             assert m.whnf_core(h_app, True) == h_app
             assert m.whnf_core(h_app, False) == h_app
             h_let = store.let(
-                x, store.import_term(NAT), store.import_term(a_decl.const()),
+                x, store.import_expr(NAT), store.import_expr(a_decl.const()),
                 store.cons_app(
-                    store.cons_app(store.import_term(g.const()), store.bvar(0)),
-                    store.import_term(b_decl.const()),
+                    store.cons_app(store.import_expr(g.const()), store.bvar(0)),
+                    store.import_expr(b_decl.const()),
                 ),
             )
             assert m.whnf_core(h_let, True) == h_app
             assert m.whnf_core(h_let, False) == h_app
             # And non-app records (e.g. lambda) return 0 cleanly
-            h_lam = store.import_term(fun(x.binder(type=NAT))(b0))
+            h_lam = store.import_expr(fun(x.binder(type=NAT))(b0))
             assert m.try_unfold_head(h_lam) == 0
 
     def test_infer_expected_let_and_lambda_closed_and_open(self):
@@ -1093,24 +1089,23 @@ class TestJointCheckAndInferExpected(object):
             nat_decl, a_decl, b_decl, box_decl, mk_decl,
             apply1_decl, box2_decl, dep2_decl, idnat_decl,
         ])
-        with env.checker() as tc:
-            m = tc.machine
-            store = m.store
+        with env.checker() as m:
+            store = m.arena
             # 1. Closed infer_expected through KIND_LET -> KIND_APP
             let_expr = x.let(type=NAT, value=a_decl.const(), body=mk_decl.app(NAT, b0))
-            box_nat = store.import_term(box_decl.app(NAT))
-            h_let = store.import_term(let_expr)
+            box_nat = store.import_expr(box_decl.app(NAT))
+            h_let = store.import_expr(let_expr)
             assert m.infer_expected(h_let, box_nat) == box_nat
 
             # 2. Closed infer_expected on KIND_LAMBDA matching KIND_FORALL
             lam_expr = fun(x.binder(type=NAT))(mk_decl.app(NAT, b0))
             pi_expr = arrow(NAT, box_decl.app(NAT))
-            h_lam = store.import_term(lam_expr)
-            h_pi = store.import_term(pi_expr)
+            h_lam = store.import_expr(lam_expr)
+            h_pi = store.import_expr(pi_expr)
             assert m.infer_expected(h_lam, h_pi) == h_pi
 
             # 3. Open-pattern KIND_LAMBDA in _infer_app (1-binder & 2-binder dependent)
-            h_app1 = store.import_term(
+            h_app1 = store.import_expr(
                 apply1_decl.app(
                     NAT, box_decl.app(NAT),
                     fun(x.binder(type=NAT))(mk_decl.app(NAT, b0)),
@@ -1119,7 +1114,7 @@ class TestJointCheckAndInferExpected(object):
             )
             assert m.infer(h_app1, True) == box_nat
 
-            h_dep = store.import_term(
+            h_dep = store.import_expr(
                 dep2_decl.app(
                     NAT,
                     fun(x.binder(type=NAT))(box2_decl.app(NAT, b0)),
@@ -1129,7 +1124,7 @@ class TestJointCheckAndInferExpected(object):
                     )(b0),
                 ),
             )
-            assert m.infer(h_dep, True) == store.import_term(NAT)
+            assert m.infer(h_dep, True) == store.import_expr(NAT)
 
             # 4. Soundness: FVar from expected def-eq alias MUST NOT leak into M_INFER
             #    of a closed lambda `fun (_ : Nat) => a`!
@@ -1142,16 +1137,16 @@ class TestJointCheckAndInferExpected(object):
                     body=b0.app(b1),
                 ),
             )
-            h_outer = store.import_term(outer)
+            h_outer = store.import_expr(outer)
             m.infer(h_outer, True)
-            h_closed_lam = store.import_term(
+            h_closed_lam = store.import_expr(
                 fun(Name.simple("z").binder(type=NAT))(a_decl.const()),
             )
             inferred_closed = m.infer(h_closed_lam, True)
             assert not store.has_fvar(inferred_closed)
 
             # 5. Soundness: ill-typed lambda body under open pattern must still reject
-            bad_app = store.import_term(
+            bad_app = store.import_expr(
                 apply1_decl.app(
                     NAT, box_decl.app(NAT),
                     fun(x.binder(type=NAT))(b0),
@@ -1220,14 +1215,13 @@ class TestJointCheckAndInferExpected(object):
             nat_decl, a_decl, b_decl, dead_fn,
             pair_decl, mkpair_decl, inst_decl, mklet_decl, mketa_decl, wrap_decl,
         ])
-        with env.checker() as tc:
-            m = tc.machine
-            store = m.store
-            h_a = store.import_term(a_decl.const())
-            h_b = store.import_term(b_decl.const())
+        with env.checker() as m:
+            store = m.arena
+            h_a = store.import_expr(a_decl.const())
+            h_b = store.import_expr(b_decl.const())
 
             # 1. Projecting field 0 of `mkPair Nat a` returns `a` and NEVER imports `deadFn`!
-            p0 = store.import_term(pair_decl.proj(0, mkpair_decl.app(NAT, a_decl.const())))
+            p0 = store.import_expr(pair_decl.proj(0, mkpair_decl.app(NAT, a_decl.const())))
             nrecs_before = store.nrecs
             assert m.try_proj(p0, False) == h_a
             assert store.nrecs == nrecs_before
@@ -1235,32 +1229,32 @@ class TestJointCheckAndInferExpected(object):
             assert m.try_proj(p0, True) == 0
 
             # 2. Nullary leaf `instPair` projects field 0 directly without importing `deadFn`.
-            p_leaf = store.import_term(pair_decl.proj(0, inst_decl.const()))
+            p_leaf = store.import_expr(pair_decl.proj(0, inst_decl.const()))
             nrecs_before = store.nrecs
             assert m.try_proj(p_leaf, False) == h_a
             assert store.nrecs == nrecs_before
 
             # 3. Let-wrapped `mkLetPair a`: field 0 ignores let, field 1 evaluates let!
-            p_let0 = store.import_term(pair_decl.proj(0, mklet_decl.app(a_decl.const())))
+            p_let0 = store.import_expr(pair_decl.proj(0, mklet_decl.app(a_decl.const())))
             nrecs_before = store.nrecs
             assert m.try_proj(p_let0, False) == h_a
             assert store.nrecs == nrecs_before
 
-            p_let1 = store.import_term(pair_decl.proj(1, mklet_decl.app(a_decl.const())))
-            assert m.try_proj(p_let1, False) == store.import_term(dead_fn.app(a_decl.const()))
+            p_let1 = store.import_expr(pair_decl.proj(1, mklet_decl.app(a_decl.const())))
+            assert m.try_proj(p_let1, False) == store.import_expr(dead_fn.app(a_decl.const()))
 
             # 4. Over-applied `mkEta Nat a b` projects both field 0 (`a`) and field 1 (`b`).
-            p_eta0 = store.import_term(
+            p_eta0 = store.import_expr(
                 pair_decl.proj(0, mketa_decl.app(NAT, a_decl.const(), b_decl.const())),
             )
-            p_eta1 = store.import_term(
+            p_eta1 = store.import_expr(
                 pair_decl.proj(1, mketa_decl.app(NAT, a_decl.const(), b_decl.const())),
             )
             assert m.try_proj(p_eta0, False) == h_a
             assert m.try_proj(p_eta1, False) == h_b
 
             # 5. Chained `wrapPair Nat a` unfolds 1 layer to `mkPair Nat a` then projects lazily.
-            p_wrap = store.import_term(pair_decl.proj(0, wrap_decl.app(NAT, a_decl.const())))
+            p_wrap = store.import_expr(pair_decl.proj(0, wrap_decl.app(NAT, a_decl.const())))
             assert m.try_proj(p_wrap, False) == h_a
 
     def test_static_prop_mask_soundness_and_plans(self):
@@ -1348,11 +1342,10 @@ class TestJointCheckAndInferExpected(object):
             myset_decl, mkset_decl,
             alias_decl, use_alias_decl,
         ])
-        with env.checker(nat_decl) as tc:
-            m = tc.machine
-            store = m.store
+        with env.checker(nat_decl) as m:
+            store = m.arena
             # 1. `ho.{0}`: static level-independent mask, bits 3, 4, 5 set, zero records allocated!
-            h_ho = store.import_term(ho_decl.const([LEVEL_ZERO]))
+            h_ho = store.import_expr(ho_decl.const([LEVEL_ZERO]))
             nrecs_before = store.nrecs
             pm_ho = m._prop_mask_for(h_ho)
             assert pm_ho == (_PROP_MASK_DONE | (1 << 3) | (1 << 4) | (1 << 5))
@@ -1360,8 +1353,8 @@ class TestJointCheckAndInferExpected(object):
             assert ho_decl._prop_mask == pm_ho
 
             # 2. `Eq.{0}` vs `Eq.{1}`: level-dependent static plan (`-2`), zero records allocated!
-            h_eq0 = store.import_term(eq_decl.const([LEVEL_ZERO]))
-            h_eq1 = store.import_term(eq_decl.const([LEVEL_ONE]))
+            h_eq0 = store.import_expr(eq_decl.const([LEVEL_ZERO]))
+            h_eq1 = store.import_expr(eq_decl.const([LEVEL_ONE]))
             nrecs_before = store.nrecs
             assert m._prop_mask_for(h_eq0) == (_PROP_MASK_DONE | (1 << 1) | (1 << 2))
             assert m._prop_mask_for(h_eq1) == _PROP_MASK_DONE
@@ -1369,8 +1362,8 @@ class TestJointCheckAndInferExpected(object):
             assert eq_decl._prop_mask <= -2
 
             # 3. Shadowed inner BVars fall back to dynamic and compute exact masks:
-            h_sh1 = store.import_term(shadow1_decl.const())
-            h_sh2 = store.import_term(shadow2_decl.const())
+            h_sh1 = store.import_expr(shadow1_decl.const())
+            h_sh2 = store.import_expr(shadow2_decl.const())
             assert m._prop_mask_for(h_sh1) == (_PROP_MASK_DONE | (1 << 1))
             assert m._prop_mask_for(h_sh2) == _PROP_MASK_DONE
             # Monomorphic dynamic results are cached permanently on the decl:
@@ -1378,13 +1371,13 @@ class TestJointCheckAndInferExpected(object):
             assert shadow2_decl._prop_mask == _PROP_MASK_DONE
 
             # 4. Tail def returning `P → Nat` falls back to dynamic and detects bit 1!
-            h_needs = store.import_term(use_needs_decl.const())
+            h_needs = store.import_expr(use_needs_decl.const())
             assert m._prop_mask_for(h_needs) == (_PROP_MASK_DONE | (1 << 1))
             assert use_needs_decl._prop_mask == (_PROP_MASK_DONE | (1 << 1))
 
             # 5. `MySet` & `AliasNat` tails resolve statically with zero records!
-            h_mkset = store.import_term(mkset_decl.const([LEVEL_ZERO]))
-            h_alias = store.import_term(use_alias_decl.const())
+            h_mkset = store.import_expr(mkset_decl.const([LEVEL_ZERO]))
+            h_alias = store.import_expr(use_alias_decl.const())
             nrecs_before = store.nrecs
             assert m._prop_mask_for(h_mkset) == _PROP_MASK_DONE
             assert m._prop_mask_for(h_alias) == (_PROP_MASK_DONE | (1 << 1))
@@ -1474,15 +1467,14 @@ class TestJointCheckAndInferExpected(object):
             stuck_inner, mk_stuck_decl,
             mk_inner_def_decl, mk_outer_via_def_decl,
         ])
-        with env.checker() as tc:
-            m = tc.machine
-            store = m.store
-            h_a = store.import_term(a_decl.const())
-            h_b = store.import_term(b_decl.const())
+        with env.checker() as m:
+            store = m.arena
+            h_a = store.import_expr(a_decl.const())
+            h_b = store.import_expr(b_decl.const())
 
             # 1. Direct nested projection `Proj(Inner, 0, Proj(Outer, 0, mkOuter a))`
             #    skips BOTH `Inner.mk` and `deadFn` completely (zero new records!).
-            p_nested = store.import_term(
+            p_nested = store.import_expr(
                 inner_s.proj(0, outer_s.proj(0, mk_outer_decl.app(a_decl.const()))),
             )
             nrecs_before = store.nrecs
@@ -1491,14 +1483,14 @@ class TestJointCheckAndInferExpected(object):
 
             # 2. Projection through `tag == 2` wrapper `Proj(Inner, 0, Outer.toInner (mkOuter b))`
             #    fuses through `Outer.toInner` -> `Outer.mk` -> `Inner.mk` without importing `deadFn`!
-            p_wrapped = store.import_term(
+            p_wrapped = store.import_expr(
                 inner_s.proj(0, to_inner_decl.app(mk_outer_decl.app(b_decl.const()))),
             )
             assert m.try_proj(p_wrapped, False) == h_b
 
             # 3. Projection through DefCtorApp `Proj(Inner, 0, Proj(Outer, 0, mkOuterViaDef a))`
             #    peels `mkOuterViaDef` -> `mkInnerDef` -> `b0` directly on the AST (zero new records!).
-            p_via_def = store.import_term(
+            p_via_def = store.import_expr(
                 inner_s.proj(0, outer_s.proj(0, mk_outer_via_def_decl.app(a_decl.const()))),
             )
             nrecs_before = store.nrecs
@@ -1511,29 +1503,29 @@ class TestJointCheckAndInferExpected(object):
             )
 
             # 3. Let-wrapped nested ctor: inner field 0 skips the let; inner field 1 evaluates it.
-            p_let0 = store.import_term(
+            p_let0 = store.import_expr(
                 inner_s.proj(0, outer_s.proj(0, mk_let_outer_decl.app(a_decl.const()))),
             )
             nrecs_before = store.nrecs
             assert m.try_proj(p_let0, False) == h_a
             assert store.nrecs == nrecs_before
 
-            p_let1 = store.import_term(
+            p_let1 = store.import_expr(
                 inner_s.proj(1, outer_s.proj(0, mk_let_outer_decl.app(a_decl.const()))),
             )
-            assert m.try_proj(p_let1, False) == store.import_term(
+            assert m.try_proj(p_let1, False) == store.import_expr(
                 dead_fn.app(a_decl.const()),
             )
 
             # 4. Soundness: half-stuck nested projection MUST return 0!
-            p_stuck = store.import_term(
+            p_stuck = store.import_expr(
                 inner_s.proj(0, outer_s.proj(0, mk_stuck_decl.app(stuck_inner.const()))),
             )
             assert m.try_proj(p_stuck, False) == 0
 
     def test_infer_app_unchecked_strips_forall_domains(self):
         from rpylean.environment import Environment
-        from rpylean.machine import _s32, leaf_index
+        from rpylean.kernel import _s32, leaf_index
         from rpylean.exceptions import NotAFunction, TypeMismatch
         from rpylean.objects import Const
 
@@ -1608,42 +1600,41 @@ class TestJointCheckAndInferExpected(object):
             res_decl, res1_decl, res_poly,
             f2, f1, ret_bvar, alias_ty, f_alias, f3, f_poly, f_nonfn,
         ])
-        with env.checker() as tc:
-            m = tc.machine
-            store = m.store
+        with env.checker() as m:
+            store = m.arena
             A = a_decl.const()
             B = b_decl.const()
-            h_nat = store.import_term(NAT)
+            h_nat = store.import_expr(NAT)
 
             # Multi-arg (k == n)
-            h_f2_head = store.import_term(f2.const())
-            h_f2 = store.import_term(f2.app(A, B))
-            assert m.infer(h_f2, False) == store.import_term(res_decl.app(A, B))
+            h_f2_head = store.import_expr(f2.const())
+            h_f2 = store.import_expr(f2.app(A, B))
+            assert m.infer(h_f2, False) == store.import_expr(res_decl.app(A, B))
             assert _s32(store.leaf_infer[leaf_index(h_f2_head)]) == 0
 
             # Single-arg (k == 1)
-            h_f1 = store.import_term(f1.app(A))
-            assert m.infer(h_f1, False) == store.import_term(res1_decl.app(A))
+            h_f1 = store.import_expr(f1.app(A))
+            assert m.infer(h_f1, False) == store.import_expr(res1_decl.app(A))
 
             # Direct BVar return allocates zero records
-            h_rb = store.import_term(ret_bvar.app(NAT, A))
+            h_rb = store.import_expr(ret_bvar.app(NAT, A))
             nrecs_before = store.nrecs
             assert m.infer(h_rb, False) == h_nat
             assert store.nrecs == nrecs_before
 
             # Alias-headed (0 < k < n)
-            h_fa = store.import_term(f_alias.app(A, B))
-            assert m.infer(h_fa, False) == store.import_term(res_decl.app(A, B))
+            h_fa = store.import_expr(f_alias.app(A, B))
+            assert m.infer(h_fa, False) == store.import_expr(res_decl.app(A, B))
 
             # Partial application (k == n < total binders)
-            h_f3 = store.import_term(f3.app(A, B))
-            assert m.infer(h_f3, False) == store.import_term(
+            h_f3 = store.import_expr(f3.app(A, B))
+            assert m.infer(h_f3, False) == store.import_expr(
                 forall(Name.simple("z").binder(type=NAT))(res_decl.app(A, B)),
             )
 
             # Universe-polymorphic instantiation
-            h_fp = store.import_term(f_poly.const([v_l]).app(v_l.sort(), A))
-            assert m.infer(h_fp, False) == store.import_term(
+            h_fp = store.import_expr(f_poly.const([v_l]).app(v_l.sort(), A))
+            assert m.infer(h_fp, False) == store.import_expr(
                 res_poly.const([v_l]).app(v_l.sort()),
             )
 
@@ -1655,7 +1646,7 @@ class TestJointCheckAndInferExpected(object):
             )
 
             # NotAFunction when 0 < k < n and remaining target is not a Pi
-            h_nonfn = store.import_term(f_nonfn.app(A, B))
+            h_nonfn = store.import_expr(f_nonfn.app(A, B))
             with pytest.raises(NotAFunction):
                 m.infer(h_nonfn, False)
 
@@ -1665,7 +1656,7 @@ class TestJointCheckAndInferExpected(object):
 
     def test_check_value_joint_ast_skips_bvar_records_and_reuses_top_fvars(self):
         from rpylean.environment import Environment
-        from rpylean.machine import KIND_FORALL, KIND_LAMBDA
+        from rpylean.kernel import KIND_FORALL, KIND_LAMBDA
         from rpylean.exceptions import TypeMismatch, UnsafeReference
         from rpylean.objects import (
             SAFETY_SAFE,
@@ -1737,9 +1728,8 @@ class TestJointCheckAndInferExpected(object):
             nat_decl, fn2, eq_decl, rfl_decl, bad_unsafe,
             d_unsafe, d_safe_bad, d_safe_ok1, d_safe_ok2,
         ])
-        with env.checker() as tc:
-            m = tc.machine
-            store = m.store
+        with env.checker() as m:
+            store = m.arena
             # Checking ty_outer/val_outer directly on AST creates ZERO outer
             # KIND_LAMBDA records and imports ZERO BVar leaves for the body!
             assert m.check_value(ty_outer, val_outer, True) is None
@@ -1769,11 +1759,11 @@ class TestJointCheckAndInferExpected(object):
         res_bad = env.type_check_one(d_safe_bad, measure=False)
         assert isinstance(res_bad.error, UnsafeReference)
         assert env.type_check_one(d_safe_ok1, measure=False).error is None
-        from rpylean.machine import _SPARE
-        recs_after_1 = _SPARE.machine.store.nrecs
+        from rpylean.kernel import _SPARE
+        recs_after_1 = _SPARE.checker.arena.nrecs
         assert env.type_check_one(d_safe_ok2, measure=False).error is None
         # Second declaration with identical prefix & body allocates ZERO new records!
-        assert _SPARE.machine.store.nrecs == recs_after_1
+        assert _SPARE.checker.arena.nrecs == recs_after_1
 
     def test_proj_lazy_eq_skips_ctor_body_unfold(self):
         from rpylean.environment import Environment
@@ -1801,13 +1791,12 @@ class TestJointCheckAndInferExpected(object):
             value=fun(x.binder(type=NAT))(d1.app(b0)),
         )
         env = Environment.having([nat_decl, a_decl, dead1, dead2, s_decl, d1, d2, wrap])
-        with env.checker() as tc:
-            m = tc.machine
-            store = m.store
+        with env.checker() as m:
+            store = m.arena
             A = a_decl.const()
-            p1 = store.import_term(s_decl.proj(0, d1.app(A)))
-            p2 = store.import_term(s_decl.proj(0, d2.app(A)))
-            p3 = store.import_term(s_decl.proj(0, wrap.app(A)))
+            p1 = store.import_expr(s_decl.proj(0, d1.app(A)))
+            p2 = store.import_expr(s_decl.proj(0, d2.app(A)))
+            p3 = store.import_expr(s_decl.proj(0, wrap.app(A)))
             assert m.def_eq(p1, p2)
             assert m.def_eq(p1, p3)
             # Neither deadJunk1 nor deadJunk2 was ever imported!
@@ -1933,34 +1922,33 @@ class TestJointCheckAndInferExpected(object):
             mk_comp, mk_comp_wrap, mk_let_wrap, null_inst,
             ps_decl, p_inner, p_outer, cyc,
         ])
-        with env.checker() as tc:
-            m = tc.machine
-            store = m.store
+        with env.checker() as m:
+            store = m.arena
             A = a_decl.const()
             B = b_decl.const()
-            h_a = store.import_term(A)
+            h_a = store.import_expr(A)
 
             # 1. 3-layer delegation chain extracts `a` with ZERO new records!
-            p3 = store.import_term(s_decl.proj(0, mk_chain3.app(A)))
+            p3 = store.import_expr(s_decl.proj(0, mk_chain3.app(A)))
             nrecs0 = store.nrecs
             assert m.try_proj(p3, False) == h_a
             assert store.nrecs == nrecs0
 
             # 2. Compound-field delegation computes `combine a b` without importing deadProof1!
-            pc = store.import_term(s_decl.proj(0, mk_comp_wrap.app(A, B)))
-            assert m.try_proj(pc, False) == store.import_term(combine.app(A, B))
+            pc = store.import_expr(s_decl.proj(0, mk_comp_wrap.app(A, B)))
+            assert m.try_proj(pc, False) == store.import_expr(combine.app(A, B))
 
             # 3. Nullary delegating definition extracts `a` without importing deadProof1!
-            pn = store.import_term(s_decl.proj(0, null_inst.const()))
+            pn = store.import_expr(s_decl.proj(0, null_inst.const()))
             assert m.try_proj(pn, False) == h_a
 
             # 4. Let-wrapped delegation: field 0 skips deadLet!
-            pl0 = store.import_term(s_decl.proj(0, mk_let_wrap.app(A)))
+            pl0 = store.import_expr(s_decl.proj(0, mk_let_wrap.app(A)))
             assert m.try_proj(pl0, False) == h_a
 
             # 5. Universe-polymorphic delegation substitutes u -> v+1 properly!
-            pp = store.import_term(ps_decl.proj(0, p_outer.const([v_l]).app(A)))
-            assert m.try_proj(pp, False) == store.import_term(v_l.succ().sort())
+            pp = store.import_expr(ps_decl.proj(0, p_outer.const([v_l]).app(A)))
+            assert m.try_proj(pp, False) == store.import_expr(v_l.succ().sort())
 
             # Verify NONE of deadProof1/2/3 or deadLet were ever imported!
             dead_names = [dead1.name, dead2.name, dead3.name, dead_let.name]
@@ -1970,12 +1958,12 @@ class TestJointCheckAndInferExpected(object):
             )
 
             # 6. Let-wrapped delegation field 1 DOES evaluate deadLet accurately!
-            pl1 = store.import_term(s_decl.proj(1, mk_let_wrap.app(A)))
-            assert m.try_proj(pl1, False) == store.import_term(dead_let.app(A))
+            pl1 = store.import_expr(s_decl.proj(1, mk_let_wrap.app(A)))
+            assert m.try_proj(pl1, False) == store.import_expr(dead_let.app(A))
 
             # 7. Self-recursive cycle terminates cleanly with _NO_CTOR_BODY (m == -1).
             from rpylean._analyses import init_ctor_body
-            assert init_ctor_body(cyc.kind, tc.declarations).m == -1
+            assert init_ctor_body(cyc.kind, m.declarations).m == -1
 
     def test_infer_app_const_ast_skips_domain_imports_and_checks_soundly(self):
         from rpylean.environment import Environment
@@ -1986,7 +1974,7 @@ class TestJointCheckAndInferExpected(object):
             TypeMismatch,
             UnsafeReference,
         )
-        from rpylean.machine import (
+        from rpylean.kernel import (
             KIND_FORALL, _LEAF_INFER_PROMOTE, _LEAF_INFER_SEEN, _s32, leaf_index,
         )
         from rpylean.objects import (
@@ -2060,29 +2048,28 @@ class TestJointCheckAndInferExpected(object):
             pf_decl, f1_decl, alias_ty, f_alias, ho_decl, fnat_decl, bx_nat,
             unsafe_fn, d_safe_bad_unsafe, d_bad_lvl, d_early, later_fn,
         ])
-        with env.checker() as tc:
-            m = tc.machine
-            store = m.store
+        with env.checker() as m:
+            store = m.arena
             A = a_decl.const()
             BX = bx_nat.const()
-            pf_app = store.import_term(pf_decl.const([LEVEL_ZERO]).app(NAT, BX, A))
-            exp = store.import_term(res_decl.const([LEVEL_ZERO]).app(NAT, A))
+            pf_app = store.import_expr(pf_decl.const([LEVEL_ZERO]).app(NAT, BX, A))
+            exp = store.import_expr(res_decl.const([LEVEL_ZERO]).app(NAT, A))
             # Pre-infer arguments so we measure strictly `_infer_app_const_ast_buf` allocations.
             for leaf_e in [NAT, BX, A]:
-                m.infer(store.import_term(leaf_e), True)
+                m.infer(store.import_expr(leaf_e), True)
             nrecs_before = store.nrecs
             assert m.infer_expected(pf_app, exp) == exp
             # ZERO new records allocated for pf's entire `decl.type`!
             assert store.nrecs == nrecs_before
-            pf_head = store.import_term(pf_decl.const([LEVEL_ZERO]))
+            pf_head = store.import_expr(pf_decl.const([LEVEL_ZERO]))
             assert _s32(store.leaf_infer[leaf_index(pf_head)]) == _LEAF_INFER_SEEN
             # Applications 2..6 stay on AST-direct; the 7th promotes `leaf_infer`
             # to a real imported handle (`0 < li < _LEAF_INFER_SEEN`).
-            from rpylean.machine import M_CHECKED_GEN, M_INFER, MEMO_SLOTS, _u32, rec_index
-            expected_my = store.import_term(
+            from rpylean.kernel import M_CHECKED_GEN, M_INFER, MEMO_SLOTS, _u32, rec_index
+            expected_my = store.import_expr(
                 res_decl.const([LEVEL_ZERO]).app(NAT, a_my.const()),
             )
-            pf_app2 = store.import_term(pf_decl.const([LEVEL_ZERO]).app(NAT, BX, a_my.const()))
+            pf_app2 = store.import_expr(pf_decl.const([LEVEL_ZERO]).app(NAT, BX, a_my.const()))
             mb2 = rec_index(pf_app2) * MEMO_SLOTS
             for step in range(1, _LEAF_INFER_PROMOTE - _LEAF_INFER_SEEN + 1):
                 store.memos[mb2 + M_CHECKED_GEN] = _u32(0)
@@ -2097,28 +2084,28 @@ class TestJointCheckAndInferExpected(object):
             assert 0 < li2 < _LEAF_INFER_SEEN
 
             # 1-arg constant with expected match allocates ZERO new records!
-            f1_app = store.import_term(f1_decl.app(BX))
+            f1_app = store.import_expr(f1_decl.app(BX))
             nrecs_before = store.nrecs
             assert m.infer_expected(f1_app, exp) == exp
             assert store.nrecs == nrecs_before
 
             # Non-structural def_eq fallback (`MyNat` vs `Nat`) succeeds!
-            h_my = store.import_term(fnat_decl.app(a_my.const()))
-            assert m.infer(h_my, True) == store.import_term(NAT)
+            h_my = store.import_expr(fnat_decl.app(a_my.const()))
+            assert m.infer(h_my, True) == store.import_expr(NAT)
 
             # Mid-spine type alias falls through to _infer_app_rem_buf cleanly!
-            h_al = store.import_term(f_alias.app(A, A))
+            h_al = store.import_expr(f_alias.app(A, A))
             assert m.infer(h_al, True) == exp
 
             # Higher-order lambda argument checked cleanly!
-            h_ho = store.import_term(ho_decl.app(fun(x.binder(type=NAT))(b0)))
-            assert m.infer(h_ho, True) == store.import_term(NAT)
+            h_ho = store.import_expr(ho_decl.app(fun(x.binder(type=NAT))(b0)))
+            assert m.infer(h_ho, True) == store.import_expr(NAT)
 
             # Ill-typed argument raises TypeMismatch!
-            h_bad = store.import_term(pf_decl.const([LEVEL_ZERO]).app(NAT, A, A))
+            h_bad = store.import_expr(pf_decl.const([LEVEL_ZERO]).app(NAT, A, A))
             with pytest.raises(TypeMismatch):
                 m.infer(h_bad, True)
-            h_bad1 = store.import_term(f1_decl.app(A))
+            h_bad1 = store.import_expr(f1_decl.app(A))
             with pytest.raises(TypeMismatch):
                 m.infer(h_bad1, True)
 
@@ -2130,7 +2117,7 @@ class TestJointCheckAndInferExpected(object):
 
     def test_import_const_subst_buf_and_adaptive_one_shot_unfold(self):
         from rpylean.environment import Environment
-        from rpylean.machine import _DB_SEEN_TAG, _LEAF_INFER_SEEN, leaf_index
+        from rpylean.kernel import _DB_SEEN_TAG, _LEAF_INFER_SEEN, leaf_index
 
         u_n = Name.simple("u")
         u_l = u_n.as_level_param()
@@ -2169,19 +2156,18 @@ class TestJointCheckAndInferExpected(object):
         env = Environment.having([
             nat_decl, a_decl, b_decl, fn2, box_decl, poly_def, s_decl, mk_s,
         ])
-        with env.checker() as tc:
-            m = tc.machine
-            store = m.store
+        with env.checker() as m:
+            store = m.arena
             A = a_decl.const()
             B = b_decl.const()
-            h_a = store.import_term(A)
-            h_b = store.import_term(B)
+            h_a = store.import_expr(A)
+            h_b = store.import_expr(B)
 
             # 1. Open-substitute shift at depth > 0: substitute BVar(0) (open!) for `n`
             #    into `fun (k : Nat) => BoxU.{u} α (fn2 n k)` -> must shift open BVar(0) to BVar(1)!
             sm = store._spine_top
             store.spine_push(store.bvar(0))  # n = BVar(0) (open!)
-            store.spine_push(store.import_term(v_l.sort()))  # α = Sort v
+            store.spine_push(store.import_expr(v_l.sort()))  # α = Sort v
             try:
                 inner_body = poly_def.kind.value.body.body
                 res_open = store.import_const_subst_buf(
@@ -2189,7 +2175,7 @@ class TestJointCheckAndInferExpected(object):
                 )
             finally:
                 store.unapp_pop(sm)
-            expected_open = store.import_term(
+            expected_open = store.import_expr(
                 fun(z.binder(type=NAT))(
                     box_decl.const([v_l]).app(v_l.sort(), fn2.app(b1, b0)),
                 ),
@@ -2199,17 +2185,17 @@ class TestJointCheckAndInferExpected(object):
             # 2. First delta unfold of `polyDef` (both partial n < m and full n == m)
             #    uses fused 1-shot & marks `_DB_SEEN_TAG`; second unfold promotes
             #    `leaf_delta_body` to a real packed body!
-            pd_head = store.import_term(poly_def.const([v_l]))
+            pd_head = store.import_expr(poly_def.const([v_l]))
             pd_j = leaf_index(pd_head)
-            h_unfold1 = store.import_term(poly_def.const([v_l]).app(v_l.sort(), A))
-            h_unfold2 = store.import_term(poly_def.const([v_l]).app(v_l.sort(), B, A))
-            assert m.try_unfold_head(h_unfold1) == store.import_term(
+            h_unfold1 = store.import_expr(poly_def.const([v_l]).app(v_l.sort(), A))
+            h_unfold2 = store.import_expr(poly_def.const([v_l]).app(v_l.sort(), B, A))
+            assert m.try_unfold_head(h_unfold1) == store.import_expr(
                 fun(z.binder(type=NAT))(
                     box_decl.const([v_l]).app(v_l.sort(), fn2.app(A, b0)),
                 ),
             )
             assert store.leaf_delta_body[pd_j] == _DB_SEEN_TAG
-            assert m.try_unfold_head(h_unfold2) == store.import_term(
+            assert m.try_unfold_head(h_unfold2) == store.import_expr(
                 box_decl.const([v_l]).app(v_l.sort(), fn2.app(B, A)),
             )
             assert store.leaf_delta_body[pd_j] != _DB_SEEN_TAG
@@ -2217,14 +2203,14 @@ class TestJointCheckAndInferExpected(object):
 
             # 3. First projection of `mkCompS` uses fused 1-shot & marks `_LEAF_INFER_SEEN`;
             #    second projection promotes `_proj_field_cache` to a real handle!
-            ms_head = store.import_term(mk_s.const())
+            ms_head = store.import_expr(mk_s.const())
             ms_j = leaf_index(ms_head)
             pkey = ((ms_j + 1) << 28) | (1 << 24) | 0
-            p1 = store.import_term(s_decl.proj(0, mk_s.app(A, B)))
-            p2 = store.import_term(s_decl.proj(0, mk_s.app(B, A)))
-            assert m.try_proj(p1, False) == store.import_term(fn2.app(A, B))
+            p1 = store.import_expr(s_decl.proj(0, mk_s.app(A, B)))
+            p2 = store.import_expr(s_decl.proj(0, mk_s.app(B, A)))
+            assert m.try_proj(p1, False) == store.import_expr(fn2.app(A, B))
             assert m._proj_field_cache.get(pkey, 0) == _LEAF_INFER_SEEN
-            assert m.try_proj(p2, False) == store.import_term(fn2.app(B, A))
+            assert m.try_proj(p2, False) == store.import_expr(fn2.app(B, A))
             cached_fh = m._proj_field_cache.get(pkey, 0)
             assert 0 < cached_fh < _LEAF_INFER_SEEN
 
@@ -2233,15 +2219,15 @@ class TestJointCheckAndInferExpected(object):
             from rpython.rlib.rbigint import rbigint
             lit0 = LitNat(rbigint.fromint(0))
             lits = LitStr("hi")
-            h_lit0 = store.import_term(lit0)
-            h_lits = store.import_term(lits)
+            h_lit0 = store.import_expr(lit0)
+            h_lits = store.import_expr(lits)
             assert not store.ast_inst_eq_buf(lit0, [], [], 0, 0, h_a)
             assert not store.ast_inst_eq_buf(lits, [], [], 0, 0, h_a)
             assert not store.ast_inst_eq_buf(lit0, [], [], 0, 0, h_lits)
             assert store.ast_inst_eq_buf(lit0, [], [], 0, 0, h_lit0)
             assert store.ast_inst_eq_buf(lits, [], [], 0, 0, h_lits)
 
-            # 5. TermStore.reset() clears GC side tables in place without reallocating.
+            # 5. ExprArena.reset() clears GC side tables in place without reallocating.
             leaves_id = id(store.leaves)
             decl_id = id(store.leaf_decl)
             infos_id = id(store.infos)
@@ -2258,7 +2244,7 @@ class TestJointCheckAndInferExpected(object):
     def test_cases_on_direct_iota_fusion(self):
         from rpython.rlib.rbigint import rbigint
         from rpylean.environment import Environment
-        from rpylean.machine import _LF_CASES, leaf_index
+        from rpylean.kernel import _LF_CASES, leaf_index
 
         b3 = BVar(3)
         nat_n = NAT.name
@@ -2316,9 +2302,8 @@ class TestJointCheckAndInferExpected(object):
             nat_decl, rec_decl,
             cases_decl, recon_decl, match_decl, a_decl, f_decl, g_decl,
         ])
-        with env.checker() as tc:
-            m = tc.machine
-            store = m.store
+        with env.checker() as m:
+            store = m.arena
             A = a_decl.const()
             F = f_decl.const()
             G = g_decl.const()
@@ -2328,22 +2313,22 @@ class TestJointCheckAndInferExpected(object):
             MM = match_decl.const([LEVEL_ONE])
 
             # 1. Nat.casesOn on LitNat(0) and LitNat(5) with lambda minor + extra arg
-            c_head = store.import_term(C)
+            c_head = store.import_expr(C)
             cj = leaf_index(c_head)
-            h_zero = store.import_term(C.app(M, LitNat(rbigint.fromint(0)), A, F))
-            assert m.try_unfold_head(h_zero) == store.import_term(A)
+            h_zero = store.import_expr(C.app(M, LitNat(rbigint.fromint(0)), A, F))
+            assert m.try_unfold_head(h_zero) == store.import_expr(A)
             assert (store.leaf_head_kind[cj] & _LF_CASES) != 0
             assert store.leaf_delta_body[cj] == 0  # body was never even imported!
 
-            h_five = store.import_term(
+            h_five = store.import_expr(
                 C.app(M, LitNat(rbigint.fromint(5)), A, fun(x.binder(type=NAT))(F.app(b0))),
             )
-            assert m.try_unfold_head(h_five) == store.import_term(
+            assert m.try_unfold_head(h_five) == store.import_expr(
                 F.app(LitNat(rbigint.fromint(4))),
             )
 
             # 2. Nat.casesOn on Nat.succ a with extra trailing argument
-            h_extra = store.import_term(
+            h_extra = store.import_expr(
                 C.app(
                     M, NAT_SUCC.app(A),
                     fun(x.binder(type=NAT))(b0),
@@ -2351,49 +2336,48 @@ class TestJointCheckAndInferExpected(object):
                     LitNat(rbigint.fromint(9)),
                 ),
             )
-            assert m.try_unfold_head(h_extra) == store.import_term(
+            assert m.try_unfold_head(h_extra) == store.import_expr(
                 G.app(A, LitNat(rbigint.fromint(9))),
             )
 
             # 3. Single-scrutinee myMatch delegates straight through Nat.casesOn!
-            mm_head = store.import_term(MM)
+            mm_head = store.import_expr(MM)
             mmj = leaf_index(mm_head)
-            h_match = store.import_term(MM.app(M, NAT_SUCC.app(A), A, F))
-            assert m.try_unfold_head(h_match) == store.import_term(F.app(A))
+            h_match = store.import_expr(MM.app(M, NAT_SUCC.app(A), A, F))
+            assert m.try_unfold_head(h_match) == store.import_expr(F.app(A))
             assert (store.leaf_head_kind[mmj] & _LF_CASES) != 0
             assert store.leaf_delta_body[mmj] == 0
 
             # 4. Stuck FVar major falls back cleanly to unfolding into Nat.rec
             fv = x.binder(type=NAT).fvar()
-            h_stuck = store.import_term(C.app(M, fv, A, F))
+            h_stuck = store.import_expr(C.app(M, fv, A, F))
             unfolded_stuck = m.try_unfold_head(h_stuck)
             assert unfolded_stuck != 0
-            assert store.head(unfolded_stuck) == store.import_term(
+            assert store.head(unfolded_stuck) == store.import_expr(
                 rec_n.const([LEVEL_ONE]),
             )
 
             # 5. Nat.recOn shortcuts zero directly, and falls back to Nat.rec on succ
-            h_r0 = store.import_term(R.app(M, LitNat(rbigint.fromint(0)), A, G))
-            assert m.try_unfold_head(h_r0) == store.import_term(A)
-            h_rs = store.import_term(R.app(M, NAT_SUCC.app(A), A, G))
+            h_r0 = store.import_expr(R.app(M, LitNat(rbigint.fromint(0)), A, G))
+            assert m.try_unfold_head(h_r0) == store.import_expr(A)
+            h_rs = store.import_expr(R.app(M, NAT_SUCC.app(A), A, G))
             unfolded_rs = m.try_unfold_head(h_rs)
-            assert store.head(unfolded_rs) == store.import_term(
+            assert store.head(unfolded_rs) == store.import_expr(
                 rec_n.const([LEVEL_ONE]),
             )
 
     def test_anon_fvar_leaf_avoids_alloc_and_exports_distinct(self):
         from rpylean.environment import Environment
-        from rpylean.machine import _ANON_FVAR, leaf_index
+        from rpylean.kernel import _ANON_FVAR, leaf_index
         from rpylean.objects import FVar
 
         env = Environment.having([NAT.name.axiom(type=TYPE)])
-        with env.checker() as tc:
-            m = tc.machine
-            store = m.store
+        with env.checker() as m:
+            store = m.arena
             store.record_nodes = False
-            dom = store.import_term(NAT)
-            pi1 = store.import_term(arrow(NAT, NAT))
-            pi2 = store.import_term(arrow(NAT, PROP))
+            dom = store.import_expr(NAT)
+            pi1 = store.import_expr(arrow(NAT, NAT))
+            pi2 = store.import_expr(arrow(NAT, PROP))
             fv1 = m.fvar_for_domain(pi1, dom)
             fv2 = m.fvar_for_domain(pi2, dom)
             fv3 = m._fresh_fvar(pi1, dom)
@@ -2404,11 +2388,11 @@ class TestJointCheckAndInferExpected(object):
             assert store._fvar_uid.size == 0
             assert store.has_fvar(fv1) and store.loose_bvar_range(fv1) == 0
             # Lazy materialization on export yields distinct FVars.
-            e1 = store.export_term(fv1)
-            e2 = store.export_term(fv2)
+            e1 = store.export_expr(fv1)
+            e2 = store.export_expr(fv2)
             assert isinstance(e1, FVar) and isinstance(e2, FVar)
             assert e1 is not e2 and e1.id != e2.id
-            assert store.export_term(fv1) is e1
+            assert store.export_expr(fv1) is e1
 
     def test_ast_lambda_expected_and_lgen_cache(self):
         from rpylean.environment import Environment
@@ -2441,16 +2425,15 @@ class TestJointCheckAndInferExpected(object):
             NAT.name.axiom(type=TYPE), my_nat, box_decl, mk_box,
             ho_decl, f_bad_host, z_nat,
         ])
-        with env.checker() as tc:
-            m = tc.machine
-            store = m.store
+        with env.checker() as m:
+            store = m.arena
             box_nat_ast = box_decl.const([u_l]).app(NAT)
-            h_box_nat = store.import_const_term(
+            h_box_nat = store.import_const_expr(
                 box_decl.const([LEVEL_ONE]), box_decl, box_nat_ast,
             )
             # Spine-prefix cache hit in `_ast_inst_eq`: monomorphic closed subterm.
             mono_sub = box_decl.const([LEVEL_ONE]).app(NAT)
-            h_mono = store.import_term(mono_sub)
+            h_mono = store.import_expr(mono_sub)
             assert store.ast_inst_eq_buf(mono_sub, [], [], 0, 0, h_mono)
 
             # Check `ho.{1} Nat (fun _ : Nat => mkBox.{1} Nat) (fun x y : Nat => x) (fun x : MyNat => x)`
@@ -2459,33 +2442,33 @@ class TestJointCheckAndInferExpected(object):
             lam1 = fun(z.binder(type=NAT))(mk_box.const([LEVEL_ONE]).app(NAT))
             lam2 = fun(b.binder(type=NAT), c.binder(type=NAT))(BVar(1))
             lam3_defeq = fun(e.binder(type=my_nat.const()))(BVar(0))
-            app_ok = store.import_term(
+            app_ok = store.import_expr(
                 ho_decl.const([LEVEL_ONE]).app(NAT, lam1, lam2, lam3_defeq),
             )
             assert m.infer_expected(app_ok, h_box_nat) == h_box_nat
 
             # Already-checked lambda passed again succeeds without re-importing `dom_ast`.
             lam3_nat = fun(e.binder(type=NAT))(BVar(0))
-            h_lam3 = store.import_term(lam3_nat)
+            h_lam3 = store.import_expr(lam3_nat)
             m.infer(h_lam3, True)
-            app_ok2 = store.import_term(
+            app_ok2 = store.import_expr(
                 ho_decl.const([LEVEL_ONE]).app(NAT, lam1, lam2, lam3_nat),
             )
             assert m.infer(app_ok2, True) == h_box_nat
 
             # Genuine ill-typed lambda argument must still raise TypeMismatch!
             lam_bad = fun(y.binder(type=NAT))(NAT)  # returns Type, not Nat!
-            h_bad = store.import_term(f_bad_host.app(lam_bad))
+            h_bad = store.import_expr(f_bad_host.app(lam_bad))
             with pytest.raises(TypeMismatch):
                 m.infer(h_bad, True)
 
     def test_store_infos_one_based_and_anon_fvar_roundtrip(self):
-        from rpylean._machine._store import _ANON_BINDER
+        from rpylean._kernel._arena import _ANON_BINDER
         from rpylean.objects import FVar
 
-        with TermStore(None, capacity=16) as store:
-            xh = store.import_term(x.const())
-            yh = store.import_term(y.const())
+        with ExprArena(capacity=16) as store:
+            xh = store.import_expr(x.const())
+            yh = store.import_expr(y.const())
             b_named = x.binder(type=NAT)
             h_named = store.lam(b_named, xh, store.bvar(0))
             h_anon = store.lam(None, yh, store.bvar(0))
@@ -2494,9 +2477,9 @@ class TestJointCheckAndInferExpected(object):
 
             # Exported anonymous FVar registers in _fvar_uid so re-import round-trips.
             fv = store._new_anon_fvar_leaf()
-            exported = store.export_term(fv)
+            exported = store.export_expr(fv)
             assert isinstance(exported, FVar)
-            assert store.import_term(exported) == fv
+            assert store.import_expr(exported) == fv
 
             # instantiate_multi_ctx with empty subst list returns h unchanged.
             assert store.instantiate_multi_ctx(h_named, [], 0) == h_named
@@ -2522,10 +2505,9 @@ class TestJointCheckAndInferExpected(object):
             hint=HINT_ABBREV,
         )
         env = Environment.having([nat_decl, pair_decl, wrap_decl])
-        with env.checker() as tc:
-            m = tc.machine
-            store = m.store
-            h_id = store.import_term(id_lam)
+        with env.checker() as m:
+            store = m.arena
+            h_id = store.import_expr(id_lam)
             # Pre-open `h_id` directly via `_open_fvar` to simulate `fv_id` active on stack.
             fv = m._open_fvar(h_id, store.field_a(h_id))
             try:
@@ -2544,16 +2526,16 @@ class TestJointCheckAndInferExpected(object):
         u_param = LevelParam(u)
         decl = Name.simple("PolyId").axiom(levels=[u], type=u_param.sort())
         const = decl.const([u_param])
-        with TermStore(None, capacity=16) as store:
+        with ExprArena(capacity=16) as store:
             store.cow_mode = True
-            h = store.import_const_term(const, decl, decl.type)
-            assert store.export_term(h).syntactic_eq(u_param.sort())
+            h = store.import_const_expr(const, decl, decl.type)
+            assert store.export_expr(h).syntactic_eq(u_param.sort())
             assert u not in _LEVEL_PARAM_CACHE
 
     def test_warm_let_does_not_pollute_names_and_reset_shrinks(self):
-        with TermStore(None, capacity=16) as store:
+        with ExprArena(capacity=16) as store:
             store.record_nodes = False
-            h_nat = store.import_term(NAT)
+            h_nat = store.import_expr(NAT)
             for i in range(20):
                 store.let(Name.simple("let_var_%d" % i), h_nat, h_nat, h_nat)
             # Slot 0 is reserved for Name.ANONYMOUS; warm lets must not grow names.
@@ -2568,7 +2550,7 @@ class TestJointCheckAndInferExpected(object):
     def test_shared_bit_and_cow_cache_split_in_fvars_and_const_subst(self):
         from StringIO import StringIO
         from rpylean import parser
-        from rpylean._machine._ll import _CowTCache, _u32
+        from rpylean._kernel._ll import _CowTCache, _u32
         from rpylean.objects import App, _next_cache_gen
 
         # Stream with a multi-depth shared subterm (ie 3 appears at depth 0 and
@@ -2608,16 +2590,16 @@ class TestJointCheckAndInferExpected(object):
         assert ast_plain.is_shared() is True
 
         for cow in (False, True):
-            with TermStore(None, capacity=32) as store:
+            with ExprArena(capacity=32) as store:
                 if cow:
                     store._enable_cow_mode()
-                h_arg = store.import_term(NAT_ZERO)
-                # 1. import_term_fvars: RC (unshared spine) vs plain (all shared)
+                h_arg = store.import_expr(NAT_ZERO)
+                # 1. import_expr_fvars: RC (unshared spine) vs plain (all shared)
                 fgen1 = _next_cache_gen()
-                h_rc = store.import_term_fvars(ast_rc, [h_arg], 1, fgen1)
+                h_rc = store.import_expr_fvars(ast_rc, [h_arg], 1, fgen1)
                 store.clear_fvar_gens()
                 fgen2 = _next_cache_gen()
-                h_plain = store.import_term_fvars(ast_plain, [h_arg], 1, fgen2)
+                h_plain = store.import_expr_fvars(ast_plain, [h_arg], 1, fgen2)
                 store.clear_fvar_gens()
                 assert h_rc == h_plain
                 # Verify unshared nodes did not dirty _cache in non-COW mode.
@@ -2664,17 +2646,17 @@ class TestJointCheckAndInferExpected(object):
             cache.free()
 
     def test_store_reset_shrinks_oversized_tables(self):
-        from rpylean._machine._ll import _STORE_KEEP_CAP, _WARM_MAX_LEAVES
-        with TermStore(None, capacity=16) as store:
-            # Simulate a large declaration growing cap above _STORE_KEEP_CAP
-            # and resetting with nrecs = _STORE_KEEP_CAP (where n * 8 >= cap).
+        from rpylean._kernel._ll import _ARENA_KEEP_CAP, _WARM_MAX_LEAVES
+        with ExprArena(capacity=16) as store:
+            # Simulate a large declaration growing cap above _ARENA_KEEP_CAP
+            # and resetting with nrecs = _ARENA_KEEP_CAP (where n * 8 >= cap).
             store._free_records()
-            store._alloc_records(_STORE_KEEP_CAP * 2)
-            store.nrecs = _STORE_KEEP_CAP
-            store.napps = _STORE_KEEP_CAP
+            store._alloc_records(_ARENA_KEEP_CAP * 2)
+            store.nrecs = _ARENA_KEEP_CAP
+            store.napps = _ARENA_KEEP_CAP
             store.reset()
-            assert store.cap == _STORE_KEEP_CAP
-            assert store.app_mask + 1 == _STORE_KEEP_CAP * 2
+            assert store.cap == _ARENA_KEEP_CAP
+            assert store.app_mask + 1 == _ARENA_KEEP_CAP * 2
 
             # Oversized leaf_cap > _WARM_MAX_LEAVES also shrinks back on reset.
             store._shrink_leaves(_WARM_MAX_LEAVES * 2)
@@ -2683,7 +2665,7 @@ class TestJointCheckAndInferExpected(object):
             assert store.leaf_cap == 16384
 
     def test_subst_level_fast(self):
-        from rpylean._machine._ll import _subst_level_fast, _subst_lvl_inline
+        from rpylean._kernel._ll import _subst_level_fast, _subst_lvl_inline
         from rpylean.objects import LEVEL_ONE, LEVEL_ZERO, LevelParam
 
         u1 = Name.simple("cu1")
@@ -2708,3 +2690,120 @@ class TestJointCheckAndInferExpected(object):
             s4, [u1, u2, u3, u4], [LEVEL_ZERO, LEVEL_ONE, l2, LEVEL_ZERO],
         ) is LEVEL_ONE
         assert p3.subst_levels_lists([u1, u2, u3], [LEVEL_ZERO, LEVEL_ONE, l2]) is l2
+
+
+class TestKernelCheckerLifecycle(object):
+    """Tests for pooled `KernelChecker` session rebinding, unbinding, overflow
+    freeing, idempotent release/free, standalone `ExprArena`, and `ScalarVM`."""
+
+    def test_pooled_session_rebind_and_unbind(self):
+        from rpylean.environment import Environment
+        from rpylean.kernel import KernelChecker, _SPARE, reset_spare
+
+        d1 = Name.simple("d1").definition(type=TYPE, value=PROP)
+        u_name = Name.simple("u")
+        d2 = Name.simple("d2").definition(type=TYPE, value=PROP, levels=[u_name])
+        env1 = Environment.having([d1])
+        env2 = Environment.having([d2])
+        reset_spare()
+
+        with env1.checker(d1) as c1:
+            assert isinstance(c1, KernelChecker)
+            assert c1.env is env1
+            assert c1.decl is d1
+            assert c1.declarations is env1.declarations
+            assert c1.tracer is env1.tracer
+            assert c1.allowed_levels == []
+            assert c1._released is False
+            assert c1._freed is False
+
+        assert c1._released is True
+        assert c1._freed is False
+        assert _SPARE.checker is c1
+        assert c1.env is None
+        assert c1.decl is None
+        assert c1.declarations is None
+        assert c1.tracer is None
+        assert c1.allowed_levels is None
+        assert c1.stage_block is None
+        assert c1._last_env is None
+
+        # Double release is idempotent
+        c1.release()
+        assert _SPARE.checker is c1
+        assert c1._freed is False
+
+        with env2.checker(d2) as c2:
+            assert c2 is c1
+            assert c2.env is env2
+            assert c2.decl is d2
+            assert c2.declarations is env2.declarations
+            assert c2.allowed_levels == [u_name]
+            assert c2._released is False
+
+        assert c2._released is True
+        assert c2.env is None
+        assert c2.allowed_levels is None
+
+    def test_nested_checker_overflow_frees_raw_memory(self):
+        from rpylean.environment import Environment
+        from rpylean.kernel import _SPARE, reset_spare
+
+        env = Environment.having([])
+        reset_spare()
+
+        with env.checker() as outer:
+            with env.checker() as inner:
+                assert inner is not outer
+                assert not outer._freed
+                assert not inner._freed
+            assert inner._released is True
+            assert inner._freed is False
+            assert _SPARE.checker is inner
+        assert outer._released is True
+        assert outer._freed is True
+        assert _SPARE.checker is inner
+        # Double free is idempotent
+        outer.free()
+        assert outer._freed is True
+
+    def test_standalone_arena_and_cow_mode_toggle(self):
+        from rpylean.objects import App
+
+        with ExprArena(capacity=64, cow_mode=False) as arena:
+            assert arena._cow_mode is False
+            assert arena._cow_p is None
+            assert arena._cow_t is None
+            h1 = arena.import_expr(App(PROP, PROP))
+            assert syntactic_eq(arena.export_expr(h1), App(PROP, PROP))
+            arena.set_cow_mode(True)
+            assert arena._cow_mode is True
+            assert arena._cow_p is not None
+            assert arena._cow_t is not None
+            h2 = arena.import_expr(App(PROP, PROP))
+            assert h2 == h1
+            arena.set_cow_mode(False)
+            assert arena._cow_mode is False
+
+    def test_scalar_vm_lazy_init_and_boundary_methods(self):
+        from rpylean._scalar_vm import ScalarVM
+        from rpylean.environment import Environment
+        from rpylean.objects import NAT_ADD
+
+        env = Environment.having([
+            NAT.name.inductive(type=TYPE),
+            NAT_ADD.name.definition(
+                type=arrow(NAT, NAT, NAT),
+                value=fun(x.binder(type=NAT), y.binder(type=NAT))(b0),
+            ),
+        ])
+        assert env._scalar_vm is None
+        expr = NAT_ADD.app(LitNat.int(3), LitNat.int(4))
+        with env.checker() as kc:
+            assert syntactic_eq(kc.eval_scalar_expr(expr), LitNat.int(7))
+            assert isinstance(env._scalar_vm, ScalarVM)
+            assert kc.def_eq_expr(expr, LitNat.int(7))
+            assert syntactic_eq(kc.whnf_expr(expr), LitNat.int(7))
+            assert syntactic_eq(kc.infer_expr(LitNat.int(7)), NAT)
+            assert kc.ensure_sort_expr(NAT) is None
+            assert kc.infer_sort_expr(NAT) is not None

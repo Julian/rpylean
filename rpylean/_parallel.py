@@ -4,7 +4,7 @@ Multi-process fork-pool batch runner for parallel declaration checking.
 On POSIX systems (``os.fork`` available), the parent process parses and
 registers a batch of declarations into ``Environment``, fills a work pipe
 with 4-byte chunk indices using Guided Self-Scheduling (large contiguous
-chunks first for ``TermStore`` cache locality and minimal COW overlap,
+chunks first for ``ExprArena`` cache locality and minimal COW overlap,
 shrinking to small tail chunks for load balance), closes the write end,
 and forks ``N - 1`` workers.  In pipelined mode, the parent immediately
 continues parsing the next batch while the children check the current
@@ -181,7 +181,7 @@ def build_chunks(batch, jobs):
     Self-Scheduling (GSS).
 
     Early chunks are large (``rem // (3 * jobs)``) so each worker checks long
-    contiguous runs of consecutive declarations — preserving ``TermStore``
+    contiguous runs of consecutive declarations — preserving ``ExprArena``
     warm-cache locality and minimizing cross-worker COW page overlap — while
     tail chunks shrink smoothly down to ``min_chunk`` for fine load balance.
     Consecutive declarations sharing a non-negative ``decl.group`` are never

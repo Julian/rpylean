@@ -1,6 +1,6 @@
 """
-A call-by-need abstract machine (Krivine / CEK) over persistent immutable
-code nodes, designed for RPython's meta-tracing JIT.
+`ScalarVM`: optional meta-traced call-by-need VM (Krivine / CEK) over
+persistent immutable code nodes for closed Nat/Bool scalar evaluation.
 
 Every Lean expression evaluated here is compiled once into an immutable
 `CodeNode` graph (persistent across declarations in an `Environment`).
@@ -27,7 +27,7 @@ from rpylean.objects import (
     NAT_OP_NONE as OP_NONE,
     _mk_litnat,
 )
-from rpylean._eval_code import (
+from rpylean._scalar_code import (
     CTOR_BOOL_FALSE,
     CTOR_BOOL_TRUE,
     CTOR_NAT_SUCC,
@@ -136,10 +136,10 @@ def _printable_location(rec_edge, code):
 
 _JIT_MIN_CALL_STEPS = 3000
 
-eval_jitdriver = jit.JitDriver(
+scalar_jitdriver = jit.JitDriver(
     greens=['rec_edge', 'code'],
-    reds=['steps', 'env', 'args', 'cont', 'cache', 'tc'],
-    name='lean_eval',
+    reds=['steps', 'env', 'args', 'cont', 'cache', 'checker'],
+    name='scalar_vm',
     get_printable_location=_printable_location,
 )
 
@@ -153,24 +153,24 @@ def configure_jit_defaults():
     moderate loop/bridge thresholds give fast warmup on proven-hot loops.
     Users can still override any parameter via `--jit ...`.
     """
-    jit.set_param(eval_jitdriver, 'threshold', 1500)
-    jit.set_param(eval_jitdriver, 'function_threshold', -1)
-    jit.set_param(eval_jitdriver, 'trace_eagerness', 1000)
+    jit.set_param(scalar_jitdriver, 'threshold', 1500)
+    jit.set_param(scalar_jitdriver, 'function_threshold', -1)
+    jit.set_param(scalar_jitdriver, 'trace_eagerness', 1000)
 
 
 @jit.dont_look_inside
-def _check_limits(tc):
-    if tc.has_limits:
-        tc.tick_wall_time()
+def _check_limits(checker):
+    if checker.has_limits:
+        checker.tick_wall_time()
 
 
 @jit.dont_look_inside
-def _expand_litstr(val, cache, tc):
+def _expand_litstr(val, cache, checker):
     exp = val.expanded
     if exp is not None:
         return exp
     code = cache.compile_expr(val.lit.build_str_expr(), None)
-    exp = eval_whnf(code, cache, tc)
+    exp = eval_whnf(code, cache, checker)
     val.expanded = exp
     return exp
 
@@ -441,7 +441,7 @@ def _collect_partial_ctor(existing, args):
     return out
 
 
-def eval_whnf(root_code, cache, tc):
+def eval_whnf(root_code, cache, checker):
     """Evaluate closed `root_code` to WHNF `Val`, or raise `_EvalBail`."""
     code = root_code
     rec_edge = False
@@ -451,10 +451,10 @@ def eval_whnf(root_code, cache, tc):
     steps = 0
 
     while True:
-        eval_jitdriver.jit_merge_point(
+        scalar_jitdriver.jit_merge_point(
             code=code, rec_edge=rec_edge,
             steps=steps, env=env, args=args, cont=cont,
-            cache=cache, tc=tc,
+            cache=cache, checker=checker,
         )
 
         is_backedge = False
@@ -478,10 +478,10 @@ def eval_whnf(root_code, cache, tc):
                     env = None
                     slot = arg1
                 elif fn.is_compiled and not rec_edge:
-                    if not jit.we_are_jitted() and tc.has_limits:
+                    if not jit.we_are_jitted() and checker.has_limits:
                         steps += 1
                         if (steps & 16383) == 0:
-                            _check_limits(tc)
+                            _check_limits(checker)
                     body = fn.body
                     if body.tag == TAG_LAM:
                         code, env, args = _apply_cargs_to_lam(
@@ -610,10 +610,10 @@ def eval_whnf(root_code, cache, tc):
                     rec_edge = False
                     is_backedge = True
                 else:
-                    if not jit.we_are_jitted() and tc.has_limits:
+                    if not jit.we_are_jitted() and checker.has_limits:
                         steps += 1
                         if (steps & 16383) == 0:
-                            _check_limits(tc)
+                            _check_limits(checker)
                     continue
 
         elif tag == TAG_NAT_OP:
@@ -728,10 +728,10 @@ def eval_whnf(root_code, cache, tc):
 
                 if args is not None:
                     if isinstance(val, VClosure):
-                        if not jit.we_are_jitted() and tc.has_limits:
+                        if not jit.we_are_jitted() and checker.has_limits:
                             steps += 1
                             if (steps & 16383) == 0:
-                                _check_limits(tc)
+                                _check_limits(checker)
                         lam = jit.promote(val.lam_node)
                         env = _bind_lam_slot(lam, val.env, args.slot)
                         args = args.tail
@@ -773,7 +773,7 @@ def eval_whnf(root_code, cache, tc):
                     if isinstance(val, VLitStr):
                         exp = val.expanded
                         if exp is None:
-                            exp = _expand_litstr(val, cache, tc)
+                            exp = _expand_litstr(val, cache, checker)
                         val = exp
 
                     if rec_node.is_nat_rec:
@@ -874,7 +874,7 @@ def eval_whnf(root_code, cache, tc):
                     if isinstance(val, VLitStr):
                         exp = val.expanded
                         if exp is None:
-                            exp = _expand_litstr(val, cache, tc)
+                            exp = _expand_litstr(val, cache, checker)
                         val = exp
                     if not isinstance(val, VCtor):
                         raise _EvalBail()
@@ -968,21 +968,21 @@ def eval_whnf(root_code, cache, tc):
         if is_backedge:
             steps += 1
             if (steps & 16383) == 0:
-                _check_limits(tc)
+                _check_limits(checker)
             if not code.jit_hot:
                 if steps < _JIT_MIN_CALL_STEPS:
                     continue
                 code.jit_hot = True
-            eval_jitdriver.can_enter_jit(
+            scalar_jitdriver.can_enter_jit(
                 code=code, rec_edge=rec_edge,
                 steps=steps, env=env, args=args, cont=cont,
-                cache=cache, tc=tc,
+                cache=cache, checker=checker,
             )
 
 
-# ---- Entry point from Machine --------------------------------------------
+# ---- Entry point from KernelChecker --------------------------------------
 
-def _force_nat_succs(val, cache, tc):
+def _force_nat_succs(val, cache, checker):
     """Peel a chain of `Nat.succ` constructor wrappers into a Nat scalar."""
     succs = 0
     cur = val
@@ -997,7 +997,7 @@ def _force_nat_succs(val, cache, tc):
             if cached is not None:
                 cur = cached
             else:
-                cur = eval_whnf(CThunk(slot), cache, tc)
+                cur = eval_whnf(CThunk(slot), cache, checker)
     if isinstance(cur, VSmallNat):
         return _add_small_int(cur.n, succs)
     if isinstance(cur, VBigNat):
@@ -1005,34 +1005,51 @@ def _force_nat_succs(val, cache, tc):
     return None
 
 
-def eval_closed_scalar(machine, h):
-    """
-    Evaluate a closed term handle ``h`` to a Bool or Nat scalar handle in
-    ``machine.store``, or return 0 if evaluation bails or yields a non-scalar.
-    """
-    env = machine.tc.env
-    cache = env._code_cache
-    if cache is None:
-        cache = CodeCache(env.declarations)
-        env._code_cache = cache
-    cache._refresh_bools()
-    try:
-        root = cache.compile_handle(machine.store, h)
-        val = eval_whnf(root, cache, machine.tc)
-        if isinstance(val, VCtor1) and val.ctor_node.tag_kind == CTOR_NAT_SUCC:
-            val = _force_nat_succs(val, cache, machine.tc)
-            if val is None:
-                return 0
-    except _EvalBail:
+class ScalarVM(object):
+    """Persistent per-`Environment` JIT scalar VM for closed Nat/Bool terms."""
+
+    _attrs_ = ['code_cache']
+    _immutable_fields_ = ['code_cache']
+
+    def __init__(self, declarations):
+        self.code_cache = CodeCache(declarations)
+
+    def eval_closed(self, checker, expr_id):
+        """Evaluate a closed term `ExprId` to a Bool or Nat scalar `ExprId`
+        in ``checker.arena``, or return 0 if evaluation bails or yields a
+        non-scalar."""
+        cache = self.code_cache
+        cache._refresh_bools()
+        try:
+            root = cache.compile_expr_id(checker.arena, expr_id)
+            val = eval_whnf(root, cache, checker)
+            if isinstance(val, VCtor1) and val.ctor_node.tag_kind == CTOR_NAT_SUCC:
+                val = _force_nat_succs(val, cache, checker)
+                if val is None:
+                    return 0
+        except _EvalBail:
+            return 0
+        if isinstance(val, VSmallNat):
+            return checker.arena.leaf_for(_mk_litnat(rbigint.fromint(val.n)))
+        if isinstance(val, VBigNat):
+            return checker.arena.leaf_for(_mk_litnat(val.big))
+        if isinstance(val, VCtor):
+            tk = val.ctor_node.tag_kind
+            if tk == CTOR_BOOL_TRUE:
+                return checker.h_true
+            if tk == CTOR_BOOL_FALSE:
+                return checker.h_false
         return 0
-    if isinstance(val, VSmallNat):
-        return machine.store.leaf_for(_mk_litnat(rbigint.fromint(val.n)))
-    if isinstance(val, VBigNat):
-        return machine.store.leaf_for(_mk_litnat(val.big))
-    if isinstance(val, VCtor):
-        tk = val.ctor_node.tag_kind
-        if tk == CTOR_BOOL_TRUE:
-            return machine.h_true
-        if tk == CTOR_BOOL_FALSE:
-            return machine.h_false
-    return 0
+
+
+def eval_closed_scalar(checker, expr_id):
+    """
+    Evaluate a closed term `ExprId` to a Bool or Nat scalar `ExprId` in
+    ``checker.arena``, or return 0 if evaluation bails or yields a non-scalar.
+    """
+    env = checker.env
+    vm = env._scalar_vm
+    if vm is None:
+        vm = ScalarVM(env.declarations)
+        env._scalar_vm = vm
+    return vm.eval_closed(checker, expr_id)

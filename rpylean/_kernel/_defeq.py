@@ -1,12 +1,12 @@
 """
 Definitional equality, union-find, lazy delta/projection, eta, and unit
-equality mixin and factory for `Machine`.
+equality mixin and factory for `KernelChecker`.
 """
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
 from rpylean._analyses import init_ctor_body
-from rpylean._eval import eval_closed_scalar
+from rpylean._scalar_vm import eval_closed_scalar
 from rpylean._lookup import constructor_decls, find_decl
 from rpylean.objects import (
     HINT_ABBREV,
@@ -20,7 +20,7 @@ from rpylean.objects import (
     Sort,
 )
 
-from rpylean._machine._ll import (
+from rpylean._kernel._ll import (
     KIND_APP,
     KIND_FORALL,
     KIND_LAMBDA,
@@ -57,21 +57,21 @@ class _DefEqMixin(object):
     def _find(self, h):
         if self._eqv_count == 0:
             return h
-        store = self.store
-        parent = store.eqv_get(h)
+        arena = self.arena
+        parent = arena.eqv_get(h)
         if parent == 0:
             return h
         root = parent
         while True:
-            p = store.eqv_get(root)
+            p = arena.eqv_get(root)
             if p == 0:
                 break
             root = p
         if parent != root:
             cur = h
             while cur != root:
-                nxt = store.eqv_get(cur)
-                store.eqv_set(cur, root)
+                nxt = arena.eqv_get(cur)
+                arena.eqv_set(cur, root)
                 cur = nxt
         return root
 
@@ -79,7 +79,7 @@ class _DefEqMixin(object):
         r1 = self._find(h1)
         r2 = self._find(h2)
         if r1 != r2:
-            self.store.eqv_set(r1, r2)
+            self.arena.eqv_set(r1, r2)
             self._eqv_count += 1
 
     @staticmethod
@@ -98,29 +98,29 @@ class _DefEqMixin(object):
 
     def def_eq(self, h1, h2):
         """Whether ``h1`` and ``h2`` are definitionally equal."""
-        if h1 == h2 and not self._def_eq_hooked:
+        if h1 == h2 and not self.def_eq_hooked:
             return True
         return self._def_eq_slow(h1, h2)
 
     def _traced_result(self, result):
-        tracer = self.tc.tracer
+        tracer = self.tracer
         if tracer.writes:
             return tracer.result(result)
         return tracer.counted_result(result)
 
     def _spine_cheap_eq(self, h1, h2):
-        store = self.store
+        arena = self.arena
         while True:
-            a1 = store.field_b(h1)
-            a2 = store.field_b(h2)
+            a1 = arena.field_b(h1)
+            a2 = arena.field_b(h2)
             if a1 != a2 and self._find(a1) != self._find(a2):
                 return False
-            f1 = store.field_a(h1)
-            f2 = store.field_a(h2)
+            f1 = arena.field_a(h1)
+            f2 = arena.field_a(h2)
             if f1 == f2:
                 return True
-            app1 = store.kind(f1) == KIND_APP
-            app2 = store.kind(f2) == KIND_APP
+            app1 = arena.kind(f1) == KIND_APP
+            app2 = arena.kind(f2) == KIND_APP
             if app1 and app2:
                 h1 = f1
                 h2 = f2
@@ -132,14 +132,14 @@ class _DefEqMixin(object):
     def _head_label(self, h):
         """A short label for a comparison histogram: the head constant's
         name, or the kind of the head."""
-        store = self.store
-        head = store.head(h)
-        const = store.const_leaf(head)
+        arena = self.arena
+        head = arena.head(h)
+        const = arena.const_leaf(head)
         if const is not None:
             return const.name.str()
-        kind = store.kind(head)
+        kind = arena.kind(head)
         if kind == 0:
-            e = store.leaf(head)
+            e = arena.leaf(head)
             if isinstance(e, FVar):
                 return "<fvar>"
             if isinstance(e, Sort):
@@ -150,37 +150,37 @@ class _DefEqMixin(object):
         if kind == KIND_FORALL:
             return "<pi>"
         if kind == KIND_PROJ:
-            return "<proj " + store.name_of(head).str() + ">"
+            return "<proj " + arena.name_of(head).str() + ">"
         return "<let>"
 
     def _is_scalar_target(self, h):
         if h == self.h_true or h == self.h_false or h == self.h_nat_zero:
             return True
-        return self.store.litnat_leaf(h) is not None
+        return self.arena.litnat_leaf(h) is not None
 
     def _is_closed_compound(self, h):
         if is_leaf(h):
             return False
         return (
-            not self.store.has_fvar(h)
-            and self.store.loose_bvar_range(h) == 0
+            not self.arena.has_fvar(h)
+            and self.arena.loose_bvar_range(h) == 0
         )
 
     @always_inline
     def _eval_closed_scalar_cached(self, h):
-        store = self.store
-        ev = store.memo(h, M_WHNF)
+        arena = self.arena
+        ev = arena.memo(h, M_WHNF)
         if ev == 0:
-            if store.kind(h) == KIND_APP:
+            if arena.kind(h) == KIND_APP:
                 ev = self.try_reduce_nat_cheap(h)
             if ev == 0:
                 ev = eval_closed_scalar(self, h)
             if ev != 0:
-                store.set_memo(h, M_WHNF, ev)
+                arena.set_memo(h, M_WHNF, ev)
         return ev
 
     def _def_eq_uncached(self, h1, h2):
-        tracer = self.tc.tracer
+        tracer = self.tracer
         # Closed-term call-by-need fast path: when comparing a closed
         # compound term against a Bool or Nat scalar (e.g. `decide +kernel`
         # or `beta-ladder`), evaluate it in the meta-traced abstract machine
@@ -261,7 +261,7 @@ class _DefEqMixin(object):
         would materialize unused sibling/proof fields instead of letting
         `try_proj` extract only the projected field lazily)."""
         j = leaf_index(head)
-        e = self.store.leaves[j]
+        e = self.arena.leaves[j]
         if not isinstance(e, Const):
             return False
         decl = self._leaf_decl(head, e)
@@ -272,7 +272,7 @@ class _DefEqMixin(object):
             return False
         cb = kind._ctor_body
         if cb is None:
-            cb = init_ctor_body(kind, self.tc.declarations)
+            cb = init_ctor_body(kind, self.declarations)
         return cb.m >= 0
 
     def _proj_lazy_eq(self, h1, h2, depth):
@@ -280,7 +280,7 @@ class _DefEqMixin(object):
         structures (no full projection reduction, no unbounded recursion).
         Uses the shared step budget ``self._proj_rem`` across all recursive
         calls so wide Mathlib typeclass diamonds never branch exponentially."""
-        store = self.store
+        arena = self.arena
         while True:
             if h1 == h2 or (self._eqv_count > 0 and self._find(h1) == self._find(h2)):
                 return True
@@ -288,24 +288,24 @@ class _DefEqMixin(object):
             h2 = self.whnf_core(h2, True)
             if h1 == h2 or (self._eqv_count > 0 and self._find(h1) == self._find(h2)):
                 return True
-            head1 = store.head(h1)
-            head2 = store.head(h2)
+            head1 = arena.head(h1)
+            head2 = arena.head(h2)
             if depth > 0 and self._same_const(head1, head2):
-                m1 = store._spine_top
-                store.unapp_push(h1)
+                m1 = arena._spine_top
+                arena.unapp_push(h1)
                 try:
-                    n1 = store._spine_top - m1
-                    m2 = store._spine_top
-                    store.unapp_push(h2)
-                    n2 = store._spine_top - m2
+                    n1 = arena._spine_top - m1
+                    m2 = arena._spine_top
+                    arena.unapp_push(h2)
+                    n2 = arena._spine_top - m2
                     if n1 == n2:
                         all_eq = True
                         pmask = -1
                         j = n1 - 1
                         k = 0
                         while j >= 0:
-                            a1 = store.spine_arg(m1 + j)
-                            a2 = store.spine_arg(m2 + j)
+                            a1 = arena.spine_arg(m1 + j)
+                            a2 = arena.spine_arg(m2 + j)
                             if a1 != a2:
                                 if pmask == -1:
                                     pmask = self._prop_mask_for(head1)
@@ -322,7 +322,7 @@ class _DefEqMixin(object):
                             self._union(h1, h2)
                             return True
                 finally:
-                    store.unapp_pop(m1)
+                    arena.unapp_pop(m1)
             if self._proj_rem <= 0:
                 return False
             f1 = self._leaf_flags(head1)
@@ -375,17 +375,17 @@ class _DefEqMixin(object):
         """Compare two bare or applied projections of the same structure
         and field using a bounded cheap check on their underlying structures
         before forcing full projection reduction."""
-        store = self.store
-        k1 = store.kind(h1)
-        k2 = store.kind(h2)
+        arena = self.arena
+        k1 = arena.kind(h1)
+        k2 = arena.kind(h2)
         if k1 == KIND_PROJ and k2 == KIND_PROJ:
-            if store.field_b(h1) == store.field_b(h2):
+            if arena.field_b(h1) == arena.field_b(h2):
                 if self._failed_before(h1, h2):
                     return False
                 saved_rem = self._proj_rem
                 self._proj_rem = 8
                 ok = self._proj_lazy_eq(
-                    store.field_a(h1), store.field_a(h2), 3,
+                    arena.field_a(h1), arena.field_a(h2), 3,
                 )
                 self._proj_rem = saved_rem
                 if ok:
@@ -393,34 +393,34 @@ class _DefEqMixin(object):
                 self._cache_failure(h1, h2)
             return False
         if k1 == KIND_APP and k2 == KIND_APP:
-            head1 = store.head(h1)
-            head2 = store.head(h2)
-            if (store.kind(head1) == KIND_PROJ
-                    and store.kind(head2) == KIND_PROJ
-                    and store.field_b(head1) == store.field_b(head2)):
+            head1 = arena.head(h1)
+            head2 = arena.head(h2)
+            if (arena.kind(head1) == KIND_PROJ
+                    and arena.kind(head2) == KIND_PROJ
+                    and arena.field_b(head1) == arena.field_b(head2)):
                 if self._failed_before(h1, h2) or self._failed_before(head1, head2):
                     return False
-                m1 = store._spine_top
-                store.unapp_push(h1)
+                m1 = arena._spine_top
+                arena.unapp_push(h1)
                 saved_rem = self._proj_rem
                 try:
-                    n1 = store._spine_top - m1
-                    m2 = store._spine_top
-                    store.unapp_push(h2)
-                    n2 = store._spine_top - m2
+                    n1 = arena._spine_top - m1
+                    m2 = arena._spine_top
+                    arena.unapp_push(h2)
+                    n2 = arena._spine_top - m2
                     if n1 != n2:
                         return False
                     self._proj_rem = 8
                     if not self._proj_lazy_eq(
-                        store.field_a(head1), store.field_a(head2), 3,
+                        arena.field_a(head1), arena.field_a(head2), 3,
                     ):
                         self._cache_failure(head1, head2)
                         return False
                     self._union(head1, head2)
                     j = n1 - 1
                     while j >= 0:
-                        a1 = store.spine_arg(m1 + j)
-                        a2 = store.spine_arg(m2 + j)
+                        a1 = arena.spine_arg(m1 + j)
+                        a2 = arena.spine_arg(m2 + j)
                         if a1 != a2:
                             if not self._proj_lazy_eq(a1, a2, 2):
                                 self._cache_failure(h1, h2)
@@ -429,14 +429,15 @@ class _DefEqMixin(object):
                     return True
                 finally:
                     self._proj_rem = saved_rem
-                    store.unapp_pop(m1)
+                    arena.unapp_pop(m1)
         return False
 
     def _def_eq_offset(self, h1, h2):
-        store = self.store
+        arena = self.arena
+        has_limits = self.has_limits
         while True:
-            lit1 = store.litnat_leaf(h1)
-            lit2 = store.litnat_leaf(h2)
+            lit1 = arena.litnat_leaf(h1)
+            lit2 = arena.litnat_leaf(h2)
             if lit1 is not None and lit2 is not None:
                 if lit1.val.eq(lit2.val):
                     return _OFFSET_TRUE
@@ -455,16 +456,16 @@ class _DefEqMixin(object):
                 if z2:
                     return _OFFSET_FALSE
                 return _OFFSET_UNDEF
-            if self.tc.has_limits:
-                self.tc.tick_wall_time()
+            if has_limits:
+                self.tick_wall_time()
             h1 = pred1
             h2 = pred2
 
     @always_inline
     def _unfold_or_nat(self, h):
         """Try native Nat arithmetic before delta-unfolding a closed Nat op."""
-        store = self.store
-        if store.kind(h) == KIND_APP and not store.has_fvar(h):
+        arena = self.arena
+        if arena.kind(h) == KIND_APP and not arena.has_fvar(h):
             reduced = self.try_reduce_nat(h)
             if reduced != 0:
                 return reduced
@@ -476,43 +477,42 @@ class _DefEqMixin(object):
         can take a branch without reducing an open condition."""
         if (flags & _LF_ITE) == 0:
             return False
-        store = self.store
-        if store.kind(h) != KIND_APP:
+        arena = self.arena
+        if arena.kind(h) != KIND_APP:
             return False
-        mark = store._spine_top
-        store.unapp_push(h)
+        mark = arena._spine_top
+        arena.unapp_push(h)
         try:
-            n = store._spine_top - mark
+            n = arena._spine_top - mark
             if n < 5:
                 return False
             inst_idx = n - 3
             assert inst_idx >= 0
-            return not store.has_fvar(store.spine_arg(mark + inst_idx))
+            return not arena.has_fvar(arena.spine_arg(mark + inst_idx))
         finally:
-            store.unapp_pop(mark)
+            arena.unapp_pop(mark)
 
     def _bool_arg0_reducible(self, fn):
         """Whether the first argument of a 2-arg boolean op ``(op a) b``
         is a concrete Bool constructor or a reducible boolean combinator."""
-        store = self.store
-        arg0 = store.field_b(fn)
+        arena = self.arena
+        arg0 = arena.field_b(fn)
         if arg0 == self.h_true or arg0 == self.h_false:
             return True
-        return (self._leaf_flags(store.head(arg0)) & _LF_BOOL_ARG0) != 0
+        return (self._leaf_flags(arena.head(arg0)) & _LF_BOOL_ARG0) != 0
 
     def _try_lazy_delta(self, h1, h2):
-        store = self.store
-        tc = self.tc
-        has_limits = tc.has_limits
+        arena = self.arena
+        has_limits = self.has_limits
         for _ in range(self._LAZY_DELTA_MAX_ITER):
             if has_limits:
-                tc.tick_wall_time()
+                self.tick_wall_time()
             if h1 == h2:
                 return _LD_TRUE
             peeled = False
             while True:
-                lit1 = store.litnat_leaf(h1)
-                lit2 = store.litnat_leaf(h2)
+                lit1 = arena.litnat_leaf(h1)
+                lit2 = arena.litnat_leaf(h2)
                 if lit1 is not None and lit2 is not None:
                     if lit1.val.eq(lit2.val):
                         return _LD_TRUE
@@ -523,8 +523,8 @@ class _DefEqMixin(object):
                 pred2 = self._nat_succ_pred(h2)
                 if pred2 == 0:
                     break
-                if self.tc.has_limits:
-                    self.tc.tick_wall_time()
+                if has_limits:
+                    self.tick_wall_time()
                 h1 = pred1
                 h2 = pred2
                 peeled = True
@@ -534,20 +534,20 @@ class _DefEqMixin(object):
                 if h1 == h2:
                     return _LD_TRUE
 
-            if not store.has_fvar(h1) and not store.has_fvar(h2):
-                if store.kind(h1) == KIND_APP:
+            if not arena.has_fvar(h1) and not arena.has_fvar(h2):
+                if arena.kind(h1) == KIND_APP:
                     reduced = self.try_reduce_nat_cheap(h1)
                     if reduced != 0:
                         h1 = reduced
                         continue
-                if store.kind(h2) == KIND_APP:
+                if arena.kind(h2) == KIND_APP:
                     reduced = self.try_reduce_nat_cheap(h2)
                     if reduced != 0:
                         h2 = reduced
                         continue
 
-            head1 = store.head(h1)
-            head2 = store.head(h2)
+            head1 = arena.head(h1)
+            head2 = arena.head(h2)
             f1 = self._leaf_flags(head1)
             f2 = self._leaf_flags(head2)
             d1 = (f1 & _LF_DELTA) != 0
@@ -563,7 +563,7 @@ class _DefEqMixin(object):
                     self._ld_h1 = h1
                     self._ld_h2 = h2
                     return _LD_UNDEF
-                if store.kind(head1) == KIND_PROJ:
+                if arena.kind(head1) == KIND_PROJ:
                     c2 = self.whnf_core(new2, True)
                     if self._def_eq_proj_lazy(h1, c2):
                         return _LD_TRUE
@@ -577,7 +577,7 @@ class _DefEqMixin(object):
                     self._ld_h1 = h1
                     self._ld_h2 = h2
                     return _LD_UNDEF
-                if store.kind(head2) == KIND_PROJ:
+                if arena.kind(head2) == KIND_PROJ:
                     c1 = self.whnf_core(new1, True)
                     if self._def_eq_proj_lazy(c1, h2):
                         return _LD_TRUE
@@ -630,23 +630,23 @@ class _DefEqMixin(object):
                 # comparing potentially expensive discarded second arguments.
                 skip_same_head = False
                 if ((f1 & _LF_SHORT_BOOL) != 0
-                        and store.kind(h1) == KIND_APP
-                        and store.kind(h2) == KIND_APP):
-                    fn1 = store.field_a(h1)
-                    fn2 = store.field_a(h2)
-                    if (store.kind(fn1) == KIND_APP
-                            and store.kind(fn2) == KIND_APP
+                        and arena.kind(h1) == KIND_APP
+                        and arena.kind(h2) == KIND_APP):
+                    fn1 = arena.field_a(h1)
+                    fn2 = arena.field_a(h2)
+                    if (arena.kind(fn1) == KIND_APP
+                            and arena.kind(fn2) == KIND_APP
                             and (self._bool_arg0_reducible(fn1)
                                  or self._bool_arg0_reducible(fn2))):
                         skip_same_head = True
                 if not skip_same_head:
-                    m1 = store._spine_top
-                    store.unapp_push(h1)
+                    m1 = arena._spine_top
+                    arena.unapp_push(h1)
                     try:
-                        n1 = store._spine_top - m1
-                        m2 = store._spine_top
-                        store.unapp_push(h2)
-                        n2 = store._spine_top - m2
+                        n1 = arena._spine_top - m1
+                        m2 = arena._spine_top
+                        arena.unapp_push(h2)
+                        n2 = arena._spine_top - m2
                         if n1 == n2:
                             if not self._failed_before(h1, h2):
                                 all_eq = True
@@ -654,8 +654,8 @@ class _DefEqMixin(object):
                                 j = n1 - 1
                                 k = 0
                                 while j >= 0:
-                                    a1 = store.spine_arg(m1 + j)
-                                    a2 = store.spine_arg(m2 + j)
+                                    a1 = arena.spine_arg(m1 + j)
+                                    a2 = arena.spine_arg(m2 + j)
                                     if a1 != a2:
                                         if pmask == -1:
                                             pmask = self._prop_mask_for(head1)
@@ -666,7 +666,7 @@ class _DefEqMixin(object):
                                         if not self.def_eq(a1, a2):
                                             all_eq = False
                                             break
-                                    elif self._def_eq_hooked:
+                                    elif self.def_eq_hooked:
                                         if not self.def_eq(a1, a2):
                                             all_eq = False
                                             break
@@ -676,7 +676,7 @@ class _DefEqMixin(object):
                                     return _LD_TRUE
                                 self._cache_failure(h1, h2)
                     finally:
-                        store.unapp_pop(m1)
+                        arena.unapp_pop(m1)
 
             # Unfold a regular non-Nat-binop definition before forcing native
             # Nat reduction on the other side's potentially expensive args
@@ -738,8 +738,8 @@ class _DefEqMixin(object):
         universes that are equal, if not identical, level expressions."""
         if head1 == head2:
             return True
-        c1 = self.store.const_leaf(head1)
-        c2 = self.store.const_leaf(head2)
+        c1 = self.arena.const_leaf(head1)
+        c2 = self.arena.const_leaf(head2)
         if c1 is None or c2 is None:
             return False
         return c1.name.syntactic_eq(c2.name) and c1.def_eq(c2)
@@ -756,12 +756,12 @@ class _DefEqMixin(object):
             self._failed.add(key)
 
     def _def_eq_core(self, h1, h2):
-        store = self.store
-        kind1 = store.kind(h1)
-        kind2 = store.kind(h2)
+        arena = self.arena
+        kind1 = arena.kind(h1)
+        kind2 = arena.kind(h2)
         if kind1 == 0 and kind2 == 0:
-            e1 = store.leaf(h1)
-            e2 = store.leaf(h2)
+            e1 = arena.leaf(h1)
+            e2 = arena.leaf(h2)
             cls1 = e1.__class__
             if cls1 is e2.__class__:
                 if cls1 is LitNat or cls1 is LitStr:
@@ -784,8 +784,8 @@ class _DefEqMixin(object):
             elif kind1 == KIND_LAMBDA or kind1 == KIND_FORALL:
                 return self._def_eq_binders(h1, h2)
             elif kind1 == KIND_PROJ:
-                if (store.field_b(h1) == store.field_b(h2)
-                        and self.def_eq(store.field_a(h1), store.field_a(h2))):
+                if (arena.field_b(h1) == arena.field_b(h2)
+                        and self.def_eq(arena.field_a(h1), arena.field_a(h2))):
                     return True
 
         eta2 = self.try_eta_expand(h1, h2)
@@ -803,39 +803,39 @@ class _DefEqMixin(object):
         if self.def_eq_unit(h1, h2):
             return True
 
-        lit1 = store.litnat_leaf(h1)
+        lit1 = arena.litnat_leaf(h1)
         if lit1 is not None:
             return self.def_eq(
-                store.import_term(lit1.one_step_constructor()), h2,
+                arena.import_expr(lit1.one_step_constructor()), h2,
             )
-        lit2 = store.litnat_leaf(h2)
+        lit2 = arena.litnat_leaf(h2)
         if lit2 is not None:
             return self.def_eq(
-                h1, store.import_term(lit2.one_step_constructor()),
+                h1, arena.import_expr(lit2.one_step_constructor()),
             )
         if is_leaf(h1):
-            s1 = store.leaf(h1)
+            s1 = arena.leaf(h1)
             if isinstance(s1, LitStr):
                 return self.def_eq(
-                    store.import_term(s1.build_str_expr()), h2,
+                    arena.import_expr(s1.build_str_expr()), h2,
                 )
         if is_leaf(h2):
-            s2 = store.leaf(h2)
+            s2 = arena.leaf(h2)
             if isinstance(s2, LitStr):
                 return self.def_eq(
-                    h1, store.import_term(s2.build_str_expr()),
+                    h1, arena.import_expr(s2.build_str_expr()),
                 )
         return False
 
     def _def_eq_app(self, h1, h2):
-        store = self.store
-        fn1 = store.field_a(h1)
-        fn2 = store.field_a(h2)
-        if store.kind(fn1) != KIND_APP or store.kind(fn2) != KIND_APP:
+        arena = self.arena
+        fn1 = arena.field_a(h1)
+        fn2 = arena.field_a(h2)
+        if arena.kind(fn1) != KIND_APP or arena.kind(fn2) != KIND_APP:
             if not self.def_eq(fn1, fn2):
                 return False
-            a1 = store.field_b(h1)
-            a2 = store.field_b(h2)
+            a1 = arena.field_b(h1)
+            a2 = arena.field_b(h2)
             if a1 != a2:
                 pmask = self._prop_mask_for(fn1)
                 if pmask == 0 and is_leaf(fn2):
@@ -843,35 +843,35 @@ class _DefEqMixin(object):
                 if (pmask & 1) != 0:
                     return True
                 return self.def_eq(a1, a2)
-            if self._def_eq_hooked:
+            if self.def_eq_hooked:
                 return self.def_eq(a1, a2)
             return True
-        mark = store._spine_top
+        mark = arena._spine_top
         top = mark
-        buf = store._spine_buf
-        cap = store._spine_cap
+        buf = arena._spine_buf
+        cap = arena._spine_cap
         try:
-            while store.kind(h1) == KIND_APP and store.kind(h2) == KIND_APP:
+            while arena.kind(h1) == KIND_APP and arena.kind(h2) == KIND_APP:
                 if top + 2 > cap:
                     new_cap = cap * 2
                     buf = _grow_u32(buf, top, new_cap)
-                    store._spine_buf = buf
-                    store._spine_cap = new_cap
+                    arena._spine_buf = buf
+                    arena._spine_cap = new_cap
                     cap = new_cap
-                buf[top] = _u32(store.field_b(h1))
-                buf[top + 1] = _u32(store.field_b(h2))
+                buf[top] = _u32(arena.field_b(h1))
+                buf[top + 1] = _u32(arena.field_b(h2))
                 top += 2
-                h1 = store.field_a(h1)
-                h2 = store.field_a(h2)
-            store._spine_top = top
+                h1 = arena.field_a(h1)
+                h2 = arena.field_a(h2)
+            arena._spine_top = top
             if not self.def_eq(h1, h2):
                 return False
             pmask = -1
             i = top - 2
             k = 0
             while i >= mark:
-                a1 = store.spine_arg(i)
-                a2 = store.spine_arg(i + 1)
+                a1 = arena.spine_arg(i)
+                a2 = arena.spine_arg(i + 1)
                 if a1 != a2:
                     if pmask == -1:
                         pmask = self._prop_mask_for(h1)
@@ -883,72 +883,72 @@ class _DefEqMixin(object):
                         continue
                     if not self.def_eq(a1, a2):
                         return False
-                elif self._def_eq_hooked:
+                elif self.def_eq_hooked:
                     if not self.def_eq(a1, a2):
                         return False
                 i -= 2
                 k += 1
             return True
         finally:
-            store.unapp_pop(mark)
+            arena.unapp_pop(mark)
 
     def _def_eq_binders(self, h1, h2):
-        store = self.store
-        kind = store.kind(h1)
-        b1 = store.field_b(h1)
-        b2 = store.field_b(h2)
-        if store.kind(b1) != kind or store.kind(b2) != kind:
-            if not self.def_eq(store.field_a(h1), store.field_a(h2)):
+        arena = self.arena
+        kind = arena.kind(h1)
+        b1 = arena.field_b(h1)
+        b2 = arena.field_b(h2)
+        if arena.kind(b1) != kind or arena.kind(b2) != kind:
+            if not self.def_eq(arena.field_a(h1), arena.field_a(h2)):
                 return False
-            if b1 == b2 and not self._def_eq_hooked:
+            if b1 == b2 and not self.def_eq_hooked:
                 return True
-            if store.loose_bvar_range(b1) == 0 and store.loose_bvar_range(b2) == 0:
+            if arena.loose_bvar_range(b1) == 0 and arena.loose_bvar_range(b2) == 0:
                 return self.def_eq(b1, b2)
-            fvar = self._open_fvar(h1, store.field_a(h1))
+            fvar = self._open_fvar(h1, arena.field_a(h1))
             res = self.def_eq(
-                store.instantiate(b1, fvar, 0),
-                store.instantiate(b2, fvar, 0),
+                arena.instantiate(b1, fvar, 0),
+                arena.instantiate(b2, fvar, 0),
             )
             self._close_fvar(fvar)
             return res
         fvars = []
-        while store.kind(h1) == kind and store.kind(h2) == kind:
-            if h1 == h2 and not self._def_eq_hooked:
+        while arena.kind(h1) == kind and arena.kind(h2) == kind:
+            if h1 == h2 and not self.def_eq_hooked:
                 if len(fvars) > 0:
                     self._close_fvars(fvars)
                 return True
-            d1 = store.field_a(h1)
-            d2 = store.field_a(h2)
+            d1 = arena.field_a(h1)
+            d2 = arena.field_a(h2)
             same_d = (d1 == d2)
             nf = len(fvars)
             if nf > 0:
-                if store.loose_bvar_range(d1) > 0:
+                if arena.loose_bvar_range(d1) > 0:
                     if is_leaf(d1):
-                        bid = (_s32(store.leaf_meta[leaf_index(d1)]) >> 1) - 1
-                        d1 = fvars[nf - 1 - bid] if bid < nf else store.bvar(bid - nf)
+                        bid = (_s32(arena.leaf_meta[leaf_index(d1)]) >> 1) - 1
+                        d1 = fvars[nf - 1 - bid] if bid < nf else arena.bvar(bid - nf)
                     else:
-                        d1 = store.instantiate_multi_rev(d1, fvars, nf, 0)
+                        d1 = arena.instantiate_multi_rev(d1, fvars, nf, 0)
                 if same_d:
                     d2 = d1
-                elif store.loose_bvar_range(d2) > 0:
+                elif arena.loose_bvar_range(d2) > 0:
                     if is_leaf(d2):
-                        bid = (_s32(store.leaf_meta[leaf_index(d2)]) >> 1) - 1
-                        d2 = fvars[nf - 1 - bid] if bid < nf else store.bvar(bid - nf)
+                        bid = (_s32(arena.leaf_meta[leaf_index(d2)]) >> 1) - 1
+                        d2 = fvars[nf - 1 - bid] if bid < nf else arena.bvar(bid - nf)
                     else:
-                        d2 = store.instantiate_multi_rev(d2, fvars, nf, 0)
-            if not same_d or self._def_eq_hooked:
+                        d2 = arena.instantiate_multi_rev(d2, fvars, nf, 0)
+            if not same_d or self.def_eq_hooked:
                 if not self.def_eq(d1, d2):
                     if nf > 0:
                         self._close_fvars(fvars)
                     return False
-            nxt1 = store.field_b(h1)
-            nxt2 = store.field_b(h2)
-            if nxt1 == nxt2 and not self._def_eq_hooked:
+            nxt1 = arena.field_b(h1)
+            nxt2 = arena.field_b(h2)
+            if nxt1 == nxt2 and not self.def_eq_hooked:
                 if nf > 0:
                     self._close_fvars(fvars)
                 return True
-            if (store.loose_bvar_range(nxt1) == 0
-                    and store.loose_bvar_range(nxt2) == 0):
+            if (arena.loose_bvar_range(nxt1) == 0
+                    and arena.loose_bvar_range(nxt2) == 0):
                 if nf > 0:
                     self._close_fvars(fvars)
                     fvars = []
@@ -956,16 +956,16 @@ class _DefEqMixin(object):
                 fvars.append(self._open_fvar(h1, d1))
             h1 = nxt1
             h2 = nxt2
-        if h1 == h2 and not self._def_eq_hooked:
+        if h1 == h2 and not self.def_eq_hooked:
             if len(fvars) > 0:
                 self._close_fvars(fvars)
             return True
         nf = len(fvars)
         if nf > 0:
-            if store.loose_bvar_range(h1) > 0:
-                h1 = store.instantiate_multi_rev(h1, fvars, nf, 0)
-            if store.loose_bvar_range(h2) > 0:
-                h2 = store.instantiate_multi_rev(h2, fvars, nf, 0)
+            if arena.loose_bvar_range(h1) > 0:
+                h1 = arena.instantiate_multi_rev(h1, fvars, nf, 0)
+            if arena.loose_bvar_range(h2) > 0:
+                h2 = arena.instantiate_multi_rev(h2, fvars, nf, 0)
             res = self.def_eq(h1, h2)
             self._close_fvars(fvars)
             return res
@@ -974,37 +974,36 @@ class _DefEqMixin(object):
     def try_eta_expand(self, h1, h2):
         """``fun x => h2 x`` when ``h1`` is a lambda and ``h2`` is not
         but has a function type; 0 otherwise."""
-        store = self.store
-        if store.kind(h1) != KIND_LAMBDA or store.kind(h2) == KIND_LAMBDA:
+        arena = self.arena
+        if arena.kind(h1) != KIND_LAMBDA or arena.kind(h2) == KIND_LAMBDA:
             return 0
         t2 = self.whnf(self.infer(h2, False))
-        if store.kind(t2) != KIND_FORALL:
+        if arena.kind(t2) != KIND_FORALL:
             return 0
-        body = store.cons_app(store.shift(h2, 1, 0), store.bvar(0))
-        return store.cons(KIND_LAMBDA, store.field_a(t2), body, store.info(t2))
+        body = arena.cons_app(arena.shift(h2, 1, 0), arena.bvar(0))
+        return arena.cons(KIND_LAMBDA, arena.field_a(t2), body, arena.info(t2))
 
     def try_struct_eta(self, ctor_side, other_side):
         """``S.mk (S.p₁ x) … (S.pₙ x) ≟ x``."""
-        store = self.store
-        tc = self.tc
-        head = store.head(ctor_side)
+        arena = self.arena
+        head = arena.head(ctor_side)
         if (self._leaf_flags(head) & _LF_CTOR) == 0:
             return False
-        ctor_decl = store.leaf_decl[leaf_index(head)]
+        ctor_decl = arena.leaf_decl[leaf_index(head)]
         assert ctor_decl is not None
         ctor_kind = ctor_decl.kind
         assert isinstance(ctor_kind, Constructor)
         num_params = ctor_kind.num_params
         num_fields = ctor_kind.num_fields
-        mark = store._spine_top
-        store.unapp_push(ctor_side)
+        mark = arena._spine_top
+        arena.unapp_push(ctor_side)
         try:
-            n = store._spine_top - mark
+            n = arena._spine_top - mark
             if n != num_params + num_fields:
                 return False
             ctor_ty = self.whnf(self.infer(ctor_side, False))
-            ty_head = store.head(ctor_ty)
-            result_const = store.const_leaf(ty_head)
+            ty_head = arena.head(ctor_ty)
+            result_const = arena.const_leaf(ty_head)
             if result_const is None:
                 return False
             struct_name = result_const.name
@@ -1019,20 +1018,19 @@ class _DefEqMixin(object):
                 return False
             i = 0
             while i < num_fields:
-                proj = store.proj(struct_name, i, other_side)
-                if not self.def_eq(proj, store.spine_arg(mark + n - 1 - (num_params + i))):
+                proj = arena.proj(struct_name, i, other_side)
+                if not self.def_eq(proj, arena.spine_arg(mark + n - 1 - (num_params + i))):
                     return False
                 i += 1
             return True
         finally:
-            store.unapp_pop(mark)
+            arena.unapp_pop(mark)
 
     def def_eq_unit(self, h1, h2):
-        store = self.store
-        tc = self.tc
+        arena = self.arena
         t1 = self.whnf(self.infer(h1, False))
-        t1_head = store.head(t1)
-        const = store.const_leaf(t1_head)
+        t1_head = arena.head(t1)
+        const = arena.const_leaf(t1_head)
         if const is None:
             return False
         decl = self._leaf_decl(t1_head, const)
@@ -1045,34 +1043,34 @@ class _DefEqMixin(object):
             return False
         if ind.num_indices != 0:
             return False
-        first_ctor = constructor_decls(ind, tc.declarations)[0].kind
+        first_ctor = constructor_decls(ind, self.declarations)[0].kind
         assert isinstance(first_ctor, Constructor)
         if first_ctor.num_fields != 0:
             return False
         return self.def_eq(t1, self.infer(h2, False))
 
 
-def _install_def_eq_slow(machine_cls):
+def _install_def_eq_slow(checker_cls):
     """Import-time factory installing `_def_eq_slow` (`hooked=False`) and
-    `_def_eq_hooked_slow` (`hooked=True`) onto `Machine`."""
+    `_def_eq_hooked_slow` (`hooked=True`) onto `KernelChecker`."""
     def _make(hooked):
         @dont_inline
         def _fn(self, h1, h2):
             if not hooked:
-                if self._def_eq_hooked:
+                if self.def_eq_hooked:
                     return self._def_eq_hooked_slow(h1, h2)
                 tracing = False
                 tracer = None
             else:
-                tc = self.tc
-                if tc.has_limits:
-                    tc.tick_wall_time()
-                tracer = tc.tracer
+                if self.has_limits:
+                    self.tick_wall_time()
+                tracer = self.tracer
                 tracing = tracer.recording
                 if tracing:
                     if tracer.writes:
                         tracer.enter(
-                            self.export(h1), self.export(h2), tc.declarations,
+                            self.export_expr(h1), self.export_expr(h2),
+                            self.declarations,
                         )
                     else:
                         tracer.counted_enter()
@@ -1092,10 +1090,10 @@ def _install_def_eq_slow(machine_cls):
                 if hooked and tracing:
                     return self._traced_result(False)
                 return False
-            store = self.store
+            arena = self.arena
             if (self._eqv_count > 0
-                    and store.kind(h1) == KIND_APP
-                    and store.kind(h2) == KIND_APP):
+                    and arena.kind(h1) == KIND_APP
+                    and arena.kind(h2) == KIND_APP):
                 if self._spine_cheap_eq(h1, h2):
                     self._union(h1, h2)
                     if hooked and tracing:
@@ -1118,5 +1116,5 @@ def _install_def_eq_slow(machine_cls):
         _fn.__name__ = "_def_eq_hooked_slow" if hooked else "_def_eq_slow"
         return _fn
 
-    machine_cls._def_eq_slow = _make(False)
-    machine_cls._def_eq_hooked_slow = _make(True)
+    checker_cls._def_eq_slow = _make(False)
+    checker_cls._def_eq_hooked_slow = _make(True)

@@ -1,5 +1,5 @@
 """
-Zero-allocation structural pattern-equality mixin and factory for `TermStore`.
+Zero-allocation structural pattern-equality mixin and factory for `ExprArena`.
 """
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
@@ -17,7 +17,7 @@ from rpylean.objects import (
     Sort,
 )
 
-from rpylean._machine._ll import (
+from rpylean._kernel._ll import (
     F_A,
     F_B,
     KIND_APP,
@@ -36,7 +36,7 @@ from rpylean._machine._ll import (
 
 
 class _PatEqMixin(object):
-    """Zero-allocation structural pattern equality for `TermStore`."""
+    """Zero-allocation structural pattern equality for `ExprArena`."""
 
     @dont_inline
     def inst_eq_buf(self, pat, start, n, target):
@@ -51,7 +51,7 @@ class _PatEqMixin(object):
         """Return True only when instantiating raw AST ``pat`` with universe
         levels ``params -> clevels`` and ``_spine_buf[start:start+n]`` produces
         a term structurally equal to handle ``target`` (modulo binder names/info),
-        without importing ``pat`` or allocating any `TermStore` records."""
+        without importing ``pat`` or allocating any `ExprArena` records."""
         if self._cow_mode:
             return self._ast_inst_eq_cow(
                 pat, params, clevels, self._spine_buf, start, n, target, 0, 512,
@@ -84,7 +84,7 @@ class _PatEqMixin(object):
         ) >= 0
 
 
-def _install_ast_inst_eq(store_cls, cow):
+def _install_ast_inst_eq(arena_cls, cow):
     """Import-time factory installing `_ast_inst_eq`, `_ast_inst_eq_cold`, and
     `_ast_inst_eq_inst` (`cow=False`) or their `_cow` counterparts (`cow=True`).
     Keeping COW lookup out of the non-COW variant keeps `_ast_inst_eq` free of
@@ -95,10 +95,10 @@ def _install_ast_inst_eq(store_cls, cow):
         if not pat.has_level_param() and pat.loose_bvar_range() <= depth:
             if not cow:
                 c = pat._cache
-                if (c >> 32) == self._store_gen:
+                if (c >> 32) == self._arena_gen:
                     return budget if (c & _TABLE_SLOT_MASK) == target else -1
             else:
-                ch = self._cached_handle_cow(pat)
+                ch = self._cached_id_cow(pat)
                 if ch != 0:
                     return budget if ch == target else -1
         cls = pat.__class__
@@ -164,10 +164,10 @@ def _install_ast_inst_eq(store_cls, cow):
                     if not pf.has_level_param() and pf.loose_bvar_range() <= depth:
                         if not cow:
                             fc = pf._cache
-                            if (fc >> 32) == self._store_gen:
+                            if (fc >> 32) == self._arena_gen:
                                 return budget if (fc & _TABLE_SLOT_MASK) == ta else -1
                         else:
-                            fch = self._cached_handle_cow(pf)
+                            fch = self._cached_id_cow(pf)
                             if fch != 0:
                                 return budget if fch == ta else -1
                     if is_leaf(ta):
@@ -344,13 +344,13 @@ def _install_ast_inst_eq(store_cls, cow):
         if not pat.has_level_param() and pat.loose_bvar_range() <= depth:
             if not cow:
                 c = pat._cache
-                if (c >> 32) == self._store_gen:
+                if (c >> 32) == self._arena_gen:
                     v1 = c & _TABLE_SLOT_MASK
                     if depth == 0:
                         return self._inst_eq_d0(h2, buf, s2, n2, v1, budget)
                     return self._inst_eq_depth(h2, buf, s2, n2, v1, depth, budget)
             else:
-                v1 = self._cached_handle_cow(pat)
+                v1 = self._cached_id_cow(pat)
                 if v1 != 0:
                     if depth == 0:
                         return self._inst_eq_d0(h2, buf, s2, n2, v1, budget)
@@ -464,12 +464,12 @@ def _install_ast_inst_eq(store_cls, cow):
         ("_ast_inst_eq_inst" + suffix, _ast_inst_eq_inst),
     ]:
         fn.__name__ = name
-        setattr(store_cls, name, fn)
+        setattr(arena_cls, name, fn)
 
 
-def _install_inst_eq_family(store_cls):
+def _install_inst_eq_family(arena_cls):
     """Import-time factory installing `_inst_eq_{d0,depth}` and
-    `_inst_eq_inst_{d0,depth}` onto `TermStore`."""
+    `_inst_eq_inst_{d0,depth}` onto `ExprArena`."""
     def _make_inst_eq(d0):
         @always_inline
         def _rec(self, p, buf, start, n, t, depth, budget):
@@ -844,7 +844,7 @@ def _install_inst_eq_family(store_cls):
             return _body(self, p1, buf, s1, n1, p2, s2, n2, depth, budget)
         return _inst_eq_inst_depth
 
-    store_cls._inst_eq_d0 = _make_inst_eq(True)
-    store_cls._inst_eq_depth = _make_inst_eq(False)
-    store_cls._inst_eq_inst_d0 = _make_inst_eq_inst(True)
-    store_cls._inst_eq_inst_depth = _make_inst_eq_inst(False)
+    arena_cls._inst_eq_d0 = _make_inst_eq(True)
+    arena_cls._inst_eq_depth = _make_inst_eq(False)
+    arena_cls._inst_eq_inst_d0 = _make_inst_eq_inst(True)
+    arena_cls._inst_eq_inst_depth = _make_inst_eq_inst(False)

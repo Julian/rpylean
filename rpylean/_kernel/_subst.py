@@ -1,12 +1,12 @@
 """
 Substitution, de Bruijn shifting, and fvar-binding mixin and factories
-for `TermStore`.
+for `ExprArena`.
 """
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
 from rpython.rlib.rarithmetic import r_uint
 
-from rpylean._machine._ll import (
+from rpylean._kernel._ll import (
     F_A,
     F_B,
     F_INFO,
@@ -18,7 +18,7 @@ from rpylean._machine._ll import (
     KIND_PROJ,
     _KIND_MASK,
     _TABLE_SLOT_MASK,
-    _check_stack_store,
+    _check_stack_arena,
     _grow_u32_uninit,
     _pack_key,
     _s32,
@@ -26,13 +26,13 @@ from rpylean._machine._ll import (
     _zero_words,
     is_leaf,
     leaf_index,
-    rec_handle,
+    rec_id,
     rec_index,
 )
 
 
 class _SubstMixin(object):
-    """TermStore substitution, de Bruijn shifting, and fvar binding."""
+    """ExprArena substitution, de Bruijn shifting, and fvar binding."""
 
     # ---- substitution ----------------------------------------------------
 
@@ -250,7 +250,7 @@ class _SubstMixin(object):
         if r != 0:
             return r
         if (rdepth & 31) == 31:
-            _check_stack_store("instantiate_multi")
+            _check_stack_arena("instantiate_multi")
         kind = hdr & _KIND_MASK
         a = _s32(recs[base + F_A])
         b = _s32(recs[base + F_B])
@@ -416,7 +416,7 @@ class _SubstMixin(object):
         if r != 0:
             return r
         if (rdepth & 31) == 31:
-            _check_stack_store("shift")
+            _check_stack_arena("shift")
         recs = self.recs
         base = rec_index(h) << 2
         kind = _s32(recs[base]) & _KIND_MASK
@@ -533,10 +533,10 @@ class _SubstMixin(object):
                 self._call_memo.clear()
 
 
-def _install_inst_family(store_cls):
+def _install_inst_family(arena_cls):
     """Import-time factory installing the 8 instantiation walkers across
     `source in ('single', 'buf', 'rev')` and `mode in ('d0', 'closed', 'oneshot')`
-    plus outlined `_let` helpers onto `TermStore`."""
+    plus outlined `_let` helpers onto `ExprArena`."""
     def _make_walker(source, mode):
         is_single = (source == 'single')
         is_buf = (source == 'buf')
@@ -713,7 +713,7 @@ def _install_inst_family(store_cls):
                         if r != 0:
                             return r
             if (rdepth & 31) == 31:
-                _check_stack_store(stack_label)
+                _check_stack_arena(stack_label)
             kind = hdr & _KIND_MASK
             a = _s32(recs[base + F_A])
             b = _s32(recs[base + F_B])
@@ -845,7 +845,7 @@ def _install_inst_family(store_cls):
                                 if (call_slot[nri] >> 40) != (tag >> 8):
                                     call_slot[nri] = (tag << 32) | na
                                 else:
-                                    self._call_memo.set((rec_handle(nri) << 16) | depth, na)
+                                    self._call_memo.set((rec_id(nri) << 16) | depth, na)
                         self._subst_top = smark
                 if is_leaf(b):
                     nb = _leaf_subst(self, b, sub, buf, start, substs, n, depth, all_closed)
@@ -1013,14 +1013,14 @@ def _install_inst_family(store_cls):
     ):
         for mode in modes:
             fn, let_helper = _make_walker(source, mode)
-            setattr(store_cls, fn.__name__, fn)
+            setattr(arena_cls, fn.__name__, fn)
             if let_helper is not None:
-                setattr(store_cls, let_helper.__name__, let_helper)
+                setattr(arena_cls, let_helper.__name__, let_helper)
 
 
-def _install_bind_fvar_family(store_cls):
+def _install_bind_fvar_family(arena_cls):
     """Import-time factory installing `_bind_fvar_oneshot` and
-    `_bind_fvars_oneshot` onto `TermStore`."""
+    `_bind_fvars_oneshot` onto `ExprArena`."""
     def _make_bind(multi):
         stack_label = "bind_fvars" if multi else "bind_fvar"
 
@@ -1071,7 +1071,7 @@ def _install_bind_fvar_family(store_cls):
                     if r != 0:
                         return r
             if (rdepth & 31) == 31:
-                _check_stack_store(stack_label)
+                _check_stack_arena(stack_label)
             recs = self.recs
             base = ri << 2
             kind = _s32(recs[base]) & _KIND_MASK
@@ -1210,5 +1210,5 @@ def _install_bind_fvar_family(store_cls):
             return _body(self, h, 0, fvars, n, depth, gen, rdepth)
         return _bind_fvars_oneshot
 
-    store_cls._bind_fvar_oneshot = _make_bind(False)
-    store_cls._bind_fvars_oneshot = _make_bind(True)
+    arena_cls._bind_fvar_oneshot = _make_bind(False)
+    arena_cls._bind_fvars_oneshot = _make_bind(True)

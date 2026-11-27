@@ -174,8 +174,8 @@ class DeclarationKind(_Item):
 
     def allows_warm_cache(self):
         """Whether checking a declaration of this kind may reuse a warm
-        `Machine` across consecutive declarations (the declaration only calls
-        `check_value` and never modifies inductive-block `stage`)."""
+        `KernelChecker` across consecutive declarations (the declaration only
+        calls `check_value` and never modifies inductive-block `stage`)."""
         return False
 
     def field_name(self, index):

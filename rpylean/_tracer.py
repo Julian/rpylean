@@ -44,11 +44,11 @@ class Tracer(object):
         trace depth or argument-check frames left by an exception."""
 
     def census(self, nrecs, nleaves, inst, shift, bind, eqv, neq, failed):
-        """Called as a `Machine` is freed, with the sizes its tables
+        """Called as a `KernelChecker` session ends, with the sizes its tables
         reached for that declaration."""
 
     def phase(self, phase):
-        """Called by the `Machine` as a phase of a declaration's check
+        """Called by the `KernelChecker` as a phase of a declaration's check
         ends; a counting tracer attributes the def_eq calls since the
         previous phase to it."""
 

@@ -183,9 +183,9 @@ def reduce_decl(env, args, _, stdoutw, stderrw):
     prev_tracer = env.tracer
     env.tracer = StreamTracer(stdoutw)
     try:
-        with env.checker(declaration) as tc:
+        with env.checker(declaration) as checker:
             try:
-                const.whnf(tc)
+                checker.whnf_expr(const)
             except KernelError as err:
                 err.write_to(stderrw)
     finally:

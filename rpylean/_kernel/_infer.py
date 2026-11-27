@@ -1,5 +1,5 @@
 """
-Core closed/open/application/binder/projection type inference mixin for `Machine`.
+Core closed/open/application/binder/projection type inference mixin for `KernelChecker`.
 """
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
@@ -26,7 +26,7 @@ from rpylean.objects import (
     Sort,
 )
 
-from rpylean._machine._ll import (
+from rpylean._kernel._ll import (
     KIND_APP,
     KIND_FORALL,
     KIND_LAMBDA,
@@ -59,7 +59,7 @@ class _InferMixin(object):
     def fvar_for(self, h):
         """The canonical free variable opening the binder record ``h``,
         whose domain is closed."""
-        return self.fvar_for_domain(h, self.store.field_a(h))
+        return self.fvar_for_domain(h, self.arena.field_a(h))
 
     def fvar_for_domain(self, h, domain):
         """Non-scoped lookup/creation of the canonical FVar for ``(h, domain)``."""
@@ -76,40 +76,40 @@ class _InferMixin(object):
         If the cached FVar is already actively open on an enclosing call
         frame, allocate a fresh uncached FVar to prevent variable capture.
         """
-        store = self.store
+        arena = self.arena
         key = self._pair_key(h, domain)
         if key != 0:
             fv = self._fvars.get(key, 0)
             if fv != 0:
                 j = leaf_index(fv)
-                hk = _s32(store.leaf_head_kind[j])
+                hk = _s32(arena.leaf_head_kind[j])
                 if (hk & _LF_FVAR_OPEN) == 0:
-                    store.leaf_checked[j] = _u32(self.check_gen)
-                    store.leaf_head_kind[j] = _u32(hk | _LF_FVAR_OPEN)
+                    arena.leaf_checked[j] = _u32(self.check_gen)
+                    arena.leaf_head_kind[j] = _u32(hk | _LF_FVAR_OPEN)
                     return fv
                 fv = self._fresh_fvar(h, domain)
                 j = leaf_index(fv)
-                store.leaf_head_kind[j] = _u32(
-                    _s32(store.leaf_head_kind[j]) | _LF_FVAR_OPEN
+                arena.leaf_head_kind[j] = _u32(
+                    _s32(arena.leaf_head_kind[j]) | _LF_FVAR_OPEN
                 )
                 return fv
-        if not store.record_nodes:
-            fv = store._new_anon_fvar_leaf()
+        if not arena.record_nodes:
+            fv = arena._new_anon_fvar_leaf()
         else:
-            binder = store.binder_of(h)
+            binder = arena.binder_of(h)
             own = binder.fvar()
-            if store.has_fvar_leaf(own):
-                fv = store._new_fvar_leaf(FVar(binder))
+            if arena.has_fvar_leaf(own):
+                fv = arena._new_fvar_leaf(FVar(binder))
             else:
                 # The binder's own variable serves its first opening, so an
                 # error in it is marked where whoever opens the binder
                 # outside the machine (the printer, say) puts the variable.
-                fv = store._new_fvar_leaf(own)
+                fv = arena._new_fvar_leaf(own)
         j = leaf_index(fv)
-        store.leaf_infer[j] = _u32(domain)
-        store.leaf_checked[j] = _u32(self.check_gen)
-        store.leaf_head_kind[j] = _u32(
-            _s32(store.leaf_head_kind[j]) | _LF_FVAR_OPEN
+        arena.leaf_infer[j] = _u32(domain)
+        arena.leaf_checked[j] = _u32(self.check_gen)
+        arena.leaf_head_kind[j] = _u32(
+            _s32(arena.leaf_head_kind[j]) | _LF_FVAR_OPEN
         )
         if key != 0:
             self._fvars.set(key, fv)
@@ -118,13 +118,13 @@ class _InferMixin(object):
     @always_inline
     def _close_fvar(self, fv):
         j = leaf_index(fv)
-        self.store.leaf_head_kind[j] = _u32(
-            _s32(self.store.leaf_head_kind[j]) & ~_LF_FVAR_OPEN
+        self.arena.leaf_head_kind[j] = _u32(
+            _s32(self.arena.leaf_head_kind[j]) & ~_LF_FVAR_OPEN
         )
 
     @always_inline
     def _close_fvars(self, fvars):
-        hk = self.store.leaf_head_kind
+        hk = self.arena.leaf_head_kind
         i = len(fvars) - 1
         while i >= 0:
             j = leaf_index(fvars[i])
@@ -134,14 +134,14 @@ class _InferMixin(object):
     def _fresh_fvar(self, h, domain):
         """Allocate a guaranteed-fresh free variable for binder ``h`` with
         domain ``domain`` without touching the reuse cache."""
-        store = self.store
-        if not store.record_nodes:
-            fv = store._new_anon_fvar_leaf()
+        arena = self.arena
+        if not arena.record_nodes:
+            fv = arena._new_anon_fvar_leaf()
         else:
-            fv = store._new_fvar_leaf(FVar(store.binder_of(h)))
+            fv = arena._new_fvar_leaf(FVar(arena.binder_of(h)))
         j = leaf_index(fv)
-        store.leaf_infer[j] = _u32(domain)
-        store.leaf_checked[j] = _u32(self.check_gen)
+        arena.leaf_infer[j] = _u32(domain)
+        arena.leaf_checked[j] = _u32(self.check_gen)
         return fv
 
     def _top_fvar(self, idx, fun_expr, domain):
@@ -153,21 +153,21 @@ class _InferMixin(object):
         if key != 0:
             fv = self._top_fvars.get(key, 0)
             if fv != 0:
-                self.store.leaf_checked[leaf_index(fv)] = _u32(self.check_gen)
+                self.arena.leaf_checked[leaf_index(fv)] = _u32(self.check_gen)
                 return fv
-        store = self.store
-        if not store.record_nodes:
-            fv = store._new_anon_fvar_leaf()
+        arena = self.arena
+        if not arena.record_nodes:
+            fv = arena._new_anon_fvar_leaf()
         else:
             binder = fun_expr.get_binder()
             own = binder.fvar()
-            if store.has_fvar_leaf(own):
-                fv = store._new_fvar_leaf(FVar(binder))
+            if arena.has_fvar_leaf(own):
+                fv = arena._new_fvar_leaf(FVar(binder))
             else:
-                fv = store._new_fvar_leaf(own)
+                fv = arena._new_fvar_leaf(own)
         j = leaf_index(fv)
-        store.leaf_infer[j] = _u32(domain)
-        store.leaf_checked[j] = _u32(self.check_gen)
+        arena.leaf_infer[j] = _u32(domain)
+        arena.leaf_checked[j] = _u32(self.check_gen)
         if key != 0:
             self._top_fvars.set(key, fv)
         return fv
@@ -180,13 +180,13 @@ class _InferMixin(object):
         against the declaration order and safety; otherwise the term is
         trusted to be well-typed and only the type is computed.
         """
-        store = self.store
+        arena = self.arena
         if is_leaf(h):
             j = leaf_index(h)
-            t = _s32(store.leaf_infer[j])
+            t = _s32(arena.leaf_infer[j])
             if 0 < t < _LEAF_INFER_SEEN:
                 if check:
-                    cg = _s32(store.leaf_checked[j])
+                    cg = _s32(arena.leaf_checked[j])
                     if cg < self.check_gen:
                         return self._check_leaf(h, t)
                     if cg != _CHECKED_PERM:
@@ -195,7 +195,7 @@ class _InferMixin(object):
             return self._infer_leaf(h, check)
         ri = rec_index(h)
         mbase = ri * MEMO_SLOTS
-        memos = store.memos
+        memos = arena.memos
         if check:
             cg = _s32(memos[mbase + M_CHECKED_GEN])
             if cg >= self.check_gen:
@@ -217,32 +217,32 @@ class _InferMixin(object):
         self._stack_tick = tick
         if tick == 0:
             self._check_stack_slow("infer")
-        store = self.store
-        kind = _s32(store.recs[ri << 2]) & _KIND_MASK
+        arena = self.arena
+        kind = _s32(arena.recs[ri << 2]) & _KIND_MASK
         prev_np = self._saw_nonperm
         if check:
             self._saw_nonperm = False
         if kind == KIND_APP:
             t = self._infer_app(h, check)
         elif kind == KIND_LAMBDA:
-            if (store.nrecs - self._decl_start_recs >= _OPEN_RECORDS
-                    and store.is_heavy(h)):
+            if (arena.nrecs - self._decl_start_recs >= _OPEN_RECORDS
+                    and arena.is_heavy(h)):
                 if check:
                     self._saw_nonperm = True
                 t = self._infer_open_lambda(h, [], 0, check)
             else:
                 t = self._infer_lambda(h, check)
         elif kind == KIND_FORALL:
-            if (store.nrecs - self._decl_start_recs >= _OPEN_RECORDS
-                    and store.is_heavy(h)):
+            if (arena.nrecs - self._decl_start_recs >= _OPEN_RECORDS
+                    and arena.is_heavy(h)):
                 if check:
                     self._saw_nonperm = True
                 t = self._infer_open_forall(h, [], 0, check)
             else:
                 t = self._infer_forall(h, check)
         elif kind == KIND_LET:
-            if (store.nrecs - self._decl_start_recs >= _OPEN_RECORDS
-                    and store.is_heavy(h)):
+            if (arena.nrecs - self._decl_start_recs >= _OPEN_RECORDS
+                    and arena.is_heavy(h)):
                 if check:
                     self._saw_nonperm = True
                 t = self._infer_open_let(h, [], 0, check)
@@ -252,7 +252,7 @@ class _InferMixin(object):
             t = self._infer_proj(h, [], 0, check)
         else:
             raise RuntimeError("infer: internal pair record")
-        store.memos[mbase + M_INFER] = _u32(t)
+        arena.memos[mbase + M_INFER] = _u32(t)
         if check:
             child_np = self._saw_nonperm
             self._saw_nonperm = prev_np or child_np
@@ -272,7 +272,7 @@ class _InferMixin(object):
     def _push(self, ctx, chain, entry):
         """Extend the context innermost; the extended context's chain."""
         if ctx:
-            chain = self.store.cons(KIND_PAIR, entry, chain)
+            chain = self.arena.cons(KIND_PAIR, entry, chain)
         else:
             chain = entry
         ctx.insert(0, entry)
@@ -285,24 +285,24 @@ class _InferMixin(object):
 
     def _materialize(self, h, ctx, chain):
         """``h`` with the context substituted for its loose variables."""
-        store = self.store
-        if store.loose_bvar_range(h) == 0:
+        arena = self.arena
+        if arena.loose_bvar_range(h) == 0:
             return h
         if len(ctx) == 1:
-            return store.instantiate(h, ctx[0], 0)
-        return store.instantiate_multi_ctx(h, ctx, chain)
+            return arena.instantiate(h, ctx[0], 0)
+        return arena.instantiate_multi_ctx(h, ctx, chain)
 
     def _infer_open(self, h, ctx, chain, check):
         """The type of ``h`` with the context standing for its loose
         bound variables."""
-        store = self.store
-        if store.loose_bvar_range(h) == 0:
+        arena = self.arena
+        if arena.loose_bvar_range(h) == 0:
             return self.infer(h, check)
         if is_leaf(h):
             return self.infer(
-                ctx[(_s32(store.leaf_meta[leaf_index(h)]) >> 1) - 1], check,
+                ctx[(_s32(arena.leaf_meta[leaf_index(h)]) >> 1) - 1], check,
             )
-        if not store.is_heavy(h):
+        if not arena.is_heavy(h):
             return self.infer(self._materialize(h, ctx, chain), check)
         memo = self._open_memo
         t = memo.get(h, (chain << 1) | 1, 0)
@@ -316,7 +316,7 @@ class _InferMixin(object):
         self._stack_tick = tick
         if tick == 0:
             self._check_stack_slow("infer")
-        kind = store.kind(h)
+        kind = arena.kind(h)
         if kind == KIND_APP:
             t = self._infer_open_app(h, ctx, chain, check)
         elif kind == KIND_LAMBDA:
@@ -336,21 +336,21 @@ class _InferMixin(object):
         return t
 
     def _infer_open_app(self, h, ctx, chain, check):
-        store = self.store
-        tc = self.tc
-        mark = store._spine_top
-        head = store.unapp_push(h)
+        arena = self.arena
+        tracer = self.tracer
+        mark = arena._spine_top
+        head = arena.unapp_push(h)
         try:
-            n = store._spine_top - mark
+            n = arena._spine_top - mark
             fn_type = self._infer_open(head, ctx, chain, check)
             i = n - 1
             while i >= 0:
-                arg = store.spine_arg(mark + i)
-                if store.kind(fn_type) != KIND_FORALL:
+                arg = arena.spine_arg(mark + i)
+                if arena.kind(fn_type) != KIND_FORALL:
                     fn_type_whnf = self.whnf(fn_type)
-                    if store.kind(fn_type_whnf) != KIND_FORALL:
+                    if arena.kind(fn_type_whnf) != KIND_FORALL:
                         closed = [
-                            self._materialize(store.spine_arg(mark + j), ctx, chain)
+                            self._materialize(arena.spine_arg(mark + j), ctx, chain)
                             for j in range(n)
                         ]
                         self._not_a_function(
@@ -360,23 +360,23 @@ class _InferMixin(object):
                     fn_type = fn_type_whnf
                 if check:
                     arg_type = self._infer_open(arg, ctx, chain, True)
-                    domain = store.field_a(fn_type)
-                    tracing = tc.tracer.recording
+                    domain = arena.field_a(fn_type)
+                    tracing = tracer.recording
                     if tracing:
-                        tc.tracer.begin_argcheck()
+                        tracer.begin_argcheck()
                     ok = self.def_eq(domain, arg_type)
                     if tracing:
-                        tc.tracer.end_argcheck(self._head_label(head), n - 1 - i)
+                        tracer.end_argcheck(self._head_label(head), n - 1 - i)
                     if not ok:
                         raise TypeMismatch(
-                            tc.declarations,
-                            self.export(self._materialize(arg, ctx, chain)),
-                            self.export(domain),
-                            inferred_type=self.export(arg_type),
+                            self.declarations,
+                            self.export_expr(self._materialize(arg, ctx, chain)),
+                            self.export_expr(domain),
+                            inferred_type=self.export_expr(arg_type),
                         )
-                body = store.field_b(fn_type)
-                if store.loose_bvar_range(body) > 0:
-                    fn_type = store.instantiate(
+                body = arena.field_b(fn_type)
+                if arena.loose_bvar_range(body) > 0:
+                    fn_type = arena.instantiate(
                         body, self._materialize(arg, ctx, chain), 0,
                     )
                 else:
@@ -384,16 +384,16 @@ class _InferMixin(object):
                 i -= 1
             return fn_type
         finally:
-            store.unapp_pop(mark)
+            arena.unapp_pop(mark)
 
     def _infer_open_lambda(self, h, ctx, chain, check):
-        store = self.store
+        arena = self.arena
         records = []
         domains = []
         fvars = []
         e = h
-        while store.kind(e) == KIND_LAMBDA:
-            domain = self._materialize(store.field_a(e), ctx, chain)
+        while arena.kind(e) == KIND_LAMBDA:
+            domain = self._materialize(arena.field_a(e), ctx, chain)
             if check:
                 self._ensure_sort(domain, True)
             fvar = self._open_fvar(e, domain)
@@ -401,41 +401,41 @@ class _InferMixin(object):
             domains.append(domain)
             fvars.append(fvar)
             chain = self._push(ctx, chain, fvar)
-            e = store.field_b(e)
+            e = arena.field_b(e)
         r = self._cheap_beta(self._infer_open(e, ctx, chain, check))
         self._close_fvars(fvars)
         n = len(fvars)
         self._pop(ctx, n)
         # Close the telescope back up as a Pi: the body type over all
         # the variables, each domain over the variables before it.
-        r = store.bind_fvars(r, fvars, 0, n)
+        r = arena.bind_fvars(r, fvars, 0, n)
         i = n - 1
         while i >= 0:
-            domain = store.bind_fvars(domains[i], fvars, 0, i)
-            r = store.cons(KIND_FORALL, domain, r, store.info(records[i]))
+            domain = arena.bind_fvars(domains[i], fvars, 0, i)
+            r = arena.cons(KIND_FORALL, domain, r, arena.info(records[i]))
             i -= 1
         return r
 
     def _infer_open_forall(self, h, ctx, chain, check):
-        store = self.store
+        arena = self.arena
         levels = []
         fvars = []
         e = h
-        while store.kind(e) == KIND_FORALL:
-            domain = self._materialize(store.field_a(e), ctx, chain)
+        while arena.kind(e) == KIND_FORALL:
+            domain = self._materialize(arena.field_a(e), ctx, chain)
             levels.append(self._ensure_sort(domain, check))
             fv = self._open_fvar(e, domain)
             fvars.append(fv)
             chain = self._push(ctx, chain, fv)
-            e = store.field_b(e)
+            e = arena.field_b(e)
         t = self._infer_open(e, ctx, chain, check)
         self._close_fvars(fvars)
-        sort = store.sort_leaf(self.whnf(t))
+        sort = arena.sort_leaf(self.whnf(t))
         if sort is None:
             raise NotASort(
-                self.tc.declarations,
-                self.export(self._materialize(e, ctx, chain)),
-                inferred_type=self.export(t),
+                self.declarations,
+                self.export_expr(self._materialize(e, ctx, chain)),
+                inferred_type=self.export_expr(t),
             )
         self._pop(ctx, len(levels))
         level = sort.level
@@ -443,149 +443,146 @@ class _InferMixin(object):
         while i >= 0:
             level = levels[i].imax(level)
             i -= 1
-        return store.leaf_for(level.sort())
+        return arena.leaf_for(level.sort())
 
     def _infer_open_let(self, h, ctx, chain, check):
-        store = self.store
+        arena = self.arena
         pushed = 0
-        while store.kind(h) == KIND_LET:
-            pair = store.field_b(h)
-            value = self._materialize(store.field_a(pair), ctx, chain)
+        while arena.kind(h) == KIND_LET:
+            pair = arena.field_b(h)
+            value = self._materialize(arena.field_a(pair), ctx, chain)
             if check:
-                type_h = self._materialize(store.field_a(h), ctx, chain)
+                type_h = self._materialize(arena.field_a(h), ctx, chain)
                 self._ensure_sort(type_h, True)
                 value_type = self.infer(value, True)
                 if not self.def_eq(value_type, type_h):
                     raise TypeMismatch(
-                        self.tc.declarations, self.export(value), self.export(type_h),
-                        inferred_type=self.export(value_type),
+                        self.declarations, self.export_expr(value), self.export_expr(type_h),
+                        inferred_type=self.export_expr(value_type),
                     )
             chain = self._push(ctx, chain, value)
             pushed += 1
-            h = store.field_b(pair)
+            h = arena.field_b(pair)
         t = self._infer_open(h, ctx, chain, check)
         self._pop(ctx, pushed)
         return t
 
     @always_inline
     def _mark_checked_rec(self, ri, mbase, child_np):
-        store = self.store
-        memos = store.memos
+        arena = self.arena
+        memos = arena.memos
         if (not child_np
                 and self._can_perm
-                and (_s32(store.recs[ri << 2]) >> 3) == 0):
+                and (_s32(arena.recs[ri << 2]) >> 3) == 0):
             memos[mbase + M_CHECKED_GEN] = _u32(_CHECKED_PERM)
         else:
             memos[mbase + M_CHECKED_GEN] = _u32(self.check_gen)
 
     def _check_const_leaf(self, j, e, decl):
-        tc = self.tc
-        tc.check_reference(e, decl)
+        self.check_reference(e, decl)
         if e.has_level_param():
             for lvl in e.levels:
                 if lvl.has_param:
-                    tc.check_level(lvl)
-            self.store.leaf_checked[j] = _u32(self.check_gen)
+                    self.check_level(lvl)
+            self.arena.leaf_checked[j] = _u32(self.check_gen)
             self._saw_nonperm = True
         elif (self._can_perm
                 and decl.safety == SAFETY_SAFE
                 and decl.index >= 0
-                and decl.index < tc.decl.index):
-            self.store.leaf_checked[j] = _u32(_CHECKED_PERM)
+                and decl.index < self.decl.index):
+            self.arena.leaf_checked[j] = _u32(_CHECKED_PERM)
         else:
-            self.store.leaf_checked[j] = _u32(self.check_gen)
+            self.arena.leaf_checked[j] = _u32(self.check_gen)
             self._saw_nonperm = True
 
     @dont_inline
     def _check_leaf(self, h, t):
-        store = self.store
-        tc = self.tc
+        arena = self.arena
         j = leaf_index(h)
-        e = store.leaf(h)
+        e = arena.leaf(h)
         if isinstance(e, Const):
             decl = self._leaf_decl(h, e)
             if decl is None:
-                decl = get_decl(tc.declarations, e.name)
+                decl = get_decl(self.declarations, e.name)
             self._check_const_leaf(j, e, decl)
         elif isinstance(e, Sort):
             if e.level.has_param:
-                tc.check_level(e.level)
-                store.leaf_checked[j] = _u32(self.check_gen)
+                self.check_level(e.level)
+                arena.leaf_checked[j] = _u32(self.check_gen)
                 self._saw_nonperm = True
             else:
-                store.leaf_checked[j] = _u32(_CHECKED_PERM)
+                arena.leaf_checked[j] = _u32(_CHECKED_PERM)
         elif isinstance(e, LitNat) or isinstance(e, LitStr):
-            store.leaf_checked[j] = _u32(_CHECKED_PERM)
+            arena.leaf_checked[j] = _u32(_CHECKED_PERM)
         else:
-            store.leaf_checked[j] = _u32(self.check_gen)
+            arena.leaf_checked[j] = _u32(self.check_gen)
             self._saw_nonperm = True
         return t
 
     @dont_inline
     def _infer_leaf(self, h, check):
-        store = self.store
-        tc = self.tc
+        arena = self.arena
         j = leaf_index(h)
-        e = store.leaf(h)
+        e = arena.leaf(h)
         if isinstance(e, Const):
             decl = self._leaf_decl(h, e)
             if decl is None:
-                decl = get_decl(tc.declarations, e.name)
+                decl = get_decl(self.declarations, e.name)
             if check:
                 self._check_const_leaf(j, e, decl)
-            t = store.import_const_term(e, decl, decl.type)
+            t = arena.import_const_expr(e, decl, decl.type)
         elif isinstance(e, Sort):
             if check:
                 if e.level.has_param:
-                    tc.check_level(e.level)
-                    store.leaf_checked[j] = _u32(self.check_gen)
+                    self.check_level(e.level)
+                    arena.leaf_checked[j] = _u32(self.check_gen)
                     self._saw_nonperm = True
                 else:
-                    store.leaf_checked[j] = _u32(_CHECKED_PERM)
-            t = store.leaf_for(e.level.succ().sort())
+                    arena.leaf_checked[j] = _u32(_CHECKED_PERM)
+            t = arena.leaf_for(e.level.succ().sort())
         elif isinstance(e, LitNat):
             t = self.h_nat
-            store.leaf_checked[j] = _u32(_CHECKED_PERM)
+            arena.leaf_checked[j] = _u32(_CHECKED_PERM)
         elif isinstance(e, LitStr):
             t = self.h_string
-            store.leaf_checked[j] = _u32(_CHECKED_PERM)
+            arena.leaf_checked[j] = _u32(_CHECKED_PERM)
         elif isinstance(e, FVar):
-            t = store.import_term(e.binder.type)
-            store.leaf_checked[j] = _u32(self.check_gen)
+            t = arena.import_expr(e.binder.type)
+            arena.leaf_checked[j] = _u32(self.check_gen)
             if check:
                 self._saw_nonperm = True
         else:
-            raise LooseBoundVariable((_s32(store.leaf_meta[j]) >> 1) - 1)
-        store.leaf_infer[j] = _u32(t)
+            raise LooseBoundVariable((_s32(arena.leaf_meta[j]) >> 1) - 1)
+        arena.leaf_infer[j] = _u32(t)
         return t
 
     def _ensure_sort(self, h, check):
         """The level of the sort ``h`` has as its type."""
         t = self.infer(h, check)
         t_whnf = self.whnf(t)
-        sort = self.store.sort_leaf(t_whnf)
+        sort = self.arena.sort_leaf(t_whnf)
         if sort is None:
             raise NotASort(
-                self.tc.declarations, self.export(h), inferred_type=self.export(t),
+                self.declarations, self.export_expr(h), inferred_type=self.export_expr(t),
             )
         return sort.level
 
     def _infer_app(self, h, check, expected=0, exp_start=0, exp_n=0):
-        store = self.store
-        tc = self.tc
-        fn = store.field_a(h)
-        if store.kind(fn) != KIND_APP:
-            arg = store.field_b(h)
+        arena = self.arena
+        tracer = self.tracer
+        fn = arena.field_a(h)
+        if arena.kind(fn) != KIND_APP:
+            arg = arena.field_b(h)
             if is_leaf(fn):
                 j = leaf_index(fn)
-                fn_type = _s32(store.leaf_infer[j])
+                fn_type = _s32(arena.leaf_infer[j])
                 if fn_type == 0 or fn_type >= _LEAF_INFER_SEEN:
                     if not check:
                         return self._infer_app1_only_leaf(fn, j, arg)
-                    if fn_type < _LEAF_INFER_PROMOTE and not self._def_eq_hooked:
-                        e = store.leaves[j]
+                    if fn_type < _LEAF_INFER_PROMOTE and not self.def_eq_hooked:
+                        e = arena.leaves[j]
                         if isinstance(e, Const):
-                            store.leaf_infer[j] = _u32(
+                            arena.leaf_infer[j] = _u32(
                                 _LEAF_INFER_SEEN if fn_type == 0 else fn_type + 1,
                             )
                             return self._infer_app1_const_ast(
@@ -593,67 +590,67 @@ class _InferMixin(object):
                             )
                     fn_type = self._infer_leaf(fn, True)
                 elif check:
-                    cg = _s32(store.leaf_checked[j])
+                    cg = _s32(arena.leaf_checked[j])
                     if cg < self.check_gen:
                         fn_type = self._check_leaf(fn, fn_type)
                     elif cg != _CHECKED_PERM:
                         self._saw_nonperm = True
             else:
                 fn_type = self.infer(fn, check)
-            if store.kind(fn_type) != KIND_FORALL:
+            if arena.kind(fn_type) != KIND_FORALL:
                 fn_type = self.whnf(fn_type)
-                if store.kind(fn_type) != KIND_FORALL:
+                if arena.kind(fn_type) != KIND_FORALL:
                     raise NotAFunction(
-                        tc.declarations, self.export(fn),
-                        inferred_type=self.export(fn_type),
+                        self.declarations, self.export_expr(fn),
+                        inferred_type=self.export_expr(fn_type),
                     )
             if check:
-                domain = store.field_a(fn_type)
+                domain = arena.field_a(fn_type)
                 arg_type = self.infer_expected(arg, domain)
-                tracing = tc.tracer.recording
+                tracing = tracer.recording
                 if tracing:
-                    tc.tracer.begin_argcheck()
+                    tracer.begin_argcheck()
                 ok = self.def_eq(domain, arg_type)
                 if tracing:
-                    tc.tracer.end_argcheck(self._head_label(fn), 0)
+                    tracer.end_argcheck(self._head_label(fn), 0)
                 if not ok:
                     raise TypeMismatch(
-                        tc.declarations, self.export(arg), self.export(domain),
-                        inferred_type=self.export(arg_type),
+                        self.declarations, self.export_expr(arg), self.export_expr(domain),
+                        inferred_type=self.export_expr(arg_type),
                     )
-            body = store.field_b(fn_type)
-            if store.loose_bvar_range(body) == 0:
+            body = arena.field_b(fn_type)
+            if arena.loose_bvar_range(body) == 0:
                 return body
             if is_leaf(body):
-                bid = (_s32(store.leaf_meta[leaf_index(body)]) >> 1) - 1
-                return arg if bid == 0 else store.bvar(bid - 1)
-            if expected != 0 and not self._def_eq_hooked:
+                bid = (_s32(arena.leaf_meta[leaf_index(body)]) >> 1) - 1
+                return arg if bid == 0 else arena.bvar(bid - 1)
+            if expected != 0 and not self.def_eq_hooked:
                 if exp_n == 0:
                     if not is_leaf(expected):
-                        sm = store._spine_top
-                        store.spine_push(arg)
-                        ok_exp = store.inst_eq_buf(body, sm, 1, expected)
-                        store.unapp_pop(sm)
+                        sm = arena._spine_top
+                        arena.spine_push(arg)
+                        ok_exp = arena.inst_eq_buf(body, sm, 1, expected)
+                        arena.unapp_pop(sm)
                         if ok_exp:
                             return expected
                 else:
-                    sm = store._spine_top
-                    store.spine_push(arg)
-                    ok_exp = store.inst_eq_inst_buf(
+                    sm = arena._spine_top
+                    arena.spine_push(arg)
+                    ok_exp = arena.inst_eq_inst_buf(
                         body, sm, 1, expected, exp_start, exp_n,
                     )
-                    store.unapp_pop(sm)
+                    arena.unapp_pop(sm)
                     if ok_exp:
                         return 0
-            return store.instantiate(body, arg, 0)
-        mark = store._spine_top
-        head = store.unapp_push(h)
+            return arena.instantiate(body, arg, 0)
+        mark = arena._spine_top
+        head = arena.unapp_push(h)
         try:
-            n = store._spine_top - mark
+            n = arena._spine_top - mark
             if not check:
                 if is_leaf(head):
                     j = leaf_index(head)
-                    fn_type = _s32(store.leaf_infer[j])
+                    fn_type = _s32(arena.leaf_infer[j])
                     if fn_type == 0 or fn_type >= _LEAF_INFER_SEEN:
                         return self._infer_app_only_leaf_buf(head, j, mark, n)
                     return self._infer_app_only_buf(head, mark, n, fn_type, n)
@@ -661,12 +658,12 @@ class _InferMixin(object):
                 return self._infer_app_only_buf(head, mark, n, fn_type, n)
             if is_leaf(head):
                 j = leaf_index(head)
-                fn_type = _s32(store.leaf_infer[j])
+                fn_type = _s32(arena.leaf_infer[j])
                 if fn_type == 0 or fn_type >= _LEAF_INFER_SEEN:
-                    if fn_type < _LEAF_INFER_PROMOTE and not self._def_eq_hooked:
-                        e = store.leaves[j]
+                    if fn_type < _LEAF_INFER_PROMOTE and not self.def_eq_hooked:
+                        e = arena.leaves[j]
                         if isinstance(e, Const):
-                            store.leaf_infer[j] = _u32(
+                            arena.leaf_infer[j] = _u32(
                                 _LEAF_INFER_SEEN if fn_type == 0 else fn_type + 1,
                             )
                             return self._infer_app_const_ast_buf(
@@ -674,7 +671,7 @@ class _InferMixin(object):
                             )
                     fn_type = self._infer_leaf(head, True)
                 else:
-                    cg = _s32(store.leaf_checked[j])
+                    cg = _s32(arena.leaf_checked[j])
                     if cg < self.check_gen:
                         fn_type = self._check_leaf(head, fn_type)
                     elif cg != _CHECKED_PERM:
@@ -685,50 +682,50 @@ class _InferMixin(object):
                 head, mark, n, n - 1, 0, fn_type, expected, exp_start, exp_n,
             )
         finally:
-            store.unapp_pop(mark)
+            arena.unapp_pop(mark)
 
     def _infer_app_rem_buf(self, head, mark, n, start_i, plen, fn_type,
                            expected, exp_start, exp_n):
         """Check arguments ``start_i .. 0`` of ``head`` (sitting at
         `_spine_buf[mark:mark+n]`) against the imported type handle ``fn_type``
         with ``plen`` pending substitutions."""
-        store = self.store
-        tc = self.tc
+        arena = self.arena
+        tracer = self.tracer
         i = start_i
         while i >= 0:
-            arg = store.spine_arg(mark + i)
-            if store.kind(fn_type) != KIND_FORALL:
+            arg = arena.spine_arg(mark + i)
+            if arena.kind(fn_type) != KIND_FORALL:
                 if plen > 0:
                     if plen == 1:
-                        fn_type = store.instantiate(
-                            fn_type, store.spine_arg(mark + i + 1), 0,
+                        fn_type = arena.instantiate(
+                            fn_type, arena.spine_arg(mark + i + 1), 0,
                         )
                     else:
-                        fn_type = store.instantiate_multi_buf(
+                        fn_type = arena.instantiate_multi_buf(
                             fn_type, mark + i + 1, plen, 0,
                         )
                     plen = 0
                 fn_type = self.whnf(fn_type)
-                if store.kind(fn_type) != KIND_FORALL:
+                if arena.kind(fn_type) != KIND_FORALL:
                     self._not_a_function_buf(head, mark, n, i, fn_type)
-            domain = store.field_a(fn_type)
-            if plen == 0 or store.loose_bvar_range(domain) == 0:
+            domain = arena.field_a(fn_type)
+            if plen == 0 or arena.loose_bvar_range(domain) == 0:
                 arg_type = self.infer_expected(arg, domain)
             elif is_leaf(domain):
-                bid = (_s32(store.leaf_meta[leaf_index(domain)]) >> 1) - 1
+                bid = (_s32(arena.leaf_meta[leaf_index(domain)]) >> 1) - 1
                 if bid < plen:
-                    domain = store.spine_arg(mark + i + 1 + bid)
+                    domain = arena.spine_arg(mark + i + 1 + bid)
                 else:
-                    domain = store.bvar(bid - plen)
+                    domain = arena.bvar(bid - plen)
                 arg_type = self.infer_expected(arg, domain)
             else:
-                if not self._def_eq_hooked and not is_leaf(arg):
-                    ak = _s32(store.recs[rec_index(arg) << 2]) & _KIND_MASK
+                if not self.def_eq_hooked and not is_leaf(arg):
+                    ak = _s32(arena.recs[rec_index(arg) << 2]) & _KIND_MASK
                     if ak == KIND_APP:
                         arg_type = self._infer_app_expected_pat(
                             arg, domain, mark + i + 1, plen,
                         )
-                    elif ak == KIND_LAMBDA and store.kind(domain) == KIND_FORALL:
+                    elif ak == KIND_LAMBDA and arena.kind(domain) == KIND_FORALL:
                         arg_type = self._infer_lambda_expected_pat(
                             arg, domain, mark + i + 1, plen,
                         )
@@ -739,8 +736,8 @@ class _InferMixin(object):
                     else:
                         arg_type = self.infer(arg, True)
                     if arg_type == 0:
-                        fn_type = store.field_b(fn_type)
-                        if store.loose_bvar_range(fn_type) == 0:
+                        fn_type = arena.field_b(fn_type)
+                        if arena.loose_bvar_range(fn_type) == 0:
                             plen = 0
                         else:
                             plen += 1
@@ -749,56 +746,56 @@ class _InferMixin(object):
                 else:
                     arg_type = self.infer(arg, True)
                 if (not is_leaf(arg_type)
-                        and not self._def_eq_hooked
-                        and store.inst_eq_buf(domain, mark + i + 1, plen, arg_type)):
-                    fn_type = store.field_b(fn_type)
-                    if store.loose_bvar_range(fn_type) == 0:
+                        and not self.def_eq_hooked
+                        and arena.inst_eq_buf(domain, mark + i + 1, plen, arg_type)):
+                    fn_type = arena.field_b(fn_type)
+                    if arena.loose_bvar_range(fn_type) == 0:
                         plen = 0
                     else:
                         plen += 1
                     i -= 1
                     continue
                 if plen == 1:
-                    domain = store.instantiate(
-                        domain, store.spine_arg(mark + i + 1), 0,
+                    domain = arena.instantiate(
+                        domain, arena.spine_arg(mark + i + 1), 0,
                     )
                 else:
-                    domain = store.instantiate_multi_buf(
+                    domain = arena.instantiate_multi_buf(
                         domain, mark + i + 1, plen, 0,
                     )
-            tracing = tc.tracer.recording
+            tracing = tracer.recording
             if tracing:
-                tc.tracer.begin_argcheck()
+                tracer.begin_argcheck()
             ok = self.def_eq(domain, arg_type)
             if tracing:
-                tc.tracer.end_argcheck(self._head_label(head), n - 1 - i)
+                tracer.end_argcheck(self._head_label(head), n - 1 - i)
             if not ok:
                 raise TypeMismatch(
-                    tc.declarations, self.export(arg), self.export(domain),
-                    inferred_type=self.export(arg_type),
+                    self.declarations, self.export_expr(arg), self.export_expr(domain),
+                    inferred_type=self.export_expr(arg_type),
                 )
-            fn_type = store.field_b(fn_type)
-            if store.loose_bvar_range(fn_type) == 0:
+            fn_type = arena.field_b(fn_type)
+            if arena.loose_bvar_range(fn_type) == 0:
                 plen = 0
             else:
                 plen += 1
             i -= 1
         if plen > 0:
             if is_leaf(fn_type):
-                bid = (_s32(store.leaf_meta[leaf_index(fn_type)]) >> 1) - 1
-                return store.spine_arg(mark + bid) if bid < plen else store.bvar(bid - plen)
-            if expected != 0 and not self._def_eq_hooked:
+                bid = (_s32(arena.leaf_meta[leaf_index(fn_type)]) >> 1) - 1
+                return arena.spine_arg(mark + bid) if bid < plen else arena.bvar(bid - plen)
+            if expected != 0 and not self.def_eq_hooked:
                 if exp_n == 0:
                     if (not is_leaf(expected)
-                            and store.inst_eq_buf(fn_type, mark, plen, expected)):
+                            and arena.inst_eq_buf(fn_type, mark, plen, expected)):
                         return expected
-                elif store.inst_eq_inst_buf(
+                elif arena.inst_eq_inst_buf(
                         fn_type, mark, plen, expected, exp_start, exp_n):
                     return 0
             if plen == 1:
-                fn_type = store.instantiate(fn_type, store.spine_arg(mark), 0)
+                fn_type = arena.instantiate(fn_type, arena.spine_arg(mark), 0)
             else:
-                fn_type = store.instantiate_multi_buf(fn_type, mark, plen, 0)
+                fn_type = arena.instantiate_multi_buf(fn_type, mark, plen, 0)
         return fn_type
 
     @dont_inline
@@ -806,107 +803,107 @@ class _InferMixin(object):
         """Check 1-arg application ``fn arg`` directly on ``decl.type`` AST
         when ``fn`` is an unimported `Const` leaf (``leaf_infer[j] == 0``),
         avoiding importing unused binder domains and `KIND_FORALL` records."""
-        store = self.store
-        tc = self.tc
+        arena = self.arena
+        tracer = self.tracer
         decl = self._leaf_decl(fn, e)
         if decl is None:
-            decl = get_decl(tc.declarations, e.name)
-        cg = _s32(store.leaf_checked[j])
+            decl = get_decl(self.declarations, e.name)
+        cg = _s32(arena.leaf_checked[j])
         if cg < self.check_gen:
             self._check_const_leaf(j, e, decl)
         elif cg != _CHECKED_PERM:
             self._saw_nonperm = True
         dt = decl.type
         if not isinstance(dt, ForAll):
-            fn_type = store.import_const_term(e, decl, dt)
-            store.leaf_infer[j] = _u32(fn_type)
+            fn_type = arena.import_const_expr(e, decl, dt)
+            arena.leaf_infer[j] = _u32(fn_type)
             fn_type = self.whnf(fn_type)
-            if store.kind(fn_type) != KIND_FORALL:
+            if arena.kind(fn_type) != KIND_FORALL:
                 raise NotAFunction(
-                    tc.declarations, self.export(fn),
-                    inferred_type=self.export(fn_type),
+                    self.declarations, self.export_expr(fn),
+                    inferred_type=self.export_expr(fn_type),
                 )
-            domain = store.field_a(fn_type)
+            domain = arena.field_a(fn_type)
             arg_type = self.infer_expected(arg, domain)
-            tracing = tc.tracer.recording
+            tracing = tracer.recording
             if tracing:
-                tc.tracer.begin_argcheck()
+                tracer.begin_argcheck()
             ok = self.def_eq(domain, arg_type)
             if tracing:
-                tc.tracer.end_argcheck(self._head_label(fn), 0)
+                tracer.end_argcheck(self._head_label(fn), 0)
             if not ok:
                 raise TypeMismatch(
-                    tc.declarations, self.export(arg), self.export(domain),
-                    inferred_type=self.export(arg_type),
+                    self.declarations, self.export_expr(arg), self.export_expr(domain),
+                    inferred_type=self.export_expr(arg_type),
                 )
-            body = store.field_b(fn_type)
-            if store.loose_bvar_range(body) == 0:
+            body = arena.field_b(fn_type)
+            if arena.loose_bvar_range(body) == 0:
                 return body
             if is_leaf(body):
-                bid = (_s32(store.leaf_meta[leaf_index(body)]) >> 1) - 1
-                return arg if bid == 0 else store.bvar(bid - 1)
-            return store.instantiate(body, arg, 0)
+                bid = (_s32(arena.leaf_meta[leaf_index(body)]) >> 1) - 1
+                return arg if bid == 0 else arena.bvar(bid - 1)
+            return arena.instantiate(body, arg, 0)
         params = decl.levels
         clevels = e.levels
         dom_ast = dt.type
         matched = False
         if (not is_leaf(arg)
-                and (_s32(store.recs[rec_index(arg) << 2]) & _KIND_MASK) == KIND_LAMBDA
+                and (_s32(arena.recs[rec_index(arg) << 2]) & _KIND_MASK) == KIND_LAMBDA
                 and isinstance(dom_ast, ForAll)):
             arg_type = self._infer_lambda_expected_ast(
                 arg, e, decl, dom_ast, params, clevels, 0, 0,
             )
             if (arg_type == 0
-                    or store.ast_inst_eq_buf(dom_ast, params, clevels, 0, 0, arg_type)):
+                    or arena.ast_inst_eq_buf(dom_ast, params, clevels, 0, 0, arg_type)):
                 matched = True
             else:
-                domain = store.import_const_term(e, decl, dom_ast)
+                domain = arena.import_const_expr(e, decl, dom_ast)
         else:
             arg_type = self.infer(arg, True)
-            if store.ast_inst_eq_buf(dom_ast, params, clevels, 0, 0, arg_type):
+            if arena.ast_inst_eq_buf(dom_ast, params, clevels, 0, 0, arg_type):
                 matched = True
             else:
-                domain = store.import_const_term(e, decl, dom_ast)
+                domain = arena.import_const_expr(e, decl, dom_ast)
         if not matched:
-            tracing = tc.tracer.recording
+            tracing = tracer.recording
             if tracing:
-                tc.tracer.begin_argcheck()
+                tracer.begin_argcheck()
             ok = self.def_eq(domain, arg_type)
             if tracing:
-                tc.tracer.end_argcheck(self._head_label(fn), 0)
+                tracer.end_argcheck(self._head_label(fn), 0)
             if not ok:
                 raise TypeMismatch(
-                    tc.declarations, self.export(arg), self.export(domain),
-                    inferred_type=self.export(arg_type),
+                    self.declarations, self.export_expr(arg), self.export_expr(domain),
+                    inferred_type=self.export_expr(arg_type),
                 )
         body_ast = dt.body
         if body_ast.loose_bvar_range() == 0:
             if expected != 0:
                 if exp_n == 0:
-                    if store.ast_inst_eq_buf(body_ast, params, clevels, 0, 0, expected):
+                    if arena.ast_inst_eq_buf(body_ast, params, clevels, 0, 0, expected):
                         return expected
-                elif store.ast_inst_eq_inst_buf(
+                elif arena.ast_inst_eq_inst_buf(
                         body_ast, params, clevels, 0, 0,
                         expected, exp_start, exp_n):
                     return 0
-            return store.import_const_term(e, decl, body_ast)
+            return arena.import_const_expr(e, decl, body_ast)
         if body_ast.__class__ is BVar:
             assert isinstance(body_ast, BVar)
-            return arg if body_ast.id == 0 else store.bvar(body_ast.id - 1)
-        sm = store._spine_top
-        store.spine_push(arg)
+            return arg if body_ast.id == 0 else arena.bvar(body_ast.id - 1)
+        sm = arena._spine_top
+        arena.spine_push(arg)
         try:
             if expected != 0:
                 if exp_n == 0:
-                    if store.ast_inst_eq_buf(body_ast, params, clevels, sm, 1, expected):
+                    if arena.ast_inst_eq_buf(body_ast, params, clevels, sm, 1, expected):
                         return expected
-                elif store.ast_inst_eq_inst_buf(
+                elif arena.ast_inst_eq_inst_buf(
                         body_ast, params, clevels, sm, 1,
                         expected, exp_start, exp_n):
                     return 0
-            return store.import_const_subst_buf(e, decl, body_ast, sm, 1)
+            return arena.import_const_subst_buf(e, decl, body_ast, sm, 1)
         finally:
-            store.unapp_pop(sm)
+            arena.unapp_pop(sm)
 
     @dont_inline
     def _infer_app_const_ast_buf(self, head, j, e, mark, n,
@@ -915,21 +912,21 @@ class _InferMixin(object):
         directly on ``decl.type`` AST when ``head`` is an unimported `Const`
         leaf (``leaf_infer[j] == 0``), verifying binder domains structurally via
         `ast_inst_eq_buf` so matched domains and `KIND_FORALL` records are never
-        imported into `TermStore`."""
-        store = self.store
-        tc = self.tc
+        imported into `ExprArena`."""
+        arena = self.arena
+        tracer = self.tracer
         decl = self._leaf_decl(head, e)
         if decl is None:
-            decl = get_decl(tc.declarations, e.name)
-        cg = _s32(store.leaf_checked[j])
+            decl = get_decl(self.declarations, e.name)
+        cg = _s32(arena.leaf_checked[j])
         if cg < self.check_gen:
             self._check_const_leaf(j, e, decl)
         elif cg != _CHECKED_PERM:
             self._saw_nonperm = True
         cur = decl.type
         if not isinstance(cur, ForAll):
-            fn_type = store.import_const_term(e, decl, cur)
-            store.leaf_infer[j] = _u32(fn_type)
+            fn_type = arena.import_const_expr(e, decl, cur)
+            arena.leaf_infer[j] = _u32(fn_type)
             return self._infer_app_rem_buf(
                 head, mark, n, n - 1, 0, fn_type, expected, exp_start, exp_n,
             )
@@ -939,22 +936,22 @@ class _InferMixin(object):
         i = n - 1
         while i >= 0:
             if not isinstance(cur, ForAll):
-                fn_type = store.import_const_term(e, decl, cur)
+                fn_type = arena.import_const_expr(e, decl, cur)
                 return self._infer_app_rem_buf(
                     head, mark, n, i, plen, fn_type, expected, exp_start, exp_n,
                 )
-            arg = store.spine_arg(mark + i)
+            arg = arena.spine_arg(mark + i)
             dom_ast = cur.type
             if plen > 0 and dom_ast.__class__ is BVar:
                 assert isinstance(dom_ast, BVar)
                 bid = dom_ast.id
                 if bid < plen:
-                    domain = store.spine_arg(mark + i + 1 + bid)
+                    domain = arena.spine_arg(mark + i + 1 + bid)
                 else:
-                    domain = store.bvar(bid - plen)
+                    domain = arena.bvar(bid - plen)
                 arg_type = self.infer_expected(arg, domain)
             elif (not is_leaf(arg)
-                    and (_s32(store.recs[rec_index(arg) << 2]) & _KIND_MASK) == KIND_LAMBDA
+                    and (_s32(arena.recs[rec_index(arg) << 2]) & _KIND_MASK) == KIND_LAMBDA
                     and isinstance(dom_ast, ForAll)):
                 dom_n = 0 if (plen == 0 or dom_ast.loose_bvar_range() == 0) else plen
                 arg_type = self._infer_lambda_expected_ast(
@@ -962,7 +959,7 @@ class _InferMixin(object):
                     mark + i + 1, dom_n,
                 )
                 if (arg_type == 0
-                        or store.ast_inst_eq_buf(
+                        or arena.ast_inst_eq_buf(
                             dom_ast, params, clevels, mark + i + 1, dom_n,
                             arg_type)):
                     cur = cur.body
@@ -973,14 +970,14 @@ class _InferMixin(object):
                     i -= 1
                     continue
                 if dom_n == 0:
-                    domain = store.import_const_term(e, decl, dom_ast)
+                    domain = arena.import_const_expr(e, decl, dom_ast)
                 else:
-                    domain = store.import_const_subst_buf(
+                    domain = arena.import_const_subst_buf(
                         e, decl, dom_ast, mark + i + 1, dom_n,
                     )
             elif plen == 0 or dom_ast.loose_bvar_range() == 0:
                 arg_type = self.infer(arg, True)
-                if store.ast_inst_eq_buf(dom_ast, params, clevels, mark + i + 1, 0, arg_type):
+                if arena.ast_inst_eq_buf(dom_ast, params, clevels, mark + i + 1, 0, arg_type):
                     cur = cur.body
                     if cur.loose_bvar_range() == 0:
                         plen = 0
@@ -988,10 +985,10 @@ class _InferMixin(object):
                         plen += 1
                     i -= 1
                     continue
-                domain = store.import_const_term(e, decl, dom_ast)
+                domain = arena.import_const_expr(e, decl, dom_ast)
             else:
                 arg_type = self.infer(arg, True)
-                if store.ast_inst_eq_buf(dom_ast, params, clevels, mark + i + 1, plen, arg_type):
+                if arena.ast_inst_eq_buf(dom_ast, params, clevels, mark + i + 1, plen, arg_type):
                     cur = cur.body
                     if cur.loose_bvar_range() == 0:
                         plen = 0
@@ -999,19 +996,19 @@ class _InferMixin(object):
                         plen += 1
                     i -= 1
                     continue
-                domain = store.import_const_subst_buf(
+                domain = arena.import_const_subst_buf(
                     e, decl, dom_ast, mark + i + 1, plen,
                 )
-            tracing = tc.tracer.recording
+            tracing = tracer.recording
             if tracing:
-                tc.tracer.begin_argcheck()
+                tracer.begin_argcheck()
             ok = self.def_eq(domain, arg_type)
             if tracing:
-                tc.tracer.end_argcheck(self._head_label(head), n - 1 - i)
+                tracer.end_argcheck(self._head_label(head), n - 1 - i)
             if not ok:
                 raise TypeMismatch(
-                    tc.declarations, self.export(arg), self.export(domain),
-                    inferred_type=self.export(arg_type),
+                    self.declarations, self.export_expr(arg), self.export_expr(domain),
+                    inferred_type=self.export_expr(arg_type),
                 )
             cur = cur.body
             if cur.loose_bvar_range() == 0:
@@ -1022,59 +1019,59 @@ class _InferMixin(object):
         if plen > 0 and cur.__class__ is BVar:
             assert isinstance(cur, BVar)
             bid = cur.id
-            return store.spine_arg(mark + bid) if bid < plen else store.bvar(bid - plen)
+            return arena.spine_arg(mark + bid) if bid < plen else arena.bvar(bid - plen)
         if expected != 0:
             if exp_n == 0:
-                if store.ast_inst_eq_buf(cur, params, clevels, mark, plen, expected):
+                if arena.ast_inst_eq_buf(cur, params, clevels, mark, plen, expected):
                     return expected
-            elif store.ast_inst_eq_inst_buf(
+            elif arena.ast_inst_eq_inst_buf(
                     cur, params, clevels, mark, plen,
                     expected, exp_start, exp_n):
                 return 0
         if plen > 0:
-            return store.import_const_subst_buf(e, decl, cur, mark, plen)
-        return store.import_const_term(e, decl, cur)
+            return arena.import_const_subst_buf(e, decl, cur, mark, plen)
+        return arena.import_const_expr(e, decl, cur)
 
     @dont_inline
     def _infer_app1_only_leaf(self, fn, j, arg):
         """Infer the type of ``fn arg`` in ``check=False`` mode when ``fn`` is
         a leaf with ``leaf_infer[j] == 0``. Peels a leading ``ForAll`` on
         ``decl.type`` before importing so its unused domain is never imported."""
-        store = self.store
-        e = store.leaves[j]
+        arena = self.arena
+        e = arena.leaves[j]
         if isinstance(e, Const):
             decl = self._leaf_decl(fn, e)
             if decl is None:
-                decl = get_decl(self.tc.declarations, e.name)
+                decl = get_decl(self.declarations, e.name)
             dt = decl.type
             if isinstance(dt, ForAll):
                 cur = dt.body
                 if isinstance(cur, BVar):
                     bid = cur.id
-                    return arg if bid == 0 else store.bvar(bid - 1)
+                    return arg if bid == 0 else arena.bvar(bid - 1)
                 if cur.loose_bvar_range() == 0:
-                    return store.import_const_term(e, decl, cur)
-                sm = store._spine_top
-                store.spine_push(arg)
+                    return arena.import_const_expr(e, decl, cur)
+                sm = arena._spine_top
+                arena.spine_push(arg)
                 try:
-                    return store.import_const_subst_buf(e, decl, cur, sm, 1)
+                    return arena.import_const_subst_buf(e, decl, cur, sm, 1)
                 finally:
-                    store.unapp_pop(sm)
+                    arena.unapp_pop(sm)
         fn_type = self._infer_leaf(fn, False)
-        if store.kind(fn_type) != KIND_FORALL:
+        if arena.kind(fn_type) != KIND_FORALL:
             fn_type = self.whnf(fn_type)
-            if store.kind(fn_type) != KIND_FORALL:
+            if arena.kind(fn_type) != KIND_FORALL:
                 raise NotAFunction(
-                    self.tc.declarations, self.export(fn),
-                    inferred_type=self.export(fn_type),
+                    self.declarations, self.export_expr(fn),
+                    inferred_type=self.export_expr(fn_type),
                 )
-        body = store.field_b(fn_type)
-        if store.loose_bvar_range(body) == 0:
+        body = arena.field_b(fn_type)
+        if arena.loose_bvar_range(body) == 0:
             return body
         if is_leaf(body):
-            bid = (_s32(store.leaf_meta[leaf_index(body)]) >> 1) - 1
-            return arg if bid == 0 else store.bvar(bid - 1)
-        return store.instantiate(body, arg, 0)
+            bid = (_s32(arena.leaf_meta[leaf_index(body)]) >> 1) - 1
+            return arg if bid == 0 else arena.bvar(bid - 1)
+        return arena.instantiate(body, arg, 0)
 
     @dont_inline
     def _infer_app_only_leaf_buf(self, head, j, mark, n):
@@ -1082,13 +1079,13 @@ class _InferMixin(object):
         `_spine_buf[mark:mark+n]`) in ``check=False`` mode when ``head`` is a
         leaf with ``leaf_infer[j] == 0``. Strips up to ``n`` leading
         ``ForAll`` binders on ``decl.type`` before importing so unused binder
-        domains are never imported into the store."""
-        store = self.store
-        e = store.leaves[j]
+        domains are never imported into the arena."""
+        arena = self.arena
+        e = arena.leaves[j]
         if isinstance(e, Const):
             decl = self._leaf_decl(head, e)
             if decl is None:
-                decl = get_decl(self.tc.declarations, e.name)
+                decl = get_decl(self.declarations, e.name)
             cur = decl.type
             k = 0
             while k < n and isinstance(cur, ForAll):
@@ -1099,21 +1096,21 @@ class _InferMixin(object):
                     if isinstance(cur, BVar):
                         bid = cur.id
                         return (
-                            store.spine_arg(mark + bid)
+                            arena.spine_arg(mark + bid)
                             if bid < n
-                            else store.bvar(bid - n)
+                            else arena.bvar(bid - n)
                         )
-                    return store.import_const_subst_buf(e, decl, cur, mark, n)
+                    return arena.import_const_subst_buf(e, decl, cur, mark, n)
                 rem = n - k
                 if isinstance(cur, BVar):
                     bid = cur.id
                     fn_type = (
-                        store.spine_arg(mark + rem + bid)
+                        arena.spine_arg(mark + rem + bid)
                         if bid < k
-                        else store.bvar(bid - k)
+                        else arena.bvar(bid - k)
                     )
                 else:
-                    fn_type = store.import_const_subst_buf(e, decl, cur, mark + rem, k)
+                    fn_type = arena.import_const_subst_buf(e, decl, cur, mark + rem, k)
                 return self._infer_app_only_buf(head, mark, n, fn_type, rem)
         fn_type = self._infer_leaf(head, False)
         return self._infer_app_only_buf(head, mark, n, fn_type, n)
@@ -1124,90 +1121,90 @@ class _InferMixin(object):
         given ``head``'s type after stripping the first ``n - rem`` arguments,
         trusting the arguments.
         """
-        store = self.store
+        arena = self.arena
         plen = 0
         i = rem - 1
         while i >= 0:
-            if store.kind(fn_type) != KIND_FORALL:
+            if arena.kind(fn_type) != KIND_FORALL:
                 if plen > 0:
                     if plen == 1:
-                        fn_type = store.instantiate(
-                            fn_type, store.spine_arg(mark + i + 1), 0,
+                        fn_type = arena.instantiate(
+                            fn_type, arena.spine_arg(mark + i + 1), 0,
                         )
                     else:
-                        fn_type = store.instantiate_multi_buf(
+                        fn_type = arena.instantiate_multi_buf(
                             fn_type, mark + i + 1, plen, 0,
                         )
                     plen = 0
                 fn_type = self.whnf(fn_type)
-                if store.kind(fn_type) != KIND_FORALL:
+                if arena.kind(fn_type) != KIND_FORALL:
                     self._not_a_function_buf(head, mark, n, i, fn_type)
-            fn_type = store.field_b(fn_type)
-            if store.loose_bvar_range(fn_type) == 0:
+            fn_type = arena.field_b(fn_type)
+            if arena.loose_bvar_range(fn_type) == 0:
                 plen = 0
             else:
                 plen += 1
             i -= 1
         if plen > 0:
             if is_leaf(fn_type):
-                bid = (_s32(store.leaf_meta[leaf_index(fn_type)]) >> 1) - 1
-                return store.spine_arg(mark + bid) if bid < plen else store.bvar(bid - plen)
+                bid = (_s32(arena.leaf_meta[leaf_index(fn_type)]) >> 1) - 1
+                return arena.spine_arg(mark + bid) if bid < plen else arena.bvar(bid - plen)
             if plen == 1:
-                fn_type = store.instantiate(fn_type, store.spine_arg(mark), 0)
+                fn_type = arena.instantiate(fn_type, arena.spine_arg(mark), 0)
             else:
-                fn_type = store.instantiate_multi_buf(fn_type, mark, plen, 0)
+                fn_type = arena.instantiate_multi_buf(fn_type, mark, plen, 0)
         return fn_type
 
     def _not_a_function_buf(self, head, mark, n, i, fn_type):
-        store = self.store
+        arena = self.arena
         spine = head
         j = n - 1
         while j > i:
-            spine = store.cons_app(spine, store.spine_arg(mark + j))
+            spine = arena.cons_app(spine, arena.spine_arg(mark + j))
             j -= 1
         raise NotAFunction(
-            self.tc.declarations, self.export(spine),
-            inferred_type=self.export(fn_type),
+            self.declarations, self.export_expr(spine),
+            inferred_type=self.export_expr(fn_type),
         )
 
     def _not_a_function(self, head, args, i, fn_type):
-        store = self.store
+        arena = self.arena
         spine = head
         j = len(args) - 1
         while j > i:
-            spine = store.cons_app(spine, args[j])
+            spine = arena.cons_app(spine, args[j])
             j -= 1
         raise NotAFunction(
-            self.tc.declarations, self.export(spine),
-            inferred_type=self.export(fn_type),
+            self.declarations, self.export_expr(spine),
+            inferred_type=self.export_expr(fn_type),
         )
 
     def _infer_lambda(self, h, check):
-        store = self.store
-        body = store.field_b(h)
-        if store.kind(body) != KIND_LAMBDA:
-            domain = store.field_a(h)
+        arena = self.arena
+        body = arena.field_b(h)
+        if arena.kind(body) != KIND_LAMBDA:
+            domain = arena.field_a(h)
             if check:
                 self._ensure_sort(domain, True)
             fvar = self._open_fvar(h, domain)
-            if store.loose_bvar_range(body) > 0:
-                body = store.instantiate(body, fvar, 0)
+            if arena.loose_bvar_range(body) > 0:
+                body = arena.instantiate(body, fvar, 0)
             r = self._cheap_beta(self.infer(body, check))
             self._close_fvar(fvar)
-            r = store.bind_fvar(r, fvar, 0)
-            return store.cons(KIND_FORALL, domain, r, store.info(h))
+            r = arena.bind_fvar(r, fvar, 0)
+            return arena.cons(KIND_FORALL, domain, r, arena.info(h))
         records = []
         fvars = []
         e = h
-        while store.kind(e) == KIND_LAMBDA:
-            orig_d = store.field_a(e)
+        while arena.kind(e) == KIND_LAMBDA:
+            orig_d = arena.field_a(e)
             idx = len(fvars)
-            if idx > 0 and store.loose_bvar_range(orig_d) > 0:
+            if idx > 0 and arena.loose_bvar_range(orig_d) > 0:
                 if is_leaf(orig_d):
-                    bid = (_s32(store.leaf_meta[leaf_index(orig_d)]) >> 1) - 1
-                    domain = fvars[idx - 1 - bid] if bid < idx else store.bvar(bid - idx)
+                    bid = (_s32(arena.leaf_meta[leaf_index(orig_d)]) >> 1) - 1
+                    domain = fvars[idx - 1 - bid] if bid < idx else arena.bvar(bid - idx)
                 else:
-                    domain = store.instantiate_multi_rev(orig_d, fvars, idx, 0)
+                    domain = arena.instantiate_multi_rev(orig_d, fvars, idx, 0)
             else:
                 domain = orig_d
             if check:
@@ -1215,53 +1212,53 @@ class _InferMixin(object):
             fvar = self._open_fvar(e, domain)
             records.append(e)
             fvars.append(fvar)
-            e = store.field_b(e)
+            e = arena.field_b(e)
         n = len(fvars)
-        body = store.instantiate_multi_rev(e, fvars, n, 0)
+        body = arena.instantiate_multi_rev(e, fvars, n, 0)
         r = self._cheap_beta(self.infer(body, check))
         self._close_fvars(fvars)
         # Close the telescope back up as a Pi: `fvars` cannot collide with
         # active outer free variables (`_LF_FVAR_OPEN`), so each binder's
         # original domain is already closed over earlier binders.
-        r = store.bind_fvars(r, fvars, 0, n)
+        r = arena.bind_fvars(r, fvars, 0, n)
         i = n - 1
         while i >= 0:
             rec = records[i]
-            r = store.cons(KIND_FORALL, store.field_a(rec), r, store.info(rec))
+            r = arena.cons(KIND_FORALL, arena.field_a(rec), r, arena.info(rec))
             i -= 1
         return r
 
     def _infer_forall(self, h, check):
-        store = self.store
-        body = store.field_b(h)
-        if store.kind(body) != KIND_FORALL:
-            domain = store.field_a(h)
+        arena = self.arena
+        body = arena.field_b(h)
+        if arena.kind(body) != KIND_FORALL:
+            domain = arena.field_a(h)
             l1 = self._ensure_sort(domain, check)
             fvar = 0
-            if store.loose_bvar_range(body) > 0:
+            if arena.loose_bvar_range(body) > 0:
                 fvar = self._open_fvar(h, domain)
-                body = store.instantiate(body, fvar, 0)
+                body = arena.instantiate(body, fvar, 0)
             l2 = self._ensure_sort(body, check)
             if fvar != 0:
                 self._close_fvar(fvar)
-            return store.leaf_for(l1.imax(l2).sort())
+            return arena.leaf_for(l1.imax(l2).sort())
         levels = []
         fvars = []
         e = h
-        while store.kind(e) == KIND_FORALL:
-            orig_d = store.field_a(e)
+        while arena.kind(e) == KIND_FORALL:
+            orig_d = arena.field_a(e)
             nf = len(fvars)
-            if nf > 0 and store.loose_bvar_range(orig_d) > 0:
+            if nf > 0 and arena.loose_bvar_range(orig_d) > 0:
                 if is_leaf(orig_d):
-                    bid = (_s32(store.leaf_meta[leaf_index(orig_d)]) >> 1) - 1
-                    domain = fvars[nf - 1 - bid] if bid < nf else store.bvar(bid - nf)
+                    bid = (_s32(arena.leaf_meta[leaf_index(orig_d)]) >> 1) - 1
+                    domain = fvars[nf - 1 - bid] if bid < nf else arena.bvar(bid - nf)
                 else:
-                    domain = store.instantiate_multi_rev(orig_d, fvars, nf, 0)
+                    domain = arena.instantiate_multi_rev(orig_d, fvars, nf, 0)
             else:
                 domain = orig_d
             levels.append(self._ensure_sort(domain, check))
-            nxt = store.field_b(e)
-            if store.loose_bvar_range(nxt) == 0:
+            nxt = arena.field_b(e)
+            if arena.loose_bvar_range(nxt) == 0:
                 if nf > 0:
                     self._close_fvars(fvars)
                     fvars = []
@@ -1269,8 +1266,8 @@ class _InferMixin(object):
                 fvars.append(self._open_fvar(e, domain))
             e = nxt
         nf = len(fvars)
-        if nf > 0 and store.loose_bvar_range(e) > 0:
-            e = store.instantiate_multi_rev(e, fvars, nf, 0)
+        if nf > 0 and arena.loose_bvar_range(e) > 0:
+            e = arena.instantiate_multi_rev(e, fvars, nf, 0)
         level = self._ensure_sort(e, check)
         if nf > 0:
             self._close_fvars(fvars)
@@ -1278,7 +1275,7 @@ class _InferMixin(object):
         while i >= 0:
             level = levels[i].imax(level)
             i -= 1
-        return store.leaf_for(level.sort())
+        return arena.leaf_for(level.sort())
 
     def _cheap_beta(self, h):
         """
@@ -1286,124 +1283,123 @@ class _InferMixin(object):
         nothing: the lambda's body ignores its arguments, or is just
         one of them.
         """
-        store = self.store
-        if store.kind(h) != KIND_APP:
+        arena = self.arena
+        if arena.kind(h) != KIND_APP:
             return h
-        head = store.head(h)
-        if store.kind(head) != KIND_LAMBDA:
+        head = arena.head(h)
+        if arena.kind(head) != KIND_LAMBDA:
             return h
-        mark = store._spine_top
-        store.unapp_push(h)
+        mark = arena._spine_top
+        arena.unapp_push(h)
         try:
-            n = store._spine_top - mark
+            n = arena._spine_top - mark
             i = 0
             fn = head
-            while store.kind(fn) == KIND_LAMBDA and i < n:
+            while arena.kind(fn) == KIND_LAMBDA and i < n:
                 i += 1
-                fn = store.field_b(fn)
-            if store.loose_bvar_range(fn) == 0:
-                return store.apply_buf_rev(fn, mark, n - 1 - i)
-            idx = store.bvar_id(fn)
+                fn = arena.field_b(fn)
+            if arena.loose_bvar_range(fn) == 0:
+                return arena.apply_buf_rev(fn, mark, n - 1 - i)
+            idx = arena.bvar_id(fn)
             if idx >= 0 and idx < i:
-                return store.apply_buf_rev(
-                    store.spine_arg(mark + n - 1 - (i - 1 - idx)),
+                return arena.apply_buf_rev(
+                    arena.spine_arg(mark + n - 1 - (i - 1 - idx)),
                     mark, n - 1 - i,
                 )
             return h
         finally:
-            store.unapp_pop(mark)
+            arena.unapp_pop(mark)
 
     def _infer_let(self, h, check):
-        store = self.store
-        type_h = store.field_a(h)
-        pair = store.field_b(h)
-        value = store.field_a(pair)
-        body = store.field_b(pair)
+        arena = self.arena
+        type_h = arena.field_a(h)
+        pair = arena.field_b(h)
+        value = arena.field_a(pair)
+        body = arena.field_b(pair)
         if check:
             self._ensure_sort(type_h, True)
             value_type = self.infer_expected(value, type_h)
             if not self.def_eq(value_type, type_h):
                 raise TypeMismatch(
-                    self.tc.declarations, self.export(value), self.export(type_h),
-                    inferred_type=self.export(value_type),
+                    self.declarations, self.export_expr(value), self.export_expr(type_h),
+                    inferred_type=self.export_expr(value_type),
                 )
-        return self.infer(store.instantiate(body, value, 0), check)
+        return self.infer(arena.instantiate(body, value, 0), check)
 
     def _infer_proj(self, h, ctx, chain, check):
-        store = self.store
-        tc = self.tc
-        struct = store.field_a(h)
-        field_index = store.proj_index(h)
-        struct_name = store.name_of(h)
+        arena = self.arena
+        struct = arena.field_a(h)
+        field_index = arena.proj_index(h)
+        struct_name = arena.name_of(h)
         struct_type = self.whnf(self._infer_open(struct, ctx, chain, check))
-        tmark = store._spine_top
-        type_head = store.unapp_push(struct_type)
+        tmark = arena._spine_top
+        type_head = arena.unapp_push(struct_type)
         try:
-            nt = store._spine_top - tmark
-            head_const = store.const_leaf(type_head)
+            nt = arena._spine_top - tmark
+            head_const = arena.const_leaf(type_head)
             if head_const is not None and head_const.is_named(struct_name):
                 struct_decl = self._leaf_decl(type_head, head_const)
             else:
-                struct_decl = find_decl(tc.declarations, struct_name)
-            if struct_decl is not None and not _decl_visible(tc.decl, struct_decl):
+                struct_decl = find_decl(self.declarations, struct_name)
+            if struct_decl is not None and not _decl_visible(self.decl, struct_decl):
                 struct_decl = None
             if struct_decl is None:
                 raise InvalidProjection.unknown_structure(
                     struct_name, field_index,
-                    self.export(self._materialize(struct, ctx, chain)),
+                    self.export_expr(self._materialize(struct, ctx, chain)),
                 )
             if head_const is None:
                 raise InvalidProjection.not_a_structure_type(
                     struct_name, field_index,
-                    self.export(self._materialize(struct, ctx, chain)),
+                    self.export_expr(self._materialize(struct, ctx, chain)),
                 )
             if not head_const.is_named(struct_name):
                 raise InvalidProjection.mismatched_structure(
                     struct_name, field_index, head_const.name,
-                    self.export(self._materialize(struct, ctx, chain)),
+                    self.export_expr(self._materialize(struct, ctx, chain)),
                 )
             struct_kind = struct_decl.kind
             if not isinstance(struct_kind, Inductive):
                 raise InvalidProjection.not_an_inductive(
                     struct_name, field_index,
-                    self.export(self._materialize(struct, ctx, chain)),
+                    self.export_expr(self._materialize(struct, ctx, chain)),
                 )
             if len(struct_kind.ctor_names) != 1:
                 raise InvalidProjection.not_a_structure(
                     struct_name, field_index, len(struct_kind.ctor_names),
-                    self.export(self._materialize(struct, ctx, chain)),
+                    self.export_expr(self._materialize(struct, ctx, chain)),
                 )
             if struct_kind.num_indices != 0:
                 raise InvalidProjection.indexed_structure(
                     struct_name, field_index, struct_kind.num_indices,
-                    self.export(self._materialize(struct, ctx, chain)),
+                    self.export_expr(self._materialize(struct, ctx, chain)),
                 )
             if nt != struct_kind.num_params:
                 raise InvalidProjection.param_count_mismatch(
                     struct_name, field_index, struct_kind.num_params, nt,
-                    self.export(self._materialize(struct, ctx, chain)),
+                    self.export_expr(self._materialize(struct, ctx, chain)),
                 )
             if field_index < 0:
                 raise InvalidProjection.out_of_bounds(
                     struct_name, field_index, 0,
-                    self.export(self._materialize(struct, ctx, chain)),
+                    self.export_expr(self._materialize(struct, ctx, chain)),
                 )
 
             ctor_decl = struct_kind._proj_ctor
             if ctor_decl is None:
-                ctor_decl = find_decl(tc.declarations, struct_kind.ctor_names[0])
+                ctor_decl = find_decl(self.declarations, struct_kind.ctor_names[0])
                 if ctor_decl is None:
                     raise InvalidProjection.unknown_structure(
                         struct_name, field_index,
-                        self.export(self._materialize(struct, ctx, chain)),
+                        self.export_expr(self._materialize(struct, ctx, chain)),
                     )
-            if (not _decl_visible(tc.decl, ctor_decl)
-                    or (tc.decl is not None and tc.decl.group >= 0
-                        and ctor_decl.group == tc.decl.group
-                        and tc.stage_block is not None)):
+            if (not _decl_visible(self.decl, ctor_decl)
+                    or (self.decl is not None and self.decl.group >= 0
+                        and ctor_decl.group == self.decl.group
+                        and self.stage_block is not None)):
                 raise InvalidProjection.unknown_structure(
                     struct_name, field_index,
-                    self.export(self._materialize(struct, ctx, chain)),
+                    self.export_expr(self._materialize(struct, ctx, chain)),
                 )
             if struct_kind._proj_ctor is None:
                 init_proj_cache(struct_kind, struct_decl, ctor_decl)
@@ -1420,11 +1416,11 @@ class _InferMixin(object):
                     ).eq(LEVEL_ZERO)
             else:
                 st_sort_h = self.whnf(self.infer(struct_type, False))
-                ind_sort = store.sort_leaf(st_sort_h)
+                ind_sort = arena.sort_leaf(st_sort_h)
                 if ind_sort is None:
                     raise NotASort(
-                        tc.declarations, self.export(struct_type),
-                        inferred_type=self.export(st_sort_h),
+                        self.declarations, self.export_expr(struct_type),
+                        inferred_type=self.export_expr(st_sort_h),
                     )
                 is_prop_type = ind_sort.level.eq(LEVEL_ZERO)
             fields = struct_kind._proj_fields
@@ -1437,113 +1433,113 @@ class _InferMixin(object):
                 if isinstance(raw_ft, BVar):
                     bid = raw_ft.id
                     if bid >= field_index and bid - field_index < nt:
-                        return store.spine_arg(tmark + (bid - field_index))
+                        return arena.spine_arg(tmark + (bid - field_index))
                 if raw_ft.loose_bvar_range() == 0:
-                    return store.import_const_term(head_const, ctor_decl, raw_ft)
-                ft_h = store.import_const_term(head_const, ctor_decl, raw_ft)
+                    return arena.import_const_expr(head_const, ctor_decl, raw_ft)
+                ft_h = arena.import_const_expr(head_const, ctor_decl, raw_ft)
                 if field_index == 0:
                     if nt == 0:
                         return ft_h
                     if nt == 1:
-                        return store.instantiate(ft_h, store.spine_arg(tmark), 0)
-                    return store.instantiate_multi_buf(ft_h, tmark, nt, 0)
+                        return arena.instantiate(ft_h, arena.spine_arg(tmark), 0)
+                    return arena.instantiate_multi_buf(ft_h, tmark, nt, 0)
                 uses = struct_kind._proj_field_uses_earlier
                 assert uses is not None
                 mat_struct = 0
                 if uses[field_index]:
                     mat_struct = self._materialize(struct, ctx, chain)
-                base = store._spine_top
+                base = arena._spine_top
                 j = field_index - 1
                 while j >= 0:
                     if mat_struct != 0:
-                        store.spine_push(store.proj(struct_name, j, mat_struct))
+                        arena.spine_push(arena.proj(struct_name, j, mat_struct))
                     else:
-                        store.spine_push(self.h_prop)
+                        arena.spine_push(self.h_prop)
                     j -= 1
                 j = 0
                 while j < nt:
-                    store.spine_push(store.spine_arg(tmark + j))
+                    arena.spine_push(arena.spine_arg(tmark + j))
                     j += 1
-                return store.instantiate_multi_buf(ft_h, base, field_index + nt, 0)
+                return arena.instantiate_multi_buf(ft_h, base, field_index + nt, 0)
 
-            ctor_type = store.import_const_term(
+            ctor_type = arena.import_const_expr(
                 head_const, ctor_decl, ctor_decl.type,
             )
             # Batch-instantiate leading type arguments left to right using `_spine_buf`.
             plen = 0
             i = nt - 1
             while i >= 0:
-                if store.kind(ctor_type) != KIND_FORALL:
+                if arena.kind(ctor_type) != KIND_FORALL:
                     if plen > 0:
                         if plen == 1:
-                            ctor_type = store.instantiate(
-                                ctor_type, store.spine_arg(tmark + i + 1), 0,
+                            ctor_type = arena.instantiate(
+                                ctor_type, arena.spine_arg(tmark + i + 1), 0,
                             )
                         else:
-                            ctor_type = store.instantiate_multi_buf(
+                            ctor_type = arena.instantiate_multi_buf(
                                 ctor_type, tmark + i + 1, plen, 0,
                             )
                         plen = 0
                     ctor_type = self.whnf(ctor_type)
-                    if store.kind(ctor_type) != KIND_FORALL:
+                    if arena.kind(ctor_type) != KIND_FORALL:
                         raise InvalidProjection.out_of_bounds(
                             struct_name, field_index, 0,
-                            self.export(self._materialize(struct, ctx, chain)),
+                            self.export_expr(self._materialize(struct, ctx, chain)),
                         )
-                ctor_type = store.field_b(ctor_type)
-                if store.loose_bvar_range(ctor_type) == 0:
+                ctor_type = arena.field_b(ctor_type)
+                if arena.loose_bvar_range(ctor_type) == 0:
                     plen = 0
                 else:
                     plen += 1
                 i -= 1
             if plen > 0:
                 if plen == 1:
-                    ctor_type = store.instantiate(ctor_type, store.spine_arg(tmark), 0)
+                    ctor_type = arena.instantiate(ctor_type, arena.spine_arg(tmark), 0)
                 else:
-                    ctor_type = store.instantiate_multi_buf(ctor_type, tmark, plen, 0)
+                    ctor_type = arena.instantiate_multi_buf(ctor_type, tmark, plen, 0)
         finally:
-            store.unapp_pop(tmark)
+            arena.unapp_pop(tmark)
         mat_struct = 0
         for i in range(field_index):
-            if store.kind(ctor_type) != KIND_FORALL:
+            if arena.kind(ctor_type) != KIND_FORALL:
                 ctor_type = self.whnf(ctor_type)
-                if store.kind(ctor_type) != KIND_FORALL:
+                if arena.kind(ctor_type) != KIND_FORALL:
                     raise InvalidProjection.out_of_bounds(
                         struct_name, field_index, i,
-                        self.export(self._materialize(struct, ctx, chain)),
+                        self.export_expr(self._materialize(struct, ctx, chain)),
                     )
-            body = store.field_b(ctor_type)
-            if store.loose_bvar_range(body) > 0:
+            body = arena.field_b(ctor_type)
+            if arena.loose_bvar_range(body) > 0:
                 if is_prop_type:
-                    if not self._is_prop(store.field_a(ctor_type), check):
+                    if not self._is_prop(arena.field_a(ctor_type), check):
                         raise InvalidProjection.non_prop_field(
                             struct_name, field_index,
-                            self.export(self._materialize(struct, ctx, chain)),
+                            self.export_expr(self._materialize(struct, ctx, chain)),
                         )
                 if mat_struct == 0:
                     mat_struct = self._materialize(struct, ctx, chain)
-                ctor_type = store.instantiate(
-                    body, store.proj(struct_name, i, mat_struct), 0,
+                ctor_type = arena.instantiate(
+                    body, arena.proj(struct_name, i, mat_struct), 0,
                 )
             else:
                 ctor_type = body
-        if store.kind(ctor_type) != KIND_FORALL:
+        if arena.kind(ctor_type) != KIND_FORALL:
             ctor_type = self.whnf(ctor_type)
-            if store.kind(ctor_type) != KIND_FORALL:
+            if arena.kind(ctor_type) != KIND_FORALL:
                 raise InvalidProjection.out_of_bounds(
                     struct_name, field_index, field_index,
-                    self.export(self._materialize(struct, ctx, chain)),
+                    self.export_expr(self._materialize(struct, ctx, chain)),
                 )
-        field_type = store.field_a(ctor_type)
+        field_type = arena.field_a(ctor_type)
         if is_prop_type:
             if not self._is_prop(field_type, check):
                 raise InvalidProjection.non_prop_field(
                     struct_name, field_index,
-                    self.export(self._materialize(struct, ctx, chain)),
+                    self.export_expr(self._materialize(struct, ctx, chain)),
                 )
         return field_type
 
     def _is_prop(self, h, check):
         """Whether the type ``h`` lives in `Prop`."""
-        sort = self.store.sort_leaf(self.whnf(self.infer(h, check)))
+        sort = self.arena.sort_leaf(self.whnf(self.infer(h, check)))
         return sort is not None and sort.level.eq(LEVEL_ZERO)

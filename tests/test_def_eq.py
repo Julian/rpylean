@@ -700,7 +700,7 @@ def test_trace_nested_result_on_own_line():
 
 
 class TestProofArgSkipping(object):
-    """Proof-argument skipping via `TermStore.leaf_prop_mask` during
+    """Proof-argument skipping via `ExprArena.leaf_prop_mask` during
     declaration checking must skip proof arguments once earlier arguments
     match, never skip proposition/type/data arguments, respect universe
     polymorphism, and still reject ill-typed proofs."""

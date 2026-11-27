@@ -663,7 +663,7 @@ class _Block(object):
                         "the type of an inductive may not mention the "
                         "types being declared",
                     )
-                err = tc.ensure_sort(decl_type)
+                err = tc.ensure_sort_expr(decl_type)
                 if err is not None:
                     raise err
         finally:
@@ -678,7 +678,7 @@ class _Block(object):
                 if pending:
                     cur = _instantiate_multi_dag(cur, pending)
                     del pending[:]
-                cur = cur.whnf(self.tc)
+                cur = self.tc.whnf_expr(cur)
             if not isinstance(cur, ForAll):
                 raise self.fail("the type has fewer binders than parameters")
             binder = cur.get_binder()
@@ -986,7 +986,7 @@ class _Block(object):
                     if pending:
                         cur = _instantiate_multi_dag(cur, pending)
                         del pending[:]
-                    cur = cur.whnf(self.tc)
+                    cur = self.tc.whnf_expr(cur)
                 if not isinstance(cur, ForAll):
                     raise self.fail(
                         "%s has fewer binders than parameters"
@@ -998,7 +998,7 @@ class _Block(object):
                         _instantiate_multi_dag(cur.type, pending)
                         if pending else cur.type
                     )
-                    if not self.tc.def_eq(
+                    if not self.tc.def_eq_expr(
                         _consume_type_annotations(
                             dom, self.tc.declarations, self.first,
                         ),
@@ -1010,13 +1010,13 @@ class _Block(object):
                 pending.append(arg)
                 cur = cur.body
             type = _instantiate_multi_dag(cur, pending) if pending else cur
-            type = type.whnf(self.tc)
+            type = self.tc.whnf_expr(type)
             while isinstance(type, ForAll):
                 index = _local_for(
                     type.get_binder(), self.tc.declarations, self.first,
                 )
                 member.indices.append(index)
-                type = _instantiate_dag(type.body, index).whnf(self.tc)
+                type = self.tc.whnf_expr(_instantiate_dag(type.body, index))
             if not isinstance(type, Sort):
                 raise self.fail(
                     "%s is not a family of types" % member.name.str(),
@@ -1112,13 +1112,13 @@ class _Block(object):
                     tc.stage_block = self
                     tc.allowed_levels = self.level_names
                     try:
-                        err = tc.ensure_sort(ctor.decl.type)
+                        err = tc.ensure_sort_expr(ctor.decl.type)
                         if err is not None:
                             raise err
                         if not self.result_level.eq(LEVEL_ZERO):
                             for field in ctor.fields:
                                 assert isinstance(field, FVar)
-                                f_sort = tc.infer_sort(field.binder.type)
+                                f_sort = tc.infer_sort_expr(field.binder.type)
                                 if f_sort is None:
                                     raise self.fail(
                                         "a field of %s is not a type"
@@ -1151,7 +1151,7 @@ class _Block(object):
         """
         tc = self.tc
         xs = []
-        type = type.whnf(tc)
+        type = tc.whnf_expr(type)
         while self.has_occurrence(type):
             if isinstance(type, ForAll):
                 if self.has_occurrence(type.type) and not self.unsafe:
@@ -1168,7 +1168,7 @@ class _Block(object):
                     type.get_binder(), self.tc.declarations, self.first,
                 )
                 xs.append(x)
-                type = _instantiate_dag(type.body, x).whnf(tc)
+                type = tc.whnf_expr(_instantiate_dag(type.body, x))
                 continue
             index = self.valid_app(type)
             if index < 0:
@@ -1216,7 +1216,7 @@ class _Block(object):
         tc = self.tc
         for field in ctor.fields:
             assert isinstance(field, FVar)
-            sort = tc.infer_sort(field.binder.type)
+            sort = tc.infer_sort_expr(field.binder.type)
             if sort is None:
                 raise self.fail(
                     "a field of %s is not a type" % ctor.name.str(),
@@ -1590,7 +1590,7 @@ def check_recursor(kind, type, tc):
             decls, "recursor is wrong about supporting K-like reduction",
         )
     if not alpha_eq(type, expected_type):
-        if tc.infer_sort(type) is None or not tc.def_eq(
+        if tc.infer_sort_expr(type) is None or not tc.def_eq_expr(
             type, expected_type,
         ):
             return InvalidRecursorRule(
@@ -1628,8 +1628,8 @@ def check_recursor(kind, type, tc):
         if substs is not None:
             rhs = rhs.subst_levels(substs)
         if not alpha_eq(rule.rhs, rhs):
-            rhs_type = rule.rhs.infer(tc)
-            if not tc.def_eq(rhs_type, rhs.infer(tc)) or not tc.def_eq(
+            rhs_type = tc.infer_expr(rule.rhs)
+            if not tc.def_eq_expr(rhs_type, tc.infer_expr(rhs)) or not tc.def_eq_expr(
                 rule.rhs, rhs,
             ):
                 return InvalidRecursorRule(
