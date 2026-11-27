@@ -2662,3 +2662,49 @@ class TestJointCheckAndInferExpected(object):
             assert cache.ovf is None
         finally:
             cache.free()
+
+    def test_store_reset_shrinks_oversized_tables(self):
+        from rpylean._machine._ll import _STORE_KEEP_CAP, _WARM_MAX_LEAVES
+        with TermStore(None, capacity=16) as store:
+            # Simulate a large declaration growing cap above _STORE_KEEP_CAP
+            # and resetting with nrecs = _STORE_KEEP_CAP (where n * 8 >= cap).
+            store._free_records()
+            store._alloc_records(_STORE_KEEP_CAP * 2)
+            store.nrecs = _STORE_KEEP_CAP
+            store.napps = _STORE_KEEP_CAP
+            store.reset()
+            assert store.cap == _STORE_KEEP_CAP
+            assert store.app_mask + 1 == _STORE_KEEP_CAP * 2
+
+            # Oversized leaf_cap > _WARM_MAX_LEAVES also shrinks back on reset.
+            store._shrink_leaves(_WARM_MAX_LEAVES * 2)
+            store.nleaves = _WARM_MAX_LEAVES
+            store.reset()
+            assert store.leaf_cap == 16384
+
+    def test_subst_level_fast(self):
+        from rpylean._machine._ll import _subst_level_fast, _subst_lvl_inline
+        from rpylean.objects import LEVEL_ONE, LEVEL_ZERO, LevelParam
+
+        u1 = Name.simple("cu1")
+        u2 = Name.simple("cu2")
+        u3 = Name.simple("cu3")
+        u4 = Name.simple("cu4")
+        p1, p2, p3, p4 = LevelParam(u1), LevelParam(u2), LevelParam(u3), LevelParam(u4)
+        l2 = LEVEL_ONE.succ()
+        l3 = l2.succ()
+        s1 = p1.succ()
+        s2 = p2.succ()
+        s3 = p3.succ()
+        s4 = p4.succ()
+        assert _subst_lvl_inline(p1, [u1], [LEVEL_ZERO], 1) is LEVEL_ZERO
+        assert _subst_lvl_inline(p2, [u1, u2], [LEVEL_ZERO, LEVEL_ONE], 2) is LEVEL_ONE
+        assert _subst_lvl_inline(p3, [u1, u2, u3], [LEVEL_ZERO, LEVEL_ONE, l2], 3) is l2
+        assert _subst_level_fast(s1, [u1], [LEVEL_ZERO]) is LEVEL_ONE
+        assert _subst_level_fast(s1, [u1], [p1]) is s1  # identity preserved
+        assert _subst_level_fast(s2, [u1, u2], [LEVEL_ZERO, LEVEL_ONE]) is l2
+        assert _subst_level_fast(s3, [u1, u2, u3], [LEVEL_ZERO, LEVEL_ONE, l2]) is l3
+        assert _subst_level_fast(
+            s4, [u1, u2, u3, u4], [LEVEL_ZERO, LEVEL_ONE, l2, LEVEL_ZERO],
+        ) is LEVEL_ONE
+        assert p3.subst_levels_lists([u1, u2, u3], [LEVEL_ZERO, LEVEL_ONE, l2]) is l2

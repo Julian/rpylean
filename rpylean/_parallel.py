@@ -404,6 +404,12 @@ def _start_fork_pool(
         raise
     _close_quiet(work_w)
 
+    # Flush the parent's nursery once before forking so child workers do not
+    # each independently promote parent nursery objects or dirty parent
+    # old-gen card-marks / remembered-set headers on their first minor GC.
+    if we_are_translated():
+        rgc.collect(-1)
+
     pids = []
     res_rfds = []
     try:

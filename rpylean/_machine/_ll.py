@@ -278,14 +278,24 @@ def _subst_lvl_inline(lvl, params, clevels, np):
             if lname is params[1]:
                 return clevels[1]
             return lvl
+        if np == 3:
+            if lname is params[0]:
+                return clevels[0]
+            if lname is params[1]:
+                return clevels[1]
+            if lname is params[2]:
+                return clevels[2]
+            return lvl
     return _subst_level_fast(lvl, params, clevels)
 
 
 def _subst_level_fast(lvl, params, clevels):
-    """Fast level substitution for `LevelParam` without virtual dispatch."""
+    """Fast level substitution for `LevelParam` and `LevelSucc(LevelParam)`
+    without virtual dispatch."""
     if not lvl.has_param:
         return lvl
-    if lvl.__class__ is LevelParam:
+    cls = lvl.__class__
+    if cls is LevelParam:
         assert isinstance(lvl, LevelParam)
         lname = lvl.name
         n = len(params)
@@ -297,12 +307,56 @@ def _subst_level_fast(lvl, params, clevels):
             if lname is params[1]:
                 return clevels[1]
             return lvl
+        if n == 3:
+            if lname is params[0]:
+                return clevels[0]
+            if lname is params[1]:
+                return clevels[1]
+            if lname is params[2]:
+                return clevels[2]
+            return lvl
         i = 0
         while i < n:
             if lname is params[i]:
                 return clevels[i]
             i += 1
         return lvl
+    if cls is LevelSucc:
+        assert isinstance(lvl, LevelSucc)
+        par = lvl.parent
+        if par.__class__ is LevelParam:
+            assert isinstance(par, LevelParam)
+            lname = par.name
+            n = len(params)
+            sub = None
+            if n == 1:
+                if lname is params[0]:
+                    sub = clevels[0]
+            elif n == 2:
+                if lname is params[0]:
+                    sub = clevels[0]
+                elif lname is params[1]:
+                    sub = clevels[1]
+            elif n == 3:
+                if lname is params[0]:
+                    sub = clevels[0]
+                elif lname is params[1]:
+                    sub = clevels[1]
+                elif lname is params[2]:
+                    sub = clevels[2]
+            else:
+                i = 0
+                while i < n:
+                    if lname is params[i]:
+                        sub = clevels[i]
+                        break
+                    i += 1
+            if sub is None or sub is par:
+                return lvl
+            sc = sub._succ_cache
+            if sc is not None:
+                return sc
+            return sub.succ()
     return lvl.subst_levels_lists(params, clevels)
 
 

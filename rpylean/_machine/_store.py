@@ -67,6 +67,7 @@ from rpylean._machine._ll import (
     _TABLE_SLOT_MASK,
     _TABLE_TAG_MASK,
     _U32_ARRAY,
+    _WARM_MAX_LEAVES,
     _alloc_i32,
     _alloc_u32,
     _alloc_u32_uninit,
@@ -421,8 +422,8 @@ class TermStore(object):
         keep_cap = _STORE_KEEP_CAP if _STORE_KEEP_CAP >= self.initial_cap else self.initial_cap
         if (self._app_limit == 0
                 or self._other_limit == 0
-                or (self.cap > keep_cap and n * 8 < self.cap)
-                or (self.app_mask + 1 > keep_cap * 2 and self.napps * 8 < self.app_mask + 1)):
+                or self.cap > keep_cap
+                or self.app_mask + 1 > keep_cap * 2):
             self._free_records()
             self._alloc_records(keep_cap)
             self._call_epoch = 1
@@ -451,7 +452,9 @@ class TermStore(object):
             self._subst_stack = _alloc_u32_uninit(4096)
         self._subst_top = 0
         leaves = self.nleaves
-        if self.leaf_cap > 16384 and leaves * 8 < self.leaf_cap:
+        if self.leaf_cap > _WARM_MAX_LEAVES:
+            self._shrink_leaves(16384)
+        elif self.leaf_cap > 16384 and leaves * 8 < self.leaf_cap:
             self._shrink_leaves(2048)
         else:
             _zero_u32(self.leaf_whnf, leaves)

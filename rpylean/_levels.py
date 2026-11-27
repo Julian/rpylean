@@ -707,6 +707,20 @@ class LevelParam(Level):
         n = len(params)
         if n == 1:
             return levels[0] if name is params[0] else self
+        if n == 2:
+            if name is params[0]:
+                return levels[0]
+            if name is params[1]:
+                return levels[1]
+            return self
+        if n == 3:
+            if name is params[0]:
+                return levels[0]
+            if name is params[1]:
+                return levels[1]
+            if name is params[2]:
+                return levels[2]
+            return self
         i = 0
         while i < n:
             if name is params[i]:
