@@ -28,11 +28,15 @@ Typical workflow (`/*rpylean-c*` is gitignored):
   just bench ./rpylean-c-base
 
   # Code-cleanup / refactoring gate (single-threaded -j 1 + parallel -j auto +
-  # COW page-reclaim + JIT/DAG perf-fixture + memory gates):
-  just bench ./rpylean-c-base --refactor-gate
+  # COW page-reclaim + deterministic GC peak/alloc + hardware-counter JIT/COW
+  # perf-fixture + decl-count soundness + icx-skew gates):
+  just bench-gate ./rpylean-c-base
+
+  # Same, filtering out a known pre-existing external arena failure if needed:
+  just bench-gate ./rpylean-c-base --translated-k "not inductive-split-all"
 
   # Fast inner-loop refactor check on the two heaviest non-mathlib corpora:
-  just bench ./rpylean-c-base --only-bench --refactor-gate -c cslib -c navier-stokes-euler --runs 1
+  just bench-gate ./rpylean-c-base --only-bench -c cslib -c navier-stokes-euler --runs 1
 
   # Multi-run interleaved median on selected corpora (or arbitrary .ndjson paths):
   just bench ./rpylean-c-base -c init -c std -c mathlib --runs 3
@@ -91,6 +95,13 @@ RE_JIT_LOOPS = re.compile(r"^Total # of loops:\s*(\d+)", re.M)
 RE_JIT_BRIDGES = re.compile(r"^Total # of bridges:\s*(\d+)", re.M)
 RE_JIT_ABORT = re.compile(r"^abort:[^:]+:\s*(\d+)", re.M)
 RE_JIT_OPT_OPS = re.compile(r"^opt ops:\s*(\d+)", re.M)
+RE_SUMMARY = re.compile(
+    r"summary:\s*(\d+)/(\d+)\s+decls\s+checked(?:,\s*peak\s+(\d+)\s+MB,\s*allocated\s+(\d+)\s+MB)?"
+)
+
+# Conservative estimate of kernel instructions charged per involuntary context
+# switch on macOS arm64 (`ri_instructions`), used to detect icx-masked skew.
+DARWIN_ICX_INST_EST = 9000
 
 STATS_KEYS = (
     "summary:",
@@ -122,6 +133,10 @@ class RunMetrics:
     foot_mib: float | None
     rss_mib: float | None
     summary_lines: list[str]
+    decls_checked: int | None = None
+    decls_total: int | None = None
+    gc_peak_mb: int | None = None
+    gc_alloc_mb: int | None = None
     icx: int | None = None
     reclaims: int | None = None
     jit_loops: int | None = None
@@ -162,6 +177,20 @@ class AggregateMetrics:
         if len(vals) < 2 or not self.median.real_s:
             return None
         return 100.0 * (max(vals) - min(vals)) / self.median.real_s
+
+    @property
+    def user_spread_pct(self) -> float | None:
+        vals = [r.user_s for r in self.runs]
+        if len(vals) < 2 or not self.median.user_s:
+            return None
+        return 100.0 * (max(vals) - min(vals)) / self.median.user_s
+
+    @property
+    def reclaims_spread_pct(self) -> float | None:
+        vals = [r.reclaims for r in self.runs if r.reclaims is not None]
+        if len(vals) < 2 or not self.median.reclaims:
+            return None
+        return 100.0 * (max(vals) - min(vals)) / self.median.reclaims
 
 
 def repo_root() -> Path:
@@ -236,6 +265,20 @@ def _extract_stats(stdout: str, stderr: str) -> list[str]:
     ]
 
 
+def _parse_summary_metrics(
+    summary_lines: list[str],
+) -> tuple[int | None, int | None, int | None, int | None]:
+    for line in summary_lines:
+        m = RE_SUMMARY.search(line)
+        if m:
+            checked = int(m.group(1))
+            total = int(m.group(2))
+            gc_peak = int(m.group(3)) if m.group(3) is not None else None
+            gc_alloc = int(m.group(4)) if m.group(4) is not None else None
+            return checked, total, gc_peak, gc_alloc
+    return None, None, None, None
+
+
 def _grow_stack_preexec() -> None:
     try:
         soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
@@ -306,6 +349,8 @@ def _run_darwin(
         m_icx = RE_DARWIN_ICX.search(err)
         m_recl = RE_DARWIN_RECLAIMS.search(err)
         jl, jb, ja, jc, jo = _parse_jit_summary(jit_log) if jit_log else (None, None, None, None, None)
+        summary_lines = _extract_stats(r.stdout, err)
+        dc, dt, gp, ga = _parse_summary_metrics(summary_lines)
         return RunMetrics(
             real_s=float(m_time.group(1)),
             user_s=float(m_time.group(2)),
@@ -314,7 +359,11 @@ def _run_darwin(
             cyc=int(m_cyc.group(1)) if m_cyc else None,
             foot_mib=int(m_foot.group(1)) / (1024 * 1024) if m_foot else None,
             rss_mib=int(m_rss.group(1)) / (1024 * 1024) if m_rss else None,
-            summary_lines=_extract_stats(r.stdout, err),
+            summary_lines=summary_lines,
+            decls_checked=dc,
+            decls_total=dt,
+            gc_peak_mb=gp,
+            gc_alloc_mb=ga,
             icx=int(m_icx.group(1)) if m_icx else None,
             reclaims=int(m_recl.group(1)) if m_recl else None,
             jit_loops=jl,
@@ -365,6 +414,8 @@ def _run_linux(
             m_user = RE_LINUX_PERF_USER.search(err)
             m_sys = RE_LINUX_PERF_SYS.search(err)
             jl, jb, ja, jc, jo = _parse_jit_summary(jit_log) if jit_log else (None, None, None, None, None)
+            summary_lines = _extract_stats(r.stdout, err)
+            dc, dt, gp, ga = _parse_summary_metrics(summary_lines)
             return RunMetrics(
                 real_s=float(m_real.group(1)) if m_real else 0.0,
                 user_s=float(m_user.group(1)) if m_user else 0.0,
@@ -373,7 +424,11 @@ def _run_linux(
                 cyc=int(m_cyc.group(1).replace(",", "")) if m_cyc else None,
                 foot_mib=None,
                 rss_mib=None,
-                summary_lines=_extract_stats(r.stdout, err),
+                summary_lines=summary_lines,
+                decls_checked=dc,
+                decls_total=dt,
+                gc_peak_mb=gp,
+                gc_alloc_mb=ga,
                 jit_loops=jl,
                 jit_bridges=jb,
                 jit_aborts=ja,
@@ -401,6 +456,8 @@ def _run_linux(
         m_icx = RE_LINUX_ICX.search(r.stderr)
         m_recl = RE_LINUX_MINFLT.search(r.stderr)
         jl, jb, ja, jc, jo = _parse_jit_summary(jit_log) if jit_log else (None, None, None, None, None)
+        summary_lines = _extract_stats(r.stdout, r.stderr)
+        dc, dt, gp, ga = _parse_summary_metrics(summary_lines)
         return RunMetrics(
             real_s=real_s,
             user_s=real_s,
@@ -409,7 +466,11 @@ def _run_linux(
             cyc=None,
             foot_mib=None,
             rss_mib=int(m_rss.group(1)) / 1024.0 if m_rss else None,
-            summary_lines=_extract_stats(r.stdout, r.stderr),
+            summary_lines=summary_lines,
+            decls_checked=dc,
+            decls_total=dt,
+            gc_peak_mb=gp,
+            gc_alloc_mb=ga,
             icx=int(m_icx.group(1)) if m_icx else None,
             reclaims=int(m_recl.group(1)) if m_recl else None,
             jit_loops=jl,
@@ -476,6 +537,10 @@ def aggregate(runs: list[RunMetrics]) -> AggregateMetrics:
     cycs = [r.cyc for r in runs if r.cyc is not None]
     foots = [r.foot_mib for r in runs if r.foot_mib is not None]
     rsss = [r.rss_mib for r in runs if r.rss_mib is not None]
+    dchecked = [r.decls_checked for r in runs if r.decls_checked is not None]
+    dtotal = [r.decls_total for r in runs if r.decls_total is not None]
+    gc_peaks = [r.gc_peak_mb for r in runs if r.gc_peak_mb is not None]
+    gc_allocs = [r.gc_alloc_mb for r in runs if r.gc_alloc_mb is not None]
     icxs = [r.icx for r in runs if r.icx is not None]
     recls = [r.reclaims for r in runs if r.reclaims is not None]
     jloops = [r.jit_loops for r in runs if r.jit_loops is not None]
@@ -492,6 +557,10 @@ def aggregate(runs: list[RunMetrics]) -> AggregateMetrics:
         foot_mib=statistics.median(foots) if foots else None,
         rss_mib=statistics.median(rsss) if rsss else None,
         summary_lines=runs[-1].summary_lines,
+        decls_checked=min(dchecked) if dchecked else None,
+        decls_total=max(dtotal) if dtotal else None,
+        gc_peak_mb=int(statistics.median(gc_peaks)) if gc_peaks else None,
+        gc_alloc_mb=int(statistics.median(gc_allocs)) if gc_allocs else None,
         icx=int(statistics.median(icxs)) if icxs else None,
         reclaims=int(statistics.median(recls)) if recls else None,
         jit_loops=int(statistics.median(jloops)) if jloops else None,
@@ -503,26 +572,168 @@ def aggregate(runs: list[RunMetrics]) -> AggregateMetrics:
     return AggregateMetrics(median=med, runs=runs)
 
 
+def _check_decl_counts(
+    prefix: str, old: RunMetrics, new: RunMetrics, regressions: list[str]
+) -> None:
+    if old.decls_checked is not None or new.decls_checked is not None:
+        if old.decls_checked != new.decls_checked or old.decls_total != new.decls_total:
+            regressions.append(
+                f"{prefix}: decl count mismatch "
+                f"{old.decls_checked}/{old.decls_total} -> {new.decls_checked}/{new.decls_total}"
+            )
+        elif (
+            new.decls_checked is not None
+            and new.decls_total is not None
+            and new.decls_checked != new.decls_total
+        ):
+            regressions.append(
+                f"{prefix}: incomplete check ({new.decls_checked}/{new.decls_total} decls)"
+            )
+
+
+def _check_gc_stats(
+    prefix: str,
+    old: RunMetrics,
+    new: RunMetrics,
+    regressions: list[str],
+    max_gc_peak_reg: float | None,
+    max_gc_alloc_reg: float | None,
+    *,
+    abs_floor_mb: int = 2,
+    require_present: bool = False,
+) -> None:
+    if require_present and old.gc_peak_mb is not None and new.gc_peak_mb is None:
+        regressions.append(f"{prefix}: missing GC peak/allocated summary stats in candidate")
+        return
+    if max_gc_peak_reg is not None and old.gc_peak_mb is not None and new.gc_peak_mb is not None:
+        abs_p = new.gc_peak_mb - old.gc_peak_mb
+        dp = pct_delta(float(old.gc_peak_mb), float(new.gc_peak_mb))
+        if abs_p > abs_floor_mb and dp > max_gc_peak_reg:
+            regressions.append(
+                f"{prefix}: GC peak regressed {old.gc_peak_mb} -> {new.gc_peak_mb} MB "
+                f"({dp:+.2f}%, limit {max_gc_peak_reg:+.2f}% / +{abs_floor_mb} MB)"
+            )
+    if max_gc_alloc_reg is not None and old.gc_alloc_mb is not None and new.gc_alloc_mb is not None:
+        abs_a = new.gc_alloc_mb - old.gc_alloc_mb
+        da = pct_delta(float(old.gc_alloc_mb), float(new.gc_alloc_mb))
+        if abs_a > abs_floor_mb and da > max_gc_alloc_reg:
+            regressions.append(
+                f"{prefix}: GC allocated regressed {old.gc_alloc_mb} -> {new.gc_alloc_mb} MB "
+                f"({da:+.2f}%, limit {max_gc_alloc_reg:+.2f}% / +{abs_floor_mb} MB)"
+            )
+
+
+def _check_jit_invariants(
+    prefix: str,
+    old: RunMetrics,
+    new: RunMetrics,
+    regressions: list[str],
+    *,
+    max_opt_ops_reg: float = 15.0,
+    min_opt_ops_for_gate: int = 1000,
+) -> None:
+    old_loops = old.jit_loops or 0
+    new_loops = new.jit_loops or 0
+    old_bridges = old.jit_bridges or 0
+    new_bridges = new.jit_bridges or 0
+    old_aborts = old.jit_aborts or 0
+    new_aborts = new.jit_aborts or 0
+    old_ops = old.jit_opt_ops or 0
+    new_ops = new.jit_opt_ops or 0
+
+    if old_loops > 0 and new_loops == 0:
+        regressions.append(f"{prefix}: JIT loops dropped from {old_loops} to 0")
+    if old.jit_aborts is not None and new.jit_aborts is not None and new_aborts > old_aborts:
+        regressions.append(f"{prefix}: JIT aborts increased {old_aborts} -> {new_aborts}")
+    if old_loops > 0:
+        bridge_limit = old_bridges + max(4, int(old_bridges * 0.25))
+        if new_bridges > bridge_limit:
+            regressions.append(
+                f"{prefix}: JIT bridges regressed {old_bridges} -> {new_bridges} "
+                f"(limit {bridge_limit})"
+            )
+    if old_ops >= min_opt_ops_for_gate and new_ops > 0:
+        dops = pct_delta(float(old_ops), float(new_ops))
+        if dops > max_opt_ops_reg:
+            regressions.append(
+                f"{prefix}: JIT opt_ops bloated {old_ops} -> {new_ops} "
+                f"({dops:+.1f}%, limit +{max_opt_ops_reg:.0f}%)"
+            )
+
+
+def _fmt_jit_cell(old: RunMetrics, new: RunMetrics) -> str:
+    if new.jit_loops is None:
+        return "n/a"
+    ms = int(round((new.jit_compile_s or 0.0) * 1000))
+    show_ab = (old.jit_aborts or 0) > 0 or (new.jit_aborts or 0) > 0
+
+    def _tok(m: RunMetrics) -> str:
+        base = f"{m.jit_loops}/{m.jit_bridges}"
+        if show_ab:
+            base += f"/{m.jit_aborts or 0}Ab"
+        return base
+
+    new_tok = _tok(new)
+    if old.jit_loops is not None and _tok(old) != new_tok:
+        return f"{_tok(old)}->{new_tok} ({ms}ms)"
+    return f"{new_tok} ({ms}ms)"
+
+
+def style_gc_delta(old_p: int | None, new_p: int | None, old_a: int | None, new_a: int | None) -> str:
+    if old_p is None or new_p is None or old_a is None or new_a is None:
+        return "n/a"
+    dp = new_p - old_p
+    da = new_a - old_a
+    text = f"{dp:+d}/{da:+d}MB"
+    if dp >= 3 or da >= 3:
+        return f"[red]{text}[/red]"
+    if dp <= -3 or da <= -3:
+        return f"[green]{text}[/green]"
+    return f"[dim]{text}[/dim]"
+
+
 def run_perf_fixtures(
     binary: Path,
     tests_dir: Path | None,
     baseline: Path | None = None,
     check_cow_perf: bool = False,
-) -> list[str]:
+    jit_runs: int = 3,
+) -> tuple[list[str], dict[str, dict[str, object]]]:
     if tests_dir is None:
         console.print("[yellow]WARNING:[/yellow] arena tests dir not found; skipping perf fixtures.")
-        return []
+        return [], {}
     perf_files = sorted(glob.glob(str(tests_dir / "perf" / "*.ndjson")))
     if not perf_files:
         console.print(f"[yellow]WARNING:[/yellow] no perf fixtures under {tests_dir / 'perf'}")
-        return []
+        return [], {}
     jit_notes: list[str] = []
     regressions: list[str] = []
+    jit_perf_data: dict[str, dict[str, object]] = {}
     cand_has_jobs = binary_supports_jobs(binary)
     base_has_jobs = binary_supports_jobs(baseline) if baseline is not None else False
+    old_j1: tuple[str, ...] = ("-j", "1") if base_has_jobs else ()
+    new_j1: tuple[str, ...] = ("-j", "1") if cand_has_jobs else ()
+
+    jit_table: Table | None = None
+    if baseline is not None:
+        jit_table = Table(
+            title=f"JIT Perf Fixtures: {baseline.name} -> {binary.name} (median of {jit_runs} interleaved -j 1 runs)",
+            box=box.SIMPLE_HEAVY,
+        )
+        jit_table.add_column("fixture", style="bold", no_wrap=True)
+        jit_table.add_column("inst", justify="right", no_wrap=True)
+        jit_table.add_column("inst Δ", justify="right", no_wrap=True)
+        jit_table.add_column("wall (s)", justify="right", no_wrap=True)
+        jit_table.add_column("JIT L/B", justify="right", no_wrap=True)
+        jit_table.add_column("opt_ops", justify="right", no_wrap=True)
+        jit_table.add_column("gc P/A Δ", justify="right", no_wrap=True)
+        if check_cow_perf and cand_has_jobs:
+            jit_table.add_column("-j 4 wall", justify="right", no_wrap=True)
+
     for f in perf_files:
         base = os.path.basename(f)
         expect = 1 if base.startswith("refute-") else 0
+        # Bare invocation (without RPYLEAN_STACK_GROWN) exercises rstack re-exec and defaults.
         t0 = time.perf_counter()
         r = subprocess.run([str(binary), "check", f], capture_output=True)
         dt = time.perf_counter() - t0
@@ -532,19 +743,105 @@ def run_perf_fixtures(
                 f"PERF FIXTURE FAIL {base}: rc={r.returncode} expected={expect}\n{msg}"
             )
         if base in JIT_PERF_FIXTURES:
-            note = f"{base[:-7]}={dt:.2f}s"
-            if baseline is not None:
-                bt0 = time.perf_counter()
-                br = subprocess.run([str(baseline), "check", f], capture_output=True)
-                bdt = time.perf_counter() - bt0
-                if br.returncode == expect:
-                    note = f"{base[:-7]}={bdt:.2f}s->{dt:.2f}s"
-                    limit = max(bdt * 1.5, bdt + 0.15)
-                    if dt > limit:
+            stem = base[:-7]
+            note = f"{stem}={dt:.2f}s"
+            fpath = Path(f)
+            j4_cell = "n/a"
+            if baseline is not None and expect == 0:
+                old_runs: list[RunMetrics] = []
+                new_runs: list[RunMetrics] = []
+                for i in range(jit_runs):
+                    if i % 2 == 0:
+                        old_runs.append(run_one(baseline.name, baseline, stem, fpath, extra=old_j1, quiet=True, track_jit=True))
+                        new_runs.append(run_one(binary.name, binary, stem, fpath, extra=new_j1, quiet=True, track_jit=True))
+                    else:
+                        new_runs.append(run_one(binary.name, binary, stem, fpath, extra=new_j1, quiet=True, track_jit=True))
+                        old_runs.append(run_one(baseline.name, baseline, stem, fpath, extra=old_j1, quiet=True, track_jit=True))
+                old_agg = aggregate(old_runs)
+                new_agg = aggregate(new_runs)
+                om = old_agg.median
+                nm = new_agg.median
+                prefix = f"perf/{base}"
+                _check_decl_counts(prefix, om, nm, regressions)
+                _check_jit_invariants(prefix, om, nm, regressions, max_opt_ops_reg=15.0, min_opt_ops_for_gate=500)
+                _check_gc_stats(
+                    prefix, om, nm, regressions,
+                    max_gc_peak_reg=5.0, max_gc_alloc_reg=5.0,
+                    abs_floor_mb=4, require_present=True,
+                )
+                if om.inst is not None and nm.inst is not None:
+                    di = pct_delta(float(om.inst), float(nm.inst))
+                    inst_str = (
+                        f"{om.inst / 1e9:4.2f}->{nm.inst / 1e9:4.2f}G"
+                        if max(om.inst, nm.inst) >= 1_000_000_000
+                        else f"{om.inst / 1e6:5.1f}->{nm.inst / 1e6:5.1f}M"
+                    )
+                    inst_d = style_delta(di, deadband=1.0)
+                    if om.inst >= 500_000_000:
+                        if di > 2.5:
+                            regressions.append(
+                                f"{prefix}: JIT instructions regressed {om.inst / 1e9:.2f}G -> "
+                                f"{nm.inst / 1e9:.2f}G ({di:+.2f}%, limit +2.50%)"
+                            )
+                    elif di > 5.0 and (nm.inst - om.inst) > 25_000_000:
                         regressions.append(
-                            f"perf/{base}: wall regressed {bdt:.2f}s -> {dt:.2f}s (limit {limit:.2f}s)"
+                            f"{prefix}: JIT instructions regressed {om.inst / 1e6:.1f}M -> "
+                            f"{nm.inst / 1e6:.1f}M ({di:+.2f}%, limit +5.00% / +25M)"
                         )
-            if check_cow_perf and cand_has_jobs:
+                else:
+                    inst_str, inst_d = "n/a", "n/a"
+
+                wall_limit = max(om.real_s * 1.5, om.real_s + 0.15)
+                if nm.real_s > wall_limit:
+                    regressions.append(
+                        f"{prefix}: wall regressed {om.real_s:.2f}s -> {nm.real_s:.2f}s (limit {wall_limit:.2f}s)"
+                    )
+                note = f"{stem}={om.real_s:.2f}s->{nm.real_s:.2f}s"
+                ops_str = (
+                    f"{om.jit_opt_ops}->{nm.jit_opt_ops}"
+                    if om.jit_opt_ops is not None and nm.jit_opt_ops is not None
+                    else "n/a"
+                )
+                gc_str = style_gc_delta(om.gc_peak_mb, nm.gc_peak_mb, om.gc_alloc_mb, nm.gc_alloc_mb)
+                jit_perf_data[base] = {"baseline": asdict(om), "candidate": asdict(nm)}
+
+                if check_cow_perf and cand_has_jobs:
+                    ct0 = time.perf_counter()
+                    cr = subprocess.run([str(binary), "check", "-j", "4", f], capture_output=True)
+                    cdt = time.perf_counter() - ct0
+                    if cr.returncode != expect:
+                        msg = cr.stderr.decode("utf-8", "replace")[:400]
+                        raise click.ClickException(
+                            f"PERF FIXTURE FAIL (-j 4) {base}: rc={cr.returncode} expected={expect}\n{msg}"
+                        )
+                    cow_ref = nm.real_s
+                    if base_has_jobs:
+                        bt0 = time.perf_counter()
+                        br = subprocess.run([str(baseline), "check", "-j", "4", f], capture_output=True)
+                        if br.returncode == expect:
+                            cow_ref = time.perf_counter() - bt0
+                    cow_limit = max(cow_ref * 1.6, cow_ref + 0.20)
+                    if cdt > cow_limit:
+                        regressions.append(
+                            f"{prefix} (-j 4 COW): wall regressed {cow_ref:.2f}s -> {cdt:.2f}s (limit {cow_limit:.2f}s)"
+                        )
+                    j4_cell = f"{cow_ref:.2f}->{cdt:.2f}"
+                    note += f" (j4:{cdt:.2f}s)"
+
+                assert jit_table is not None
+                row = [
+                    stem,
+                    inst_str,
+                    inst_d,
+                    f"{om.real_s:.2f}->{nm.real_s:.2f}",
+                    _fmt_jit_cell(om, nm),
+                    ops_str,
+                    gc_str,
+                ]
+                if check_cow_perf and cand_has_jobs:
+                    row.append(j4_cell)
+                jit_table.add_row(*row)
+            elif check_cow_perf and cand_has_jobs:
                 ct0 = time.perf_counter()
                 cr = subprocess.run([str(binary), "check", "-j", "4", f], capture_output=True)
                 cdt = time.perf_counter() - ct0
@@ -553,25 +850,21 @@ def run_perf_fixtures(
                     raise click.ClickException(
                         f"PERF FIXTURE FAIL (-j 4) {base}: rc={cr.returncode} expected={expect}\n{msg}"
                     )
-                cow_ref = dt
-                if baseline is not None and base_has_jobs:
-                    bt0 = time.perf_counter()
-                    br = subprocess.run([str(baseline), "check", "-j", "4", f], capture_output=True)
-                    if br.returncode == expect:
-                        cow_ref = time.perf_counter() - bt0
-                cow_limit = max(cow_ref * 1.6, cow_ref + 0.20)
+                cow_limit = max(dt * 1.6, dt + 0.20)
                 if cdt > cow_limit:
                     regressions.append(
-                        f"perf/{base} (-j 4 COW): wall regressed {cow_ref:.2f}s -> {cdt:.2f}s (limit {cow_limit:.2f}s)"
+                        f"perf/{base} (-j 4 COW): wall regressed {dt:.2f}s -> {cdt:.2f}s (limit {cow_limit:.2f}s)"
                     )
                 note += f" (j4:{cdt:.2f}s)"
             jit_notes.append(note)
     extra_note = f"  [dim]({', '.join(jit_notes)})[/dim]" if jit_notes else ""
     console.print(f"[green]Perf fixtures:[/green] {len(perf_files)}/{len(perf_files)} PASSED{extra_note}")
-    return regressions
+    if jit_table is not None and jit_table.row_count > 0:
+        console.print(jit_table)
+    return regressions, jit_perf_data
 
 
-def run_translated_tests(candidate: Path) -> None:
+def run_translated_tests(candidate: Path, translated_k: str | None = None) -> None:
     root = repo_root()
     default_bin = (root / "rpylean-c").resolve()
     if candidate.resolve() != default_bin:
@@ -579,8 +872,11 @@ def run_translated_tests(candidate: Path) -> None:
             f"[yellow]NOTE:[/yellow] `translated-tests/` invokes {default_bin}; "
             f"ensure it matches {candidate}."
         )
+    pytest_args = ["translated-tests/"]
+    if translated_k:
+        pytest_args.extend(["-k", translated_k])
     if shutil.which("just"):
-        r = subprocess.run(["just", "test-translated"], cwd=str(root))
+        r = subprocess.run(["just", "test-translated", *pytest_args], cwd=str(root))
         if r.returncode != 0:
             raise SystemExit(r.returncode)
         return
@@ -593,7 +889,7 @@ def run_translated_tests(candidate: Path) -> None:
     env = os.environ.copy()
     env["PYTHONPATH"] = f"{pypy_checkout}:{root}"
     r = subprocess.run(
-        [os.environ.get("PYPY", "pypy"), f"{pypy_checkout}/pytest.py", "translated-tests/"],
+        [os.environ.get("PYPY", "pypy"), f"{pypy_checkout}/pytest.py", *pytest_args],
         cwd=str(root),
         env=env,
     )
@@ -651,6 +947,10 @@ def render_summary(
     max_wall_reg: float | None = None,
     max_user_reg: float | None = None,
     max_reclaims_reg: float | None = None,
+    max_gc_peak_reg: float | None = None,
+    max_gc_alloc_reg: float | None = None,
+    gc_abs_floor_mb: int = 2,
+    require_gc_present: bool = False,
     check_jit_drop: bool = False,
     parallel_mode: bool = False,
     title_suffix: str = "",
@@ -672,6 +972,12 @@ def render_summary(
         table.add_column("reclaims", justify="right", no_wrap=True)
         table.add_column("recl Δ", justify="right", no_wrap=True)
         table.add_column("foot Δ", justify="right", no_wrap=True)
+        has_pgc = any(
+            (o.median.gc_peak_mb is not None and n.median.gc_peak_mb is not None)
+            for o, n in results.values()
+        )
+        if has_pgc:
+            table.add_column("gc P/A Δ", justify="right", no_wrap=True)
         if runs > 1:
             table.add_column("wall spread", justify="right", no_wrap=True)
 
@@ -682,6 +988,17 @@ def render_summary(
         for corpus, (old_agg, new_agg) in results.items():
             old = old_agg.median
             new = new_agg.median
+            _check_decl_counts(f"{corpus} (parallel)", old, new, regressions)
+            _check_gc_stats(
+                f"{corpus} (parallel)",
+                old,
+                new,
+                regressions,
+                max_gc_peak_reg,
+                max_gc_alloc_reg,
+                abs_floor_mb=gc_abs_floor_mb,
+                require_present=require_gc_present,
+            )
 
             dw = pct_delta(old.real_s, new.real_s)
             wall_str = f"{old.real_s:5.2f} -> {new.real_s:5.2f}"
@@ -689,7 +1006,7 @@ def render_summary(
             wall_pairs.append((old.real_s, new.real_s))
             if max_wall_reg is not None and dw > max_wall_reg:
                 regressions.append(
-                    f"{corpus} [parallel]: wall regressed {dw:+.2f}% (limit {max_wall_reg:+.2f}%)"
+                    f"{corpus} (parallel): wall regressed {dw:+.2f}% (limit {max_wall_reg:+.2f}%)"
                 )
 
             du = pct_delta(old.user_s, new.user_s)
@@ -698,7 +1015,7 @@ def render_summary(
             user_pairs.append((old.user_s, new.user_s))
             if max_user_reg is not None and du > max_user_reg:
                 regressions.append(
-                    f"{corpus} [parallel]: user CPU regressed {du:+.2f}% (limit {max_user_reg:+.2f}%)"
+                    f"{corpus} (parallel): user CPU regressed {du:+.2f}% (limit {max_user_reg:+.2f}%)"
                 )
 
             sys_str = f"{old.sys_s:4.2f} -> {new.sys_s:4.2f}"
@@ -710,7 +1027,7 @@ def render_summary(
                 recl_pairs.append((float(old.reclaims), float(new.reclaims)))
                 if max_reclaims_reg is not None and dr > max_reclaims_reg:
                     regressions.append(
-                        f"{corpus} [parallel]: page reclaims (COW) regressed {dr:+.2f}% (limit {max_reclaims_reg:+.2f}%)"
+                        f"{corpus} (parallel): page reclaims (COW) regressed {dr:+.2f}% (limit {max_reclaims_reg:+.2f}%)"
                     )
             else:
                 recl_str, recl_d = "n/a", "n/a"
@@ -720,19 +1037,21 @@ def render_summary(
                 foot_d = style_mib_delta(df)
                 if max_foot_reg is not None and df > max_foot_reg:
                     regressions.append(
-                        f"{corpus} [parallel]: peak footprint regressed {df:+.1f} MiB (limit {max_foot_reg:+.1f} MiB)"
+                        f"{corpus} (parallel): peak footprint regressed {df:+.1f} MiB (limit {max_foot_reg:+.1f} MiB)"
                     )
             elif old.rss_mib is not None and new.rss_mib is not None:
                 df = new.rss_mib - old.rss_mib
                 foot_d = style_mib_delta(df)
                 if max_foot_reg is not None and df > max_foot_reg:
                     regressions.append(
-                        f"{corpus} [parallel]: max RSS regressed {df:+.1f} MiB (limit {max_foot_reg:+.1f} MiB)"
+                        f"{corpus} (parallel): max RSS regressed {df:+.1f} MiB (limit {max_foot_reg:+.1f} MiB)"
                     )
             else:
                 foot_d = "n/a"
 
             row = [corpus, wall_str, wall_d, user_str, user_d, sys_str, recl_str, recl_d, foot_d]
+            if has_pgc:
+                row.append(style_gc_delta(old.gc_peak_mb, new.gc_peak_mb, old.gc_alloc_mb, new.gc_alloc_mb))
             if runs > 1:
                 s_old = old_agg.wall_spread_pct
                 s_new = new_agg.wall_spread_pct
@@ -760,6 +1079,20 @@ def render_summary(
                 f"[yellow]NOISE WARNING:[/yellow] high parallel wall spread (>10%) on "
                 f"{', '.join(noisy)} — re-run on a quieter host if wall gate is borderline."
             )
+        noisy_ur = [
+            c for c, (o, n) in results.items()
+            if max(
+                o.user_spread_pct or 0.0,
+                n.user_spread_pct or 0.0,
+                o.reclaims_spread_pct or 0.0,
+                n.reclaims_spread_pct or 0.0,
+            ) > 3.0
+        ]
+        if noisy_ur:
+            console.print(
+                f"[yellow]NOISE WARNING:[/yellow] high parallel user/reclaim spread (>3%) on "
+                f"{', '.join(noisy_ur)} — verify on a quieter host if borderline."
+            )
         return regressions
 
     table.add_column("inst (G)", justify="right", no_wrap=True)
@@ -770,6 +1103,12 @@ def render_summary(
     table.add_column("wall Δ", justify="right", no_wrap=True)
     table.add_column("IPC", justify="right", no_wrap=True)
     table.add_column("foot Δ", justify="right", no_wrap=True)
+    has_gc = any(
+        (o.median.gc_peak_mb is not None and n.median.gc_peak_mb is not None)
+        for o, n in results.values()
+    )
+    if has_gc:
+        table.add_column("gc P/A Δ", justify="right", no_wrap=True)
     has_jit = any(
         (n.median.jit_loops or 0) > 0 or (o.median.jit_loops or 0) > 0
         for o, n in results.values()
@@ -782,10 +1121,22 @@ def render_summary(
     inst_pairs: list[tuple[float, float]] = []
     cyc_pairs: list[tuple[float, float]] = []
     wall_pairs = []
+    icx_warnings: list[str] = []
 
     for corpus, (old_agg, new_agg) in results.items():
         old = old_agg.median
         new = new_agg.median
+        _check_decl_counts(corpus, old, new, regressions)
+        _check_gc_stats(
+            corpus,
+            old,
+            new,
+            regressions,
+            max_gc_peak_reg,
+            max_gc_alloc_reg,
+            abs_floor_mb=gc_abs_floor_mb,
+            require_present=require_gc_present,
+        )
 
         if old.inst is not None and new.inst is not None:
             di = pct_delta(old.inst, new.inst)
@@ -796,6 +1147,33 @@ def render_summary(
                 regressions.append(
                     f"{corpus}: instructions regressed {di:+.2f}% (limit {max_inst_reg:+.2f}%)"
                 )
+            if (
+                platform.system() == "Darwin"
+                and old.icx is not None
+                and new.icx is not None
+                and old.inst > 0
+            ):
+                icx_diff = old.icx - new.icx
+                skew_pct = 100.0 * abs(icx_diff) * DARWIN_ICX_INST_EST / old.inst
+                if skew_pct >= 0.4:
+                    adj_old = old.inst - DARWIN_ICX_INST_EST * old.icx
+                    adj_new = new.inst - DARWIN_ICX_INST_EST * new.icx
+                    if adj_old > 0 and adj_new > 0:
+                        adj_di = pct_delta(float(adj_old), float(adj_new))
+                        icx_warnings.append(
+                            f"{corpus} (icx {old.icx}->{new.icx}, raw {di:+.2f}%, est. user {adj_di:+.2f}%)"
+                        )
+                        if (
+                            icx_diff > 0
+                            and max_inst_reg is not None
+                            and di <= max_inst_reg
+                            and adj_di > max_inst_reg + 0.25
+                        ):
+                            regressions.append(
+                                f"{corpus}: icx-skewed instructions may mask regression "
+                                f"(raw {di:+.2f}%, icx {old.icx}->{new.icx}, est. user {adj_di:+.2f}% > "
+                                f"{max_inst_reg + 0.25:+.2f}%) — re-run on a quieter host"
+                            )
         else:
             inst_str, inst_d = "n/a", "n/a"
 
@@ -854,21 +1232,14 @@ def render_summary(
         else:
             foot_d = "n/a"
 
-        if check_jit_drop and (old.jit_loops or 0) > 0 and (new.jit_loops or 0) == 0:
-            regressions.append(
-                f"{corpus}: JIT loops dropped from {old.jit_loops} to 0"
-            )
+        if check_jit_drop:
+            _check_jit_invariants(corpus, old, new, regressions)
 
         row = [corpus, inst_str, inst_d, cyc_str, cyc_d, wall_str, wall_d, ipc_str, foot_d]
+        if has_gc:
+            row.append(style_gc_delta(old.gc_peak_mb, new.gc_peak_mb, old.gc_alloc_mb, new.gc_alloc_mb))
         if has_jit:
-            if new.jit_loops is not None:
-                ms = int(round((new.jit_compile_s or 0.0) * 1000))
-                if old.jit_loops is not None and (old.jit_loops != new.jit_loops or old.jit_bridges != new.jit_bridges):
-                    row.append(f"{old.jit_loops}/{old.jit_bridges}->{new.jit_loops}/{new.jit_bridges} ({ms}ms)")
-                else:
-                    row.append(f"{new.jit_loops}/{new.jit_bridges} ({ms}ms)")
-            else:
-                row.append("n/a")
+            row.append(_fmt_jit_cell(old, new))
         if runs > 1:
             s_old = old_agg.cyc_spread_pct
             s_new = new_agg.cyc_spread_pct
@@ -887,6 +1258,21 @@ def render_summary(
     table.columns[6].footer = style_delta(gw, deadband=0.5) if gw is not None else "n/a"
     console.print()
     console.print(table)
+    noisy_inst = [
+        f"{c} ({max(o.inst_spread_pct or 0.0, n.inst_spread_pct or 0.0):.1f}%)"
+        for c, (o, n) in results.items()
+        if max(o.inst_spread_pct or 0.0, n.inst_spread_pct or 0.0) > 1.0
+    ]
+    if noisy_inst:
+        console.print(
+            f"[yellow]NOISE WARNING:[/yellow] high instruction spread (>1.0%) on "
+            f"{', '.join(noisy_inst)} — host load/preemption affecting counters; re-run on a quieter host."
+        )
+    if icx_warnings:
+        console.print(
+            f"[yellow]ICX SKEW WARNING:[/yellow] preemption divergence (>0.4% inst bias) on "
+            f"{', '.join(icx_warnings)}."
+        )
     noisy = [
         c for c, (o, n) in results.items()
         if max(o.cyc_spread_pct or 0.0, n.cyc_spread_pct or 0.0) > 5.0
@@ -963,6 +1349,12 @@ def render_summary(
     help="Skip `translated-tests/` pytest suite.",
 )
 @click.option(
+    "--translated-k",
+    default=None,
+    metavar="EXPR",
+    help="Optional pytest `-k` filter forwarded to `translated-tests/`.",
+)
+@click.option(
     "--only-bench",
     is_flag=True,
     help="Shorthand for `--skip-perf --skip-translated`.",
@@ -977,7 +1369,8 @@ def render_summary(
     is_flag=True,
     help=(
         "Full cleanup/refactoring regression gate: 3 interleaved runs (median), strict -j 1 "
-        "inst/cyc/foot/JIT gates, perf/ JIT+COW timing guards, and -j auto COW/parallel gates."
+        "inst/cyc/GC peak+alloc/foot/JIT/decl-count gates, hardware-counter JIT+COW perf/ guards, "
+        "icx-skew checks, and -j auto COW/parallel gates."
     ),
 )
 @click.option(
@@ -1033,6 +1426,20 @@ def render_summary(
     help="Exit 2 if any corpus regresses peak memory footprint by more than MIB MiB.",
 )
 @click.option(
+    "--max-gc-peak-regression",
+    type=float,
+    default=None,
+    metavar="PCT",
+    help="Exit 2 if any corpus regresses deterministic GC peak MB by more than PCT% (with >2 MB floor).",
+)
+@click.option(
+    "--max-gc-alloc-regression",
+    type=float,
+    default=None,
+    metavar="PCT",
+    help="Exit 2 if any corpus regresses deterministic GC allocated MB by more than PCT% (with >2 MB floor).",
+)
+@click.option(
     "--json",
     "json_out",
     type=click.Path(dir_okay=False, path_type=Path),
@@ -1051,6 +1458,7 @@ def main(
     warmup: bool,
     skip_perf: bool,
     skip_translated: bool,
+    translated_k: str | None,
     only_bench: bool,
     parallel_check: bool,
     refactor_gate: bool,
@@ -1062,6 +1470,8 @@ def main(
     max_user_regression: float | None,
     max_reclaims_regression: float | None,
     max_foot_regression: float | None,
+    max_gc_peak_regression: float | None,
+    max_gc_alloc_regression: float | None,
     json_out: Path | None,
 ) -> None:
     """Run soundness checks and sequential A/B benchmarks on rpylean-c.
@@ -1091,6 +1501,10 @@ def main(
             max_cyc_regression = 2.0
         if max_foot_regression is None:
             max_foot_regression = 16.0
+        if max_gc_peak_regression is None:
+            max_gc_peak_regression = 1.0
+        if max_gc_alloc_regression is None:
+            max_gc_alloc_regression = 1.0
         if jobs == "1":
             parallel_check = True
 
@@ -1129,18 +1543,37 @@ def main(
         skip_perf = True
         skip_translated = True
 
-    regressions: list[str] = []
-    if not skip_perf:
-        regressions.extend(
-            run_perf_fixtures(
-                new_bin,
-                resolved_tests_dir,
-                baseline=old_bin if refactor_gate else None,
-                check_cow_perf=refactor_gate or parallel_check,
+    skipped_notes: list[str] = []
+    if refactor_gate:
+        if skip_perf:
+            skipped_notes.append("perf/ JIT+COW fixtures")
+        if skip_translated:
+            skipped_notes.append("translated-tests/")
+        elif translated_k:
+            skipped_notes.append(f"translated-tests filtered (-k {translated_k!r})")
+        if corpora:
+            skipped_notes.append(f"subset corpora ({','.join(corpora)})")
+        if eff_runs < 3:
+            skipped_notes.append(f"runs={eff_runs} (<3)")
+        if skipped_notes:
+            console.print(
+                f"[yellow]WARNING:[/yellow] --refactor-gate is PARTIAL ({'; '.join(skipped_notes)}); "
+                "re-run full gate before final sign-off."
             )
+
+    regressions: list[str] = []
+    jit_perf_data: dict[str, dict[str, object]] = {}
+    if not skip_perf:
+        perf_regs, jit_perf_data = run_perf_fixtures(
+            new_bin,
+            resolved_tests_dir,
+            baseline=old_bin if refactor_gate else None,
+            check_cow_perf=refactor_gate or parallel_check,
+            jit_runs=min(eff_runs, 3) if refactor_gate else 1,
         )
+        regressions.extend(perf_regs)
     if not skip_translated:
-        run_translated_tests(new_bin)
+        run_translated_tests(new_bin, translated_k=translated_k)
 
     corpus_specs = corpora if corpora else DEFAULT_CORPORA
     resolved_corpora = [resolve_corpus(spec, resolved_tests_dir) for spec in corpus_specs]
@@ -1180,6 +1613,10 @@ def main(
             max_wall_reg=max_wall_regression,
             max_user_reg=max_user_regression,
             max_reclaims_reg=max_reclaims_regression,
+            max_gc_peak_reg=max_gc_peak_regression,
+            max_gc_alloc_reg=max_gc_alloc_regression,
+            gc_abs_floor_mb=16 if primary_parallel else 2,
+            require_gc_present=refactor_gate,
             check_jit_drop=refactor_gate,
             parallel_mode=primary_parallel,
             title_suffix=f" (-j {jobs})",
@@ -1211,6 +1648,8 @@ def main(
             p_user = max_user_regression if max_user_regression is not None else (3.0 if refactor_gate else None)
             p_recl = max_reclaims_regression if max_reclaims_regression is not None else (5.0 if refactor_gate else None)
             p_foot = max(max_foot_regression or 0.0, 32.0) if refactor_gate else max_foot_regression
+            p_gc_peak = max(max_gc_peak_regression or 0.0, 5.0) if refactor_gate else max_gc_peak_regression
+            p_gc_alloc = max(max_gc_alloc_regression or 0.0, 8.0) if refactor_gate else max_gc_alloc_regression
             regressions.extend(
                 render_summary(
                     old_label,
@@ -1223,6 +1662,10 @@ def main(
                     max_wall_reg=p_wall,
                     max_user_reg=p_user,
                     max_reclaims_reg=p_recl,
+                    max_gc_peak_reg=p_gc_peak,
+                    max_gc_alloc_reg=p_gc_alloc,
+                    gc_abs_floor_mb=16,
+                    require_gc_present=refactor_gate,
                     parallel_mode=True,
                     title_suffix=" (-j auto, COW/parallel)",
                 )
@@ -1243,6 +1686,7 @@ def main(
             "baseline": {"path": str(old_bin), "sha256": old_sha, "version": old_ver},
             "candidate": {"path": str(new_bin), "sha256": new_sha, "version": new_ver},
             "runs": eff_runs,
+            "jit_perf_fixtures": jit_perf_data,
             "corpora": {
                 c: {
                     "baseline": asdict(o.median),
@@ -1272,7 +1716,12 @@ def main(
             console.print(f"  [red]- {msg}[/red]")
         sys.exit(2)
     elif refactor_gate:
-        console.print("\n[bold green]REFACTOR GATE PASSED[/bold green]")
+        if skipped_notes:
+            console.print(
+                f"\n[bold yellow]REFACTOR GATE PASSED (PARTIAL: {', '.join(skipped_notes)})[/bold yellow]"
+            )
+        else:
+            console.print("\n[bold green]REFACTOR GATE PASSED[/bold green]")
 
 
 if __name__ == "__main__":
