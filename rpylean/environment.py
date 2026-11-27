@@ -7,7 +7,7 @@ from traceback import print_exc
 
 from rpython.rlib import rgc
 from rpython.rlib.listsort import make_timsort_class
-from rpython.rlib.objectmodel import not_rpython, we_are_translated
+from rpython.rlib.objectmodel import dont_inline, not_rpython, we_are_translated
 
 from rpylean._eval import eval_closed_scalar
 from rpylean._inductive import (
@@ -41,7 +41,6 @@ from rpylean.machine import acquire, release
 from rpylean.objects import (
     PROP,
     SAFETY_SAFE,
-    STAGE_ALL,
     STAGE_IND_ONLY,
     STAGE_PRE_BLOCK,
     Name,
@@ -65,6 +64,11 @@ _QUOT_MK_NAME = _QUOT_NAME.child("mk")
 _QUOT_LIFT_NAME = _QUOT_NAME.child("lift")
 _QUOT_IND_NAME = _QUOT_NAME.child("ind")
 _EQ_NAME = Name.simple("Eq")
+
+#: Sentinel passed as ``group=`` to `Environment.register_declaration` to
+#: keep a declaration ungrouped (``decl.group = -1``) without consulting or
+#: updating `Environment._groups`.
+NO_GROUP = -2
 
 
 def _check_eq_for_quot(tc):
@@ -342,7 +346,8 @@ class TypeChecker(object):
         'env', 'decl', 'machine',
         'declarations', 'tracer',
         'max_wall_time', 'max_memory', 'has_limits', 'def_eq_hooked', 'start_time', 'start_peak',
-        '_whnf_tick', '_released', '_keep_warm', 'stage', 'allowed_levels',
+        '_whnf_tick', '_released', '_keep_warm', 'stage_block',
+        'allowed_levels',
     ]
     _immutable_fields_ = [
         'env', 'decl', 'machine', 'declarations', 'tracer',
@@ -369,7 +374,7 @@ class TypeChecker(object):
         self._keep_warm = allow_warm
         self.machine = acquire(self, allow_warm)
         self._released = False
-        self.stage = STAGE_ALL
+        self.stage_block = None
         self.allowed_levels = decl.levels if decl is not None else None
 
     def check_level(self, level):
@@ -430,6 +435,39 @@ class TypeChecker(object):
                 name = self.decl.name if self.decl is not None else Name.ANONYMOUS
                 raise MemoryExceeded(name, growth, max_memory)
 
+    @dont_inline
+    def _raise_level_count(self, const, target):
+        raise IncorrectLevelCount(
+            const.name, len(target.levels), len(const.levels),
+        )
+
+    @dont_inline
+    def _raise_not_yet_declared(self, const):
+        raise NotYetDeclared(self.declarations, const)
+
+    @dont_inline
+    def _raise_unsafe_reference(self, const, target):
+        raise UnsafeReference(self.declarations, const, target.safety)
+
+    @dont_inline
+    def _check_grouped_reference(self, const, current, target):
+        block = self.stage_block
+        if target.group == current.group:
+            if block is not None:
+                if block.stage == STAGE_PRE_BLOCK:
+                    raise NotYetDeclared(self.declarations, const)
+                if block.stage == STAGE_IND_ONLY:
+                    if not isinstance(target.kind, Inductive):
+                        raise NotYetDeclared(self.declarations, const)
+                    if not block.is_declared_name(target.name):
+                        raise NotYetDeclared(self.declarations, const)
+            return
+        if block is not None and block.block_min_index >= 0:
+            if target.index >= block.block_min_index:
+                raise NotYetDeclared(self.declarations, const)
+        elif current.index >= 0 and target.index >= current.index:
+            raise NotYetDeclared(self.declarations, const)
+
     def check_reference(self, const, target):
         """
         ``const``, occurring in the declaration under check, names the
@@ -442,24 +480,16 @@ class TypeChecker(object):
         use anything less safe than it is.
         """
         if len(const.levels) != len(target.levels):
-            raise IncorrectLevelCount(
-                const.name, len(target.levels), len(const.levels),
-            )
+            self._raise_level_count(const, target)
         current = self.decl
         if current is None:
             return
-        if current.group >= 0 and target.group == current.group:
-            if self.stage == STAGE_PRE_BLOCK:
-                raise NotYetDeclared(self.declarations, const)
-            if (
-                self.stage == STAGE_IND_ONLY
-                and not isinstance(target.kind, Inductive)
-            ):
-                raise NotYetDeclared(self.declarations, const)
+        if current.group >= 0:
+            self._check_grouped_reference(const, current, target)
         elif current.index >= 0 and target.index >= current.index:
-            raise NotYetDeclared(self.declarations, const)
+            self._raise_not_yet_declared(const)
         if target.safety > current.safety:
-            raise UnsafeReference(self.declarations, const, target.safety)
+            self._raise_unsafe_reference(const, target)
 
     def whnf(self, expr):
         """The weak head normal form of ``expr``."""
@@ -654,6 +684,8 @@ class Environment(object):
     def _place(self, decl, group):
         index = len(self.declarations)
         decl.index = index
+        if group == NO_GROUP:
+            return
         key = decl.group_key()
         if group < 0:
             if key is None:

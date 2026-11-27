@@ -2468,6 +2468,145 @@ class TestWaveA1SoundnessHardening(object):
         proj = box_decl.proj(0, nat_add_box.app(LitNat.int(1)))
         assert not env2.def_eq(proj, LitNat.int(0))
 
+    def test_shared_group_separate_all_inductives_rejected(self):
+        """Two inductives with separate `all` lists sharing `group` must not see each other during `STAGE_IND_ONLY`."""
+        False_ = Name.simple("False")
+        false_decl = False_.inductive(type=PROP)
+        A = Name.simple("A")
+        B = Name.simple("B")
+        a_mk = A.child("mk").constructor(
+            type=arrow(arrow(B.const(), False_.const()), A.const()),
+            induct=A,
+        )
+        b_mk = B.child("mk").constructor(
+            type=arrow(A.const(), B.const()),
+            induct=B,
+        )
+        a_decl = A.inductive(
+            type=TYPE, constructors=[a_mk], all=[A], is_recursive=False,
+        )
+        b_decl = B.inductive(
+            type=TYPE, constructors=[b_mk], all=[B], is_recursive=False,
+        )
+        env = Environment()
+        env.register_declaration(false_decl)
+        # Force both separate-`all` inductives into the same `group` (bypassing parser).
+        shared_group = len(env.declarations)
+        env.register_declaration(a_mk, group=shared_group)
+        env.register_declaration(b_mk, group=shared_group)
+        env.register_declaration(a_decl, group=shared_group)
+        env.register_declaration(b_decl, group=shared_group)
+        errors = list(env.type_check([a_decl, b_decl]))
+        assert len(errors) == 2
+        assert all(isinstance(e, NotYetDeclared) for e in errors)
+
+    def test_out_of_block_recursor_cannot_join_earlier_group_or_poison_cache(self):
+        """A standalone `rec` or foreign `recs` entry for an earlier inductive `A`
+        registered after `B` must stay ungrouped and fail before `recursors_of`
+        can check `A` at `A.rec`'s later index and poison the block cache."""
+        from rpylean import parser
+
+        base_lines = [
+            '{"in":1,"str":{"pre":0,"str":"False"}}',
+            '{"in":2,"str":{"pre":0,"str":"A"}}',
+            '{"in":3,"str":{"pre":2,"str":"mk"}}',
+            '{"in":4,"str":{"pre":2,"str":"rec"}}',
+            '{"in":5,"str":{"pre":0,"str":"B"}}',
+            '{"in":6,"str":{"pre":5,"str":"mk"}}',
+            '{"in":7,"str":{"pre":5,"str":"rec"}}',
+            '{"in":8,"str":{"pre":0,"str":"u"}}',
+            '{"in":9,"str":{"pre":0,"str":"motive"}}',
+            '{"in":10,"str":{"pre":0,"str":"minor"}}',
+            '{"in":11,"str":{"pre":0,"str":"t"}}',
+            '{"in":12,"str":{"pre":0,"str":"f"}}',
+            '{"in":13,"str":{"pre":0,"str":"a"}}',
+            '{"in":14,"str":{"pre":0,"str":"C"}}',
+            '{"il":1,"succ":0}',
+            '{"il":2,"param":8}',
+            '{"ie":0,"sort":0}',
+            '{"ie":1,"sort":1}',
+            '{"ie":2,"sort":2}',
+            '{"const":{"name":1,"us":[]},"ie":3}',   # False
+            '{"const":{"name":2,"us":[]},"ie":4}',   # A
+            '{"const":{"name":3,"us":[]},"ie":5}',   # A.mk
+            '{"const":{"name":5,"us":[]},"ie":6}',   # B
+            '{"const":{"name":6,"us":[]},"ie":7}',   # B.mk
+            '{"forallE":{"binderInfo":"default","body":3,"name":11,"type":6},"ie":8}',   # B -> False
+            '{"forallE":{"binderInfo":"default","body":4,"name":12,"type":8},"ie":9}',   # (B -> False) -> A
+            '{"forallE":{"binderInfo":"default","body":6,"name":13,"type":4},"ie":10}',  # A -> B
+            '{"bvar":0,"ie":11}',
+            '{"bvar":1,"ie":12}',
+            '{"bvar":2,"ie":13}',
+            # A.rec type and rule
+            '{"forallE":{"binderInfo":"default","body":2,"name":11,"type":4},"ie":14}',
+            '{"app":{"arg":11,"fn":5},"ie":15}',
+            '{"app":{"arg":15,"fn":12},"ie":16}',
+            '{"forallE":{"binderInfo":"default","body":16,"name":12,"type":8},"ie":17}',
+            '{"app":{"arg":11,"fn":13},"ie":18}',
+            '{"forallE":{"binderInfo":"default","body":18,"name":11,"type":4},"ie":19}',
+            '{"forallE":{"binderInfo":"default","body":19,"name":10,"type":17},"ie":20}',
+            '{"forallE":{"binderInfo":"default","body":20,"name":9,"type":14},"ie":21}',
+            '{"app":{"arg":11,"fn":12},"ie":22}',
+            '{"ie":23,"lam":{"binderInfo":"default","body":22,"name":12,"type":8}}',
+            '{"ie":24,"lam":{"binderInfo":"default","body":23,"name":10,"type":17}}',
+            '{"ie":25,"lam":{"binderInfo":"default","body":24,"name":9,"type":14}}',
+            # False, then A (with recs=[]), then B
+            '{"inductive":{"ctors":[],"recs":[],"types":[{"all":[1],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
+            '{"inductive":{"ctors":[{"cidx":0,"induct":2,"isUnsafe":false,"levelParams":[],"name":3,"numFields":1,"numParams":0,"type":9}],"recs":[],"types":[{"all":[2],"ctors":[3],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":2,"numIndices":0,"numNested":0,"numParams":0,"type":1}]}}',
+            '{"inductive":{"ctors":[{"cidx":0,"induct":5,"isUnsafe":false,"levelParams":[],"name":6,"numFields":1,"numParams":0,"type":10}],"recs":[],"types":[{"all":[5],"ctors":[6],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":5,"numIndices":0,"numNested":0,"numParams":0,"type":1}]}}',
+        ]
+        a_rec_obj = (
+            '{"all":[2],"isUnsafe":false,"k":false,"levelParams":[8],"name":4,'
+            '"numIndices":0,"numMinors":1,"numMotives":1,"numParams":0,'
+            '"rules":[{"ctor":3,"nfields":1,"rhs":25}],"type":21}'
+        )
+        variants = [
+            # Variant A: standalone top-level `rec` record after `B`
+            '{"rec":' + a_rec_obj + '}',
+            # Variant B: foreign `A.rec` smuggled inside dummy inductive `C`'s `recs`
+            '{"inductive":{"ctors":[],"recs":[' + a_rec_obj + '],"types":[{"all":[14],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":14,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
+        ]
+        for tail in variants:
+            env = parser.from_str("\n".join(base_lines + [tail])).finish()
+            a_rec = env["A.rec"]
+            a_decl = env["A"]
+            assert a_rec.group == -1
+            assert a_rec.group != a_decl.group
+            if "C" in env.declarations:
+                assert env["C"].kind.recursors == []
+            # Check A.rec *before* A: A.rec must fail (wrong group) and A must
+            # still fail (B is not yet declared at A's index).
+            errors = list(env.type_check([a_rec, a_decl]))
+            assert len(errors) == 2
+            assert isinstance(errors[0], InvalidRecursorRule)
+            assert isinstance(errors[1], NotYetDeclared)
+
+    def test_split_mutual_inductive_cannot_reference_intervening_decl(self):
+        """A mutual block split across an intervening declaration `X` must reject
+        references to `X` regardless of which member is checked first."""
+        False_ = Name.simple("False")
+        false_decl = False_.inductive(type=PROP)
+        A = Name.simple("A")
+        B = Name.simple("B")
+        X = Name.simple("X")
+        x_decl = X.inductive(type=TYPE)
+        a_mk = A.child("mk").constructor(
+            type=arrow(arrow(X.const(), False_.const()), A.const()),
+            induct=A,
+        )
+        b_mk = B.child("mk").constructor(type=B.const(), induct=B)
+        a_decl = A.inductive(
+            type=TYPE, constructors=[a_mk], all=[A, B], is_recursive=False,
+        )
+        b_decl = B.inductive(
+            type=TYPE, constructors=[b_mk], all=[A, B], is_recursive=False,
+        )
+        for order in ([b_decl, a_decl], [a_decl, b_decl]):
+            env = Environment.having([false_decl, a_decl, x_decl, b_decl])
+            errors = list(env.type_check(order))
+            assert len(errors) == 2
+            assert all(isinstance(e, NotYetDeclared) for e in errors)
+
 
 class TestWaveB2Fixes(object):
     def test_deep_recursion_without_name_diagnostic(self):

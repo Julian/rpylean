@@ -15,7 +15,6 @@ from rpylean.exceptions import (
 )
 from rpylean.objects import (
     SAFETY_SAFE,
-    STAGE_ALL,
     BVar,
     Const,
     FVar,
@@ -1401,7 +1400,7 @@ class _InferMixin(object):
             if (not _decl_visible(tc.decl, ctor_decl)
                     or (tc.decl is not None and tc.decl.group >= 0
                         and ctor_decl.group == tc.decl.group
-                        and tc.stage != STAGE_ALL)):
+                        and tc.stage_block is not None)):
                 raise InvalidProjection.unknown_structure(
                     struct_name, field_index,
                     self.export(self._materialize(struct, ctx, chain)),

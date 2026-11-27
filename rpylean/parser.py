@@ -58,7 +58,7 @@ from rpylean._swar_parser import (
     _rfind_nl,
     _skip_uint,
 )
-from rpylean.environment import Environment
+from rpylean.environment import NO_GROUP, Environment
 from rpylean.exceptions import (
     ExportError, MalformedLine, ReflexiveKError, UnknownQuotient,
 )
@@ -376,7 +376,7 @@ def _parse_cursor_general(cursor, builder):
     elif first_key == "rec":
         type_data = _parse_recursor_record(cursor)
         cursor.expect('}')
-        _register_recursor(builder, type_data)
+        _register_recursor(builder, type_data, NO_GROUP)
     else:
         # An expression where the discriminator (app, bvar, const, ...)
         # came before "ie" in this line.
@@ -920,24 +920,6 @@ def _parse_inductive(cursor, builder):
             break
         cursor.expect(',')
 
-    # The kernel generates each member's recursor itself, so its name
-    # must be free before the block is added, whether or not the export
-    # includes it — `check_inductive_types` (lean4 inductive.cpp)
-    # checks both names up front. Without the `.rec` check an export
-    # can park a foreign declaration at the recursor's name and present
-    # its "real" recursor under some other name.
-    names = builder.names
-    for type_data in types:
-        name = _get_name(names, type_data.nidx)
-        builder.check_name(name)
-        builder.check_name(name.child("rec"))
-    if types:
-        first_name = _get_name(names, types[0].nidx)
-        num_nested = types[0].num_nested
-        if num_nested > 0:
-            for k in range(1, num_nested + 1):
-                builder.check_name(first_name.child("rec_%d" % k))
-
     # Every member of the record shares one block: constructors and
     # recursors refer to the types, recursors to the constructors, and
     # the members of a mutual block to each other.
@@ -945,10 +927,82 @@ def _parse_inductive(cursor, builder):
     _register_inductive_block(builder, types, ctors, recs, block)
 
 
+def _name_idxs_match(names, idxs, expected):
+    if len(idxs) != len(expected):
+        return False
+    for i in range(len(idxs)):
+        if not _get_name(names, idxs[i]).syntactic_eq(expected[i]):
+            return False
+    return True
+
+
 def _register_inductive_block(
     builder, types, ctor_records, rec_records, block,
 ):
     names = builder.names
+    ntypes = len(types)
+    if ntypes == 0:
+        raise MalformedLine("inductive record has empty `types`")
+    if ntypes == 1:
+        t0 = types[0]
+        first_name = _get_name(names, t0.nidx)
+        if len(t0.name_idxs) != 1:
+            raise MalformedLine(
+                "inductive record `types` does not match its `all` block"
+            )
+        if not _get_name(names, t0.name_idxs[0]).syntactic_eq(first_name):
+            raise MalformedLine(
+                "inductive %s is not in its record's `all` block"
+                % first_name.str()
+            )
+        first_all = [first_name]
+    else:
+        first_all = [_get_name(names, i) for i in types[0].name_idxs]
+        if len(first_all) != ntypes:
+            raise MalformedLine(
+                "inductive record `types` does not match its `all` block"
+            )
+        block_names = objects.name_dict()
+        for n in first_all:
+            if n in block_names:
+                raise MalformedLine(
+                    "duplicate type %s in inductive `all` block" % n.str()
+                )
+            block_names[n] = False
+        for type_data in types:
+            tname = _get_name(names, type_data.nidx)
+            if tname not in block_names:
+                raise MalformedLine(
+                    "inductive %s is not in its record's `all` block"
+                    % tname.str()
+                )
+            if block_names[tname]:
+                raise MalformedLine(
+                    "duplicate type %s in inductive `types`" % tname.str()
+                )
+            block_names[tname] = True
+            if not _name_idxs_match(names, type_data.name_idxs, first_all):
+                raise MalformedLine(
+                    "inductive record mixes multiple mutual blocks"
+                )
+
+    # The kernel generates each member's recursor itself, so its name
+    # must be free before the block is added, whether or not the export
+    # includes it — `check_inductive_types` (lean4 inductive.cpp)
+    # checks both names up front. Without the `.rec` check an export
+    # can park a foreign declaration at the recursor's name and present
+    # its "real" recursor under some other name.
+    first_num_nested = 0
+    for type_data in types:
+        name = _get_name(names, type_data.nidx)
+        builder.check_name(name)
+        builder.check_name(name.child("rec"))
+        if name.syntactic_eq(first_all[0]):
+            first_num_nested = type_data.num_nested
+    if first_num_nested > 0:
+        for k in range(1, first_num_nested + 1):
+            builder.check_name(first_all[0].child("rec_%d" % k))
+
     for type_data in types:
         if type_data.is_reflexive:
             name = _get_name(names, type_data.nidx)
@@ -969,22 +1023,26 @@ def _register_inductive_block(
         recs_by_ind[name] = []
 
     for ctor in ctor_records:
-        decl = _register_constructor(builder, ctor, block)
         induct_name = _get_name(names, ctor.induct_nidx)
         allowed = allowed_by_ind.get(induct_name, None)
-        if allowed is not None and decl.name in allowed:
+        ctor_name = _get_name(names, ctor.nidx)
+        in_block = allowed is not None and ctor_name in allowed
+        decl = _register_constructor(
+            builder, ctor, block if in_block else NO_GROUP,
+        )
+        if in_block:
             ctors_by_ind[induct_name].append(decl)
 
     for rec in rec_records:
-        decl = _register_recursor(builder, rec, block)
-        matched = False
-        for ind_nidx in rec.ind_name_idxs:
-            bucket = recs_by_ind.get(_get_name(names, ind_nidx), None)
-            if bucket is not None:
-                bucket.append(decl)
-                matched = True
-        if not matched and len(types) == 1:
-            recs_by_ind[_get_name(names, types[0].nidx)].append(decl)
+        rec_in_block = _name_idxs_match(names, rec.ind_name_idxs, first_all)
+        decl = _register_recursor(
+            builder, rec, block if rec_in_block else NO_GROUP,
+        )
+        if rec_in_block:
+            for ind_nidx in rec.ind_name_idxs:
+                bucket = recs_by_ind.get(_get_name(names, ind_nidx), None)
+                if bucket is not None:
+                    bucket.append(decl)
 
     for type_data in types:
         name = _get_name(names, type_data.nidx)
@@ -992,7 +1050,7 @@ def _register_inductive_block(
         inductive = name.inductive(
             levels=[_get_name(names, i) for i in type_data.levels],
             type=builder.ref_expr(type_data.type_idx),
-            all=[_get_name(names, i) for i in type_data.name_idxs],
+            all=first_all if ntypes == 1 else list(first_all),
             constructors=ctors_by_ind[name],
             recursors=recs_by_ind[name],
             num_nested=type_data.num_nested,
@@ -1021,7 +1079,7 @@ def _register_constructor(builder, ctor, block):
     return decl
 
 
-def _register_recursor(builder, rec, block=-1):
+def _register_recursor(builder, rec, block=NO_GROUP):
     names = builder.names
     decl = _get_name(names, rec.nidx).recursor(
         levels=[_get_name(names, i) for i in rec.levels],

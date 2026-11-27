@@ -644,6 +644,21 @@ def test_streaming_prescan_with_saturated_and_dead_exprs():
         '{"in":1,"str":{"pre":0,"str":"d"}}\n{"ie":0,"sort":0}\n{"def":{"all":[1],"hints":{"regular":-1},"levelParams":[],"name":1,"safety":"safe","type":0,"value":0}}',
         # Negative inductive counts
         '{"in":1,"str":{"pre":0,"str":"I"}}\n{"ie":0,"sort":0}\n{"inductive":{"ctors":[],"recs":[],"types":[{"all":[1],"ctors":[],"isNested":false,"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":-1,"numNested":0,"numParams":0,"type":0}]}}',
+        # Inductive record mixing separate `all` mutual blocks
+        '{"in":1,"str":{"pre":0,"str":"A"}}\n{"in":2,"str":{"pre":0,"str":"B"}}\n{"ie":0,"sort":0}\n{"inductive":{"ctors":[],"recs":[],"types":[{"all":[1],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0},{"all":[2],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":2,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
+        # Inductive record whose `all` length does not match `types`
+        '{"in":1,"str":{"pre":0,"str":"A"}}\n{"in":2,"str":{"pre":0,"str":"B"}}\n{"ie":0,"sort":0}\n{"inductive":{"ctors":[],"recs":[],"types":[{"all":[1,2],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
+        # Inductive record with duplicate entry in `all`
+        '{"in":1,"str":{"pre":0,"str":"A"}}\n{"in":2,"str":{"pre":0,"str":"B"}}\n{"ie":0,"sort":0}\n{"inductive":{"ctors":[],"recs":[],"types":[{"all":[1,1],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0},{"all":[1,1],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":2,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
+        # Inductive record with empty `types`
+        '{"inductive":{"ctors":[],"recs":[],"types":[]}}',
+        # Inductive record with duplicate type name in `types` (via distinct name indices),
+        # with a constructor attached to ensure `builder.env` is not half-mutated on error.
+        '{"in":1,"str":{"pre":0,"str":"A"}}\n{"in":2,"str":{"pre":0,"str":"B"}}\n{"in":3,"str":{"pre":0,"str":"A"}}\n{"in":4,"str":{"pre":1,"str":"mk"}}\n{"ie":0,"sort":0}\n{"const":{"name":1,"us":[]},"ie":1}\n{"inductive":{"ctors":[{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":4,"numFields":0,"numParams":0,"type":1}],"recs":[],"types":[{"all":[1,2],"ctors":[4],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0},{"all":[1,2],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":3,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
+        # Single-type inductive whose `all` names a different type
+        '{"in":1,"str":{"pre":0,"str":"A"}}\n{"in":2,"str":{"pre":0,"str":"B"}}\n{"ie":0,"sort":0}\n{"inductive":{"ctors":[],"recs":[],"types":[{"all":[2],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
+        # Mutual inductive record with permuted `all` across types
+        '{"in":1,"str":{"pre":0,"str":"A"}}\n{"in":2,"str":{"pre":0,"str":"B"}}\n{"ie":0,"sort":0}\n{"inductive":{"ctors":[],"recs":[],"types":[{"all":[1,2],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0},{"all":[2,1],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":2,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
         # Negative Name.num index
         '{"in":1,"num":{"i":-1,"pre":0}}',
     ],
@@ -663,9 +678,11 @@ def test_malformed_export_lines_raise_malformed_line(line):
                 builder.set_refcount(rc)
                 with pytest.raises(MalformedLine):
                     builder.consume(StringIO(line + "\n"))
+                assert len(builder.env.declarations) == 0
         else:
             with pytest.raises(MalformedLine):
                 builder.consume(StringIO(line + "\n"))
+            assert len(builder.env.declarations) == 0
 
 
 def test_parse_huge_name_num_bigint():

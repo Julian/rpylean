@@ -506,6 +506,7 @@ class _Block(object):
         'tc', 'env', 'first', 'first_kind', 'num_params', 'unsafe',
         'level_names', 'levels', 'params', 'members', 'num_declared',
         'result_level', 'elim_name', 'elim_level', '_occ_gen',
+        'block_min_index', 'stage',
     ]
 
     def __init__(self, first, tc):
@@ -526,6 +527,8 @@ class _Block(object):
         self.elim_name = None
         self.elim_level = LEVEL_ZERO
         self._occ_gen = 0 if _COW_FLAG.enabled else _next_cache_gen()
+        self.block_min_index = first.index
+        self.stage = STAGE_ALL
 
     def fail(self, summary):
         return InvalidInductive(self.env.declarations, summary)
@@ -609,6 +612,8 @@ class _Block(object):
             decl = get_decl(declarations, name)
             if not _decl_visible(self.first, decl):
                 raise self.fail("%s is not declared" % name.str())
+            if self.first.group >= 0 and decl.group != self.first.group:
+                raise self.fail("%s does not belong to its block" % name.str())
             kind = decl.kind
             if not isinstance(kind, Inductive):
                 raise self.fail("%s is not an inductive type" % name.str())
@@ -627,14 +632,28 @@ class _Block(object):
                 raise self.fail(
                     "the types of the block differ in universe parameters",
                 )
+            if decl.index >= 0 and (
+                self.block_min_index < 0 or decl.index < self.block_min_index
+            ):
+                self.block_min_index = decl.index
+            for cname in kind.ctor_names:
+                cdecl = find_decl(declarations, cname)
+                if cdecl is not None and cdecl.index >= 0 and (
+                    self.block_min_index < 0
+                    or cdecl.index < self.block_min_index
+                ):
+                    self.block_min_index = cdecl.index
             self.members.append(
                 _Member(decl, self.levels, [], name.child("rec")),
             )
         self.num_declared = len(self.members)
 
         tc = self.tc
-        tc.stage = STAGE_PRE_BLOCK
+        prev_block = tc.stage_block
         prev_levels = tc.allowed_levels
+        prev_stage = self.stage
+        self.stage = STAGE_PRE_BLOCK
+        tc.stage_block = self
         tc.allowed_levels = self.level_names
         try:
             for i in range(self.num_declared):
@@ -648,8 +667,9 @@ class _Block(object):
                 if err is not None:
                     raise err
         finally:
+            self.stage = prev_stage
             tc.allowed_levels = prev_levels
-            tc.stage = STAGE_ALL
+            tc.stage_block = prev_block
 
         cur = self.first.type
         pending = []
@@ -691,8 +711,17 @@ class _Block(object):
                         )
                     seen_ctors[ctor_name] = True
                 ctor_decl = get_decl(declarations, ctor_name)
-                if declared and not _decl_visible(self.first, ctor_decl):
-                    raise self.fail("%s is not declared" % ctor_name.str())
+                if declared:
+                    if not _decl_visible(self.first, ctor_decl):
+                        raise self.fail("%s is not declared" % ctor_name.str())
+                    if (
+                        self.first.group >= 0
+                        and ctor_decl.group != self.first.group
+                    ):
+                        raise self.fail(
+                            "%s does not belong to its block"
+                            % ctor_name.str(),
+                        )
                 ctor_kind = ctor_decl.kind
                 if not isinstance(ctor_kind, Constructor):
                     raise self.fail(
@@ -852,7 +881,7 @@ class _Block(object):
         decl = find_decl(self.tc.declarations, head.name)
         if decl is None:
             return False
-        if self.first.index >= 0 and decl.index >= self.first.index:
+        if self.block_min_index >= 0 and decl.index >= self.block_min_index:
             return False
         kind = decl.kind
         if not isinstance(kind, Inductive):
@@ -1076,8 +1105,11 @@ class _Block(object):
                         % (ctor.name.str(), member.name.str()),
                     )
                 if declared:
-                    tc.stage = STAGE_IND_ONLY
+                    prev_block = tc.stage_block
                     prev_levels = tc.allowed_levels
+                    prev_stage = self.stage
+                    self.stage = STAGE_IND_ONLY
+                    tc.stage_block = self
                     tc.allowed_levels = self.level_names
                     try:
                         err = tc.ensure_sort(ctor.decl.type)
@@ -1100,8 +1132,9 @@ class _Block(object):
                                         inductive_level=self.result_level,
                                     )
                     finally:
+                        self.stage = prev_stage
                         tc.allowed_levels = prev_levels
-                        tc.stage = STAGE_ALL
+                        tc.stage_block = prev_block
                 _, args = _args_of(type)
                 ctor.result_indices = _drop(args, len(member.args))
         for i in range(self.num_declared):
@@ -1385,6 +1418,12 @@ def check_inductive(kind, type, tc):
             decls,
             "%s differs in safety from its block" % kind.name.str(),
         )
+    if tc.decl is not None and first.group >= 0 and tc.decl.group != first.group:
+        return InvalidInductive(
+            decls,
+            "%s does not belong to %s's block"
+            % (kind.name.str(), kind.all[0].str()),
+        )
     recursors_of(first, tc)
     return None
 
@@ -1405,6 +1444,8 @@ def check_constructor(kind, type, tc):
         return InvalidConstructorResult(decls, type)
     first_kind = first.kind
     if not isinstance(first_kind, Inductive) or not _names_eq(first_kind.all, ind_kind.all):
+        return InvalidConstructorResult(decls, type)
+    if tc.decl is not None and first.group >= 0 and tc.decl.group != first.group:
         return InvalidConstructorResult(decls, type)
     for i in range(len(ind_kind.ctor_names)):
         if ind_kind.ctor_names[i].syntactic_eq(tc.decl.name):
@@ -1453,6 +1494,12 @@ def check_recursor(kind, type, tc):
     if not _names_eq(first_kind.all, kind.all):
         return InvalidRecursorRule(
             decls, "recursor and inductive disagree on their block",
+        )
+    if first.group >= 0 and tc.decl.group != first.group:
+        return InvalidRecursorRule(
+            decls,
+            "recursor %s is not in %s's inductive block"
+            % (tc.decl.name.str(), kind.all[0].str()),
         )
 
     specs = recursors_of(first, tc)
