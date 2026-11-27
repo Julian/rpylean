@@ -891,9 +891,8 @@ def acquire(env, decl=None, allow_warm=False):
     checker._rebind_session(env, decl, allow_warm)
     want_cow = env.cow_mode
     if checker.arena._cow_mode != want_cow:
-        if not checker._is_clean:
-            checker.reset()
         checker.arena.set_cow_mode(want_cow)
+        checker.reset()
     if (allow_warm
             and decl is not None
             and decl.index >= checker._warm_max_index
@@ -919,7 +918,7 @@ def acquire(env, decl=None, allow_warm=False):
         checker.arena.record_nodes = checker.tracer.writes
         checker.recheck_on_error = True
         return checker
-    if not checker._is_clean or checker._last_env is not env:
+    if not checker._is_clean:
         checker.reset()
     checker._decl_start_recs = 0
     checker._last_env = env

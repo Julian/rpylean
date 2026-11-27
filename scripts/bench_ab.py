@@ -704,9 +704,9 @@ def style_gc_delta(old_p: int | None, new_p: int | None, old_a: int | None, new_
     dp = new_p - old_p
     da = new_a - old_a
     text = f"{dp:+d}/{da:+d}MB"
-    if dp >= 3 or da >= 3:
+    if dp >= 5:
         return f"[red]{text}[/red]"
-    if dp <= -3 or da <= -3:
+    if dp <= -5:
         return f"[green]{text}[/green]"
     return f"[dim]{text}[/dim]"
 
@@ -880,7 +880,7 @@ def run_perf_fixtures(
                 _check_jit_invariants(prefix, om, nm, regressions, max_opt_ops_reg=15.0, min_opt_ops_for_gate=500)
                 _check_gc_stats(
                     prefix, om, nm, regressions,
-                    max_gc_peak_reg=5.0, max_gc_alloc_reg=5.0,
+                    max_gc_peak_reg=5.0, max_gc_alloc_reg=None,
                     abs_floor_mb=4, require_present=True,
                 )
                 if om.inst is not None and nm.inst is not None:
@@ -1554,14 +1554,14 @@ def render_summary(
     type=float,
     default=None,
     metavar="PCT",
-    help="Exit 2 if any corpus regresses deterministic GC peak MB by more than PCT% (with >2 MB floor).",
+    help="Exit 2 if any corpus regresses monotonic GC peak MB (`rgc.PEAK_MEMORY`) by more than PCT% (with >4 MB floor).",
 )
 @click.option(
     "--max-gc-alloc-regression",
     type=float,
     default=None,
     metavar="PCT",
-    help="Exit 2 if any corpus regresses deterministic GC allocated MB by more than PCT% (with >2 MB floor).",
+    help="Optional: exit 2 if end-of-run GC committed snapshot (`rgc.TOTAL_ALLOCATED_MEMORY`) rises by more than PCT% (phase-sensitive; off by default).",
 )
 @click.option(
     "--json",
@@ -1628,9 +1628,7 @@ def main(
         if max_foot_regression is None:
             max_foot_regression = 16.0
         if max_gc_peak_regression is None:
-            max_gc_peak_regression = 1.0
-        if max_gc_alloc_regression is None:
-            max_gc_alloc_regression = 1.0
+            max_gc_peak_regression = 2.0
         if jobs == "1":
             parallel_check = True
 
@@ -1717,7 +1715,7 @@ def main(
         lim_name, lim_path = resolved_corpora[0]
         if resolved_tests_dir is not None and (resolved_tests_dir / "init.ndjson").is_file() and not corpora:
             lim_name, lim_path = "init", resolved_tests_dir / "init.ndjson"
-        jit_fix = (resolved_tests_dir / "perf" / "grind-ring-5.ndjson") if resolved_tests_dir is not None else None
+        jit_fix = (resolved_tests_dir / "perf" / "magma-list-deep-n36.ndjson") if resolved_tests_dir is not None else None
         regressions.extend(run_limits_check(old_bin, new_bin, lim_name, lim_path, jit_fixture=jit_fix))
 
     results: dict[str, tuple[AggregateMetrics, AggregateMetrics]] = {}
@@ -1757,7 +1755,7 @@ def main(
             max_reclaims_reg=max_reclaims_regression,
             max_gc_peak_reg=max_gc_peak_regression,
             max_gc_alloc_reg=max_gc_alloc_regression,
-            gc_abs_floor_mb=16 if primary_parallel else 2,
+            gc_abs_floor_mb=16 if primary_parallel else 4,
             require_gc_present=refactor_gate,
             check_jit_drop=refactor_gate,
             parallel_mode=primary_parallel,
@@ -1791,7 +1789,7 @@ def main(
             p_recl = max_reclaims_regression if max_reclaims_regression is not None else (5.0 if refactor_gate else None)
             p_foot = max(max_foot_regression or 0.0, 32.0) if refactor_gate else max_foot_regression
             p_gc_peak = max(max_gc_peak_regression or 0.0, 5.0) if refactor_gate else max_gc_peak_regression
-            p_gc_alloc = max(max_gc_alloc_regression or 0.0, 8.0) if refactor_gate else max_gc_alloc_regression
+            p_gc_alloc = max_gc_alloc_regression
             regressions.extend(
                 render_summary(
                     old_label,

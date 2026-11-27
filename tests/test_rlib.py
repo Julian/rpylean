@@ -598,6 +598,7 @@ class TestMiscRlib(object):
     def test_rgcstats_untranslated_zeros(self):
         assert rgcstats.gc_time_seconds() == 0.0
         assert rgcstats.bytes_allocated() == 0
+        assert rgcstats.peak_allocated_memory() == 0
         assert rgcstats.live_memory() == 0
         assert rgcstats.arena_memory() == 0
         assert rgcstats.rawmalloced_memory() == 0

@@ -107,8 +107,10 @@ class CheckResult(object):
 
     `elapsed` is wall/CPU clock; `gc_elapsed` is the time the runtime
     spent in GC during this check (subtract for "real work" time);
-    `bytes_allocated` is the cumulative bytes allocated by the runtime
-    during the check (most of which are short-lived and reclaimed by GC);
+    `bytes_allocated` is the change in OS-allocated GC heap bytes
+    (`rgc.TOTAL_ALLOCATED_MEMORY`: arenas + raw-malloced + nursery) across
+    this check — an instantaneous snapshot delta rather than a cumulative
+    nursery counter, so it can be negative when major GC frees arenas;
     `live_memory` is the live heap size at the *end* of the check —
     a sequence of decls whose `live_memory` keeps climbing is
     permanently growing the working set, vs. churning through

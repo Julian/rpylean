@@ -48,7 +48,7 @@ INVALID = 0
 #: Shared placeholder binder used by `ExprArena` / `KernelChecker` during warm
 #: checking (`record_nodes=False`), where binder names and styles do not affect
 #: soundness and any error re-checks cold with `record_nodes=True` for exact
-#: diagnostics. Keeps `ExprArena.infos` and `store.leaves` from pinning dead
+#: diagnostics. Keeps `ExprArena.infos` and `ExprArena.leaves` from pinning dead
 #: theorem AST subtrees across warm epochs.
 _ANON_BINDER = Binder.default(Name.ANONYMOUS, PROP)
 

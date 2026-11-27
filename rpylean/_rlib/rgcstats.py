@@ -33,8 +33,18 @@ def gc_time_seconds():
 
 
 def bytes_allocated():
-    """Cumulative bytes allocated so far."""
+    """Current OS-allocated GC heap bytes (arenas including free slots,
+    raw-malloced blocks, and nursery).
+
+    Note: this is an instantaneous snapshot, not a monotonic cumulative counter
+    — it decreases when major GC releases empty arenas.
+    """
     return _get_stat(rgc.TOTAL_ALLOCATED_MEMORY)
+
+
+def peak_allocated_memory():
+    """Process-wide peak OS-allocated GC heap bytes (monotonic high-water mark)."""
+    return _get_stat(rgc.PEAK_ALLOCATED_MEMORY)
 
 
 def live_memory():

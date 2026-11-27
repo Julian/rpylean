@@ -2732,9 +2732,12 @@ class TestKernelCheckerLifecycle(object):
         c1.release()
         assert _SPARE.checker is c1
         assert c1._freed is False
+        gen_after_release = c1.arena._arena_gen
 
         with env2.checker(d2) as c2:
             assert c2 is c1
+            # Already-clean spare checker must not be double-reset on cold acquire
+            assert c2.arena._arena_gen == gen_after_release
             assert c2.env is env2
             assert c2.decl is d2
             assert c2.declarations is env2.declarations
@@ -2744,6 +2747,16 @@ class TestKernelCheckerLifecycle(object):
         assert c2._released is True
         assert c2.env is None
         assert c2.allowed_levels is None
+
+        # Switching cow_mode on a clean spare checker resets under the new mode
+        gen_before_cow = c2.arena._arena_gen
+        env2.cow_mode = True
+        with env2.checker(d2) as c3:
+            assert c3 is c2
+            assert c3.arena._cow_mode is True
+            assert c3.arena._cow_p is not None
+            assert c3.arena._arena_gen != gen_before_cow
+            assert c3.arena.cached_id(PROP) == c3.h_prop
 
     def test_nested_checker_overflow_frees_raw_memory(self):
         from rpylean.environment import Environment
