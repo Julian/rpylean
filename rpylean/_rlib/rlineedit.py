@@ -7,10 +7,7 @@ cursor editing. GNU readline and BSD libedit export the same symbols, so
 a single binding covers either one; the caller falls back to a plain
 ``stdin.readline()`` when neither library is present.
 """
-from __future__ import print_function
-
-import os
-import sys
+from __future__ import absolute_import
 
 from rpython.rlib import rlocale
 from rpython.rlib.rarithmetic import intmask
@@ -24,6 +21,9 @@ from rpython.rlib.rdynload import (
 from rpython.rtyper.annlowlevel import llhelper
 from rpython.rtyper.lltypesystem import lltype, rffi
 from rpython.rtyper.lltypesystem.lltype import FuncType, Ptr, Void
+from rpython.translator.tool.cbuild import ExternalCompilationInfo
+
+from rpylean._rlib.rposix import user_cache_dir
 
 
 #: ``char *readline(const char *prompt)``
@@ -42,9 +42,16 @@ RL_COMPENTRY = Ptr(FuncType([rffi.CCHARP, rffi.INT], rffi.CCHARP))
 HISTORY_MAX = 1000
 
 #: ``readline`` hands back a ``malloc``'d buffer the caller must ``free``.
-c_free = rffi.llexternal("free", [rffi.VOIDP], lltype.Void, _nowrapper=True)
+c_free = rffi.llexternal(
+    "free", [rffi.VOIDP], lltype.Void,
+    compilation_info=ExternalCompilationInfo(includes=["stdlib.h"]),
+    _nowrapper=True,
+)
 #: A ``malloc``'d copy, for completion matches that ``readline`` later frees.
-c_strdup = rffi.llexternal("strdup", [rffi.CCHARP], rffi.CCHARP)
+c_strdup = rffi.llexternal(
+    "strdup", [rffi.CCHARP], rffi.CCHARP,
+    compilation_info=ExternalCompilationInfo(includes=["string.h"]),
+)
 
 
 def _no_matches(prefix):
@@ -131,48 +138,23 @@ _CANDIDATES = [
 ]
 
 
-if sys.platform == "darwin":
-    def _cache_dir():
-        """The per-user cache directory: ``~/Library/Caches``."""
-        home = os.environ.get("HOME")
-        if not home:
-            return ""
-        return home + "/Library/Caches"
-else:
-    def _cache_dir():
-        """The per-user cache directory: ``$XDG_CACHE_HOME`` or ``~/.cache``."""
-        xdg = os.environ.get("XDG_CACHE_HOME")
-        if xdg:
-            return xdg
-        home = os.environ.get("HOME")
-        if not home:
-            return ""
-        return home + "/.cache"
-
-
-def _ensure_dir(path):
-    try:
-        os.mkdir(path, 0o755)
-    except OSError:
-        pass  # already exists, or the parent is missing; history just won't persist
-
-
-def _history_path():
-    cache = _cache_dir()
-    if not cache:
+def _resolve_history_path(history_path, app_name):
+    if history_path:
+        return history_path
+    if not app_name:
         return ""
-    _ensure_dir(cache)
-    app = cache + "/rpylean"
-    _ensure_dir(app)
-    return app + "/history"
+    app_dir = user_cache_dir(app_name, create=True)
+    if not app_dir:
+        return ""
+    return app_dir + "/history"
 
 
 def _set_ctype_locale():
     """
     Apply the environment's character encoding for the line editor.
 
-    ``readline`` needs ``LC_CTYPE`` set to measure the width of the multi-byte
-    ``∃∀`` prompt glyphs correctly.
+    ``readline`` needs ``LC_CTYPE`` set to measure the width of multi-byte
+    UTF-8 prompt glyphs correctly.
     """
     category = rlocale.cConfig.LC_CTYPE
     if category is None:
@@ -281,9 +263,13 @@ class LineEditor(object):
                 self._truncate_history(ll_path, rffi.cast(rffi.INT, HISTORY_MAX))
 
 
-def try_open():
+def try_open(history_path="", app_name=None):
     """
     Open the first available line-editing library, or ``None`` if none load.
+
+    If ``history_path`` is non-empty, history is loaded/saved at that path.
+    Otherwise, if ``app_name`` is given, history defaults to
+    ``<user_cache_dir(app_name)>/history``.
     """
     null_history = lltype.nullptr(RL_HISTORY_FILE.TO)
     null_truncate = lltype.nullptr(RL_TRUNCATE_FILE.TO)
@@ -337,7 +323,7 @@ def try_open():
             read_history,
             write_history,
             truncate_history,
-            _history_path(),
+            _resolve_history_path(history_path, app_name),
             format_prompt,
         )
     return None

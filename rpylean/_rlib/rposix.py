@@ -1,0 +1,278 @@
+"""
+POSIX, file-descriptor, cache-directory, and C stdio helpers extending
+``rpython.rlib.rposix``.
+"""
+
+from __future__ import absolute_import
+
+import errno
+import os
+import sys
+
+from rpython.rlib import rposix as _rposix
+from rpython.rlib.objectmodel import specialize
+from rpython.rlib.rstring import StringBuilder
+from rpython.rtyper.lltypesystem import lltype, rffi
+from rpython.translator.tool.cbuild import ExternalCompilationInfo
+
+
+_SC_NPROCESSORS_ONLN = getattr(_rposix, "sysconf_names", {}).get(
+    "SC_NPROCESSORS_ONLN", -1,
+)
+
+_stdio_eci = ExternalCompilationInfo(
+    post_include_bits=[
+        "RPY_EXTERN void rlib_flush_stdio(void);",
+    ],
+    separate_module_sources=["""
+#include <stdio.h>
+
+RPY_EXTERN void rlib_flush_stdio(void) {
+    fflush(NULL);
+}
+"""],
+)
+_c_flush_stdio = rffi.llexternal(
+    "rlib_flush_stdio", [], lltype.Void,
+    compilation_info=_stdio_eci, _nowrapper=True,
+)
+
+
+def cpu_count():
+    """Return the number of online CPUs, or 1 if detection is unavailable."""
+    if _SC_NPROCESSORS_ONLN >= 0:
+        try:
+            n = _rposix.sysconf(_SC_NPROCESSORS_ONLN)
+            if n > 0:
+                return n
+        except OSError:
+            pass
+    return 1
+
+
+def ensure_dir(path, mode=0o755):
+    """Best-effort ``mkdir`` for a single directory, ignoring ``OSError``."""
+    try:
+        os.mkdir(path, mode)
+    except OSError:
+        pass
+
+
+def makedirs(path, mode=0o755):
+    """Best-effort recursive directory creation, ignoring ``OSError``."""
+    if not path:
+        return
+    # Walk prefixes separated by '/' and create each missing component.
+    n = len(path)
+    i = 1 if path[0] == "/" else 0
+    while i < n:
+        slash = path.find("/", i)
+        if slash < 0:
+            ensure_dir(path, mode)
+            return
+        if slash > i:
+            ensure_dir(path[:slash], mode)
+        i = slash + 1
+
+
+if sys.platform == "darwin":
+    def _base_cache_dir():
+        """The per-user cache directory: ``~/Library/Caches``."""
+        home = os.environ.get("HOME")
+        if not home:
+            return ""
+        return home + "/Library/Caches"
+else:
+    def _base_cache_dir():
+        """The per-user cache directory: ``$XDG_CACHE_HOME`` or ``~/.cache``."""
+        xdg = os.environ.get("XDG_CACHE_HOME")
+        if xdg:
+            return xdg
+        home = os.environ.get("HOME")
+        if not home:
+            return ""
+        return home + "/.cache"
+
+
+def user_cache_dir(app_name=None, create=False):
+    """Return the per-user cache directory (optionally scoped to ``app_name``),
+    or ``""`` if it cannot be determined. When ``create`` is True, best-effort
+    create the directory (and any missing parent directories)."""
+    base = _base_cache_dir()
+    if not base:
+        return ""
+    target = base + "/" + app_name if app_name else base
+    if create:
+        makedirs(target)
+    return target
+
+
+def close_quiet(fd):
+    """Close file descriptor ``fd`` if non-negative, ignoring ``OSError``."""
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def dup2(old_fd, new_fd):
+    """``os.dup2`` retrying on ``EINTR``."""
+    while True:
+        try:
+            os.dup2(old_fd, new_fd)
+            return
+        except OSError as err:
+            if err.errno == errno.EINTR:
+                continue
+            raise
+
+
+def write_all(fd, data):
+    """Write all bytes of ``data`` to ``fd`` in 64 KiB chunks, retrying EINTR."""
+    total = len(data)
+    pos = 0
+    while pos < total:
+        assert pos >= 0
+        end = pos + 65536
+        if end > total:
+            end = total
+        chunk = data if (pos == 0 and end == total) else data[pos:end]
+        try:
+            n = os.write(fd, chunk)
+        except OSError as err:
+            if err.errno == errno.EINTR:
+                continue
+            raise
+        if n <= 0:
+            raise OSError(errno.EPIPE, "short write")
+        pos += n
+
+
+def read_all(fd):
+    """Read ``fd`` until EOF (retrying EINTR) and return the bytes as a str."""
+    sb = StringBuilder()
+    while True:
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError as err:
+            if err.errno == errno.EINTR:
+                continue
+            raise
+        if not chunk:
+            break
+        sb.append(chunk)
+    return sb.build()
+
+
+def read_exact(fd, n):
+    """Read exactly ``n`` bytes from ``fd`` (retrying EINTR), or return
+    ``None`` if EOF is reached before ``n`` bytes are read."""
+    assert n >= 0
+    if n == 0:
+        return ""
+    while True:
+        try:
+            first = os.read(fd, n)
+            break
+        except OSError as err:
+            if err.errno == errno.EINTR:
+                continue
+            raise
+    if not first:
+        return None
+    if len(first) == n:
+        return first
+    sb = StringBuilder(n)
+    sb.append(first)
+    got = len(first)
+    while got < n:
+        rem = n - got
+        assert rem > 0
+        try:
+            chunk = os.read(fd, rem)
+        except OSError as err:
+            if err.errno == errno.EINTR:
+                continue
+            raise
+        if not chunk:
+            return None
+        sb.append(chunk)
+        got += len(chunk)
+    return sb.build()
+
+
+@specialize.argtype(1)
+def raw_read(fd, dst, count):
+    """Read up to ``count`` bytes from ``fd`` into raw pointer ``dst``,
+    retrying on ``EINTR``."""
+    assert count >= 0
+    void_buf = rffi.cast(rffi.VOIDP, dst)
+    while True:
+        try:
+            return _rposix.handle_posix_error(
+                'read', _rposix.c_read(fd, void_buf, count),
+            )
+        except OSError as err:
+            if err.errno != errno.EINTR:
+                raise
+
+
+def waitpid(pid, options=0):
+    """``os.waitpid`` retrying on ``EINTR``."""
+    while True:
+        try:
+            return os.waitpid(pid, options)
+        except OSError as err:
+            if err.errno == errno.EINTR:
+                continue
+            raise
+
+
+def flush_stdio():
+    """Flush all open C stdio streams (``fflush(NULL)``)."""
+    _c_flush_stdio()
+
+
+class redirect_fd(object):
+    """Context manager redirecting file descriptor ``src_fd`` to ``dst_fd``.
+
+    Flushes C stdio before redirecting and before restoring. If ``dup`` or
+    ``dup2`` fails, or if ``dst_fd`` is closed (``dup(src_fd) == dst_fd``),
+    the block runs without redirecting.
+    """
+
+    _attrs_ = ['_src_fd', '_dst_fd', '_saved']
+
+    def __init__(self, src_fd, dst_fd):
+        self._src_fd = src_fd
+        self._dst_fd = dst_fd
+        self._saved = -1
+
+    def __enter__(self):
+        flush_stdio()
+        saved = -1
+        try:
+            saved = os.dup(self._src_fd)
+            if saved == self._dst_fd:
+                close_quiet(saved)
+                saved = -1
+            else:
+                dup2(self._dst_fd, self._src_fd)
+        except OSError:
+            if saved >= 0:
+                close_quiet(saved)
+                saved = -1
+        self._saved = saved
+        return self
+
+    def __exit__(self, *args):
+        saved = self._saved
+        if saved >= 0:
+            self._saved = -1
+            flush_stdio()
+            try:
+                dup2(saved, self._src_fd)
+            except OSError:
+                pass
+            close_quiet(saved)

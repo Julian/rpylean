@@ -157,7 +157,6 @@ from rpylean._exprs import (  # noqa: F401
     _mk_litnat,
     _mk_litstr,
     _mk_sort,
-    _utf8_codepoints,
     arrow,
     expr_has_bvar_lt,
     forall,

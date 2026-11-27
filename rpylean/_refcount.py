@@ -5,17 +5,19 @@ index validation helpers shared by the SWAR and general lean4export parsers.
 
 import sys
 
-from rpython.rlib.objectmodel import (
-    always_inline, dont_inline, specialize, we_are_translated,
-)
+from rpython.rlib.objectmodel import always_inline, dont_inline, specialize
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean import objects
+from rpylean._rlib.rraw import make_raw_array_ops
 from rpylean.exceptions import MalformedLine
 
 
 _RC_U8_ARRAY = rffi.CArray(rffi.UCHAR)
+_alloc_u8, _free_u8, _, _grow_u8 = make_raw_array_ops(
+    _RC_U8_ARRAY, rffi.UCHAR, rffi.cast(rffi.UCHAR, 0), "u8",
+)
 _RC_SAT = 255
 _MAX_DIV10 = sys.maxint // 10
 _MAX_MOD10 = sys.maxint % 10
@@ -56,7 +58,7 @@ class RefCountTable(object):
 
     def __init__(self, initial_cap=4096):
         cap = initial_cap if initial_cap >= 64 else 64
-        self.data = lltype.malloc(_RC_U8_ARRAY, cap, flavor='raw', zero=True)
+        self.data = _alloc_u8(cap)
         self.length = 0
         self.cap = cap
         self._freed = False
@@ -68,22 +70,7 @@ class RefCountTable(object):
         cap = self.cap
         while cap < min_cap:
             cap *= 2
-        new_data = lltype.malloc(_RC_U8_ARRAY, cap, flavor='raw', zero=True)
-        used = self.length
-        if used > 0:
-            if we_are_translated():
-                rffi.c_memcpy(
-                    rffi.cast(rffi.VOIDP, new_data),
-                    rffi.cast(rffi.CONST_VOIDP, self.data),
-                    used * rffi.sizeof(rffi.UCHAR),
-                )
-            else:
-                i = 0
-                while i < used:
-                    new_data[i] = self.data[i]
-                    i += 1
-        lltype.free(self.data, flavor='raw')
-        self.data = new_data
+        self.data = _grow_u8(self.data, self.length, cap)
         self.cap = cap
 
     @dont_inline
@@ -151,7 +138,7 @@ class RefCountTable(object):
 
     def free(self):
         if not self._freed:
-            lltype.free(self.data, flavor='raw')
+            _free_u8(self.data)
             self._freed = True
 
     def __enter__(self):

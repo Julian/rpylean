@@ -6,7 +6,7 @@ from StringIO import StringIO
 
 from rpylean import exporter
 from rpylean.environment import Environment
-from rpylean.exporter import Exporter, json_escape, json_string
+from rpylean.exporter import Exporter
 from rpylean.parser import from_export_str
 from rpylean.objects import (
     HINT_ABBREV,
@@ -22,12 +22,6 @@ from rpylean.objects import (
     RecRule,
     arrow,
 )
-
-
-class TestJSONEncoding(object):
-    def test_json_string_quotes_and_escapes(self):
-        assert json_string('a"b\\c\n\x01') == '"a\\"b\\\\c\\n\\u0001"'
-        assert json_escape("plain") == "plain"
 
 
 class TestDumpAll(object):

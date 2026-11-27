@@ -1,53 +1,11 @@
 """
-General whitespace/key-order-agnostic NDJSON value skipper and expression
-reference-count pre-scanner (fallback when SWAR compact matching misses).
+General whitespace/key-order-agnostic NDJSON expression reference-count
+pre-scanner (fallback when SWAR compact matching misses).
 """
 
+from rpylean._rlib.rjson import JSONError
 from rpylean._swar_parser import _prescan_chunk_fast
 from rpylean.exceptions import MalformedLine
-
-
-def _skip_value(cursor):
-    """Skip any JSON value without allocating strings or lists."""
-    cursor.skip_ws()
-    if cursor.pos >= cursor.length:
-        raise MalformedLine("unexpected end of input")
-    c = cursor.line[cursor.pos]
-    if c == '"':
-        cursor.skip_string()
-    elif c == '-' or ('0' <= c <= '9'):
-        cursor.skip_number()
-    elif c == 't':
-        if not cursor.match_lit("true"):
-            raise MalformedLine("expected true at pos %d" % cursor.pos)
-    elif c == 'f':
-        if not cursor.match_lit("false"):
-            raise MalformedLine("expected false at pos %d" % cursor.pos)
-    elif c == 'n':
-        if not cursor.match_lit("null"):
-            raise MalformedLine("expected null at pos %d" % cursor.pos)
-    elif c == '[':
-        cursor.pos += 1
-        if cursor.maybe(']'):
-            return
-        while True:
-            _skip_value(cursor)
-            if cursor.maybe(']'):
-                return
-            cursor.expect(',')
-    elif c == '{':
-        cursor.pos += 1
-        if cursor.maybe('}'):
-            return
-        while True:
-            cursor.skip_string()
-            cursor.expect(':')
-            _skip_value(cursor)
-            if cursor.maybe('}'):
-                return
-            cursor.expect(',')
-    else:
-        raise MalformedLine("unsupported value at pos %d" % cursor.pos)
 
 
 # ---- General expression refcount pre-scanner -----------------------------
@@ -60,7 +18,7 @@ def _prescan_expr_value(cursor, counts, ks, ke):
         cursor.skip_string()
         return
     if cursor.span_eq(ks, ke, "const"):
-        _skip_value(cursor)
+        cursor.skip_value()
         return
     if cursor.span_eq(ks, ke, "app"):
         cursor.expect('{')
@@ -116,7 +74,7 @@ def _prescan_expr_value(cursor, counts, ks, ke):
             elif cursor.span_eq(s, e, "name"):
                 cursor.read_int()
             elif cursor.span_eq(s, e, "nondep"):
-                _skip_value(cursor)
+                cursor.skip_value()
             else:
                 raise MalformedLine("unexpected key in letE")
             if cursor.maybe('}'):
@@ -148,7 +106,7 @@ def _prescan_expr_value(cursor, counts, ks, ke):
             if cursor.span_eq(s, e, "expr"):
                 expr_eidx = cursor.read_int()
             elif cursor.span_eq(s, e, "data"):
-                _skip_value(cursor)
+                cursor.skip_value()
             else:
                 raise MalformedLine("unexpected key in mdata")
             if cursor.maybe('}'):
@@ -171,7 +129,7 @@ def _prescan_decl(cursor, counts, has_value):
         elif has_value and cursor.span_eq(s, e, "value"):
             value_eidx = cursor.read_int()
         else:
-            _skip_value(cursor)
+            cursor.skip_value()
         if cursor.maybe('}'):
             cursor.expect('}')
             counts.bump(type_eidx)
@@ -199,7 +157,7 @@ def _prescan_recursor_record(cursor, counts):
                         if cursor.span_eq(rs, re_, "rhs"):
                             rhs_eidx = cursor.read_int()
                         else:
-                            _skip_value(cursor)
+                            cursor.skip_value()
                         if cursor.maybe('}'):
                             counts.bump(rhs_eidx)
                             break
@@ -208,7 +166,7 @@ def _prescan_recursor_record(cursor, counts):
                         break
                     cursor.expect(',')
         else:
-            _skip_value(cursor)
+            cursor.skip_value()
         if cursor.maybe('}'):
             counts.bump(type_eidx)
             return
@@ -227,7 +185,7 @@ def _prescan_type_array(cursor, counts):
             if cursor.span_eq(s, e, "type"):
                 type_eidx = cursor.read_int()
             else:
-                _skip_value(cursor)
+                cursor.skip_value()
             if cursor.maybe('}'):
                 counts.bump(type_eidx)
                 break
@@ -252,7 +210,7 @@ def _prescan_inductive(cursor, counts):
                         break
                     cursor.expect(',')
         else:
-            _skip_value(cursor)
+            cursor.skip_value()
         if cursor.maybe('}'):
             cursor.expect('}')
             return
@@ -270,6 +228,13 @@ def _prescan_line(cursor, counts):
 
 
 def _prescan_line_general(cursor, counts):
+    try:
+        _prescan_line_general_inner(cursor, counts)
+    except JSONError as err:
+        raise MalformedLine(err.message)
+
+
+def _prescan_line_general_inner(cursor, counts):
     cursor.expect('{')
     ks, ke = cursor.read_key_span()
     if cursor.span_eq(ks, ke, "in") or cursor.span_eq(ks, ke, "il"):

@@ -32,7 +32,8 @@ same representation the rest of rpylean already consumes -- so nothing
 downstream needs to change.
 """
 
-from rpylean._tokens import FORMAT_PLAIN, MESSAGE, NO_SPAN, PLAIN, _utf8_width
+from rpylean._rlib.rutf8 import codepoint_count
+from rpylean._tokens import FORMAT_PLAIN, MESSAGE, NO_SPAN, PLAIN
 
 #: ``group`` behaviors, mirroring Lean's ``Format.FlattenBehavior``.
 ALL_OR_NONE = 0  # every soft line in the group breaks, or none do
@@ -260,14 +261,14 @@ def _space_upto_line(f, flatten, w):
             s = cur.string
             nl = s.find("\n")
             if nl < 0:
-                space += _utf8_width(s)
+                space += codepoint_count(s)
                 if space > w:
                     return _SpaceResult(space=space)
                 continue
             return _SpaceResult(
                 found_line=True,
                 found_flat_hard=fl,
-                space=space + _utf8_width(s[:nl]),
+                space=space + codepoint_count(s[:nl]),
             )
         if isinstance(cur, _Append):
             stack.append((cur.right, fl))
@@ -379,7 +380,7 @@ class _Renderer(object):
 
     def push_output(self, tag, s):
         self.out.append((tag, s))
-        self.column += _utf8_width(s)
+        self.column += codepoint_count(s)
 
     def push_newline(self, indent):
         self.out.append((PLAIN.name, "\n" + " " * indent))

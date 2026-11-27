@@ -15,41 +15,29 @@ checked proof terms before launching the next wave.
 
 from __future__ import print_function
 
-import errno
 import os
 import signal
 import sys
 
-from rpython.rlib import rgc, rposix
+from rpython.rlib import rgc
 from rpython.rlib.objectmodel import we_are_translated
 from rpython.rlib.rstring import StringBuilder
 
+from rpylean._rlib import rposix
 from rpylean._rlib.rcli import UsageError
+from rpylean._rlib.rraw import (
+    pack_u32_le as _pack_u32,
+    unpack_u32_le as _unpack_u32,
+)
 
 
 HAVE_FORK = hasattr(os, "fork")
 _HAVE_KILL = hasattr(os, "kill")
 _SIGTERM = getattr(signal, "SIGTERM", 15)
 
-_SC_NPROCESSORS_ONLN = getattr(rposix, "sysconf_names", {}).get(
-    "SC_NPROCESSORS_ONLN", -1,
-)
-
 #: Cap chunk count so the entire work queue (4 bytes/chunk <= 4096 B) fits
 #: in a single POSIX pipe buffer write before forking.
 _MAX_CHUNKS = 1024
-
-
-def detect_cpus():
-    """Return the number of online CPUs, or 1 if detection is unavailable."""
-    if _SC_NPROCESSORS_ONLN >= 0:
-        try:
-            n = rposix.sysconf(_SC_NPROCESSORS_ONLN)
-            if n > 0:
-                return n
-        except OSError:
-            pass
-    return 1
 
 
 def parse_jobs_spec(jobs_arg):
@@ -59,7 +47,7 @@ def parse_jobs_spec(jobs_arg):
     online CPU count with ``is_auto=True``.
     """
     if jobs_arg is None or jobs_arg == "auto":
-        return detect_cpus(), True
+        return rposix.cpu_count(), True
     try:
         n = int(jobs_arg)
     except (ValueError, OverflowError):
@@ -67,7 +55,7 @@ def parse_jobs_spec(jobs_arg):
     if n < 0 or (not we_are_translated() and n > sys.maxint):
         raise UsageError("Invalid --jobs: %s" % (jobs_arg,))
     if n == 0:
-        return detect_cpus(), True
+        return rposix.cpu_count(), True
     return n, False
 
 
@@ -80,95 +68,11 @@ def parse_jobs(jobs_arg):
     return jobs
 
 
-def _pack_u32(v):
-    return (
-        chr(v & 0xFF)
-        + chr((v >> 8) & 0xFF)
-        + chr((v >> 16) & 0xFF)
-        + chr((v >> 24) & 0xFF)
-    )
-
-
-def _unpack_u32(buf, pos):
-    assert pos >= 0
-    return (
-        ord(buf[pos])
-        | (ord(buf[pos + 1]) << 8)
-        | (ord(buf[pos + 2]) << 16)
-        | (ord(buf[pos + 3]) << 24)
-    )
-
-
-def _close_quiet(fd):
-    if fd >= 0:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-
-
-def _write_all(fd, data):
-    total = len(data)
-    pos = 0
-    while pos < total:
-        assert pos >= 0
-        end = pos + 65536
-        if end > total:
-            end = total
-        chunk = data if (pos == 0 and end == total) else data[pos:end]
-        try:
-            n = os.write(fd, chunk)
-        except OSError as err:
-            if err.errno == errno.EINTR:
-                continue
-            raise
-        if n <= 0:
-            raise OSError(errno.EPIPE, "short write")
-        pos += n
-
-
 def _read_u32_fd(fd):
-    buf = ""
-    while len(buf) < 4:
-        try:
-            chunk = os.read(fd, 4 - len(buf))
-        except OSError as err:
-            if err.errno == errno.EINTR:
-                continue
-            raise
-        if not chunk:
-            return -1
-        if not buf:
-            buf = chunk
-        else:
-            buf += chunk
+    buf = rposix.read_exact(fd, 4)
+    if buf is None:
+        return -1
     return _unpack_u32(buf, 0)
-
-
-def _read_all(fd):
-    sb = StringBuilder()
-    while True:
-        try:
-            chunk = os.read(fd, 65536)
-        except OSError as err:
-            if err.errno == errno.EINTR:
-                continue
-            raise
-        if not chunk:
-            break
-        sb.append(chunk)
-    return sb.build()
-
-
-def _waitpid_eintr(pid):
-    while True:
-        try:
-            _, status = os.waitpid(pid, 0)
-            return status
-        except OSError as err:
-            if err.errno == errno.EINTR:
-                continue
-            raise
 
 
 class WorkerSink(object):
@@ -227,10 +131,10 @@ class WorkerSink(object):
     def write_payload(self, fd):
         buf = self._buf
         assert buf is not None
-        _write_all(fd, _pack_u32(self.n_checked))
+        rposix.write_all(fd, _pack_u32(self.n_checked))
         body = buf.build()
         if body:
-            _write_all(fd, body)
+            rposix.write_all(fd, body)
 
 
 class BatchResult(object):
@@ -391,18 +295,18 @@ def _start_fork_pool(
         qbuf = StringBuilder(nchunks * 4)
         for cid in range(nchunks):
             qbuf.append(_pack_u32(cid))
-        _write_all(work_w, qbuf.build())
+        rposix.write_all(work_w, qbuf.build())
     except OSError as err:
-        _close_quiet(work_w)
-        _close_quiet(work_r)
+        rposix.close_quiet(work_w)
+        rposix.close_quiet(work_r)
         raise UsageError(
             "Parallel worker setup failed: %s" % (os.strerror(err.errno),)
         )
     except:
-        _close_quiet(work_w)
-        _close_quiet(work_r)
+        rposix.close_quiet(work_w)
+        rposix.close_quiet(work_r)
         raise
-    _close_quiet(work_w)
+    rposix.close_quiet(work_w)
 
     # Flush the parent's nursery once before forking so child workers do not
     # each independently promote parent nursery objects or dirty parent
@@ -421,17 +325,17 @@ def _start_fork_pool(
             try:
                 pid = os.fork()
             except OSError:
-                _close_quiet(res_r)
-                _close_quiet(res_w)
+                rposix.close_quiet(res_r)
+                rposix.close_quiet(res_w)
                 break
             if pid == 0:
                 # Child worker: never return into the caller. Default exit_code to
                 # 2 so even BaseException (e.g. KeyboardInterrupt) exits non-zero.
                 exit_code = 2
                 try:
-                    _close_quiet(res_r)
+                    rposix.close_quiet(res_r)
                     for fd in res_rfds:
-                        _close_quiet(fd)
+                        rposix.close_quiet(fd)
                     # Keep minor nursery GC active while disabling major GC
                     # steps so short-lived workers do not dirty COW pages
                     # across the inherited parent heap.
@@ -457,11 +361,11 @@ def _start_fork_pool(
                     except OSError:
                         pass
                 finally:
-                    _close_quiet(work_r)
-                    _close_quiet(res_w)
+                    rposix.close_quiet(work_r)
+                    rposix.close_quiet(res_w)
                     os._exit(exit_code)
             else:
-                _close_quiet(res_w)
+                rposix.close_quiet(res_w)
                 pids.append(pid)
                 res_rfds.append(res_r)
     except:
@@ -516,10 +420,10 @@ def _finish_fork_pool(inflight):
                 break
             runner.run_chunk(chunk_starts[cid], chunk_ends[cid], parent_sink)
     except:
-        _close_quiet(work_r)
+        rposix.close_quiet(work_r)
         abort_parallel_batch(inflight)
         raise
-    _close_quiet(work_r)
+    rposix.close_quiet(work_r)
 
     total_checked = parent_sink.n_checked
     worker_errors = None
@@ -531,14 +435,14 @@ def _finish_fork_pool(inflight):
             data = ""
             read_err = None
             try:
-                data = _read_all(rfd)
+                data = rposix.read_all(rfd)
             except OSError as err:
                 read_err = "parallel worker pipe read failed: %s" % (
                     os.strerror(err.errno),
                 )
             finally:
-                _close_quiet(rfd)
-            status = _waitpid_eintr(pid)
+                rposix.close_quiet(rfd)
+            _, status = rposix.waitpid(pid)
             pids[i] = -1
             if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
                 if worker_errors is None:
@@ -579,7 +483,7 @@ def _finish_fork_pool(inflight):
 def abort_parallel_batch(inflight):
     """Best-effort cleanup of an in-flight batch on unexpected exception."""
     if inflight.work_r >= 0:
-        _close_quiet(inflight.work_r)
+        rposix.close_quiet(inflight.work_r)
         inflight.work_r = -1
     if not HAVE_FORK:
         return
@@ -587,7 +491,7 @@ def abort_parallel_batch(inflight):
     pids = inflight.pids
     for i in range(len(res_rfds)):
         if res_rfds[i] >= 0:
-            _close_quiet(res_rfds[i])
+            rposix.close_quiet(res_rfds[i])
             res_rfds[i] = -1
     if _HAVE_KILL:
         for i in range(len(pids)):
@@ -601,7 +505,7 @@ def abort_parallel_batch(inflight):
         pid = pids[i]
         if pid > 0:
             try:
-                _waitpid_eintr(pid)
+                rposix.waitpid(pid)
             except OSError:
                 pass
             pids[i] = -1

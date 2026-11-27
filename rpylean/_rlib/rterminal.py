@@ -1,15 +1,33 @@
 """
-Terminal size detection via ``ioctl(TIOCGWINSZ)``, RPython-translatable.
-
-The single public entry point, :func:`terminal_width`, returns the width in
-columns of the terminal backing a file descriptor, or ``-1`` when it cannot
-be determined (the descriptor is a pipe or file, the platform lacks
-``TIOCGWINSZ``, or the ``ioctl`` fails).
+Terminal helpers for RPython: width detection via ``ioctl(TIOCGWINSZ)`` and
+24-bit ANSI SGR escape formatting.
 """
+
+from __future__ import absolute_import
 
 from rpython.rtyper.lltypesystem import lltype, rffi
 from rpython.rtyper.tool import rffi_platform
 from rpython.translator.tool.cbuild import ExternalCompilationInfo
+
+#: ANSI SGR reset escape sequence.
+ANSI_RESET = "\033[0m"
+
+
+def ansi_fg_rgb(hex_color, bold=False):
+    """
+    Build a 24-bit ANSI foreground colour escape prefix from a 6-digit hex
+    RGB string (e.g. ``"569cd6"``), or ``None`` if ``hex_color`` is ``None``.
+    """
+    if hex_color is None:
+        return None
+    if len(hex_color) != 6:
+        raise ValueError("expected 6-digit hex RGB color")
+    r = int(hex_color[0:2], 16)
+    g = int(hex_color[2:4], 16)
+    b = int(hex_color[4:6], 16)
+    if bold:
+        return "\033[1;38;2;%d;%d;%dm" % (r, g, b)
+    return "\033[38;2;%d;%d;%dm" % (r, g, b)
 
 _eci = ExternalCompilationInfo(includes=["sys/ioctl.h", "unistd.h"])
 

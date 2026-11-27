@@ -3,19 +3,8 @@ from __future__ import print_function
 from functools import wraps
 from rpython.rlib.rstring import StringBuilder
 
-
-def ansi_prefix(default_color, bold):
-    """
-    Build a 24-bit ANSI colour escape prefix.
-    """
-    if default_color is None:
-        return None
-    r = int(default_color[0:2], 16)
-    g = int(default_color[2:4], 16)
-    b = int(default_color[4:6], 16)
-    if bold:
-        return "\033[1;38;2;%d;%d;%dm" % (r, g, b)
-    return "\033[38;2;%d;%d;%dm" % (r, g, b)
+from rpylean._rlib.rterminal import ANSI_RESET, ansi_fg_rgb
+from rpylean._rlib.rutf8 import codepoint_count
 
 
 class Token(object):
@@ -28,7 +17,7 @@ class Token(object):
     def __init__(self, name, default_color=None, bold=False):
         Token._all.append(self)
         self.name = name
-        self.ansi_prefix = ansi_prefix(default_color, bold)
+        self.ansi_prefix = ansi_fg_rgb(default_color, bold)
 
     def emit(self, text):
         """Produce a ``(str, str)`` pair for use in a token stream."""
@@ -62,8 +51,6 @@ HEAT_2 = Token("heat2", default_color="d7d75f")            # yellow
 HEAT_3 = Token("heat3", default_color="ff8c00")            # orange
 HEAT_4 = Token("heat4", default_color="ff5555", bold=True) # red bold
 
-_ANSI_RESET = "\033[0m"
-
 DEFAULT_THEME = {}
 for _token in Token._all:
     _prefix = _token.ansi_prefix
@@ -73,22 +60,6 @@ for _token in Token._all:
 
 #: Sentinel indicating no span is present on a ``Diagnostic``.
 NO_SPAN = (-1, -1)
-
-
-def _utf8_width(s):
-    """
-    The number of Unicode code points in the UTF-8 byte string ``s``.
-
-    rpylean strings are UTF-8 bytes, so ``len`` over-counts multi-byte
-    characters (``∀``, ``→``, ``↦`` ...).  Layout and caret decisions
-    are made in display columns, so we count code points by skipping
-    UTF-8 continuation bytes (``0b10xxxxxx``).
-    """
-    n = 0
-    for c in s:
-        if (ord(c) & 0xC0) != 0x80:
-            n += 1
-    return n
 
 
 class Diagnostic(object):
@@ -167,7 +138,7 @@ class Diagnostic(object):
                         span_start_col = 0
                 if plain_part:
                     current.append(formatter([(tag, plain_part)]))
-                    col += _utf8_width(plain_part)
+                    col += codepoint_count(plain_part)
 
         if in_span:
             current_extents.append((span_start_col, col))
@@ -239,7 +210,7 @@ def _ansi_wrap(tag, text):
     """
     if tag not in DEFAULT_THEME:
         return text
-    return DEFAULT_THEME[tag] + text + _ANSI_RESET
+    return DEFAULT_THEME[tag] + text + ANSI_RESET
 
 
 def formatter(tag_text_to_str):

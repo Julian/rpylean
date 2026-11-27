@@ -4,7 +4,7 @@ Parse lean4export NDJSON exports directly into an EnvironmentBuilder.
 See https://ammkrn.github.io/type_checking_in_lean4/export_format.html
 
 Each line is a self-describing record (a name, a level, an expression, or
-a declaration). We walk the bytes of each line directly via ``LineCursor``
+a declaration). We walk the bytes of each line directly via ``rjson.Cursor``
 and call ``builder.register_X`` immediately — no intermediate AST nodes,
 no JSON tree, no per-line ``compile()`` step.
 """
@@ -22,11 +22,9 @@ from rpython.rlib.rbigint import rbigint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean import objects
-from rpylean._line_parser import LineCursor
 from rpylean._prescan import (
     _prescan_line,
     _prescan_line_general,
-    _skip_value,
 )
 from rpylean._refcount import (
     RefCountTable,
@@ -38,22 +36,27 @@ from rpylean._refcount import (
     _get_name,
     _register_at,
 )
+from rpylean._rlib.rjson import Cursor, JSONError
+from rpylean._rlib.rposix import raw_read as _raw_read_fd
+from rpylean._rlib.rraw import (
+    copy_str_to_raw_buf as _copy_str_to_raw_buf,
+    grow_raw_buf as _grow_raw_buf,
+    load_u8 as _load_u8,
+    move_raw_buf as _move_raw_buf,
+    slice_buf as _slice_buf,
+)
 from rpylean._swar_parser import (
     _STREAM_BUF_CAP,
     _USE_FAST_WORDS,
     _find_nl,
-    _grow_raw_buf,
-    _load_u8,
     _parse_chunk_fast,
     _parse_chunk_fast_raw,
     _parse_chunk_fast_rc_raw,
     _prescan_chunk_fast,
     _prescan_chunk_fast_raw,
-    _raw_read_fd,
     _read_uint,
     _rfind_nl,
     _skip_uint,
-    _slice_buf,
 )
 from rpylean.environment import Environment
 from rpylean.exceptions import (
@@ -349,6 +352,13 @@ def parse_cursor(cursor, builder):
 
 def parse_cursor_general(cursor, builder):
     """General NDJSON line parser (whitespace/key-order agnostic)."""
+    try:
+        _parse_cursor_general(cursor, builder)
+    except JSONError as err:
+        raise MalformedLine(err.message)
+
+
+def _parse_cursor_general(cursor, builder):
     cursor.expect('{')
     first_key = cursor.read_key()
 
@@ -424,7 +434,7 @@ def _parse_name_num_inner(cursor):
         if key == "pre":
             parent_nidx = cursor.read_uint()
         elif key == "i":
-            id_small, id_big = cursor.read_nat_bigint()
+            id_small, id_big = cursor.read_uint_or_bigint()
         else:
             raise MalformedLine("unexpected key %s in name num" % key)
         if cursor.maybe('}'):
@@ -621,7 +631,7 @@ def _read_let(cursor, builder):
         elif key == "name":
             name_idx = cursor.read_int()
         elif key == "nondep":
-            _skip_value(cursor)
+            cursor.skip_value()
         elif key == "type":
             type_eidx = cursor.read_int()
         elif key == "value":
@@ -667,7 +677,7 @@ def _read_mdata(cursor, builder):
         if key == "expr":
             expr_eidx = cursor.read_int()
         elif key == "data":
-            _skip_value(cursor)
+            cursor.skip_value()
         else:
             raise MalformedLine("unexpected key %s in mdata" % key)
         if cursor.maybe('}'):
@@ -721,7 +731,7 @@ def _parse_simple_decl(cursor, builder, decl_kind):
         elif key == "safety" and decl_kind == "def":
             safety = _parse_safety(cursor)
         else:
-            _skip_value(cursor)
+            cursor.skip_value()
         if cursor.maybe('}'):
             cursor.expect('}')
             names = builder.names
@@ -904,7 +914,7 @@ def _parse_inductive(cursor, builder):
         elif key == "recs":
             recs = _read_array(cursor, _parse_recursor_record)
         else:
-            _skip_value(cursor)
+            cursor.skip_value()
         if cursor.maybe('}'):
             cursor.expect('}')
             break
@@ -1076,7 +1086,7 @@ def _parse_inductive_type(cursor):
         elif key == "type":
             type_data.type_idx = cursor.read_uint()
         else:
-            _skip_value(cursor)
+            cursor.skip_value()
         if cursor.maybe('}'):
             return type_data
         cursor.expect(',')
@@ -1104,7 +1114,7 @@ def _parse_constructor(cursor):
         elif key == "type":
             ctor.type_idx = cursor.read_uint()
         else:
-            _skip_value(cursor)
+            cursor.skip_value()
         if cursor.maybe('}'):
             return ctor
         cursor.expect(',')
@@ -1140,7 +1150,7 @@ def _parse_recursor_record(cursor):
         elif key == "type":
             rec.type_idx = cursor.read_uint()
         else:
-            _skip_value(cursor)
+            cursor.skip_value()
         if cursor.maybe('}'):
             return rec
         cursor.expect(',')
@@ -1160,7 +1170,7 @@ def _parse_rec_rule(cursor):
         elif key == "rhs":
             rhs = cursor.read_uint()
         else:
-            _skip_value(cursor)
+            cursor.skip_value()
         if cursor.maybe('}'):
             return _IndRule(ctor, nfields, rhs)
         cursor.expect(',')
@@ -1171,20 +1181,23 @@ def _parse_rec_rule(cursor):
 def _parse_metadata_version(line):
     """Read the ``version`` from the export's metadata line. Returns ``""``
     if no version is present."""
-    cursor = LineCursor(line)
-    cursor.expect('{')
-    version = ""
-    if cursor.maybe('}'):
-        return version
-    while True:
-        key = cursor.read_key()
-        if key == "meta":
-            version = _parse_meta_inner(cursor)
-        else:
-            _skip_value(cursor)
+    try:
+        cursor = Cursor(line)
+        cursor.expect('{')
+        version = ""
         if cursor.maybe('}'):
             return version
-        cursor.expect(',')
+        while True:
+            key = cursor.read_key()
+            if key == "meta":
+                version = _parse_meta_inner(cursor)
+            else:
+                cursor.skip_value()
+            if cursor.maybe('}'):
+                return version
+            cursor.expect(',')
+    except JSONError as err:
+        raise MalformedLine(err.message)
 
 
 def _parse_meta_inner(cursor):
@@ -1204,9 +1217,9 @@ def _parse_meta_inner(cursor):
             if cursor.pos < cursor.length and cursor.line[cursor.pos] == '{':
                 exporter_version = _parse_format_inner(cursor)
             else:
-                _skip_value(cursor)
+                cursor.skip_value()
         else:
-            _skip_value(cursor)
+            cursor.skip_value()
         if cursor.maybe('}'):
             return format_version if has_format else exporter_version
         cursor.expect(',')
@@ -1222,7 +1235,7 @@ def _parse_format_inner(cursor):
         if key == "version":
             version = cursor.read_string()
         else:
-            _skip_value(cursor)
+            cursor.skip_value()
         if cursor.maybe('}'):
             return version
         cursor.expect(',')
@@ -1246,7 +1259,7 @@ def _make_stream_driver(prescan):
     for `prescan_refcounts`) with zero per-chunk GC string allocations."""
 
     def _stream_lines(stream, target, hook=None):
-        cursor = LineCursor("")
+        cursor = Cursor("")
         n = 0
         stop_on_decl = (not prescan) and (hook is not None)
         if not we_are_translated():
@@ -1329,12 +1342,7 @@ def _make_stream_driver(prescan):
                                 new_cap *= 2
                             buf = _grow_raw_buf(buf, rem, new_cap)
                             cap = new_cap
-                        with rffi.scoped_nonmovingbuffer(chunk) as src:
-                            rffi.c_memcpy(
-                                rffi.cast(rffi.VOIDP, rffi.ptradd(buf, rem)),
-                                rffi.cast(rffi.CONST_VOIDP, src),
-                                got,
-                            )
+                        _copy_str_to_raw_buf(buf, rem, chunk)
                 if got == 0:
                     if rem > 0:
                         end = rem
@@ -1399,17 +1407,7 @@ def _make_stream_driver(prescan):
                             return
                 rem = clen - pos
                 if rem > 0:
-                    if rem <= pos:
-                        rffi.c_memcpy(
-                            rffi.cast(rffi.VOIDP, buf),
-                            rffi.cast(rffi.CONST_VOIDP, rffi.ptradd(buf, pos)),
-                            rem,
-                        )
-                    else:
-                        k = 0
-                        while k < rem:
-                            buf[k] = buf[pos + k]
-                            k += 1
+                    _move_raw_buf(buf, 0, pos, rem)
         finally:
             lltype.free(buf, flavor='raw')
 

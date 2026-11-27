@@ -4,13 +4,14 @@ Extra RPython standard library.
 Could in theory move upstream if desired.
 """
 
+from __future__ import absolute_import
 
-from rpython.rlib.objectmodel import not_rpython
+from rpython.rlib.objectmodel import always_inline, not_rpython
 
 
 class count(object):
     """
-    An equivalent of `itertools.count`.
+    An equivalent of ``itertools.count``.
 
     Especially useful because RPython does not support mutating
     global variables.
@@ -18,12 +19,14 @@ class count(object):
 
     _attrs_ = ['count']
 
-    def __init__(self):
-        self.count = 0
+    def __init__(self, start=0):
+        self.count = start
 
+    @always_inline
     def next(self):
-        count, self.count = self.count, self.count + 1
-        return count
+        value = self.count
+        self.count = value + 1
+        return value
 
 
 @not_rpython

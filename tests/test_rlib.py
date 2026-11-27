@@ -1,0 +1,677 @@
+"""
+Tests for ``rpylean._rlib`` extra RPython standard library modules.
+"""
+
+from io import BytesIO
+import os
+import signal
+import sys
+
+import pytest
+from rpython.rtyper.lltypesystem import lltype, rffi
+
+from rpylean._rlib import (
+    count,
+    r_dict_eq,
+    rcli,
+    rdynload,
+    rgcstats,
+    rjson,
+    rlineedit,
+    rposix,
+    rraw,
+    rrawmap,
+    rsignal,
+    rstack,
+    rterminal,
+    rutf8,
+)
+from rpylean._rlib.rjson import Cursor, JSONError
+
+
+# ---- rjson ----------------------------------------------------------------
+
+class TestRJsonEncoding(object):
+    def test_escape_and_encode_str(self):
+        assert rjson.escape("plain") == "plain"
+        assert rjson.encode_str('a"b\\c\n\x01') == '"a\\"b\\\\c\\n\\u0001"'
+        assert rjson.encode_str("\r\t\x1f") == '"\\r\\t\\u001f"'
+        assert rjson.escape("\xe2\x89\xa4") == "\xe2\x89\xa4"
+
+    def test_encode_bool(self):
+        assert rjson.encode_bool(True) == "true"
+        assert rjson.encode_bool(False) == "false"
+
+    def test_decode_escapes_defaults(self):
+        assert rjson.decode_escapes(r'a\nb\u00e9') == "a\nb\xc3\xa9"
+        assert rjson.decode_escapes(r'XXa\tbYY', 2, 6) == "a\tb"
+
+
+class TestRJsonCursor(object):
+    def test_read_int_simple(self):
+        c = Cursor("123")
+        assert c.read_int() == 123
+        assert c.pos == 3
+
+    def test_read_int_zero(self):
+        c = Cursor("0")
+        assert c.read_int() == 0
+        assert c.pos == 1
+
+    def test_read_int_negative(self):
+        c = Cursor("-42")
+        assert c.read_int() == -42
+        assert c.pos == 3
+
+    def test_read_int_then_more(self):
+        c = Cursor("123,456")
+        assert c.read_int() == 123
+        assert c.line[c.pos] == ","
+
+    def test_read_int_skips_whitespace(self):
+        c = Cursor("  42")
+        assert c.read_int() == 42
+
+    def test_read_int_no_digits(self):
+        c = Cursor("abc")
+        with pytest.raises(JSONError):
+            c.read_int()
+
+    def test_read_string_simple(self):
+        c = Cursor('"hello"')
+        assert c.read_string() == "hello"
+        assert c.pos == 7
+
+    def test_read_string_empty(self):
+        c = Cursor('""')
+        assert c.read_string() == ""
+        assert c.pos == 2
+
+    def test_read_string_with_unescaped_unicode_bytes(self):
+        s = '"\xce\xb1"'  # alpha as raw UTF-8
+        c = Cursor(s)
+        assert c.read_string() == "\xce\xb1"
+
+    def test_read_string_with_escapes(self):
+        c = Cursor(r'"a\nb\tc\"d\\e"')
+        assert c.read_string() == "a\nb\tc\"d\\e"
+
+    def test_read_string_with_unicode_escape(self):
+        c = Cursor(r'"\u00e9"')
+        assert c.read_string() == "\xc3\xa9"
+
+    def test_read_string_with_surrogate_pair(self):
+        c = Cursor(r'"\uD83D\uDE00"')  # U+1F600
+        assert c.read_string() == "\xf0\x9f\x98\x80"
+
+    def test_read_string_with_bad_unicode_escape(self):
+        c = Cursor(r'"\uZZZZ"')
+        with pytest.raises(JSONError):
+            c.read_string()
+
+    def test_read_string_unterminated(self):
+        c = Cursor('"oops')
+        with pytest.raises(JSONError):
+            c.read_string()
+
+    def test_read_key_and_key_span(self):
+        c = Cursor('"name":')
+        assert c.read_key() == "name"
+        assert c.pos == 7
+
+        c.reset('  "foo" : 1', 0, 11)
+        s, e = c.read_key_span()
+        assert c.span_eq(s, e, "foo")
+        assert not c.span_eq(s, e, "bar")
+        assert not c.span_eq(s, e, "fo")
+        assert c.read_int() == 1
+
+        c.reset(r'"a\nb":1', 0, 8)
+        with pytest.raises(JSONError):
+            c.read_key_span()
+
+    def test_match_lit(self):
+        c = Cursor("true,false")
+        assert c.match_lit("true") is True
+        assert c.match_lit("nope") is False
+        assert c.match_lit(",false") is True
+        assert c.match_lit("x") is False
+
+    def test_read_key_with_whitespace(self):
+        c = Cursor('  "name"  :  ')
+        assert c.read_key() == "name"
+
+    def test_expect_key_matches(self):
+        c = Cursor('"name":')
+        c.expect_key("name")
+
+    def test_expect_key_matches_with_whitespace(self):
+        c = Cursor('  "name"  :  ')
+        c.expect_key("name")
+
+    def test_expect_key_mismatch(self):
+        c = Cursor('"other":')
+        with pytest.raises(JSONError):
+            c.expect_key("name")
+
+    def test_long_line_error_snippet_is_bounded(self):
+        huge = "x" * 1000
+        c = Cursor(huge)
+        with pytest.raises(JSONError) as exc:
+            c.expect("{")
+        assert len(str(exc.value)) < 120
+
+    def test_read_int_array_empty(self):
+        c = Cursor("[]")
+        assert c.read_int_array() == []
+
+    def test_read_int_array_single(self):
+        c = Cursor("[42]")
+        assert c.read_int_array() == [42]
+
+    def test_read_int_array_multiple(self):
+        c = Cursor("[1,2,3,4,5]")
+        assert c.read_int_array() == [1, 2, 3, 4, 5]
+
+    def test_read_int_array_with_whitespace(self):
+        c = Cursor("[ 1 , 2 , 3 ]")
+        assert c.read_int_array() == [1, 2, 3]
+
+    def test_expect_consumes(self):
+        c = Cursor("{abc}")
+        c.expect("{")
+        assert c.pos == 1
+
+    def test_expect_mismatch(self):
+        c = Cursor("{abc}")
+        with pytest.raises(JSONError):
+            c.expect("[")
+
+    def test_maybe_present(self):
+        c = Cursor("[]")
+        c.expect("[")
+        assert c.maybe("]") is True
+        assert c.pos == 2
+
+    def test_maybe_absent(self):
+        c = Cursor("[1]")
+        c.expect("[")
+        assert c.maybe("]") is False
+        assert c.pos == 1
+
+    def test_read_bool_true(self):
+        c = Cursor("true")
+        assert c.read_bool() is True
+        assert c.pos == 4
+
+    def test_read_bool_false(self):
+        c = Cursor("false")
+        assert c.read_bool() is False
+        assert c.pos == 5
+
+    def test_read_bool_with_whitespace(self):
+        c = Cursor("  true ")
+        assert c.read_bool() is True
+        assert c.pos == 6
+
+    def test_read_bool_neither(self):
+        c = Cursor("null")
+        with pytest.raises(JSONError):
+            c.read_bool()
+
+    def test_skip_number_variants(self):
+        for raw in ("0", "-42", "3.14", "-0.5e+10", "1E-3"):
+            c = Cursor(" " + raw + ",")
+            c.skip_number()
+            assert c.line[c.pos] == ","
+
+    def test_skip_number_malformed(self):
+        for raw in ("", "-", "1.", "1e", "1e+", "abc"):
+            c = Cursor(raw)
+            with pytest.raises(JSONError):
+                c.skip_number()
+
+    def test_skip_value(self):
+        c = Cursor('{"a":[1,true,false,null,"x\\ny",{"b":-2.5e1}]},99')
+        c.skip_value()
+        c.expect(",")
+        assert c.read_int() == 99
+
+    def test_skip_value_malformed(self):
+        for raw in ("", "tru", "fals", "nul", "undefined"):
+            c = Cursor(raw)
+            with pytest.raises(JSONError):
+                c.skip_value()
+
+    def test_read_string_bad_unicode_escape_and_desync(self):
+        for raw in (r'"\u-001"', r'"\u+001"', r'"\u00 1"', r'"\u12"'):
+            c = Cursor(raw)
+            with pytest.raises(JSONError):
+                c.read_string()
+
+        c = Cursor(r'"\u12","after"')
+        c.skip_string()
+        assert c.line[c.pos] == ","
+        c.expect(",")
+        assert c.read_string() == "after"
+
+    def test_read_int_and_uint_overflow(self):
+        c = Cursor(str(sys.maxint))
+        assert c.read_int() == sys.maxint
+
+        c = Cursor(str(-sys.maxint - 1))
+        assert c.read_int() == -sys.maxint - 1
+
+        for raw in (
+            str(sys.maxint + 1),
+            "18446744073709551616",
+            str(-sys.maxint - 2),
+        ):
+            c = Cursor(raw)
+            with pytest.raises(JSONError):
+                c.read_int()
+
+        c = Cursor("-1")
+        with pytest.raises(JSONError):
+            c.read_uint()
+
+        c = Cursor("18446744073709551616")
+        with pytest.raises(JSONError):
+            c.read_uint()
+
+    def test_read_uint_or_bigint(self):
+        c = Cursor("42")
+        small, big = c.read_uint_or_bigint()
+        assert small == 42 and big is None
+
+        c = Cursor("123456789012345678901234567890")
+        small, big = c.read_uint_or_bigint()
+        assert small == -1 and big.str() == "123456789012345678901234567890"
+
+        c = Cursor("-5")
+        with pytest.raises(JSONError):
+            c.read_uint_or_bigint()
+
+
+# ---- rposix ---------------------------------------------------------------
+
+class TestRPosix(object):
+    def test_cpu_count(self):
+        assert rposix.cpu_count() >= 1
+
+    def test_pipe_write_all_read_all_and_read_exact(self):
+        rfd, wfd = os.pipe()
+        try:
+            assert rposix.read_exact(rfd, 0) == ""
+            rposix.write_all(wfd, "abcdef")
+            rposix.close_quiet(wfd)
+            wfd = -1
+            assert rposix.read_exact(rfd, 2) == "ab"
+            assert rposix.read_all(rfd) == "cdef"
+            assert rposix.read_exact(rfd, 1) is None
+        finally:
+            rposix.close_quiet(rfd)
+            rposix.close_quiet(wfd)
+
+    def test_read_exact_multi_chunk(self):
+        rfd, wfd = os.pipe()
+        try:
+            pid = os.fork()
+            if pid == 0:
+                os.close(rfd)
+                try:
+                    os.write(wfd, "hel")
+                    os.write(wfd, "lo!")
+                finally:
+                    os.close(wfd)
+                    os._exit(0)
+            os.close(wfd)
+            wfd = -1
+            assert rposix.read_exact(rfd, 6) == "hello!"
+            wpid, status = rposix.waitpid(pid)
+            assert wpid == pid
+            assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+        finally:
+            rposix.close_quiet(rfd)
+            rposix.close_quiet(wfd)
+
+    def test_raw_read_into_ccharp(self):
+        rfd, wfd = os.pipe()
+        buf = lltype.malloc(rffi.CCHARP.TO, 16, flavor='raw')
+        try:
+            rposix.write_all(wfd, "xyz123")
+            rposix.close_quiet(wfd)
+            wfd = -1
+            n = rposix.raw_read(rfd, buf, 16)
+            assert n == 6
+            assert rraw.slice_buf(buf, 0, n) == "xyz123"
+            assert rposix.raw_read(rfd, buf, 16) == 0
+        finally:
+            lltype.free(buf, flavor='raw')
+            rposix.close_quiet(rfd)
+            rposix.close_quiet(wfd)
+
+    def test_close_quiet_handles_negative_and_closed(self):
+        rposix.close_quiet(-1)
+        rfd, wfd = os.pipe()
+        os.close(rfd)
+        os.close(wfd)
+        rposix.close_quiet(rfd)
+
+    def test_flush_stdio(self):
+        rposix.flush_stdio()
+
+    def test_redirect_fd_normal_and_on_exception(self, tmpdir):
+        target = str(tmpdir.join("dst.txt"))
+        other = str(tmpdir.join("src.txt"))
+        dst_fd = os.open(target, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+        src_fd = os.open(other, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            os.write(src_fd, "before\n")
+            with rposix.redirect_fd(src_fd, dst_fd):
+                os.write(src_fd, "during\n")
+            try:
+                with rposix.redirect_fd(src_fd, dst_fd):
+                    os.write(src_fd, "exc\n")
+                    raise RuntimeError("boom")
+            except RuntimeError:
+                pass
+            os.write(src_fd, "after\n")
+        finally:
+            rposix.close_quiet(src_fd)
+            rposix.close_quiet(dst_fd)
+        with open(other) as f:
+            assert f.read() == "before\nafter\n"
+        with open(target) as f:
+            assert f.read() == "during\nexc\n"
+
+    def test_user_cache_dir_and_ensure_dir(self, tmpdir, monkeypatch):
+        home = str(tmpdir.join("home"))
+        rposix.ensure_dir(home)
+        rposix.ensure_dir(home)  # idempotent
+        monkeypatch.setenv("HOME", home)
+        if sys.platform != "darwin":
+            monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+        app_dir = rposix.user_cache_dir("testapp", create=True)
+        assert app_dir.endswith("/testapp")
+        assert os.path.isdir(app_dir)
+        monkeypatch.delenv("HOME", raising=False)
+        if sys.platform != "darwin":
+            monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+        assert rposix.user_cache_dir("testapp") == ""
+
+
+# ---- rraw -----------------------------------------------------------------
+
+class TestRRaw(object):
+    def test_make_raw_array_ops(self):
+        u32_arr = rffi.CArray(rffi.UINT)
+        alloc, alloc_uninit, free, zero, grow, grow_uninit = (
+            rraw.make_raw_array_ops(
+                u32_arr, rffi.UINT, rffi.cast(rffi.UINT, 0), "test_u32",
+                with_uninit=True,
+            )
+        )
+        buf = alloc(4)
+        try:
+            assert rffi.cast(lltype.Signed, buf[0]) == 0
+            buf[0] = rffi.cast(rffi.UINT, 11)
+            buf[3] = rffi.cast(rffi.UINT, 44)
+            buf = grow(buf, 4, 8)
+            assert rffi.cast(lltype.Signed, buf[0]) == 11
+            assert rffi.cast(lltype.Signed, buf[3]) == 44
+            assert rffi.cast(lltype.Signed, buf[7]) == 0
+            zero(buf, 8)
+            assert rffi.cast(lltype.Signed, buf[0]) == 0
+            assert rffi.cast(lltype.Signed, buf[3]) == 0
+        finally:
+            free(buf)
+
+        ubuf = alloc_uninit(2)
+        try:
+            ubuf[0] = rffi.cast(rffi.UINT, 7)
+            ubuf[1] = rffi.cast(rffi.UINT, 9)
+            ubuf = grow_uninit(ubuf, 2, 4)
+            assert rffi.cast(lltype.Signed, ubuf[0]) == 7
+            assert rffi.cast(lltype.Signed, ubuf[1]) == 9
+        finally:
+            free(ubuf)
+
+    def test_raw_buf_copy_grow_move_and_slice(self):
+        buf = lltype.malloc(rffi.CCHARP.TO, 8, flavor='raw')
+        try:
+            rraw.copy_str_to_raw_buf(buf, 0, "abcdefgh")
+            assert rraw.slice_buf(buf, 0, 8) == "abcdefgh"
+            assert rraw.slice_buf(buf, 2, 5) == "cde"
+            assert rraw.slice_buf(buf, 4, 4) == ""
+            # Overlapping shift left
+            rraw.move_raw_buf(buf, 0, 3, 5)
+            assert rraw.slice_buf(buf, 0, 5) == "defgh"
+            # Overlapping shift right
+            rraw.move_raw_buf(buf, 2, 0, 4)
+            assert rraw.slice_buf(buf, 0, 6) == "dedefg"
+            # Grow preserves bytes
+            buf = rraw.grow_raw_buf(buf, 6, 16)
+            assert rraw.slice_buf(buf, 0, 6) == "dedefg"
+        finally:
+            lltype.free(buf, flavor='raw')
+
+    def test_unaligned_loads_on_str_and_raw_buf(self):
+        data = "\x01\x02\x03\x04\x05\x06\x07\x08"
+        raw = lltype.malloc(rffi.CCHARP.TO, 8, flavor='raw')
+        try:
+            rraw.copy_str_to_raw_buf(raw, 0, data)
+            for src in (data, raw):
+                assert rraw.load_u8(src, 0) == 0x01
+                if rraw.IS_LITTLE_ENDIAN:
+                    assert rraw.load_u16(src, 0) == 0x0201
+                    assert rraw.load_u32(src, 0) == 0x04030201
+                    if rraw.IS_64BIT:
+                        assert rraw.load_u64(src, 0) == 0x0807060504030201
+                assert rraw.slice_buf(src, 2, 5) == "\x03\x04\x05"
+                assert rraw.slice_buf(src, 3, 3) == ""
+        finally:
+            lltype.free(raw, flavor='raw')
+
+    def test_pack_and_unpack_u32_le(self):
+        for val in (0, 1, 0x12345678, 0xFFFFFFFF):
+            packed = rraw.pack_u32_le(val)
+            assert len(packed) == 4
+            assert rraw.unpack_u32_le(packed, 0) == val
+        assert rraw.unpack_u32_le("xx" + rraw.pack_u32_le(42), 2) == 42
+
+
+# ---- rrawmap --------------------------------------------------------------
+
+class TestRRawMap(object):
+    def test_int_map_basic_grow_clear_and_limit(self):
+        with rrawmap.IntMap(capacity=4, keep_cap=4) as m:
+            assert m.get(1, -1) == -1
+            for k in range(1, 20):
+                m.set(k, k * 10)
+            for k in range(1, 20):
+                assert m.get(k, -1) == k * 10
+            m.set(5, 999)
+            assert m.get(5, -1) == 999
+            m.clear()
+            assert m.size == 0
+            assert m.get(1, -1) == -1
+            # Sparse clear shrinks back to keep_cap
+            m.set(1, 42)
+            m.clear()
+            assert m.mask + 1 == 4
+        with rrawmap.IntMap(capacity=4, keep_cap=4, limit=8) as bounded:
+            for k in range(1, 20):
+                bounded.set(k, k)
+            assert bounded.mask + 1 <= 8
+        # Non-power-of-two keep_cap must round up to power of two on shrink
+        with rrawmap.IntMap(capacity=4, keep_cap=10) as non_pow2:
+            assert non_pow2.keep_cap == 16
+            for k in range(1, 20):
+                non_pow2.set(k, k)
+            non_pow2.clear()
+            non_pow2.set(1, 1)
+            non_pow2.clear()
+            assert non_pow2.mask + 1 == 16
+            for k in range(1, 20):
+                non_pow2.set(k, k * 2)
+            assert non_pow2.get(15, -1) == 30
+        # capacity=1, limit=1 must still keep at least 2 slots (no infinite probe)
+        with rrawmap.IntMap(capacity=1, keep_cap=1, limit=1) as tiny:
+            assert tiny.mask + 1 >= 2
+            tiny.set(1, 10)
+            tiny.set(2, 20)
+            assert tiny.get(99, -1) == -1
+
+    def test_int_set_basic_grow_clear_and_limit(self):
+        with rrawmap.IntSet(capacity=4, keep_cap=4, limit=8) as s:
+            assert not s.contains(1)
+            s.add(1)
+            s.add(1)
+            assert s.contains(1)
+            assert s.size == 1
+            for k in range(1, 15):
+                s.add(k)
+            assert s.mask + 1 <= 8
+            s.clear()
+            assert s.size == 0
+            assert not s.contains(1)
+
+    def test_u32_map_and_overflow(self):
+        with rrawmap.U32Map(capacity=4, keep_cap=4) as m:
+            for k in range(1, 10):
+                m.set(k, k + 100)
+            for k in range(1, 10):
+                assert m.get(k, -1) == k + 100
+            big_key = (1 << 31) + 5
+            assert m.get(big_key, -1) == -1
+            m.set(big_key, 777)
+            assert m.get(big_key, -1) == 777
+            m.clear()
+            assert m.get(1, -1) == -1
+            assert m.get(big_key, -1) == -1
+
+    def test_pair_map_basic_grow_clear_and_limit(self):
+        with rrawmap.PairMap(capacity=4) as m:
+            assert m.get(1, 2, -1) == -1
+            for i in range(1, 12):
+                m.set(i, i * 3, i * 100)
+            for i in range(1, 12):
+                assert m.get(i, i * 3, -1) == i * 100
+            m.clear()
+            assert m.size == 0
+            assert m.get(1, 3, -1) == -1
+
+
+# ---- rutf8 ----------------------------------------------------------------
+
+class TestRUtf8(object):
+    def test_codepoint_count(self):
+        assert rutf8.codepoint_count("") == 0
+        assert rutf8.codepoint_count("abc") == 3
+        # "∀ → ↦" = 3 multi-byte codepoints + 2 ASCII spaces
+        assert rutf8.codepoint_count("\xe2\x88\x80 \xe2\x86\x92 \xe2\x86\xa6") == 5
+        # 4-byte emoji U+1F600
+        assert rutf8.codepoint_count("\xf0\x9f\x98\x80") == 1
+
+    def test_decode_codepoints_and_rfc3629_invalid_fallback(self):
+        assert rutf8.decode_codepoints("A") == [65]
+        # é (U+00E9), ∀ (U+2200), 😀 (U+1F600)
+        s = "\xc3\xa9\xe2\x88\x80\xf0\x9f\x98\x80"
+        assert rutf8.decode_codepoints(s) == [0xE9, 0x2200, 0x1F600]
+        # Invalid byte falls back to raw byte value
+        assert rutf8.decode_codepoints("\xffa") == [0xFF, ord("a")]
+        # Overlong '/' (\xc0\xaf) must not decode to 0x2f
+        assert rutf8.decode_codepoints("\xc0\xaf") == [0xC0, 0xAF]
+        # Overlong 3-byte (\xe0\x80\xaf) and UTF-16 surrogate (\xed\xa0\x80)
+        assert rutf8.decode_codepoints("\xe0\x80\xaf") == [0xE0, 0x80, 0xAF]
+        assert rutf8.decode_codepoints("\xed\xa0\x80") == [0xED, 0xA0, 0x80]
+        # Out-of-range > U+10FFFF (\xf4\x90\x80\x80)
+        assert rutf8.decode_codepoints("\xf4\x90\x80\x80") == [
+            0xF4, 0x90, 0x80, 0x80,
+        ]
+
+
+# ---- rsignal, rgcstats, rterminal, rdynload, rstack, rcli, core -----------
+
+class TestMiscRlib(object):
+    def test_rgcstats_untranslated_zeros(self):
+        assert rgcstats.gc_time_seconds() == 0.0
+        assert rgcstats.bytes_allocated() == 0
+        assert rgcstats.live_memory() == 0
+        assert rgcstats.arena_memory() == 0
+        assert rgcstats.rawmalloced_memory() == 0
+        assert rgcstats.peak_memory() == 0
+
+    def test_rsignal_install_poll_and_multi_signal_preservation(self):
+        assert rsignal.poll_flag(-1) is False
+        if rsignal.STATUS_SIGNAL >= 0 and hasattr(signal, "SIGUSR2"):
+            prev_status = signal.getsignal(rsignal.STATUS_SIGNAL)
+            prev_usr2 = signal.getsignal(signal.SIGUSR2)
+            try:
+                rsignal.install_flag(rsignal.STATUS_SIGNAL)
+                rsignal.install_flag(signal.SIGUSR2)
+                # Clear any stale pending state
+                rsignal.poll_flag(rsignal.STATUS_SIGNAL)
+                rsignal.poll_flag(signal.SIGUSR2)
+                os.kill(os.getpid(), rsignal.STATUS_SIGNAL)
+                os.kill(os.getpid(), signal.SIGUSR2)
+                # Polling STATUS_SIGNAL must not discard pending SIGUSR2
+                assert rsignal.poll_flag(rsignal.STATUS_SIGNAL) is True
+                assert rsignal.poll_flag(rsignal.STATUS_SIGNAL) is False
+                assert rsignal.poll_flag(signal.SIGUSR2) is True
+                assert rsignal.poll_flag(signal.SIGUSR2) is False
+            finally:
+                signal.signal(rsignal.STATUS_SIGNAL, prev_status)
+                signal.signal(signal.SIGUSR2, prev_usr2)
+
+    def test_rterminal_ansi_fg_rgb_and_pipe_width(self):
+        assert rterminal.ansi_fg_rgb(None) is None
+        assert rterminal.ansi_fg_rgb("569cd6") == "\033[38;2;86;156;214m"
+        assert rterminal.ansi_fg_rgb("569cd6", bold=True) == "\033[1;38;2;86;156;214m"
+        assert rterminal.ANSI_RESET == "\033[0m"
+        with pytest.raises(ValueError):
+            rterminal.ansi_fg_rgb("12345")
+        with pytest.raises(ValueError):
+            rterminal.ansi_fg_rgb("1234567")
+        rfd, wfd = os.pipe()
+        try:
+            assert rterminal.terminal_width(rfd) == -1
+        finally:
+            rposix.close_quiet(rfd)
+            rposix.close_quiet(wfd)
+
+    def test_rdynload_shared_library_name(self):
+        name = rdynload.shared_library_name("foo")
+        if sys.platform == "darwin":
+            assert name == "libfoo.dylib"
+            assert rdynload.shared_library_name("foo", prefix="") == "foo.dylib"
+        elif sys.platform == "win32":
+            assert name == "libfoo.dll"
+            assert rdynload.shared_library_name("foo", prefix="") == "foo.dll"
+        else:
+            assert name == "libfoo.so"
+            assert rdynload.shared_library_name("foo", prefix="") == "foo.so"
+
+    def test_rstack_constants_and_rlineedit_history_path(self):
+        assert rstack.WANTED > 0
+        assert callable(rstack.grow)
+        assert rlineedit._resolve_history_path("/tmp/h", "ignored") == "/tmp/h"
+        assert rlineedit._resolve_history_path("", None) == ""
+
+    def test_rcli_default_version_isolated(self):
+        cli = rcli.CLI()
+        stderr = BytesIO()
+        rc = cli.main(["prog", "--version"], (BytesIO(), BytesIO(), stderr))
+        assert rc == 0
+        assert stderr.getvalue() == "cli unknown\n"
+
+    def test_count_and_r_dict_eq(self):
+        c = count()
+        assert c.next() == 0
+        assert c.next() == 1
+        c2 = count(10)
+        assert c2.next() == 10
+        assert c2.next() == 11
+        assert r_dict_eq({"a": 1}, {"a": 1})
+        assert not r_dict_eq({"a": 1}, {"a": 2})

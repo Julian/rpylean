@@ -40,8 +40,8 @@ print(
     file=sys.stderr,
 )
 
-from rpylean import _stack
 from rpylean._eval import configure_jit_defaults
+from rpylean._rlib import rstack
 from rpylean.cli import cli
 
 
@@ -89,7 +89,7 @@ STACK_BUDGET = 8.0
 
 
 def main(argv):
-    _stack.grow(argv, STACK_BUDGET)
+    rstack.grow(argv, STACK_BUDGET, env_var="RPYLEAN_STACK_GROWN")
     configure_jit_defaults()
     return cli.main(argv)
 

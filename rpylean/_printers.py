@@ -6,10 +6,10 @@ from __future__ import print_function
 
 from rpylean._pretty import decl_tokens, name_tokens
 from rpylean._rlib.rcli import UsageError
+from rpylean._rlib.rjson import escape as _json_escape
 from rpylean._tokens import (
     ERROR, FORMAT_PLAIN, HEAT_0, HEAT_1, HEAT_2, HEAT_3, HEAT_4, PLAIN,
 )
-from rpylean.exporter import json_escape as _json_escape
 
 
 #: Heat levels for streaming printers, ordered cool -> hot. Each entry is

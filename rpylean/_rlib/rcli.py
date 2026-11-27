@@ -2,7 +2,10 @@
 A mini-framework for CLIs in RPython.
 """
 
+from __future__ import absolute_import
+
 from rpython.rlib import jit
+from rpython.rlib.objectmodel import not_rpython
 from rpython.rlib.rfile import create_stdio
 
 
@@ -116,7 +119,7 @@ class _CommandLike(object):
 
     name = ""
     short_help = ""
-    _executable = "rpylean"
+    _executable = "cli"
 
     def run(self, executable, args, stdin, stdout, stderr):
         raise NotImplementedError
@@ -137,7 +140,7 @@ class Command(_CommandLike):
         flags,
         run,
         short_help=None,
-        executable="rpylean",
+        executable="cli",
         short_options=None,
     ):
         if short_help is None:
@@ -303,11 +306,14 @@ class Command(_CommandLike):
 
 
 class CLI(object):
-    _attrs_ = ['executable', 'tagline', '_default', '_commands']
+    _attrs_ = ['executable', 'tagline', 'version_str', '_default', '_commands']
 
-    def __init__(self, tagline="", default=None, executable="rpylean"):
+    def __init__(
+        self, tagline="", default=None, executable="cli", version="unknown",
+    ):
         self.executable = executable
         self.tagline = tagline
+        self.version_str = version
         self._default = default
         self._commands = {}
 
@@ -382,7 +388,6 @@ class CLI(object):
             stderr.write(error.__str__())
             stderr.write("\n")
             return error.exit_code
-        return 0
 
     def usage(self, executable):
         executable = _format_executable(executable, self.executable)
@@ -394,11 +399,9 @@ class CLI(object):
         )
 
     def version(self, executable):
-        try:
-            from rpylean._version import __version__
-        except ImportError:
-            __version__ = "unknown"
-        return UsageError("%s %s" % (self.executable, __version__), exit_code=0)
+        return UsageError(
+            "%s %s" % (self.executable, self.version_str), exit_code=0,
+        )
 
     def with_tagline(self, executable):
         return UsageError(
@@ -418,7 +421,7 @@ class SubCLI(_CommandLike):
 
     _attrs_ = ['_help', '_options', '_commands']
 
-    def __init__(self, name, help, options, executable="rpylean"):
+    def __init__(self, name, help, options, executable="cli"):
         self.name = name
         self._executable = executable
         self._help = help
@@ -518,6 +521,7 @@ class Args(object):
         self.varargs = varargs if varargs is not None else []
         self.options = options if options is not None else {}
 
+    @not_rpython
     def __repr__(self):
         return "<Args {} varargs={} options={}>".format(
             self.args,
@@ -525,6 +529,7 @@ class Args(object):
             self.options,
         )
 
+    @not_rpython
     def __eq__(self, other):
         if self.__class__ is not other.__class__:
             return NotImplemented

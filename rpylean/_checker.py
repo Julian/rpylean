@@ -10,9 +10,10 @@ from rpython.rlib import debug, rgc
 from rpython.rlib.objectmodel import we_are_translated
 from rpython.rlib.rarithmetic import ovfcheck
 
-from rpylean import _gcstats, _parallel, _progress
+from rpylean import _parallel
 from rpylean._pretty import name_tokens
 from rpylean._printers import Printer
+from rpylean._rlib import rgcstats, rsignal
 from rpylean._rlib.rcli import UsageError
 from rpylean._tokens import BufferTokenWriter
 from rpylean._tracer import StreamTracer
@@ -114,30 +115,9 @@ def _write_progress_heap_dump(stderrw, directory="/tmp"):
     pid = os.getpid()
     heap_path = "%s/rpylean-heap-%d.dump" % (directory, pid)
     typeids_path = "%s/rpylean-typeids-%d.z" % (directory, pid)
-    fd = -1
     try:
-        fd = os.open(
-            heap_path,
-            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-            0644,
-        )
-        rgc.dump_rpy_heap(fd)
-        os.close(fd)
-        fd = -1
-        fd = os.open(
-            typeids_path,
-            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
-            0644,
-        )
-        # ``get_typeids_z`` hands back a low-level char array,
-        # not a str — join it the way pypy's gc module does.
-        array = rgc.get_typeids_z()
-        blob = ''.join([array[i] for i in range(len(array))])
-        _parallel._write_all(fd, blob)
-        os.close(fd)
-        fd = -1
+        rgcstats.dump_heap(heap_path, typeids_path)
     except OSError as err:
-        _parallel._close_quiet(fd)
         stderrw.write_plain(
             "[progress] skipped heap dump: %s\n" % (os.strerror(err.errno),)
         )
@@ -193,17 +173,17 @@ class _BaseChecker(DeclarationHook):
         self.n_checked = 0
 
     def _poll_progress(self, decl):
-        # Drain any pending SIGINFO/SIGUSR1 — see ``rpylean/_progress.py``.
-        if _progress.poll():
+        # Drain any pending SIGINFO/SIGUSR1 — see ``rpylean/_rlib/rsignal.py``.
+        if rsignal.poll_flag():
             _MB = 1024 * 1024
             self.stderrw.write_plain(
                 "[progress] seen=%d checked=%d failures=%d "
                 "live=%dMB arena=%dMB rawmalloc=%dMB "
                 "cur=%s\n" % (
                     self.n_seen, self.n_checked, self.failures,
-                    _gcstats.live_memory() // _MB,
-                    _gcstats.arena_memory() // _MB,
-                    _gcstats.rawmalloced_memory() // _MB,
+                    rgcstats.live_memory() // _MB,
+                    rgcstats.arena_memory() // _MB,
+                    rgcstats.rawmalloced_memory() // _MB,
                     decl.name.str(),
                 ),
             )
@@ -354,7 +334,7 @@ class _ParallelChecker(_BaseChecker):
             # start quickly while later batches amortize fork/COW cost.
             self._batch_size = INITIAL_BATCH_SIZE
             self._max_batch_size = DEFAULT_BATCH_SIZE
-        self._batch_start_live = _gcstats.live_memory()
+        self._batch_start_live = rgcstats.live_memory()
         self._inflight = None
         self._inflight_batch = None
         self._gc_paused = False
@@ -377,7 +357,7 @@ class _ParallelChecker(_BaseChecker):
             if (not should_flush
                     and we_are_translated()
                     and blen >= MIN_MEM_FLUSH_BATCH
-                    and (_gcstats.live_memory() - self._batch_start_live
+                    and (rgcstats.live_memory() - self._batch_start_live
                          >= MAX_BATCH_LIVE_GROWTH)):
                 should_flush = True
             if should_flush:
@@ -479,7 +459,7 @@ class _ParallelChecker(_BaseChecker):
         self._inflight = inflight
         if inflight.work_r < 0:
             self._resume_parent_gc()
-        self._batch_start_live = _gcstats.live_memory()
+        self._batch_start_live = rgcstats.live_memory()
 
     def _finish_inflight(self, is_final=False):
         inflight = self._inflight
@@ -562,18 +542,18 @@ class _ParallelChecker(_BaseChecker):
         # Reclaim dropped proof terms cleanly between waves while all pages
         # are exclusively owned by the parent (zero COW faults).
         if not is_final and we_are_translated() and self.env.max_memory == 0:
-            live = _gcstats.live_memory()
+            live = rgcstats.live_memory()
             if live >= self._gc_next_collect:
                 reset_spare()
                 rgc.collect()
-                live = _gcstats.live_memory()
+                live = rgcstats.live_memory()
                 headroom = (live * 3) >> 2
                 if headroom < GC_MIN_HEADROOM:
                     headroom = GC_MIN_HEADROOM
                 elif headroom > GC_MAX_HEADROOM:
                     headroom = GC_MAX_HEADROOM
                 self._gc_next_collect = live + headroom
-        self._batch_start_live = _gcstats.live_memory()
+        self._batch_start_live = rgcstats.live_memory()
         return aborted
 
 
@@ -707,8 +687,8 @@ class _CheckRun(object):
                 "summary: %d/%d decls checked, peak %d MB, allocated %d MB\n" % (
                     checker.n_checked,
                     checker.n_seen,
-                    _gcstats.peak_memory() // _MB,
-                    (_gcstats.bytes_allocated() - bytes_at_start) // _MB,
+                    rgcstats.peak_memory() // _MB,
+                    (rgcstats.bytes_allocated() - bytes_at_start) // _MB,
                 )
             )
         else:

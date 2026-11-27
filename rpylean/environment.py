@@ -9,7 +9,6 @@ from rpython.rlib import rgc
 from rpython.rlib.listsort import make_timsort_class
 from rpython.rlib.objectmodel import not_rpython, we_are_translated
 
-from rpylean import _gcstats
 from rpylean._eval import eval_closed_scalar
 from rpylean._inductive import (
     check_constructor,
@@ -18,7 +17,7 @@ from rpylean._inductive import (
     recursors_of,
 )
 from rpylean._lookup import find_decl, get_decl
-from rpylean._rlib import r_dict_eq
+from rpylean._rlib import r_dict_eq, rgcstats
 from rpylean._tracer import StreamTracer, Tracer  # noqa: F401 (re-exported)
 from rpylean.exceptions import (
     AlreadyDeclared,
@@ -365,7 +364,7 @@ class TypeChecker(object):
         self.has_limits = env.max_wall_time > 0.0 or env.max_memory > 0
         self.def_eq_hooked = self.has_limits or self.tracer.recording
         self.start_time = clock() if env.max_wall_time > 0.0 else 0.0
-        self.start_peak = _gcstats.peak_memory() if env.max_memory > 0 else 0
+        self.start_peak = rgcstats.peak_memory() if env.max_memory > 0 else 0
         self._whnf_tick = 0
         self._keep_warm = allow_warm
         self.machine = acquire(self, allow_warm)
@@ -422,11 +421,11 @@ class TypeChecker(object):
             # than the cap (`TOTAL_MEMORY` oscillates with the major
             # collection cycle, so it alone misses footprint spikes —
             # the thing that actually drives the machine into swap).
-            live = _gcstats.live_memory()
+            live = rgcstats.live_memory()
             if live > max_memory:
                 name = self.decl.name if self.decl is not None else Name.ANONYMOUS
                 raise MemoryExceeded(name, live, max_memory)
-            growth = _gcstats.peak_memory() - self.start_peak
+            growth = rgcstats.peak_memory() - self.start_peak
             if growth > max_memory:
                 name = self.decl.name if self.decl is not None else Name.ANONYMOUS
                 raise MemoryExceeded(name, growth, max_memory)
@@ -805,9 +804,9 @@ class Environment(object):
 
     def _run_type_check_one(self, decl, measure, allow_warm):
         if measure:
-            gc_start = _gcstats.gc_time_seconds()
-            bytes_start = _gcstats.bytes_allocated()
-            peak_start = _gcstats.peak_memory()
+            gc_start = rgcstats.gc_time_seconds()
+            bytes_start = rgcstats.bytes_allocated()
+            peak_start = rgcstats.peak_memory()
             start = clock()
         else:
             gc_start = 0.0
@@ -839,8 +838,8 @@ class Environment(object):
         finally:
             if measure:
                 elapsed = clock() - start
-                gc_elapsed = _gcstats.gc_time_seconds() - gc_start
-                bytes_allocated = _gcstats.bytes_allocated() - bytes_start
+                gc_elapsed = rgcstats.gc_time_seconds() - gc_start
+                bytes_allocated = rgcstats.bytes_allocated() - bytes_start
             else:
                 elapsed = 0.0
                 gc_elapsed = 0.0
@@ -864,8 +863,8 @@ class Environment(object):
             self._inductive_cache_specs = None
             rgc.collect()
         if measure:
-            live_memory = _gcstats.live_memory()
-            peak_growth = _gcstats.peak_memory() - peak_start
+            live_memory = rgcstats.live_memory()
+            peak_growth = rgcstats.peak_memory() - peak_start
         else:
             live_memory = 0
             peak_growth = 0

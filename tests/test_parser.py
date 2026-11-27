@@ -392,7 +392,7 @@ def test_compact_fast_paths_all_record_kinds():
 
     b_general = EnvironmentBuilder()
     for line in body.splitlines():
-        cur = parser.LineCursor(line)
+        cur = parser.Cursor(line)
         parser.parse_cursor_general(cur, b_general)
 
     assert len(b_compact.declarations) == len(b_general.declarations) == 7

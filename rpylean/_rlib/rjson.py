@@ -1,12 +1,13 @@
 """
-Direct byte-level cursor for lean4export NDJSON lines.
+JSON encoding helpers and a zero-AST streaming byte cursor for RPython.
 
-Walks raw line bytes without allocating an intermediate JSON AST,
-feeding `rpylean.parser` directly. Keys are matched by name so
-non-alphabetical inputs parse identically.
+Provides string/boolean JSON encoding primitives (:func:`escape`,
+:func:`encode_str`, :func:`encode_bool`) and :class:`Cursor`, a stateful
+byte-level cursor for walking JSON text directly without allocating an
+intermediate JSON DOM.
 """
 
-from __future__ import print_function
+from __future__ import absolute_import
 
 import sys
 
@@ -15,15 +16,78 @@ from rpython.rlib.rbigint import rbigint
 from rpython.rlib.rstring import StringBuilder
 from rpython.rlib.rutf8 import unichr_as_utf8_append
 
-from rpylean.exceptions import MalformedLine
 
+_HEX = "0123456789abcdef"
 _MAX_DIV10 = sys.maxint // 10
 _MAX_MOD10 = sys.maxint % 10
 _MIN_LAST_DIGIT = _MAX_MOD10 + 1  # |sys.minint| == sys.maxint + 1 (two's complement)
 
 
-class LineCursor(object):
-    """A stateful byte cursor over a single NDJSON line."""
+class JSONError(Exception):
+    """Raised by :class:`Cursor` on malformed JSON input."""
+
+    _attrs_ = ['message']
+
+    def __init__(self, message):
+        self.message = message
+
+    def __str__(self):
+        return self.message
+
+
+def escape(s):
+    """Escape ``s`` for use inside a JSON string literal (without outer quotes)."""
+    sb = StringBuilder(len(s))
+    for ch in s:
+        c = ord(ch)
+        if c == 0x22:
+            sb.append('\\"')
+        elif c == 0x5c:
+            sb.append('\\\\')
+        elif c == 0x0a:
+            sb.append('\\n')
+        elif c == 0x0d:
+            sb.append('\\r')
+        elif c == 0x09:
+            sb.append('\\t')
+        elif c < 0x20:
+            # All control chars fit in two hex digits; the upper byte is 0.
+            sb.append("\\u00")
+            sb.append(_HEX[c >> 4])
+            sb.append(_HEX[c & 0xf])
+        else:
+            sb.append(ch)
+    return sb.build()
+
+
+def _snippet(line, pos, length):
+    """Short bounded slice of ``line`` for diagnostic messages."""
+    end = length if length <= len(line) else len(line)
+    if end <= 0:
+        return ""
+    if end <= 80:
+        return line[:end]
+    start = pos - 20
+    if start < 0:
+        start = 0
+    stop = start + 64
+    if stop > end:
+        stop = end
+    return line[start:stop] + "..."
+
+
+def encode_str(s):
+    """Quote and escape ``s`` as a JSON string literal."""
+    return '"' + escape(s) + '"'
+
+
+def encode_bool(value):
+    """Encode a Python boolean as a JSON boolean literal."""
+    return "true" if value else "false"
+
+
+class Cursor(object):
+    """A stateful byte-level streaming JSON cursor."""
 
     _attrs_ = ['line', 'pos', 'length']
 
@@ -64,7 +128,7 @@ class LineCursor(object):
         line = self.line
         n = self.length
         if self.pos >= n or line[self.pos] != '"':
-            raise MalformedLine("expected string at pos %d" % self.pos)
+            raise JSONError("expected string at pos %d" % self.pos)
         i = self.pos + 1
         while i < n:
             c = line[i]
@@ -75,16 +139,17 @@ class LineCursor(object):
                 i += 2
             else:
                 i += 1
-        raise MalformedLine("unterminated string at pos %d" % self.pos)
+        raise JSONError("unterminated string at pos %d" % self.pos)
 
     def read_key_span(self):
         """Read ``"key":`` and return ``(start, end)`` indices in ``self.line``
-        (without allocating a substring when unescaped)."""
+        without allocating a substring. Raises :class:`JSONError` if the key
+        contains backslash escapes (use :meth:`read_key` for escaped keys)."""
         self.skip_ws()
         line = self.line
         n = self.length
         if self.pos >= n or line[self.pos] != '"':
-            raise MalformedLine("expected string at pos %d" % self.pos)
+            raise JSONError("expected string at pos %d" % self.pos)
         i = self.pos + 1
         start = i
         while i < n:
@@ -99,13 +164,13 @@ class LineCursor(object):
                     else:
                         break
                 if i >= n or line[i] != ':':
-                    raise MalformedLine("expected ':' after key at pos %d" % i)
+                    raise JSONError("expected ':' after key at pos %d" % i)
                 self.pos = i + 1
                 return start, end
             if c == '\\':
-                raise MalformedLine("escaped key at pos %d" % start)
+                raise JSONError("escaped key at pos %d" % start)
             i += 1
-        raise MalformedLine("unterminated string at pos %d" % start)
+        raise JSONError("unterminated string at pos %d" % start)
 
     @always_inline
     def span_eq(self, start, end, lit):
@@ -135,8 +200,9 @@ class LineCursor(object):
     def expect(self, ch):
         self.skip_ws()
         if self.pos >= self.length or self.line[self.pos] != ch:
-            raise MalformedLine(
-                "expected %s at pos %d in %s" % (ch, self.pos, self.line)
+            raise JSONError(
+                "expected %s at pos %d in %s"
+                % (ch, self.pos, _snippet(self.line, self.pos, self.length))
             )
         self.pos += 1
 
@@ -157,7 +223,10 @@ class LineCursor(object):
             neg = True
             i += 1
         if i >= n or line[i] < '0' or line[i] > '9':
-            raise MalformedLine("expected int at pos %d in %s" % (self.pos, line))
+            raise JSONError(
+                "expected int at pos %d in %s"
+                % (self.pos, _snippet(line, self.pos, n))
+            )
         val = 0
         zero = ord('0')
         while i < n:
@@ -170,7 +239,7 @@ class LineCursor(object):
                     if i + 1 >= n or line[i + 1] < '0' or line[i + 1] > '9':
                         self.pos = i + 1
                         return -sys.maxint - 1
-                raise MalformedLine("integer overflow at pos %d" % self.pos)
+                raise JSONError("integer overflow at pos %d" % self.pos)
             val = val * 10 + d
             i += 1
         self.pos = i
@@ -179,10 +248,10 @@ class LineCursor(object):
     def read_uint(self):
         val = self.read_int()
         if val < 0:
-            raise MalformedLine("expected non-negative int at pos %d" % self.pos)
+            raise JSONError("expected non-negative int at pos %d" % self.pos)
         return val
 
-    def read_nat_bigint(self):
+    def read_uint_or_bigint(self):
         """Parse an arbitrarily large non-negative integer as ``(small, big)``.
         When it fits in a non-negative machine int, returns ``(val, None)``;
         otherwise returns ``(-1, rbigint)``."""
@@ -191,7 +260,7 @@ class LineCursor(object):
         n = self.length
         i = self.pos
         if i >= n or line[i] < '0' or line[i] > '9':
-            raise MalformedLine("expected non-negative int at pos %d" % self.pos)
+            raise JSONError("expected non-negative int at pos %d" % self.pos)
         start = i
         val = 0
         overflow = False
@@ -221,13 +290,13 @@ class LineCursor(object):
         if i < n and line[i] == '-':
             i += 1
         if i >= n or line[i] < '0' or line[i] > '9':
-            raise MalformedLine("expected number at pos %d" % self.pos)
+            raise JSONError("expected number at pos %d" % self.pos)
         while i < n and '0' <= line[i] <= '9':
             i += 1
         if i < n and line[i] == '.':
             i += 1
             if i >= n or line[i] < '0' or line[i] > '9':
-                raise MalformedLine("expected digit after '.' at pos %d" % i)
+                raise JSONError("expected digit after '.' at pos %d" % i)
             while i < n and '0' <= line[i] <= '9':
                 i += 1
         if i < n and (line[i] == 'e' or line[i] == 'E'):
@@ -235,7 +304,7 @@ class LineCursor(object):
             if i < n and (line[i] == '+' or line[i] == '-'):
                 i += 1
             if i >= n or line[i] < '0' or line[i] > '9':
-                raise MalformedLine("expected exponent digit at pos %d" % i)
+                raise JSONError("expected exponent digit at pos %d" % i)
             while i < n and '0' <= line[i] <= '9':
                 i += 1
         self.pos = i
@@ -245,7 +314,7 @@ class LineCursor(object):
         line = self.line
         n = self.length
         if self.pos >= n or line[self.pos] != '"':
-            raise MalformedLine("expected string at pos %d" % self.pos)
+            raise JSONError("expected string at pos %d" % self.pos)
         i = self.pos + 1
         start = i
         has_escape = False
@@ -255,20 +324,20 @@ class LineCursor(object):
                 self.pos = i + 1
                 if not has_escape:
                     return line[start:i]
-                return _decode_escapes(line, start, i)
+                return decode_escapes(line, start, i)
             if c == '\\':
                 has_escape = True
                 i += 2
             else:
                 i += 1
-        raise MalformedLine("unterminated string at pos %d" % start)
+        raise JSONError("unterminated string at pos %d" % start)
 
     def read_key(self):
         """Read ``"key":`` and return the key."""
         s = self.read_string()
         self.skip_ws()
         if self.pos >= self.length or self.line[self.pos] != ':':
-            raise MalformedLine("expected ':' after key at pos %d" % self.pos)
+            raise JSONError("expected ':' after key at pos %d" % self.pos)
         self.pos += 1
         return s
 
@@ -298,9 +367,9 @@ class LineCursor(object):
         pos = self.pos
         key = self.read_key()
         if key != expected:
-            raise MalformedLine(
+            raise JSONError(
                 "expected key %s at pos %d in %s"
-                % (expected, pos, self.line)
+                % (expected, pos, _snippet(self.line, pos, self.length))
             )
 
     def read_int_array(self):
@@ -320,7 +389,49 @@ class LineCursor(object):
             return True
         if self.match_lit("false"):
             return False
-        raise MalformedLine("expected bool at pos %d" % self.pos)
+        raise JSONError("expected bool at pos %d" % self.pos)
+
+    def skip_value(self):
+        """Skip any JSON value without allocating strings or lists."""
+        self.skip_ws()
+        if self.pos >= self.length:
+            raise JSONError("unexpected end of input")
+        c = self.line[self.pos]
+        if c == '"':
+            self.skip_string()
+        elif c == '-' or ('0' <= c <= '9'):
+            self.skip_number()
+        elif c == 't':
+            if not self.match_lit("true"):
+                raise JSONError("expected true at pos %d" % self.pos)
+        elif c == 'f':
+            if not self.match_lit("false"):
+                raise JSONError("expected false at pos %d" % self.pos)
+        elif c == 'n':
+            if not self.match_lit("null"):
+                raise JSONError("expected null at pos %d" % self.pos)
+        elif c == '[':
+            self.pos += 1
+            if self.maybe(']'):
+                return
+            while True:
+                self.skip_value()
+                if self.maybe(']'):
+                    return
+                self.expect(',')
+        elif c == '{':
+            self.pos += 1
+            if self.maybe('}'):
+                return
+            while True:
+                self.skip_string()
+                self.expect(':')
+                self.skip_value()
+                if self.maybe('}'):
+                    return
+                self.expect(',')
+        else:
+            raise JSONError("unsupported value at pos %d" % self.pos)
 
 
 def _parse_hex4(line, start):
@@ -335,12 +446,18 @@ def _parse_hex4(line, start):
         elif 97 <= c <= 102:     # 'a'..'f'
             d = c - 87
         else:
-            raise MalformedLine("bad \\u escape")
+            raise JSONError("bad \\u escape")
         code = (code << 4) | d
     return code
 
 
-def _decode_escapes(line, start, end):
+def decode_escapes(line, start=0, end=-1):
+    """Decode JSON string escapes in ``line[start:end]`` into UTF-8 bytes."""
+    assert start >= 0
+    if end < 0:
+        end = len(line)
+    if end <= start:
+        return ""
     builder = StringBuilder(end - start)
     i = start
     while i < end:
@@ -348,7 +465,7 @@ def _decode_escapes(line, start, end):
         if c == '\\':
             i += 1
             if i >= end:
-                raise MalformedLine("truncated escape")
+                raise JSONError("truncated escape")
             ec = line[i]
             if ec == '"':
                 builder.append('"')
@@ -368,7 +485,7 @@ def _decode_escapes(line, start, end):
                 builder.append('\t')
             elif ec == 'u':
                 if i + 5 > end:
-                    raise MalformedLine("truncated \\u escape")
+                    raise JSONError("truncated \\u escape")
                 code = _parse_hex4(line, i + 1)
                 if (
                     0xD800 <= code <= 0xDBFF
@@ -387,7 +504,7 @@ def _decode_escapes(line, start, end):
                 unichr_as_utf8_append(builder, code, allow_surrogates=True)
                 i += 4
             else:
-                raise MalformedLine("bad escape \\%s" % ec)
+                raise JSONError("bad escape \\%s" % ec)
             i += 1
         else:
             builder.append(c)

@@ -223,22 +223,18 @@ def string_cstr(o):
     )
 
 
-# Small C helpers for operations requiring C11 atomics or stdio flushing:
+# Small C helpers for operations requiring C11 atomics:
 # - `rpylean_lean_inc_mt`: mirrors `lean_inc_ref_n` in lean.h (atomic relaxed
 #   decrement of negative `m_rc`, respecting Lean 4.37's `LEAN_RC_STICKY` band).
 # - `rpylean_lean_thunk_get_val`: atomic acquire load of `lean_thunk_object.m_value`
 #   (offset 8), pairing with `lean_thunk_get_core`'s atomic store on ARM64.
-# - `rpylean_flush_stdio`: `fflush(NULL)` before/after fd 1 redirection around
-#   `Lean.Elab.runFrontend`.
 _ffi_helpers_eci = ExternalCompilationInfo(
     post_include_bits=[
         "RPY_EXTERN void rpylean_lean_inc_mt(void *o);",
         "RPY_EXTERN void *rpylean_lean_thunk_get_val(void *o);",
-        "RPY_EXTERN void rpylean_flush_stdio(void);",
     ],
     separate_module_sources=["""
 #include <limits.h>
-#include <stdio.h>
 
 RPY_EXTERN void rpylean_lean_inc_mt(void *o) {
     int rc = __atomic_load_n((int *)o, __ATOMIC_RELAXED);
@@ -250,10 +246,6 @@ RPY_EXTERN void rpylean_lean_inc_mt(void *o) {
 RPY_EXTERN void *rpylean_lean_thunk_get_val(void *o) {
     return __atomic_load_n((void * const *)((char *)o + 8), __ATOMIC_ACQUIRE);
 }
-
-RPY_EXTERN void rpylean_flush_stdio(void) {
-    fflush(NULL);
-}
 """],
 )
 _c_inc_mt = rffi.llexternal(
@@ -262,10 +254,6 @@ _c_inc_mt = rffi.llexternal(
 )
 _c_thunk_get_val = rffi.llexternal(
     "rpylean_lean_thunk_get_val", [rffi.VOIDP], rffi.VOIDP,
-    compilation_info=_ffi_helpers_eci, _nowrapper=True,
-)
-_c_flush_stdio = rffi.llexternal(
-    "rpylean_flush_stdio", [], lltype.Void,
     compilation_info=_ffi_helpers_eci, _nowrapper=True,
 )
 
@@ -278,11 +266,6 @@ def inc_mt(o):
 def thunk_get_val(o):
     """Atomically load `lean_thunk_object.m_value` with acquire ordering."""
     return rffi.cast(Object, _c_thunk_get_val(rffi.cast(rffi.VOIDP, o)))
-
-
-def flush_stdio():
-    """Flush all open C stdio streams (`fflush(NULL)`)."""
-    _c_flush_stdio()
 
 
 # Function pointer types for cold-path refcount helpers and big-nat parsing.

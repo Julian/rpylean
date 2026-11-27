@@ -11,7 +11,6 @@ from rpylean._printers import Printer, _HEAT_LEVELS, _heat_level
 from rpylean._rlib.rcli import CLI, Args, UsageError
 from rpylean._tokens import BufferTokenWriter, FORMAT_COLOR, FORMAT_PLAIN
 from rpylean.cli import _module_name_from_path, cli as rpylean_cli
-from rpylean.exporter import json_escape as _json_escape
 from rpylean.environment import CheckResult, Environment
 from rpylean.objects import (
     HINT_ABBREV,
@@ -90,7 +89,7 @@ def test_subcli_dispatches_to_named_child():
 
 
 def test_subcommand_explicit_name_and_custom_executable():
-    cli = CLI(executable="mytool")
+    cli = CLI(executable="mytool", version="1.2.3")
     grp = cli.subcli("grp", help="A group.")
 
     @cli.subcommand([], name="top-cmd", help="Top command.")
@@ -110,7 +109,7 @@ def test_subcommand_explicit_name_and_custom_executable():
     _, err = run(cli, ["mytool", "grp", "sub-cmd"], exit=1)
     assert "mytool grp sub-cmd ARG" in err
     _, err = run(cli, ["mytool", "--version"], exit=0)
-    assert err.startswith("mytool ")
+    assert err == "mytool 1.2.3\n"
 
 
 def test_subcli_shared_options_flow_to_child():
@@ -852,23 +851,6 @@ class TestHeatLevel(object):
         assert _heat_level(1.0) == 4
 
 
-class TestJSONEscape(object):
-    def test_plain_passthrough(self):
-        assert _json_escape("hello") == "hello"
-
-    def test_quote_and_backslash(self):
-        assert _json_escape('a"b\\c') == 'a\\"b\\\\c'
-
-    def test_control_chars(self):
-        assert _json_escape("a\nb\tc\rd") == "a\\nb\\tc\\rd"
-        assert _json_escape("\x01") == "\\u0001"
-
-    def test_high_bytes_pass_through(self):
-        # Lean identifiers can contain unicode (e.g. `≤`); UTF-8 bytes
-        # should pass through as-is — JSON parsers accept raw UTF-8.
-        assert _json_escape("\xe2\x89\xa4") == "\xe2\x89\xa4"
-
-
 class TestParseSeconds(object):
     def test_none(self):
         assert _parse_seconds(None) == 0.0
@@ -1010,13 +992,14 @@ class TestShortOptionsAndJobs(object):
         assert "-j, --jobs:" in err
 
     def test_parse_jobs_values(self):
-        from rpylean._parallel import detect_cpus, parse_jobs
+        from rpylean._parallel import parse_jobs, parse_jobs_spec
+        from rpylean._rlib.rposix import cpu_count
 
-        assert parse_jobs(None) == detect_cpus()
+        assert parse_jobs(None) == cpu_count()
         assert parse_jobs("1") == 1
         assert parse_jobs("4") == 4
-        assert parse_jobs("auto") == detect_cpus()
-        assert parse_jobs("0") == detect_cpus()
+        assert parse_jobs("auto") == cpu_count()
+        assert parse_jobs("0") == cpu_count()
         for bad in ["-1", "nope", "", "99999999999999999999999999999"]:
             try:
                 parse_jobs(bad)
@@ -1025,9 +1008,8 @@ class TestShortOptionsAndJobs(object):
             else:
                 assert False, "expected UsageError for %r" % (bad,)
 
-        from rpylean._parallel import parse_jobs_spec
-        assert parse_jobs_spec("00") == (detect_cpus(), True)
-        assert parse_jobs_spec("+0") == (detect_cpus(), True)
+        assert parse_jobs_spec("00") == (cpu_count(), True)
+        assert parse_jobs_spec("+0") == (cpu_count(), True)
         assert parse_jobs_spec("2") == (2, False)
 
     def test_missing_option_arg_before_short_option(self):

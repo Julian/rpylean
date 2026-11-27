@@ -283,14 +283,12 @@ _NUM_NAME_TABLE = _NumNameTable(1 << 12)
 # tables (the machine's import memo), where the GC's identity hash would
 # force a shadow object and an address lookup per node. Two
 # structurally-equal-but-distinct nodes get distinct uids.
-_EXPR_UID = count()
+_EXPR_UID = count(1)
 
 
 @always_inline
 def _next_uid():
-    uid = _EXPR_UID.count + 1
-    _EXPR_UID.count = uid
-    return uid
+    return _EXPR_UID.next()
 
 
 def _mk_str_name(parent, suffix):

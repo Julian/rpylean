@@ -30,6 +30,7 @@ from rpylean._names import (
     syntactic_eq,
 )
 from rpylean._rlib import count
+from rpylean._rlib.rutf8 import decode_codepoints
 
 
 _EMPTY_LEVELS = []         # shared empty list[Level] for monomorphic Const
@@ -558,57 +559,6 @@ class FVar(Expr):
         return self.id == other.id and syntactic_eq(self.binder, other.binder)
 
 
-def _utf8_codepoints(s):
-    """Decode UTF-8 bytes ``s`` into a list of Unicode codepoints."""
-    out = []
-    n = len(s)
-    i = 0
-    while i < n:
-        b0 = ord(s[i])
-        if b0 < 0x80:
-            out.append(b0)
-            i += 1
-        elif (
-            (b0 & 0xE0) == 0xC0
-            and i + 1 < n
-            and (ord(s[i + 1]) & 0xC0) == 0x80
-        ):
-            b1 = ord(s[i + 1])
-            out.append(((b0 & 0x1F) << 6) | (b1 & 0x3F))
-            i += 2
-        elif (
-            (b0 & 0xF0) == 0xE0
-            and i + 2 < n
-            and (ord(s[i + 1]) & 0xC0) == 0x80
-            and (ord(s[i + 2]) & 0xC0) == 0x80
-        ):
-            b1 = ord(s[i + 1])
-            b2 = ord(s[i + 2])
-            out.append(((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F))
-            i += 3
-        elif (
-            (b0 & 0xF8) == 0xF0
-            and i + 3 < n
-            and (ord(s[i + 1]) & 0xC0) == 0x80
-            and (ord(s[i + 2]) & 0xC0) == 0x80
-            and (ord(s[i + 3]) & 0xC0) == 0x80
-        ):
-            b1 = ord(s[i + 1])
-            b2 = ord(s[i + 2])
-            b3 = ord(s[i + 3])
-            out.append(
-                ((b0 & 0x07) << 18)
-                | ((b1 & 0x3F) << 12)
-                | ((b2 & 0x3F) << 6)
-                | (b3 & 0x3F)
-            )
-            i += 4
-        else:
-            out.append(b0)
-            i += 1
-    return out
-
-
 class LitStr(Expr):
     _attrs_ = ['val']
     _immutable_fields_ = ['val']
@@ -644,7 +594,7 @@ class LitStr(Expr):
         cons = _LIST_CONS_CHAR
         expr = _LIST_NIL_CHAR
         char_of_nat = _CHAR_OF_NAT
-        codepoints = _utf8_codepoints(self.val)
+        codepoints = decode_codepoints(self.val)
         for i in range(len(codepoints) - 1, -1, -1):
             char_expr = char_of_nat.app(LitNat.int(codepoints[i]))
             expr = cons.app(char_expr).app(expr)

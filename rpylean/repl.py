@@ -8,12 +8,12 @@ from rpython.rlib.rfile import create_stdio
 from rpylean._lookup import find_decl
 from rpylean._pretty import decl_tokens, name_tokens
 from rpylean._rlib import rlineedit
+from rpylean._rlib.rterminal import ANSI_RESET
 from rpylean._tokens import (
     DEFAULT_THEME,
     ERROR,
     FORMAT_COLOR,
     PROMPT,
-    _ANSI_RESET,
     writer_from_arg,
 )
 from rpylean._tracer import StreamTracer
@@ -276,7 +276,7 @@ def _editor_prompt(editor, use_color=True):
     if not use_color:
         return PROMPT_TEXT
     return editor.format_prompt(
-        DEFAULT_THEME.get("prompt", ""), PROMPT_TEXT, _ANSI_RESET,
+        DEFAULT_THEME.get("prompt", ""), PROMPT_TEXT, ANSI_RESET,
     )
 
 
@@ -327,7 +327,7 @@ def interact(env, color="auto"):
     stdoutw = writer_from_arg(color, stdout)
     stderrw = writer_from_arg(color, stderr)
 
-    editor = rlineedit.try_open() if stdin.isatty() else None
+    editor = rlineedit.try_open(app_name="rpylean") if stdin.isatty() else None
     prompt = ""
     if editor is not None:
         prompt = _editor_prompt(editor, stdoutw.formatter is FORMAT_COLOR)

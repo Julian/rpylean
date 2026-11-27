@@ -32,6 +32,10 @@ from __future__ import print_function
 
 from rpython.rlib.objectmodel import not_rpython, r_dict, specialize
 
+from rpylean._rlib.rjson import (
+    encode_bool as _json_bool,
+    encode_str as json_string,
+)
 from rpylean.objects import (
     HINT_ABBREV,
     HINT_OPAQUE,
@@ -151,46 +155,11 @@ def _meta_line(lean_version, lean_githash):
     )
 
 
-_HEX = "0123456789abcdef"
-
-
-def json_escape(s):
-    """Escape `s` for use inside a JSON string literal (without outer quotes)."""
-    out = []
-    for ch in s:
-        c = ord(ch)
-        if c == 0x22:
-            out.append('\\"')
-        elif c == 0x5c:
-            out.append('\\\\')
-        elif c == 0x0a:
-            out.append('\\n')
-        elif c == 0x0d:
-            out.append('\\r')
-        elif c == 0x09:
-            out.append('\\t')
-        elif c < 0x20:
-            # All control chars fit in two hex digits; the upper byte is 0.
-            out.append("\\u00" + _HEX[c >> 4] + _HEX[c & 0xf])
-        else:
-            out.append(ch)
-    return "".join(out)
-
-
-def json_string(s):
-    """Quote and escape `s` as a JSON string literal."""
-    return '"' + json_escape(s) + '"'
-
-
 #: The export format's spelling of each `SAFETY_*` value, by value.
 _SAFETY_JSON = ["safe", "partial", "unsafe"]
 assert _SAFETY_JSON[SAFETY_SAFE] == "safe"
 assert _SAFETY_JSON[SAFETY_PARTIAL] == "partial"
 assert _SAFETY_JSON[SAFETY_UNSAFE] == "unsafe"
-
-
-def _json_bool(value):
-    return "true" if value else "false"
 
 
 class Exporter(object):

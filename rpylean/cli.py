@@ -13,10 +13,11 @@ from rpython.rlib.rarithmetic import intmask
 from rpython.rlib.rdynload import DLOpenError
 from rpython.rlib.streamio import fdopen_as_stream, open_file_as_stream
 
-from rpylean import _format, _gcstats, _progress, parser
+from rpylean import _format, parser
 from rpylean._checker import _BaseChecker, _CheckRun
 from rpylean._lookup import Resolver, using_resolver
 from rpylean._pretty import decl_tokens
+from rpylean._rlib import rgcstats, rsignal
 from rpylean._rlib.rcli import CLI, UsageError
 from rpylean._rlib.rterminal import terminal_width
 from rpylean._tokens import writer_from_arg
@@ -46,9 +47,16 @@ from rpylean.objects import (
 from rpylean.parser import EnvironmentBuilder, from_export
 
 
+try:
+    from rpylean._version import __version__ as _VERSION
+except ImportError:
+    _VERSION = "unknown"
+
 cli = CLI(
     tagline="A type checker for the Lean theorem prover.",
     default="check",
+    executable="rpylean",
+    version=_VERSION,
 )
 COLOR = (
     "color",
@@ -182,7 +190,7 @@ def check(self, args, stdin, stdout, stderr):
     # Wire ``kill -INFO <pid>`` (macOS) / ``kill -USR1 <pid>`` (Linux) to
     # print a one-line progress dump from the checker. Cheap — one flag-test
     # per declaration, zero work on the no-signal path.
-    _progress.install()
+    rsignal.install_flag()
 
     run = _CheckRun(args, stdoutw, stderrw)
     failures = 0
@@ -268,7 +276,7 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
         builder = EnvironmentBuilder(env=env)
         if refcount is not None:
             builder.set_refcount(refcount)
-        bytes_at_start = _gcstats.bytes_allocated()
+        bytes_at_start = rgcstats.bytes_allocated()
         try:
             try:
                 parser.validate_export_metadata(file)
@@ -627,7 +635,7 @@ def _ffi_check_modules(prefix, targets, run, check_deps, stderr):
     with FFI.from_prefix(prefix) as ffi_obj:
         env_obj = ffi_obj.import_modules(targets)
         env, checker, tracer = run.start(abort_at)
-        bytes_at_start = _gcstats.bytes_allocated()
+        bytes_at_start = rgcstats.bytes_allocated()
         missing = 0
         try:
             try:
@@ -665,7 +673,7 @@ def _ffi_check_files(prefix, sources, run, check_deps, check_imports, stderr):
                     break
                 continue
             env, checker, tracer = run.start(abort_at)
-            bytes_at_start = _gcstats.bytes_allocated()
+            bytes_at_start = rgcstats.bytes_allocated()
             missing = 0
             try:
                 try:
@@ -705,7 +713,7 @@ def ffi_check(self, args, stdin, stdout, stderr):
         return 1
 
     stdoutw, stderrw = _setup_writers(args, stdout, stderr)
-    _progress.install()
+    rsignal.install_flag()
 
     run = _CheckRun(args, stdoutw, stderrw)
     check_deps = bool(args.options["check-deps"])

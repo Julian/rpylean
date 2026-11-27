@@ -3,17 +3,12 @@ Word-at-a-time (SWAR) compact NDJSON record parser and expression refcount
 prescanner for lean4export streams.
 """
 
-import errno
-import sys
-
-from rpython.rlib import rposix
 from rpython.rlib.objectmodel import (
     always_inline, dont_inline, we_are_translated,
 )
 from rpython.rlib.rarithmetic import intmask, r_uint
 from rpython.rlib.rbigint import rbigint
-from rpython.rtyper.lltypesystem import llmemory, lltype, rffi
-from rpython.rtyper.lltypesystem.lloperation import llop
+from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean import objects
 from rpylean._refcount import (
@@ -24,12 +19,19 @@ from rpylean._refcount import (
     _get_level,
     _get_name,
 )
+from rpylean._rlib.rraw import (
+    IS_64BIT as _IS_64BIT,
+    IS_LITTLE_ENDIAN as _IS_LITTLE_ENDIAN,
+    load_u8 as _load_u8,
+    load_u16 as _load_u16,
+    load_u32 as _load_u32,
+    load_u64 as _load_u64,
+    slice_buf as _slice_buf,
+)
 
 
 # ---- SWAR word-at-a-time compact record parsing & prescanning ------------
 
-_IS_LITTLE_ENDIAN = sys.byteorder == "little"
-_IS_64BIT = sys.maxint > 2147483647
 _USE_FAST_WORDS = _IS_LITTLE_ENDIAN and _IS_64BIT
 _STREAM_BUF_CAP = 262144
 
@@ -156,68 +158,6 @@ _W8_IMAX_0 = _w8(',"imax":')
 
 
 @always_inline
-def _load_u64(buf, p):
-    if we_are_translated():
-        return llop.raw_load(
-            lltype.Unsigned, rffi.cast(llmemory.Address, buf), p,
-        )
-    return (
-        r_uint(ord(buf[p]))
-        | (r_uint(ord(buf[p + 1])) << 8)
-        | (r_uint(ord(buf[p + 2])) << 16)
-        | (r_uint(ord(buf[p + 3])) << 24)
-        | (r_uint(ord(buf[p + 4])) << 32)
-        | (r_uint(ord(buf[p + 5])) << 40)
-        | (r_uint(ord(buf[p + 6])) << 48)
-        | (r_uint(ord(buf[p + 7])) << 56)
-    )
-
-
-@always_inline
-def _load_u32(buf, p):
-    if we_are_translated():
-        return rffi.cast(
-            lltype.Unsigned,
-            llop.raw_load(rffi.UINT, rffi.cast(llmemory.Address, buf), p),
-        )
-    return (
-        r_uint(ord(buf[p]))
-        | (r_uint(ord(buf[p + 1])) << 8)
-        | (r_uint(ord(buf[p + 2])) << 16)
-        | (r_uint(ord(buf[p + 3])) << 24)
-    )
-
-
-@always_inline
-def _load_u16(buf, p):
-    if we_are_translated():
-        return rffi.cast(
-            lltype.Unsigned,
-            llop.raw_load(rffi.USHORT, rffi.cast(llmemory.Address, buf), p),
-        )
-    return r_uint(ord(buf[p])) | (r_uint(ord(buf[p + 1])) << 8)
-
-
-@always_inline
-def _load_u8(buf, p):
-    if we_are_translated():
-        return rffi.cast(
-            lltype.Signed,
-            llop.raw_load(rffi.UCHAR, rffi.cast(llmemory.Address, buf), p),
-        )
-    return ord(buf[p])
-
-
-def _slice_buf(buf, s, q):
-    n = q - s
-    if n <= 0:
-        return ""
-    if we_are_translated():
-        return rffi.charpsize2str(rffi.ptradd(buf, s), n)
-    return buf[s:q]
-
-
-@always_inline
 def _rfind_nl(buf, start, end):
     """Return index of the last '\\n' in buf[start:end], or ``-1``."""
     p = end - 1
@@ -226,31 +166,6 @@ def _rfind_nl(buf, start, end):
             return p
         p -= 1
     return -1
-
-
-def _raw_read_fd(fd, dst, count):
-    void_buf = rffi.cast(rffi.VOIDP, dst)
-    while True:
-        try:
-            return rposix.handle_posix_error(
-                'read', rposix.c_read(fd, void_buf, count),
-            )
-        except OSError as e:
-            if e.errno != errno.EINTR:
-                raise
-
-
-@dont_inline
-def _grow_raw_buf(buf, used, min_cap):
-    new_buf = lltype.malloc(rffi.CCHARP.TO, min_cap, flavor='raw')
-    if used > 0:
-        rffi.c_memcpy(
-            rffi.cast(rffi.VOIDP, new_buf),
-            rffi.cast(rffi.CONST_VOIDP, buf),
-            used,
-        )
-    lltype.free(buf, flavor='raw')
-    return new_buf
 
 
 @always_inline

@@ -49,12 +49,13 @@ layouts we depend on, ctor by ctor.
 from __future__ import print_function
 from os.path import join
 import os
-import sys
 
 from rpython.rlib.rdynload import RTLD_LAZY, dlclose, dlopen, dlsym
 from rpython.rlib.rfile import create_popen_file
 from rpython.rtyper.lltypesystem import lltype, rffi
 
+from rpylean._rlib.rdynload import shared_library_name
+from rpylean._rlib.rposix import redirect_fd
 from rpylean.ffi import _lltypes as _lean
 from rpylean.ffi import _runtime
 from rpylean.ffi._lltypes import FFIError
@@ -117,17 +118,6 @@ OLEAN_LEVEL_PRIVATE = 2
 IO_ERROR_USER = 18
 
 
-if sys.platform == "win32":
-    def library(name):
-        return "lib%s.dll" % name
-elif sys.platform == "darwin":
-    def library(name):
-        return "lib%s.dylib" % name
-else:
-    def library(name):
-        return "lib%s.so" % name
-
-
 class FFI(object):
     """
     Dynamic loader for Lean libraries and functions.
@@ -153,14 +143,20 @@ class FFI(object):
         Talk to a Lean interpreter via FFI.
         """
         lib = join(prefix, "lib/lean")
-        init_shared = dlopen(join(lib, library("Init_shared")), RTLD_LAZY)
+        init_shared = dlopen(
+            join(lib, shared_library_name("Init_shared")), RTLD_LAZY,
+        )
         try:
-            leanshared = dlopen(join(lib, library("leanshared")), RTLD_LAZY)
+            leanshared = dlopen(
+                join(lib, shared_library_name("leanshared")), RTLD_LAZY,
+            )
         except Exception:
             dlclose(init_shared)
             raise
         try:
-            leanshared_1 = dlopen(join(lib, library("leanshared_1")), RTLD_LAZY)
+            leanshared_1 = dlopen(
+                join(lib, shared_library_name("leanshared_1")), RTLD_LAZY,
+            )
         except Exception:
             dlclose(leanshared)
             dlclose(init_shared)
@@ -602,22 +598,7 @@ class FFI(object):
         # Redirect fd 1 -> fd 2 around `runFrontend` so Lean's `IO.print`
         # diagnostics (warnings, info, errors) go to stderr instead of
         # corrupting stdout streams like `ffi export` NDJSON or `--print=jsonl`.
-        _lean.flush_stdio()
-        saved_stdout = -1
-        try:
-            saved_stdout = os.dup(1)
-            if saved_stdout == 2:
-                # fd 2 (stderr) was closed, so `dup(1)` reused fd 2; skip
-                # redirecting rather than pointing fd 1 back to itself.
-                os.close(saved_stdout)
-                saved_stdout = -1
-            else:
-                os.dup2(2, 1)
-        except OSError:
-            if saved_stdout >= 0:
-                os.close(saved_stdout)
-                saved_stdout = -1
-        try:
+        with redirect_fd(1, 2):
             result = self._run_frontend(
                 self._make_string(source),
                 opts,
@@ -635,17 +616,6 @@ class FFI(object):
                 none_opt,                    # incrLoadFileName?
                 none_opt,                    # incrHeaderSaveFileName?
             )
-        finally:
-            if saved_stdout >= 0:
-                _lean.flush_stdio()
-                try:
-                    os.dup2(saved_stdout, 1)
-                except OSError:
-                    pass
-                try:
-                    os.close(saved_stdout)
-                except OSError:
-                    pass
         if _lean.obj_tag(result) != 0:
             err = _lean.ctor_get(result, 0)
             if not _lean.is_scalar(err) and _lean.ptr_tag(err) == IO_ERROR_USER:
