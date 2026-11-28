@@ -404,6 +404,14 @@ class TestRPosix(object):
 # ---- rraw -----------------------------------------------------------------
 
 class TestRRaw(object):
+    def test_ctz64(self):
+        from rpython.rlib.rarithmetic import r_uint
+
+        for bit in range(64):
+            assert rraw.ctz64(r_uint(1) << bit) == bit
+            if bit < 63:
+                assert rraw.ctz64((r_uint(1) << bit) | (r_uint(1) << 63)) == bit
+
     def test_make_raw_array_ops(self):
         u32_arr = rffi.CArray(rffi.UINT)
         alloc, alloc_uninit, free, zero, grow, grow_uninit = (

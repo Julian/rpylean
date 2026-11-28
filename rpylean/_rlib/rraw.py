@@ -20,10 +20,50 @@ from rpython.rlib.objectmodel import (
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import llmemory, lltype, rffi
 from rpython.rtyper.lltypesystem.lloperation import llop
+from rpython.translator.tool.cbuild import ExternalCompilationInfo
 
 
 IS_LITTLE_ENDIAN = sys.byteorder == "little"
 IS_64BIT = sys.maxint > 2147483647
+
+_ctz_eci = ExternalCompilationInfo(
+    post_include_bits=[
+        """
+#if defined(__GNUC__) || defined(__clang__)
+#define rlib_ctz64(x) ((Signed)__builtin_ctzll((unsigned long long)(x)))
+#else
+static inline Signed rlib_ctz64(Unsigned x) {
+    Signed n = 0;
+    while ((x & 1) == 0) { x >>= 1; n++; }
+    return n;
+}
+#endif
+"""
+    ],
+)
+
+_c_ctz64 = rffi.llexternal(
+    "rlib_ctz64",
+    [lltype.Unsigned],
+    lltype.Signed,
+    compilation_info=_ctz_eci,
+    _nowrapper=True,
+    macro=True,
+    releasegil=False,
+    sandboxsafe=True,
+)
+
+
+@always_inline
+def ctz64(x):
+    """Count trailing zero bits of a non-zero unsigned 64-bit integer ``x``."""
+    if we_are_translated():
+        return _c_ctz64(x)
+    n = 0
+    while (x & r_uint(1)) == r_uint(0):
+        x >>= 1
+        n += 1
+    return n
 
 
 def make_raw_array_ops(arr_type, elem_type, zero_val, suffix, with_uninit=False):

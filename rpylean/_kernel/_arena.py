@@ -963,18 +963,44 @@ class ExprArena(object):
         self.nrecs = idx + 1
 
     @dont_inline
-    def _cons_general_miss(self, kind, a, b, info, key, i, binder=None):
+    def _cons_general_miss_slow(self, kind, a, b, info, key, i, binder):
         idx = self.nrecs
         if idx + 1 >= _OTHER_PACK_LIMIT:
             return self._cons_general_wide(kind, a, b, info, binder)
         self._append_general_rec(idx, kind, a, b, info, binder)
         nother = self.nother + 1
         self.nother = nother
+        h = rec_id(idx)
         if nother * 2 > self.tmask + 1:
-            self._rehash()
-        else:
-            self.table[i] = (key << 20) | (idx + 1)
-        return rec_id(idx)
+            return self._rehash(h)
+        self.table[i] = (key << 20) | (idx + 1)
+        return h
+
+    @dont_inline
+    def _cons_general_miss(self, kind, a, b, info, key, i, binder=None):
+        idx = self.nrecs
+        if (idx + 1 >= _OTHER_PACK_LIMIT
+                or idx == self.cap
+                or (binder is not None and self.record_nodes)):
+            return self._cons_general_miss_slow(kind, a, b, info, key, i, binder)
+        if binder is not None:
+            info = 0
+        meta = self._meta_for(kind, a, b)
+        sz = self._size_enc_for(kind, a, b)
+        base = idx << 2
+        recs = self.recs
+        recs[base] = _u32((meta << 3) | kind)
+        recs[base + F_A] = _u32(a)
+        recs[base + F_B] = _u32(b)
+        recs[base + F_INFO] = _u32((sz << _SIZE_SHIFT) | (info & _INFO_MASK))
+        self.nrecs = idx + 1
+        nother = self.nother + 1
+        self.nother = nother
+        h = rec_id(idx)
+        if nother * 2 > self.tmask + 1:
+            return self._rehash(h)
+        self.table[i] = (key << 20) | (idx + 1)
+        return h
 
     @dont_inline
     def _rebuild_other_wide(self, cap):
@@ -1077,7 +1103,8 @@ class ExprArena(object):
             idx += 1
         return ret
 
-    def _rehash(self):
+    @dont_inline
+    def _rehash(self, ret=0):
         if self.table:
             _free_words(self.table)
             self.table = lltype.nullptr(_SIGNED_ARRAY)
@@ -1103,6 +1130,7 @@ class ExprArena(object):
                     i = (i + 1) & tmask
                 table[i] = (key << 20) | (idx + 1)
             idx += 1
+        return ret
 
     def _cons_binder(self, kind, binder, a, b):
         if (a | b) >= self._other_limit:

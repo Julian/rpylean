@@ -219,9 +219,19 @@ def _subst_lvl_inline(lvl, params, clevels, np):
     return _subst_level_fast(lvl, params, clevels)
 
 
+@dont_inline
+def _level_succ_miss(sub):
+    return sub.succ()
+
+
+@dont_inline
+def _subst_level_slow(lvl, params, clevels):
+    return lvl.subst_levels_lists(params, clevels)
+
+
 def _subst_level_fast(lvl, params, clevels):
-    """Fast level substitution for `LevelParam` and `LevelSucc(LevelParam)`
-    without virtual dispatch."""
+    """Fast 0-frame leaf level substitution for `LevelParam` and
+    `LevelSucc(LevelParam)` without virtual dispatch."""
     if not lvl.has_param:
         return lvl
     cls = lvl.__class__
@@ -286,8 +296,8 @@ def _subst_level_fast(lvl, params, clevels):
             sc = sub._succ_cache
             if sc is not None:
                 return sc
-            return sub.succ()
-    return lvl.subst_levels_lists(params, clevels)
+            return _level_succ_miss(sub)
+    return _subst_level_slow(lvl, params, clevels)
 
 
 def _level_subst_eq(lvl, params, clevels, target_lvl):

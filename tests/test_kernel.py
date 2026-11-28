@@ -2953,3 +2953,41 @@ class TestKernelCheckerLifecycle(object):
                     assert h_open_d0 == h_open_d0_ref
                 finally:
                     arena.unapp_pop(mark)
+
+    def test_cons_general_miss_leaf_and_rehash_and_const_levels_many(self):
+        from rpylean.objects import LEVEL_ONE, LEVEL_ZERO, LevelParam
+
+        # 1. Warm (record_nodes=False) and debug (record_nodes=True) _cons_general_miss
+        #    through table rehash and record growth.
+        for rec_nodes in (False, True):
+            with ExprArena(capacity=8) as arena:
+                arena.record_nodes = rec_nodes
+                h_nat = arena.import_expr(NAT)
+                hs = []
+                for i in range(40):
+                    ti = arena.import_expr(Name.simple("T%d" % i).const())
+                    b = Name.simple("x%d" % i).binder(type=NAT)
+                    h = arena.lam(b, ti, h_nat)
+                    hs.append((ti, b, h))
+                for ti, b, h in hs:
+                    assert arena.lam(b, ti, h_nat) == h
+                if rec_nodes:
+                    assert arena.ninfos >= 40
+                else:
+                    assert arena.ninfos == 0
+
+        # 2. _import_const_levels across 1..5 universe parameters (hits _import_const_levels_many)
+        us = [Name.simple("u%d" % i) for i in range(5)]
+        ps = [LevelParam(u) for u in us]
+        ls = [LEVEL_ZERO, LEVEL_ONE, LEVEL_ONE.succ(), LEVEL_ONE.succ().succ(), LEVEL_ZERO]
+        for k in range(1, 6):
+            c_ast = Name.simple("Poly%d" % k).const(ps[:k])
+            decl = Name.simple("D%d" % k).axiom(levels=us[:k], type=c_ast)
+            inst_c = decl.const(ls[:k])
+            expected_ast = Name.simple("Poly%d" % k).const(ls[:k])
+            for cow in (False, True):
+                with ExprArena(capacity=32, cow_mode=cow) as arena:
+                    h = arena.import_const_expr(inst_c, decl, c_ast)
+                    assert syntactic_eq(arena.export_expr(h), expected_ast)
+                    # Second call hits lgen cache
+                    assert arena.import_const_expr(inst_c, decl, c_ast) == h

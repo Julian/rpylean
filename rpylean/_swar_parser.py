@@ -22,6 +22,7 @@ from rpylean._refcount import (
 from rpylean._rlib.rraw import (
     IS_64BIT as _IS_64BIT,
     IS_LITTLE_ENDIAN as _IS_LITTLE_ENDIAN,
+    ctz64 as _ctz64,
     load_u8 as _load_u8,
     load_u16 as _load_u16,
     load_u32 as _load_u32,
@@ -171,11 +172,9 @@ def _rfind_nl(buf, start, end):
 @always_inline
 def _first_msb_byte_idx(mask):
     """Return byte index ``0..7`` of the lowest byte with bit 7 set in ``mask``."""
-    u = (mask - r_uint(1)) ^ mask
-    return intmask((((u >> 8) & _U64_01) * _U64_01) >> 56)
+    return _ctz64(mask) >> 3
 
 
-@always_inline
 def _find_nl(line, p, end):
     """Return the index right after the next '\\n' in line[p:end], or ``end``."""
     if _USE_FAST_WORDS:
@@ -336,34 +335,117 @@ def _match_close_ie_eol(line, q, end):
     return q, -1
 
 
-def _make_match_binder_fields(prescan):
-    """Generate ``_match_binder_fields`` (reads ``name``) and
-    ``_match_binder_fields_prescan`` (skips ``name`` digits)."""
+@always_inline
+def _read_uint_swar(line, p, end):
+    """Pure SWAR parser for 1..10 digit unsigned integers when ``p + 8 <= end``.
+    Covers 9- and 10-digit `mathlib` indices (`>= 10^8`) with zero loops and
+    returns ``(-1, p)`` otherwise so hot chunk loops never inline scalar tails."""
+    if _USE_FAST_WORDS and p + 8 <= end:
+        w = _load_u64(line, p)
+        a = w - _U64_30
+        b = w + _U64_46
+        non_digit = (a | b) & _U64_80
+        if non_digit != r_uint(0):
+            if (non_digit & r_uint(0x80)) != r_uint(0):
+                return -1, p
+            k = _first_msb_byte_idx(non_digit)
+            a = a << ((8 - k) << 3)
+            p += k
+            v = ((a * r_uint(0x0A01)) >> 8) & _U64_00FF
+            v = ((v * r_uint(0x00640001)) >> 16) & _U64_0000FFFF
+            return intmask((v & r_uint(0xFFFF)) * r_uint(10000) + (v >> 32)), p
+        v = ((a * r_uint(0x0A01)) >> 8) & _U64_00FF
+        v = ((v * r_uint(0x00640001)) >> 16) & _U64_0000FFFF
+        val = intmask((v & r_uint(0xFFFF)) * r_uint(10000) + (v >> 32))
+        p += 8
+        if p < end:
+            d = _load_u8(line, p) - 48
+            if r_uint(d) <= r_uint(9):
+                val = val * 10 + d
+                p += 1
+                if p < end:
+                    d2 = _load_u8(line, p) - 48
+                    if r_uint(d2) <= r_uint(9):
+                        val = val * 10 + d2
+                        p += 1
+                        if p < end and r_uint(_load_u8(line, p) - 48) <= r_uint(9):
+                            return -1, p
+        return val, p
+    return -1, p
+
+
+@always_inline
+def _skip_uint_swar(line, p, end):
+    """Pure SWAR digit skipper for 1..10 digit unsigned integers in hot prescan
+    loops; returns ``-1`` when ``p + 8 > end`` or >= 11 digits need fallback."""
+    if _USE_FAST_WORDS and p + 8 <= end:
+        w = _load_u64(line, p)
+        non_digit = ((w - _U64_30) | (w + _U64_46)) & _U64_80
+        if non_digit != r_uint(0):
+            if (non_digit & r_uint(0x80)) != r_uint(0):
+                return -1
+            return p + _first_msb_byte_idx(non_digit)
+        p += 8
+        if p < end and r_uint(_load_u8(line, p) - 48) <= r_uint(9):
+            p += 1
+            if p < end and r_uint(_load_u8(line, p) - 48) <= r_uint(9):
+                p += 1
+                if p < end and r_uint(_load_u8(line, p) - 48) <= r_uint(9):
+                    return -1
+        return p
+    return -1
+
+
+@always_inline
+def _match_close_ie_eol_swar(line, q, end):
+    """Hot-loop variant of `_match_close_ie_eol` using pure-SWAR `_read_uint_swar`."""
+    if q + 8 <= end and (_load_u64(line, q) & _MASK56) == _W7_IE:
+        eidx, q = _read_uint_swar(line, q + 7, end)
+        if eidx >= 0:
+            if q + 2 <= end and _load_u16(line, q) == _W2_CLOSE_NL:
+                return eidx, q + 2
+            if q < end and _load_u8(line, q) == 125:
+                np = _at_eol_pos(line, q + 1, end)
+                if np >= 0:
+                    return eidx, np
+    return q, -1
+
+
+def _make_match_binder_fields(prescan, swar_only=False):
+    """Generate `_match_binder_fields` (reads ``name``) and
+    `_match_binder_fields_prescan` (skips ``name`` digits)."""
+    read_u = _read_uint_swar if swar_only else _read_uint
+    skip_u = _skip_uint_swar if swar_only else _skip_uint
+
     @always_inline
     def _match(line, q, end):
         if q + 8 <= end and _load_u64(line, q) == _W8_BODY:
-            body_eidx, q = _read_uint(line, q + 8, end)
+            body_eidx, q = read_u(line, q + 8, end)
             if body_eidx >= 0 and q + 8 <= end and _load_u64(line, q) == _W8_NAME:
                 if prescan:
-                    q = _skip_uint(line, q + 8, end)
+                    q = skip_u(line, q + 8, end)
                     name_idx = 0
                 else:
-                    name_idx, q = _read_uint(line, q + 8, end)
+                    name_idx, q = read_u(line, q + 8, end)
                 if (q >= 0 and name_idx >= 0 and q + 8 <= end
                         and _load_u64(line, q) == _W8_TYPE):
-                    type_eidx, q = _read_uint(line, q + 8, end)
+                    type_eidx, q = read_u(line, q + 8, end)
                     if type_eidx >= 0:
                         return body_eidx, name_idx, type_eidx, q
         return q, -1, -1, -1
 
+    suffix = "_swar" if swar_only else ""
     _match.__name__ = (
-        "_match_binder_fields_prescan" if prescan else "_match_binder_fields"
+        ("_match_binder_fields_prescan" if prescan else "_match_binder_fields")
+        + suffix
     )
     return _match
 
 
-_match_binder_fields = _make_match_binder_fields(False)
-_match_binder_fields_prescan = _make_match_binder_fields(True)
+_match_binder_fields = _make_match_binder_fields(False, False)
+_match_binder_fields_prescan = _make_match_binder_fields(True, False)
+_match_binder_fields_swar = _make_match_binder_fields(False, True)
+_match_binder_fields_prescan_swar = _make_match_binder_fields(True, True)
 
 
 @always_inline
@@ -1105,12 +1187,12 @@ def _make_chunk_fast(mode):
             if w0 == _W8_APP_0:
                 # {"app":{"arg":A,"fn":F},"ie":E}  (~73% of all lines)
                 if pos + 14 <= end and _load_u64(line, pos + 6) == _W8_APP_1:
-                    arg_eidx, q = _read_uint(line, pos + 14, end)
+                    arg_eidx, q = _read_uint_swar(line, pos + 14, end)
                     if (arg_eidx >= 0 and q + 8 <= end
                             and (_load_u64(line, q) & _MASK48) == _W6_FN):
-                        fn_eidx, q = _read_uint(line, q + 6, end)
+                        fn_eidx, q = _read_uint_swar(line, q + 6, end)
                         if fn_eidx >= 0:
-                            eidx, np = _match_close_ie_eol(line, q, end)
+                            eidx, np = _match_close_ie_eol_swar(line, q, end)
                             if np >= 0:
                                 if is_prescan:
                                     rc_data, rc_len, rc_cap = _prescan_record2(
@@ -1150,7 +1232,7 @@ def _make_chunk_fast(mode):
             w6 = w0 & _MASK48
             if w6 == _W6_IE:
                 # {"ie":E,"lam":{"binderInfo":"...","body":B,"name":N,"type":T}}
-                eidx, q = _read_uint(line, pos + 6, end)
+                eidx, q = _read_uint_swar(line, pos + 6, end)
                 if (eidx >= 0 and q + 22 <= end
                         and _load_u64(line, q) == _W8_LAM_0
                         and _load_u64(line, q + 8) == _W8_LAM_1
@@ -1159,11 +1241,11 @@ def _make_chunk_fast(mode):
                     if bcode >= 0:
                         if is_prescan:
                             body_eidx, name_idx, type_eidx, q = (
-                                _match_binder_fields_prescan(line, q, end)
+                                _match_binder_fields_prescan_swar(line, q, end)
                             )
                         else:
                             body_eidx, name_idx, type_eidx, q = (
-                                _match_binder_fields(line, q, end)
+                                _match_binder_fields_swar(line, q, end)
                             )
                         if q >= 0:
                             np = _match_close2_eol(line, q, end)
@@ -1219,14 +1301,14 @@ def _make_chunk_fast(mode):
                     if bcode >= 0:
                         if is_prescan:
                             body_eidx, name_idx, type_eidx, q = (
-                                _match_binder_fields_prescan(line, q, end)
+                                _match_binder_fields_prescan_swar(line, q, end)
                             )
                         else:
                             body_eidx, name_idx, type_eidx, q = (
-                                _match_binder_fields(line, q, end)
+                                _match_binder_fields_swar(line, q, end)
                             )
                         if q >= 0:
-                            eidx, np = _match_close_ie_eol(line, q, end)
+                            eidx, np = _match_close_ie_eol_swar(line, q, end)
                             if np >= 0:
                                 if is_prescan:
                                     rc_data, rc_len, rc_cap = _prescan_record2(

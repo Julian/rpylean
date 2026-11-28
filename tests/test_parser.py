@@ -506,6 +506,17 @@ def test_swar_read_and_skip_uint_edge_cases():
         assert (val, pos) == (expected_val, expected_pos), (buf, val, pos)
         spos = parser._skip_uint(buf, 0, len(buf))
         assert spos == expected_pos, (buf, spos)
+        if len(buf) >= 8:
+            from rpylean._swar_parser import _read_uint_swar, _skip_uint_swar
+            assert _read_uint_swar(buf, 0, len(buf)) == (expected_val, expected_pos), buf
+            assert _skip_uint_swar(buf, 0, len(buf)) == expected_pos, buf
+
+    # 11-digit integer and <8-byte tail bail cleanly to (-1, pos) / -1
+    from rpylean._swar_parser import _read_uint_swar, _skip_uint_swar
+    assert _read_uint_swar("12345678901,", 0, 12) == (-1, 10) or _read_uint_swar("12345678901,", 0, 12)[0] == -1
+    assert _skip_uint_swar("12345678901,", 0, 12) == -1
+    assert _read_uint_swar("123}", 0, 4)[0] == -1
+    assert _skip_uint_swar("123}", 0, 4) == -1
 
     # Non-digit at offset 0 across every byte value outside '0'..'9'
     for b in range(256):

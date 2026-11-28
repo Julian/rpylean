@@ -695,6 +695,23 @@ def _install_import_family(arena_cls, cow):
         _leaf_miss = dont_inline(_leaf_miss)
 
     @dont_inline
+    def _import_const_levels_many(self, e, lvls, nlvls, params, clevels, np):
+        assert isinstance(e, Const)
+        if nlvls == 4:
+            l0 = lvls[0]
+            l1 = lvls[1]
+            l2 = lvls[2]
+            l3 = lvls[3]
+            nl0 = _subst_lvl_inline(l0, params, clevels, np)
+            nl1 = _subst_lvl_inline(l1, params, clevels, np)
+            nl2 = _subst_lvl_inline(l2, params, clevels, np)
+            nl3 = _subst_lvl_inline(l3, params, clevels, np)
+            if nl0 is not l0 or nl1 is not l1 or nl2 is not l2 or nl3 is not l3:
+                return self._const_leaf4(e.name, nl0, nl1, nl2, nl3)
+            return 0
+        return self._const_leaf_many(e, params, clevels)
+
+    @dont_inline
     def _import_const_levels(self, e, params, clevels, lgen):
         assert isinstance(e, Const)
         lvls = e.levels
@@ -722,19 +739,8 @@ def _install_import_family(arena_cls, cow):
             nl2 = _subst_lvl_inline(l2, params, clevels, np)
             if nl0 is not l0 or nl1 is not l1 or nl2 is not l2:
                 h = self._const_leaf3(e.name, nl0, nl1, nl2)
-        elif nlvls == 4:
-            l0 = lvls[0]
-            l1 = lvls[1]
-            l2 = lvls[2]
-            l3 = lvls[3]
-            nl0 = _subst_lvl_inline(l0, params, clevels, np)
-            nl1 = _subst_lvl_inline(l1, params, clevels, np)
-            nl2 = _subst_lvl_inline(l2, params, clevels, np)
-            nl3 = _subst_lvl_inline(l3, params, clevels, np)
-            if nl0 is not l0 or nl1 is not l1 or nl2 is not l2 or nl3 is not l3:
-                h = self._const_leaf4(e.name, nl0, nl1, nl2, nl3)
-        elif nlvls > 4:
-            h = self._const_leaf_many(e, params, clevels)
+        elif nlvls >= 4:
+            h = _import_const_levels_many(self, e, lvls, nlvls, params, clevels, np)
         if h == 0:
             h = _p_get(self, e, self._arena_gen)
             if h == 0:
@@ -1457,6 +1463,7 @@ def _install_import_family(arena_cls, cow):
         _cs_put(self, e, depth, dgen, h)
         return h
 
+    _import_const_levels_many.__name__ = "_import_const_levels_many" + suffix
     _import_closed_miss.__name__ = "_import_closed_miss" + suffix
     _import_lp_miss.__name__ = "_import_lp_miss" + suffix
     _import_cs_lp_miss.__name__ = "_import_cs_lp_miss" + suffix
