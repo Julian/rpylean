@@ -52,13 +52,19 @@ class _PatEqMixin(object):
         levels ``params -> clevels`` and ``_spine_buf[start:start+n]`` produces
         a term structurally equal to handle ``target`` (modulo binder names/info),
         without importing ``pat`` or allocating any `ExprArena` records."""
+        self._pe_params = params
+        self._pe_clevels = clevels
         if self._cow_mode:
-            return self._ast_inst_eq_cow(
-                pat, params, clevels, self._spine_buf, start, n, target, 0, 512,
+            res = self._ast_inst_eq_cow(
+                pat, self._spine_buf, start, n, target, 0, 512,
             ) >= 0
-        return self._ast_inst_eq(
-            pat, params, clevels, self._spine_buf, start, n, target, 0, 512,
-        ) >= 0
+        else:
+            res = self._ast_inst_eq(
+                pat, self._spine_buf, start, n, target, 0, 512,
+            ) >= 0
+        self._pe_params = None
+        self._pe_clevels = None
+        return res
 
     @dont_inline
     def ast_inst_eq_inst_buf(self, pat, params, clevels, s1, n1, h2, s2, n2):
@@ -66,13 +72,19 @@ class _PatEqMixin(object):
         ``params -> clevels`` and ``_spine_buf[s1:s1+n1]`` produces a term
         structurally equal to ``instantiate_multi_buf(h2, s2, n2, 0)`` (modulo
         binder names/info), without importing ``pat`` or allocating records."""
+        self._pe_params = params
+        self._pe_clevels = clevels
         if self._cow_mode:
-            return self._ast_inst_eq_inst_cow(
-                pat, params, clevels, self._spine_buf, s1, n1, h2, s2, n2, 0, 512,
+            res = self._ast_inst_eq_inst_cow(
+                pat, self._spine_buf, s1, n1, h2, s2, n2, 0, 512,
             ) >= 0
-        return self._ast_inst_eq_inst(
-            pat, params, clevels, self._spine_buf, s1, n1, h2, s2, n2, 0, 512,
-        ) >= 0
+        else:
+            res = self._ast_inst_eq_inst(
+                pat, self._spine_buf, s1, n1, h2, s2, n2, 0, 512,
+            ) >= 0
+        self._pe_params = None
+        self._pe_clevels = None
+        return res
 
     def inst_eq_inst_buf(self, p1, s1, n1, p2, s2, n2):
         """Return True only when ``instantiate_multi_buf(p1, s1, n1, 0)`` and
@@ -91,7 +103,7 @@ def _install_ast_inst_eq(arena_cls, cow):
     `_cow_mode` branches and register spills on `-j 1`."""
     suffix = "_cow" if cow else ""
 
-    def _ast_inst_eq(self, pat, params, clevels, buf, start, n, target, depth, budget):
+    def _ast_inst_eq(self, pat, buf, start, n, target, depth, budget):
         if not pat.has_level_param() and pat.loose_bvar_range() <= depth:
             if not cow:
                 c = pat._cache
@@ -154,7 +166,7 @@ def _install_ast_inst_eq(arena_cls, cow):
                             return -1
                 else:
                     budget = _ast_inst_eq(
-                        self, pa, params, clevels, buf, start, n, tb, depth, budget,
+                        self, pa, buf, start, n, tb, depth, budget,
                     )
                     if budget < 0:
                         return -1
@@ -178,7 +190,7 @@ def _install_ast_inst_eq(arena_cls, cow):
                     cur = pf
                     continue
                 return _ast_inst_eq(
-                    self, pf, params, clevels, buf, start, n, ta, depth, budget,
+                    self, pf, buf, start, n, ta, depth, budget,
                 )
         if cls is Const:
             if not is_leaf(target):
@@ -204,6 +216,9 @@ def _install_ast_inst_eq(arena_cls, cow):
                         return -1
                     k += 1
                 return budget
+            params = self._pe_params
+            clevels = self._pe_clevels
+            assert params is not None and clevels is not None
             k = 0
             while k < nl:
                 if not _level_subst_eq(plvls[k], params, clevels, tlvls[k]):
@@ -218,6 +233,13 @@ def _install_ast_inst_eq(arena_cls, cow):
                 return -1
             assert isinstance(pat, Sort)
             assert isinstance(te, Sort)
+            if not pat.has_level_param():
+                if pat.level is te.level or pat.level.eq(te.level):
+                    return budget
+                return -1
+            params = self._pe_params
+            clevels = self._pe_clevels
+            assert params is not None and clevels is not None
             if _level_subst_eq(pat.level, params, clevels, te.level):
                 return budget
             return -1
@@ -231,21 +253,21 @@ def _install_ast_inst_eq(arena_cls, cow):
                 return -1
             assert isinstance(pat, ForAll) or isinstance(pat, Lambda)
             budget = _ast_inst_eq(
-                self, pat.type, params, clevels, buf, start, n,
+                self, pat.type, buf, start, n,
                 _s32(recs[tbase + F_A]), depth, budget,
             )
             if budget < 0:
                 return -1
             return _ast_inst_eq(
-                self, pat.body, params, clevels, buf, start, n,
+                self, pat.body, buf, start, n,
                 _s32(recs[tbase + F_B]), depth + 1, budget,
             )
         return _ast_inst_eq_cold(
-            self, pat, params, clevels, buf, start, n, target, depth, budget,
+            self, pat, buf, start, n, target, depth, budget,
         )
 
     @dont_inline
-    def _ast_inst_eq_cold(self, pat, params, clevels, buf, start, n, target, depth, budget):
+    def _ast_inst_eq_cold(self, pat, buf, start, n, target, depth, budget):
         cls = pat.__class__
         recs = self.recs
         if cls is Proj:
@@ -261,7 +283,7 @@ def _install_ast_inst_eq(arena_cls, cow):
             if self.name_of(target) is not pat.struct_name:
                 return -1
             return _ast_inst_eq(
-                self, pat.struct_expr, params, clevels, buf, start, n,
+                self, pat.struct_expr, buf, start, n,
                 _s32(recs[tbase + F_A]), depth, budget,
             )
         if cls is Let:
@@ -273,20 +295,20 @@ def _install_ast_inst_eq(arena_cls, cow):
                 return -1
             assert isinstance(pat, Let)
             budget = _ast_inst_eq(
-                self, pat.type, params, clevels, buf, start, n,
+                self, pat.type, buf, start, n,
                 _s32(recs[tbase + F_A]), depth, budget,
             )
             if budget < 0:
                 return -1
             tpair = _s32(recs[tbase + F_B])
             budget = _ast_inst_eq(
-                self, pat.value, params, clevels, buf, start, n,
+                self, pat.value, buf, start, n,
                 self.field_a(tpair), depth, budget,
             )
             if budget < 0:
                 return -1
             return _ast_inst_eq(
-                self, pat.body, params, clevels, buf, start, n,
+                self, pat.body, buf, start, n,
                 self.field_b(tpair), depth + 1, budget,
             )
         if cls is LitNat or cls is LitStr:
@@ -298,10 +320,10 @@ def _install_ast_inst_eq(arena_cls, cow):
             return -1
         return -1
 
-    def _ast_inst_eq_inst(self, pat, params, clevels, buf, s1, n1, h2, s2, n2, depth, budget):
+    def _ast_inst_eq_inst(self, pat, buf, s1, n1, h2, s2, n2, depth, budget):
         if n2 == 0:
             return _ast_inst_eq(
-                self, pat, params, clevels, buf, s1, n1, h2, depth, budget,
+                self, pat, buf, s1, n1, h2, depth, budget,
             )
         recs = self.recs
         leaf_meta = self.leaf_meta
@@ -309,7 +331,7 @@ def _install_ast_inst_eq(arena_cls, cow):
             lo2 = _s32(leaf_meta[leaf_index(h2)]) >> 1
             if lo2 <= depth:
                 return _ast_inst_eq(
-                    self, pat, params, clevels, buf, s1, n1, h2, depth, budget,
+                    self, pat, buf, s1, n1, h2, depth, budget,
                 )
             bid2 = lo2 - 1
             rel2 = bid2 - depth
@@ -317,7 +339,7 @@ def _install_ast_inst_eq(arena_cls, cow):
                 sub2 = _s32(buf[s2 + rel2])
                 if depth == 0 or self.loose_bvar_range(sub2) == 0:
                     return _ast_inst_eq(
-                        self, pat, params, clevels, buf, s1, n1, sub2, depth, budget,
+                        self, pat, buf, s1, n1, sub2, depth, budget,
                     )
                 return -1
             if pat.__class__ is BVar:
@@ -339,7 +361,7 @@ def _install_ast_inst_eq(arena_cls, cow):
         hdr2 = _s32(recs[b2])
         if (hdr2 >> 4) <= depth:
             return _ast_inst_eq(
-                self, pat, params, clevels, buf, s1, n1, h2, depth, budget,
+                self, pat, buf, s1, n1, h2, depth, budget,
             )
         if not pat.has_level_param() and pat.loose_bvar_range() <= depth:
             if not cow:
@@ -403,13 +425,13 @@ def _install_ast_inst_eq(arena_cls, cow):
                                     return -1
                     else:
                         budget = _ast_inst_eq_inst(
-                            self, pa, params, clevels, buf, s1, n1, tb, s2, n2, depth, budget,
+                            self, pa, buf, s1, n1, tb, s2, n2, depth, budget,
                         )
                         if budget < 0:
                             return -1
                 else:
                     budget = _ast_inst_eq_inst(
-                        self, pa, params, clevels, buf, s1, n1, tb, s2, n2, depth, budget,
+                        self, pa, buf, s1, n1, tb, s2, n2, depth, budget,
                     )
                     if budget < 0:
                         return -1
@@ -420,14 +442,14 @@ def _install_ast_inst_eq(arena_cls, cow):
                     hdr2 = _s32(recs[b2])
                     if (hdr2 >> 4) <= depth:
                         return _ast_inst_eq(
-                            self, pf, params, clevels, buf, s1, n1, ta, depth, budget,
+                            self, pf, buf, s1, n1, ta, depth, budget,
                         )
                     if (hdr2 & _KIND_MASK) != KIND_APP:
                         return -1
                     cur = pf
                     continue
                 return _ast_inst_eq_inst(
-                    self, pf, params, clevels, buf, s1, n1, ta, s2, n2, depth, budget,
+                    self, pf, buf, s1, n1, ta, s2, n2, depth, budget,
                 )
         if cls is ForAll or cls is Lambda:
             want = KIND_FORALL if cls is ForAll else KIND_LAMBDA
@@ -435,13 +457,13 @@ def _install_ast_inst_eq(arena_cls, cow):
                 return -1
             assert isinstance(pat, ForAll) or isinstance(pat, Lambda)
             budget = _ast_inst_eq_inst(
-                self, pat.type, params, clevels, buf, s1, n1,
+                self, pat.type, buf, s1, n1,
                 _s32(recs[b2 + F_A]), s2, n2, depth, budget - 1,
             )
             if budget < 0:
                 return -1
             return _ast_inst_eq_inst(
-                self, pat.body, params, clevels, buf, s1, n1,
+                self, pat.body, buf, s1, n1,
                 _s32(recs[b2 + F_B]), s2, n2, depth + 1, budget,
             )
         if cls is Proj:
@@ -453,7 +475,7 @@ def _install_ast_inst_eq(arena_cls, cow):
             if self.name_of(h2) is not pat.struct_name:
                 return -1
             return _ast_inst_eq_inst(
-                self, pat.struct_expr, params, clevels, buf, s1, n1,
+                self, pat.struct_expr, buf, s1, n1,
                 _s32(recs[b2 + F_A]), s2, n2, depth, budget - 1,
             )
         return -1

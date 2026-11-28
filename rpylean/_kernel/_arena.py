@@ -9,7 +9,7 @@ from rpython.rlib.objectmodel import (
     import_from_mixin,
     newlist_hint,
 )
-from rpython.rlib.rarithmetic import r_uint
+from rpython.rlib.rarithmetic import intmask, r_uint
 from rpython.rtyper.lltypesystem import lltype
 
 from rpylean.objects import (
@@ -106,6 +106,13 @@ from rpylean._kernel._subst import (
 )
 
 
+@always_inline
+def _spread_app(k):
+    """Single-multiply hash for 42-bit packed `(fn << 21) | arg` keys."""
+    x = r_uint(k) * r_uint(0xbf58476d1ce4e5b9)
+    return intmask(x ^ (x >> 27))
+
+
 class ExprArena(object):
     """
     The record arena for one declaration's check: records, the consing
@@ -131,6 +138,7 @@ class ExprArena(object):
         '_cs_gens', '_cs_gens_len', '_cs_base_gen', '_cs_multi',
         '_cs_params', '_cs_clevels', '_cs_has_lp', '_cs_lgen',
         '_cs_base', '_cs_m',
+        '_pe_params', '_pe_clevels',
         '_lgen1_p', '_lgen1_l', '_lgen1_g', '_lgen1_dirty',
         '_lgen2_p0', '_lgen2_p1', '_lgen2_l0', '_lgen2_l1', '_lgen2_g', '_lgen2_dirty',
         '_lgenN_p', '_lgenN_l', '_lgenN_g', '_lgenN_dirty',
@@ -199,6 +207,8 @@ class ExprArena(object):
         self._cs_lgen = 0
         self._cs_base = 0
         self._cs_m = 0
+        self._pe_params = None
+        self._pe_clevels = None
         #: Direct-mapped per-epoch level-substitution generation caches so
         #: polymorphic DAG subterms shared across declarations at the same
         #: concrete universe levels reuse `Expr._cache` hits.
@@ -413,6 +423,8 @@ class ExprArena(object):
             self._bvar_leaves.clear()
         if self.nodes:
             self.nodes = []
+        self._pe_params = None
+        self._pe_clevels = None
         self.nrecs = 0
         self.napps = 0
         self.nother = 0
@@ -534,7 +546,7 @@ class ExprArena(object):
             if (_s32(recs[base]) & _KIND_MASK) == KIND_APP:
                 pair = (_s32(recs[base + F_A]) << 21) | _s32(recs[base + F_B])
                 expected = (pair << 21) | (idx + 1)
-                i = _spread(pair) & amask
+                i = _spread_app(pair) & amask
                 while app_table[i] != expected:
                     i = (i + 1) & amask
                 app_table[i] = 0
@@ -742,7 +754,7 @@ class ExprArena(object):
         pair = (fn << 21) | arg
         app_table = self.app_table
         amask = self.app_mask
-        i = _spread(pair) & amask
+        i = _spread_app(pair) & amask
         while True:
             entry = app_table[i]
             if (entry >> 21) == pair:
@@ -752,12 +764,17 @@ class ExprArena(object):
             i = (i + 1) & amask
 
     @dont_inline
+    def _cons_app_miss_grow(self, fn, arg, pair, i):
+        self._grow_records()
+        return self._cons_app_miss(fn, arg, pair, i)
+
+    @dont_inline
     def _cons_app_miss(self, fn, arg, pair, i):
         idx = self.nrecs
         if idx + 1 >= _APP_PACK_LIMIT:
             return self._cons_app_wide(fn, arg)
         if idx == self.cap:
-            self._grow_records()
+            return self._cons_app_miss_grow(fn, arg, pair, i)
         recs = self.recs
         if is_leaf(fn):
             ma = _s32(self.leaf_meta[leaf_index(fn)])
@@ -787,11 +804,11 @@ class ExprArena(object):
         self.nrecs = idx + 1
         napps = self.napps + 1
         self.napps = napps
+        h = rec_id(idx)
         if napps * 2 > self.app_mask + 1:
-            self._rehash_apps()
-        else:
-            self.app_table[i] = (pair << 21) | (idx + 1)
-        return rec_id(idx)
+            return self._rehash_apps(h)
+        self.app_table[i] = (pair << 21) | (idx + 1)
+        return h
 
     @dont_inline
     def _rebuild_app_wide(self, wcap):
@@ -833,17 +850,9 @@ class ExprArena(object):
         self._rebuild_app_wide((self.app_wide_mask + 1) * 2)
 
     @dont_inline
-    def _cons_app_promote_and_retry(self, fn, arg):
-        # Kept out-of-line so `_cons_app_wide` only makes tail calls and
-        # Clang cannot spoil `cons_app`'s zero-frame leaf prologue if it
-        # inlines `_cons_app_wide`.
-        self._promote_apps_to_wide()
-        return self._cons_app_wide(fn, arg)
-
-    @dont_inline
     def _cons_app_wide(self, fn, arg):
         if self._app_limit != 0:
-            return self._cons_app_promote_and_retry(fn, arg)
+            self._promote_apps_to_wide()
         key = (fn << 32) | arg
         app_wide = self.app_wide
         wmask = self.app_wide_mask
@@ -854,11 +863,8 @@ class ExprArena(object):
             if k == key:
                 return app_wide[p + 1]
             if k == 0:
-                return self._cons_app_wide_miss(fn, arg, key, i)
+                break
             i = (i + 1) & wmask
-
-    @dont_inline
-    def _cons_app_wide_miss(self, fn, arg, key, i):
         idx = self.nrecs
         if idx == self.cap:
             self._grow_records()
@@ -892,11 +898,10 @@ class ExprArena(object):
         h = rec_id(idx)
         napps = self.napps + 1
         self.napps = napps
-        if napps * 2 > self.app_wide_mask + 1:
+        if napps * 2 > wmask + 1:
             self._rehash_app_wide()
         else:
             p = i << 1
-            app_wide = self.app_wide
             app_wide[p] = key
             app_wide[p + 1] = h
         return h
@@ -1048,7 +1053,8 @@ class ExprArena(object):
         self.call_slot = _grow_words(self.call_slot, n, cap)
         self.cap = cap
 
-    def _rehash_apps(self):
+    @dont_inline
+    def _rehash_apps(self, ret=0):
         if self.app_table:
             _free_words(self.app_table)
             self.app_table = lltype.nullptr(_SIGNED_ARRAY)
@@ -1064,11 +1070,12 @@ class ExprArena(object):
             base = idx << 2
             if (_s32(recs[base]) & _KIND_MASK) == KIND_APP:
                 pair = (_s32(recs[base + F_A]) << 21) | _s32(recs[base + F_B])
-                i = _spread(pair) & amask
+                i = _spread_app(pair) & amask
                 while app_table[i] != 0:
                     i = (i + 1) & amask
                 app_table[i] = (pair << 21) | (idx + 1)
             idx += 1
+        return ret
 
     def _rehash(self):
         if self.table:

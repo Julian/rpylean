@@ -757,30 +757,9 @@ def _install_import_family(arena_cls, cow):
         _p_put(self, e, lgen, h)
         return h
 
-    @always_inline
-    def _import_closed_child(self, ch, sgen, nr, save_top):
-        """Fast inline import of a non-arg closed child (no `BVar` check
-        when `not cow`, matching the baseline non-COW fast paths)."""
-        if cow and ch.__class__ is BVar:
-            return self._bvar_leaf_fast(ch)
-        h = _p_get(self, ch, sgen)
-        if h != 0:
-            return h
-        if ch.__class__ is Const:
-            return _leaf_miss(self, ch)
-        if save_top >= 0:
-            self._import_spine_len = save_top
-        return _import_rec(self, ch, sgen, nr)
-
-    @always_inline
-    def _import_closed_arg(self, ch, sgen, nr, save_top):
-        """Fast inline import of a closed `App.arg` (with inline `BVar`
-        fast path)."""
-        if cow and ch.__class__ is BVar:
-            return self._bvar_leaf_fast(ch)
-        h = _p_get(self, ch, sgen)
-        if h != 0:
-            return h
+    @dont_inline
+    def _import_closed_miss(self, ch, sgen, nr, save_top):
+        """Cold miss path for a closed child (handles `BVar` and `Const`)."""
         ccls = ch.__class__
         if not cow and ccls is BVar:
             return self._bvar_leaf_fast(ch)
@@ -790,12 +769,23 @@ def _install_import_family(arena_cls, cow):
             self._import_spine_len = save_top
         return _import_rec(self, ch, sgen, nr)
 
-    @always_inline
-    def _import_lp_child(self, ch, params, clevels, lgen, nr, save_top):
-        """Fast inline import of a closed child with `has_level_param()`."""
-        h = _p_get(self, ch, lgen)
-        if h != 0:
-            return h
+    @dont_inline
+    def _import_lp_miss(self, ch, params, clevels, lgen, nr, save_top):
+        """Cold miss path for a closed child with `has_level_param()`."""
+        if ch.__class__ is Const:
+            return _import_const_levels(self, ch, params, clevels, lgen)
+        if save_top >= 0:
+            self._import_spine_len = save_top
+        return _import_with_levels(self, ch, params, clevels, lgen, nr)
+
+    @dont_inline
+    def _import_cs_lp_miss(self, ch, lgen, nr, save_top):
+        """Cold miss path for a level-polymorphic closed child inside
+        `_import_const_subst_*`, keeping `self._cs_params`/`_cs_clevels`
+        loads and assertions out of the hot spine loops."""
+        params = self._cs_params
+        clevels = self._cs_clevels
+        assert params is not None and clevels is not None
         if ch.__class__ is Const:
             return _import_const_levels(self, ch, params, clevels, lgen)
         if save_top >= 0:
@@ -803,16 +793,33 @@ def _install_import_family(arena_cls, cow):
         return _import_with_levels(self, ch, params, clevels, lgen, nr)
 
     @always_inline
-    def _import_bvar_cs(self, e, depth):
+    def _import_closed_child(self, ch, sgen, nr, save_top):
+        """Fast inline cache-hit for a closed child (may be a `BVar`)."""
+        if cow and ch.__class__ is BVar:
+            return self._bvar_leaf_fast(ch)
+        h = _p_get(self, ch, sgen)
+        if h != 0:
+            return h
+        return _import_closed_miss(self, ch, sgen, nr, save_top)
+
+    @always_inline
+    def _import_lp_child(self, ch, params, clevels, lgen, nr, save_top):
+        """Fast inline cache-hit for a closed child with `has_level_param()`."""
+        h = _p_get(self, ch, lgen)
+        if h != 0:
+            return h
+        return _import_lp_miss(self, ch, params, clevels, lgen, nr, save_top)
+
+    @always_inline
+    def _import_bvar_cs(self, e, buf, cs_base, cs_m, depth):
         assert isinstance(e, BVar)
         rel = e.id - depth
-        m = self._cs_m
-        if rel < m:
-            sub = _s32(self._spine_buf[self._cs_base + rel])
+        if rel < cs_m:
+            sub = _s32(buf[cs_base + rel])
             if depth > 0 and self.loose_bvar_range(sub) > 0:
                 return self.shift(sub, depth, 0)
             return sub
-        return self.bvar(e.id - m)
+        return self.bvar(e.id - cs_m)
 
     @dont_inline
     def _import_let_rec(self, e, gen, nr):
@@ -856,7 +863,7 @@ def _install_import_family(arena_cls, cow):
                         else _import_rec(self, fn, gen, nr)
                     )
             if fn_h != 0:
-                arg_h = _import_closed_arg(self, e.arg, gen, nr, -1)
+                arg_h = _import_closed_child(self, e.arg, gen, nr, -1)
                 head = self.cons_app(fn_h, arg_h)
                 _p_put(self, e, gen, head)
                 if self.record_nodes:
@@ -895,7 +902,7 @@ def _install_import_family(arena_cls, cow):
                 assert top >= 0
                 app = spine[top]
                 spine[top] = None
-                arg_h = _import_closed_arg(self, app.arg, gen, nr, top)
+                arg_h = _import_closed_child(self, app.arg, gen, nr, top)
                 head = self.cons_app(head, arg_h)
                 _p_put(self, app, gen, head)
                 if self.record_nodes:
@@ -942,24 +949,18 @@ def _install_import_family(arena_cls, cow):
         sgen = self._arena_gen
         et = e.type
         if et.loose_bvar_range() <= depth:
-            th = _p_get(self, et, sgen)
-            if th == 0:
-                th = _import_rec(self, et, sgen, nr)
+            th = _import_closed_child(self, et, sgen, nr, -1)
         else:
             th = _import_fvars_rec(self, et, fvars, nf, depth, dgen, nr)
         ev = e.value
         if ev.loose_bvar_range() <= depth:
-            vh = _p_get(self, ev, sgen)
-            if vh == 0:
-                vh = _import_rec(self, ev, sgen, nr)
+            vh = _import_closed_child(self, ev, sgen, nr, -1)
         else:
             vh = _import_fvars_rec(self, ev, fvars, nf, depth, dgen, nr)
         eb = e.body
         ndepth = depth + 1
         if eb.loose_bvar_range() <= ndepth:
-            bh = _p_get(self, eb, sgen)
-            if bh == 0:
-                bh = _import_rec(self, eb, sgen, nr)
+            bh = _import_closed_child(self, eb, sgen, nr, -1)
         else:
             ndgen = self._fvar_gen_for_depth(ndepth)
             if cow and self._fvar_base_gen == 0 and ndgen > 0:
@@ -972,21 +973,27 @@ def _install_import_family(arena_cls, cow):
     def _import_fvars_rec(self, e, fvars, nf, depth, dgen, rdepth):
         sgen = self._arena_gen
         if e.loose_bvar_range() <= depth:
-            if cow and e.__class__ is BVar:
-                return self._bvar_leaf_fast(e)
-            h = _p_get(self, e, sgen)
-            if h != 0:
-                return h
-            if e.__class__ is Const:
-                return _leaf_miss(self, e)
-            return _import_rec(self, e, sgen, rdepth)
+            return _import_closed_child(self, e, sgen, rdepth, -1)
         if cow and e.__class__ is BVar:
             assert isinstance(e, BVar)
             rel = e.id - depth
             return fvars[nf - 1 - rel] if rel < nf else self.bvar(e.id - nf)
-        h = _fvar_get_full(self, e, depth, dgen)
-        if h != 0:
-            return h
+        if dgen > 0 and (e._packed & _SHARED_BIT) != 0:
+            if not cow:
+                c = e._cache
+                if (c >> 32) == dgen:
+                    return c & _TABLE_SLOT_MASK
+                if self._fvar_multi is not None:
+                    h = self._fvar_multi_get(e, depth)
+                    if h != 0:
+                        return h
+            else:
+                cow_t = self._cow_t
+                assert cow_t is not None
+                floor = self._fvar_base_gen
+                h = cow_t.get(e, dgen, floor if floor > 0 else dgen)
+                if h != 0:
+                    return h
         if (rdepth & 31) == 31:
             _check_stack_arena("import_expr")
         cls = e.__class__
@@ -1017,7 +1024,7 @@ def _install_import_family(arena_cls, cow):
             if fn_h != 0:
                 arg = e.arg
                 if arg.loose_bvar_range() <= depth:
-                    arg_h = _import_closed_arg(self, arg, sgen, nr, -1)
+                    arg_h = _import_closed_child(self, arg, sgen, nr, -1)
                 elif arg.__class__ is BVar:
                     assert isinstance(arg, BVar)
                     rel = arg.id - depth
@@ -1078,7 +1085,7 @@ def _install_import_family(arena_cls, cow):
                 spine[top] = None
                 arg = app.arg
                 if arg.loose_bvar_range() <= depth:
-                    arg_h = _import_closed_arg(self, arg, sgen, nr, top)
+                    arg_h = _import_closed_child(self, arg, sgen, nr, top)
                 elif arg.__class__ is BVar:
                     assert isinstance(arg, BVar)
                     rel = arg.id - depth
@@ -1096,17 +1103,13 @@ def _install_import_family(arena_cls, cow):
             assert isinstance(e, Lambda) or isinstance(e, ForAll)
             btype = e.type
             if btype.loose_bvar_range() <= depth:
-                type_h = _p_get(self, btype, sgen)
-                if type_h == 0:
-                    type_h = _import_rec(self, btype, sgen, nr)
+                type_h = _import_closed_child(self, btype, sgen, nr, -1)
             else:
                 type_h = _import_fvars_rec(self, btype, fvars, nf, depth, dgen, nr)
             ebody = e.body
             ndepth = depth + 1
             if ebody.loose_bvar_range() <= ndepth:
-                body_h = _p_get(self, ebody, sgen)
-                if body_h == 0:
-                    body_h = _import_rec(self, ebody, sgen, nr)
+                body_h = _import_closed_child(self, ebody, sgen, nr, -1)
             else:
                 ndgen = self._fvar_gen_for_depth(ndepth)
                 if cow and self._fvar_base_gen == 0 and ndgen > 0:
@@ -1180,7 +1183,7 @@ def _install_import_family(arena_cls, cow):
                 if arg.has_level_param():
                     arg_h = _import_lp_child(self, arg, params, clevels, lgen, nr, -1)
                 else:
-                    arg_h = _import_closed_arg(self, arg, sgen, nr, -1)
+                    arg_h = _import_closed_child(self, arg, sgen, nr, -1)
                 head = self.cons_app(fn_h, arg_h)
                 _p_put(self, e, lgen, head)
                 return head
@@ -1224,7 +1227,7 @@ def _install_import_family(arena_cls, cow):
                 if arg.has_level_param():
                     arg_h = _import_lp_child(self, arg, params, clevels, lgen, nr, top)
                 else:
-                    arg_h = _import_closed_arg(self, arg, sgen, nr, top)
+                    arg_h = _import_closed_child(self, arg, sgen, nr, top)
                 head = self.cons_app(head, arg_h)
                 _p_put(self, app, lgen, head)
             self._import_spine_len = mark
@@ -1267,62 +1270,36 @@ def _install_import_family(arena_cls, cow):
         return h
 
     @always_inline
-    def _import_cs_closed(self, ch, sgen, has_lp, nr, save_top):
-        """Fast inline import of a non-arg child with `loose_bvar_range <= depth`
+    def _import_cs_closed(self, ch, sgen, has_lp, lgen, nr, save_top):
+        """Fast inline cache-hit for a child with `loose_bvar_range <= depth`
         inside `_import_const_subst_rec` / `_import_let_cs`."""
         if has_lp and ch.has_level_param():
-            lgen = self._cs_lgen
             h = _p_get(self, ch, lgen)
             if h != 0:
                 return h
-            params = self._cs_params
-            clevels = self._cs_clevels
-            assert params is not None and clevels is not None
-            if ch.__class__ is Const:
-                return _import_const_levels(self, ch, params, clevels, lgen)
-            if save_top >= 0:
-                self._import_spine_len = save_top
-            return _import_with_levels(self, ch, params, clevels, lgen, nr)
+            return _import_cs_lp_miss(self, ch, lgen, nr, save_top)
         return _import_closed_child(self, ch, sgen, nr, save_top)
-
-    @always_inline
-    def _import_cs_closed_arg(self, ch, sgen, has_lp, nr, save_top):
-        """Fast inline import of a `App.arg` with `loose_bvar_range <= depth`
-        inside `_import_const_subst_rec`."""
-        if has_lp and ch.has_level_param():
-            lgen = self._cs_lgen
-            h = _p_get(self, ch, lgen)
-            if h != 0:
-                return h
-            params = self._cs_params
-            clevels = self._cs_clevels
-            assert params is not None and clevels is not None
-            if ch.__class__ is Const:
-                return _import_const_levels(self, ch, params, clevels, lgen)
-            if save_top >= 0:
-                self._import_spine_len = save_top
-            return _import_with_levels(self, ch, params, clevels, lgen, nr)
-        return _import_closed_arg(self, ch, sgen, nr, save_top)
 
     @dont_inline
     def _import_let_cs(self, e, depth, dgen, nr):
         assert isinstance(e, Let)
         sgen = self._arena_gen
         has_lp = self._cs_has_lp
+        lgen = self._cs_lgen
         et = e.type
         if et.loose_bvar_range() <= depth:
-            th = _import_cs_closed(self, et, sgen, has_lp, nr, -1)
+            th = _import_cs_closed(self, et, sgen, has_lp, lgen, nr, -1)
         else:
             th = _import_const_subst_rec(self, et, depth, dgen, nr)
         ev = e.value
         if ev.loose_bvar_range() <= depth:
-            vh = _import_cs_closed(self, ev, sgen, has_lp, nr, -1)
+            vh = _import_cs_closed(self, ev, sgen, has_lp, lgen, nr, -1)
         else:
             vh = _import_const_subst_rec(self, ev, depth, dgen, nr)
         eb = e.body
         ndepth = depth + 1
         if eb.loose_bvar_range() <= ndepth:
-            bh = _import_cs_closed(self, eb, sgen, has_lp, nr, -1)
+            bh = _import_cs_closed(self, eb, sgen, has_lp, lgen, nr, -1)
         else:
             ndgen = self._cs_gen_for_depth(ndepth)
             bh = _import_const_subst_rec(self, eb, ndepth, ndgen, nr)
@@ -1333,40 +1310,58 @@ def _install_import_family(arena_cls, cow):
     def _import_const_subst_rec(self, e, depth, dgen, rdepth):
         sgen = self._arena_gen
         has_lp = self._cs_has_lp
+        lgen = self._cs_lgen
         if e.loose_bvar_range() <= depth:
-            return _import_cs_closed(self, e, sgen, has_lp, rdepth, -1)
+            return _import_cs_closed(self, e, sgen, has_lp, lgen, rdepth, -1)
+        buf = self._spine_buf
+        cs_base = self._cs_base
+        cs_m = self._cs_m
         if cow and e.__class__ is BVar:
-            return _import_bvar_cs(self, e, depth)
-        h = _cs_get_full(self, e, depth, dgen)
-        if h != 0:
-            return h
+            return _import_bvar_cs(self, e, buf, cs_base, cs_m, depth)
+        if dgen > 0 and (e._packed & _SHARED_BIT) != 0:
+            if not cow:
+                c = e._cache
+                if (c >> 32) == dgen:
+                    return c & _TABLE_SLOT_MASK
+                if self._cs_multi is not None:
+                    h = self._cs_multi_get(e, depth)
+                    if h != 0:
+                        return h
+            else:
+                cow_t = self._cow_t
+                assert cow_t is not None
+                fb = self._fvar_base_gen
+                floor = fb if fb > 0 else self._cs_base_gen
+                h = cow_t.get(e, dgen, floor if floor > 0 else dgen)
+                if h != 0:
+                    return h
         if (rdepth & 31) == 31:
             _check_stack_arena("import_expr")
         cls = e.__class__
         nr = rdepth + 1
         if not cow and cls is BVar:
-            return _import_bvar_cs(self, e, depth)
+            return _import_bvar_cs(self, e, buf, cs_base, cs_m, depth)
         if cls is App:
             assert isinstance(e, App)
             fn = e.fn
             fn_h = 0
             if fn.loose_bvar_range() <= depth:
-                fn_h = _import_cs_closed(self, fn, sgen, has_lp, nr, -1)
+                fn_h = _import_cs_closed(self, fn, sgen, has_lp, lgen, nr, -1)
             elif cow and fn.__class__ is BVar:
-                fn_h = _import_bvar_cs(self, fn, depth)
+                fn_h = _import_bvar_cs(self, fn, buf, cs_base, cs_m, depth)
             else:
                 fn_h = _cs_get_full(self, fn, depth, dgen)
                 if fn_h == 0 and not isinstance(fn, App):
                     if not cow and fn.__class__ is BVar:
-                        fn_h = _import_bvar_cs(self, fn, depth)
+                        fn_h = _import_bvar_cs(self, fn, buf, cs_base, cs_m, depth)
                     else:
                         fn_h = _import_const_subst_rec(self, fn, depth, dgen, nr)
             if fn_h != 0:
                 arg = e.arg
                 if arg.loose_bvar_range() <= depth:
-                    arg_h = _import_cs_closed_arg(self, arg, sgen, has_lp, nr, -1)
+                    arg_h = _import_cs_closed(self, arg, sgen, has_lp, lgen, nr, -1)
                 elif arg.__class__ is BVar:
-                    arg_h = _import_bvar_cs(self, arg, depth)
+                    arg_h = _import_bvar_cs(self, arg, buf, cs_base, cs_m, depth)
                 else:
                     arg_h = _cs_get_fast(self, arg, dgen)
                     if arg_h == 0:
@@ -1390,17 +1385,17 @@ def _install_import_family(arena_cls, cow):
             head = 0
             while True:
                 if cur.loose_bvar_range() <= depth:
-                    head = _import_cs_closed(self, cur, sgen, has_lp, nr, top)
+                    head = _import_cs_closed(self, cur, sgen, has_lp, lgen, nr, top)
                     break
                 if cow and cur.__class__ is BVar:
-                    head = _import_bvar_cs(self, cur, depth)
+                    head = _import_bvar_cs(self, cur, buf, cs_base, cs_m, depth)
                     break
                 head = _cs_get_full(self, cur, depth, dgen)
                 if head != 0:
                     break
                 if not isinstance(cur, App):
                     if not cow and cur.__class__ is BVar:
-                        head = _import_bvar_cs(self, cur, depth)
+                        head = _import_bvar_cs(self, cur, buf, cs_base, cs_m, depth)
                     else:
                         self._import_spine_len = top
                         head = _import_const_subst_rec(self, cur, depth, dgen, nr)
@@ -1419,9 +1414,9 @@ def _install_import_family(arena_cls, cow):
                 spine[top] = None
                 arg = app.arg
                 if arg.loose_bvar_range() <= depth:
-                    arg_h = _import_cs_closed_arg(self, arg, sgen, has_lp, nr, top)
+                    arg_h = _import_cs_closed(self, arg, sgen, has_lp, lgen, nr, top)
                 elif arg.__class__ is BVar:
-                    arg_h = _import_bvar_cs(self, arg, depth)
+                    arg_h = _import_bvar_cs(self, arg, buf, cs_base, cs_m, depth)
                 else:
                     arg_h = _cs_get_fast(self, arg, dgen)
                     if arg_h == 0:
@@ -1435,13 +1430,13 @@ def _install_import_family(arena_cls, cow):
             assert isinstance(e, Lambda) or isinstance(e, ForAll)
             btype = e.type
             if btype.loose_bvar_range() <= depth:
-                type_h = _import_cs_closed(self, btype, sgen, has_lp, nr, -1)
+                type_h = _import_cs_closed(self, btype, sgen, has_lp, lgen, nr, -1)
             else:
                 type_h = _import_const_subst_rec(self, btype, depth, dgen, nr)
             ebody = e.body
             ndepth = depth + 1
             if ebody.loose_bvar_range() <= ndepth:
-                body_h = _import_cs_closed(self, ebody, sgen, has_lp, nr, -1)
+                body_h = _import_cs_closed(self, ebody, sgen, has_lp, lgen, nr, -1)
             else:
                 ndgen = self._cs_gen_for_depth(ndepth)
                 body_h = _import_const_subst_rec(self, ebody, ndepth, ndgen, nr)
@@ -1461,6 +1456,10 @@ def _install_import_family(arena_cls, cow):
             return _leaf_miss(self, e)
         _cs_put(self, e, depth, dgen, h)
         return h
+
+    _import_closed_miss.__name__ = "_import_closed_miss" + suffix
+    _import_lp_miss.__name__ = "_import_lp_miss" + suffix
+    _import_cs_lp_miss.__name__ = "_import_cs_lp_miss" + suffix
 
     methods = [
         ("_leaf_for_cow" if cow else "_leaf_for_miss", _leaf_miss),

@@ -2820,3 +2820,136 @@ class TestKernelCheckerLifecycle(object):
             assert syntactic_eq(kc.infer_expr(LitNat.int(7)), NAT)
             assert kc.ensure_sort_expr(NAT) is None
             assert kc.infer_sort_expr(NAT) is not None
+
+    def test_cons_app_wide_promotion_rehash_and_reset(self):
+        from rpylean._kernel._ll import _APP_PACK_LIMIT
+
+        with ExprArena(capacity=16) as arena:
+            h_f = arena.import_expr(Name.simple("f").const())
+            args = [arena.import_expr(Name.simple("a%d" % i).const()) for i in range(40)]
+            # Build packed apps before promotion (exercises _spread_app + _rehash_apps).
+            pre = [arena.cons_app(h_f, a) for a in args[:12]]
+            for a, h in zip(args[:12], pre):
+                assert arena.cons_app(h_f, a) == h
+            # Force promotion to app_wide by lowering _app_limit below active handle ids.
+            arena._app_limit = 1
+            # Existing pre-promotion apps must still deduplicate losslessly in app_wide.
+            for a, h in zip(args[:12], pre):
+                assert arena.cons_app(h_f, a) == h
+            assert arena._app_limit == 0
+            # Insert enough new wide apps to trigger _rehash_app_wide, then verify hits.
+            post = [arena.cons_app(h_f, a) for a in args[12:]]
+            for a, h in zip(args[:12], pre):
+                assert arena.cons_app(h_f, a) == h
+            for a, h in zip(args[12:], post):
+                assert arena.cons_app(h_f, a) == h
+            # Reset must free app_wide and restore packed app_table cleanly.
+            arena.reset()
+            assert arena._app_limit == _APP_PACK_LIMIT
+            h_f2 = arena.import_expr(Name.simple("f").const())
+            h_a0 = arena.import_expr(Name.simple("a0").const())
+            h_app = arena.cons_app(h_f2, h_a0)
+            assert arena.cons_app(h_f2, h_a0) == h_app
+
+    def test_pateq_and_d0_import_and_inst_multi_buf_cow_parity(self):
+        from rpylean._kernel._ll import _u32
+        from rpylean.objects import LEVEL_ONE, LEVEL_ZERO, LevelParam, _next_cache_gen
+
+        u = Name.simple("u_pe")
+        u_param = LevelParam(u)
+        f_mono = Name.simple("f_mono").const()
+        f_poly = Name.simple("f_poly").const([u_param])
+        g_const = Name.simple("g_const").const()
+        c_closed = g_const.app(NAT, NAT_ZERO)
+        s_name = Name.simple("PairS")
+        # Pattern exercising d0 + depth>0, cached & uncached closed args, BVars,
+        # poly Const, ForAll/Lambda, Proj, Let, Sort, LitNat/LitStr.
+        pat_mono = f_mono.app(
+            c_closed,
+            b0,
+            fun(x.binder(type=NAT))(f_mono.app(b1, b0, c_closed)),
+            forall(y.binder(type=c_closed))(
+                s_name.proj(0, y.let(type=NAT, value=b1, body=f_mono.app(b0, b2))),
+            ),
+        )
+        pat_poly = f_poly.app(
+            u_param.sort(),
+            c_closed,
+            b0,
+            fun(x.binder(type=u_param.sort()))(f_poly.app(b2, b0, c_closed)),
+        )
+        decl_poly = Name.simple("DPoly").axiom(levels=[u], type=pat_poly)
+        const_poly = decl_poly.const([LEVEL_ONE])
+
+        for cow in (False, True):
+            with ExprArena(capacity=64, cow_mode=cow) as arena:
+                h_a = arena.import_expr(Name.simple("va").const())
+                h_b = arena.import_expr(Name.simple("vb").const())
+                # Pre-warm c_closed in arena cache so inline closed-arg cache hits fire.
+                h_c = arena.import_expr(c_closed)
+                assert h_c != 0
+
+                mark = arena._spine_top
+                arena.ensure_spine_room(4)
+                arena._spine_buf[mark] = _u32(h_a)
+                arena._spine_buf[mark + 1] = _u32(h_b)
+                arena._spine_buf[mark + 2] = _u32(h_a)
+                arena._spine_buf[mark + 3] = _u32(h_b)
+                arena._spine_top = mark + 4
+                try:
+                    # 1. import_expr_fvars (d0 + depth>0) vs import_expr + instantiate_multi_buf
+                    h_pat_mono = arena.import_expr(pat_mono)
+                    h_inst_mono = arena.instantiate_multi_buf(h_pat_mono, mark, 2, 0)
+                    fgen = _next_cache_gen()
+                    h_fvars = arena.import_expr_fvars(pat_mono, [h_b, h_a], 2, fgen)
+                    arena.clear_fvar_gens()
+                    assert h_fvars == h_inst_mono
+
+                    # 2. ast_inst_eq_buf & ast_inst_eq_inst_buf (mono + poly, match + mismatch)
+                    assert arena.ast_inst_eq_buf(pat_mono, [], [], mark, 2, h_inst_mono)
+                    assert not arena.ast_inst_eq_buf(pat_mono, [], [], mark, 2, h_c)
+                    pat_no_let = f_mono.app(
+                        c_closed,
+                        b0,
+                        fun(x.binder(type=NAT))(f_mono.app(b1, b0, c_closed)),
+                        forall(y.binder(type=c_closed))(s_name.proj(0, f_mono.app(b1, b0))),
+                    )
+                    h_pat_no_let = arena.import_expr(pat_no_let)
+                    assert arena.ast_inst_eq_inst_buf(
+                        pat_no_let, [], [], mark, 2, h_pat_no_let, mark + 2, 2,
+                    )
+                    assert arena.inst_eq_inst_buf(h_pat_mono, mark, 2, h_pat_mono, mark + 2, 2)
+                    assert arena._pe_params is None
+                    assert arena._pe_clevels is None
+
+                    # 3. import_const_subst_buf (poly, d0 + depth>0) vs import_const_expr + instantiate_multi_buf
+                    h_poly_raw = arena.import_const_expr(const_poly, decl_poly, pat_poly)
+                    h_poly_ref = arena.instantiate_multi_buf(h_poly_raw, mark, 2, 0)
+                    h_poly_cs = arena.import_const_subst_buf(const_poly, decl_poly, pat_poly, mark, 2)
+                    assert h_poly_cs == h_poly_ref
+                    assert arena.ast_inst_eq_buf(
+                        pat_poly, [u], [LEVEL_ONE], mark, 2, h_poly_ref,
+                    )
+                    assert not arena.ast_inst_eq_buf(
+                        pat_poly, [u], [LEVEL_ZERO], mark, 2, h_poly_ref,
+                    )
+
+                    # 4. instantiate_multi_buf at depth > 0 with both closed and open substitutes
+                    #    (compare against independent instantiate_multi_rev walker)
+                    h_open_sub = arena.cons_app(arena.import_expr(f_mono), arena.bvar(0))
+                    arena._spine_buf[mark + 2] = _u32(h_open_sub)
+                    arena._spine_buf[mark + 3] = _u32(h_b)
+                    # Closed subs at depth=1 (_inst_multi_buf_closed)
+                    h_closed_d1 = arena.instantiate_multi_buf(h_pat_mono, mark, 2, 1)
+                    h_closed_d1_ref = arena.instantiate_multi_rev(h_pat_mono, [h_b, h_a], 2, 1)
+                    assert h_closed_d1 == h_closed_d1_ref
+                    # Open subs at depth=1 (_inst_multi_buf_oneshot, exercises shift)
+                    h_open_d1 = arena.instantiate_multi_buf(h_pat_mono, mark + 2, 2, 1)
+                    h_open_d1_ref = arena.instantiate_multi_rev(h_pat_mono, [h_b, h_open_sub], 2, 1)
+                    assert h_open_d1 == h_open_d1_ref
+                    # Open subs at depth=0 with nested Lambda/Let (d0 -> oneshot transition)
+                    h_open_d0 = arena.instantiate_multi_buf(h_pat_mono, mark + 2, 2, 0)
+                    h_open_d0_ref = arena.instantiate_multi_rev(h_pat_mono, [h_b, h_open_sub], 2, 0)
+                    assert h_open_d0 == h_open_d0_ref
+                finally:
+                    arena.unapp_pop(mark)
