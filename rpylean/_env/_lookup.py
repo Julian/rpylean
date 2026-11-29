@@ -73,12 +73,12 @@ class Resolver(object):
     """
     Demand-loads declarations that a `get_decl` lookup missed.
 
-    Installed via `set_resolver` when a backing store can produce
+    Installed via `using_resolver` when a backing store can produce
     declarations the environment hasn't registered yet — `ffi check`'s
     hash-ordered bucket walk being the motivating case. `resolve`
     registers the named declaration when the store has it and returns
     nothing either way; the caller re-reads the dict afterwards and
-    raises `KeyError` if the name is still absent.
+    raises `UnknownDeclaration` if the name is still absent.
     """
 
     _attrs_ = []
@@ -98,14 +98,6 @@ _RESOLVER = _ResolverHolder()
 def get_resolver():
     """Return the currently installed `Resolver`, or `None`."""
     return _RESOLVER.current
-
-
-def set_resolver(resolver):
-    """
-    Install the `Resolver` consulted on declaration-lookup misses, or
-    uninstall it by passing `None`.
-    """
-    _RESOLVER.current = resolver
 
 
 class using_resolver(object):

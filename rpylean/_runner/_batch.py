@@ -10,16 +10,16 @@ from rpython.rlib import debug, rgc
 from rpython.rlib.objectmodel import we_are_translated
 from rpython.rlib.rarithmetic import ovfcheck
 
-from rpylean import _parallel
-from rpylean._pretty import name_tokens
-from rpylean._printers import Printer
+from rpylean._display._pretty import name_tokens
+from rpylean._display._printers import Printer
+from rpylean._display._tokens import BufferTokenWriter
+from rpylean._display._tracer import StreamTracer
 from rpylean._rlib import rgcstats, rsignal
 from rpylean._rlib.rcli import UsageError
-from rpylean._tokens import BufferTokenWriter
-from rpylean._tracer import StreamTracer
+from rpylean._runner import _parallel
 from rpylean.environment import Environment
 from rpylean.kernel import reset_spare
-from rpylean.objects import Name, _COW_FLAG, name_dict
+from rpylean.objects import Name, name_dict
 from rpylean.parser import DeclarationHook
 
 
@@ -148,7 +148,7 @@ def _check_one_traced(env, decl, printer, measure):
     return result
 
 
-class _BaseRunner(DeclarationHook):
+class BaseRunner(DeclarationHook):
     """Shared progress reporting, filtering, and counters for check hooks."""
 
     _attrs_ = [
@@ -192,15 +192,24 @@ class _BaseRunner(DeclarationHook):
                 _write_progress_heap_dump(self.stderrw)
             self.stderrw.flush()
 
-    def _should_skip(self, decl):
+    def should_skip(self, decl):
         if self.filter_match is not None and self.filter_match not in decl.name.str():
             return True
         if self.filter_names is not None and decl.name not in self.filter_names:
             return True
         return False
 
+    def clear_filters(self):
+        """Disable active declaration filters (e.g. for dependency sweeps)."""
+        self.filter_names = None
+        self.filter_match = None
 
-class _StreamingRunner(_BaseRunner):
+    def uncount_skipped(self):
+        """Undo a prior `n_seen` increment when a skipped decl is re-queued."""
+        self.n_seen -= 1
+
+
+class StreamingRunner(BaseRunner):
     """Per-declaration filter + type-check, accumulating errors and failures."""
 
     _attrs_ = ['printer', 'break_at']
@@ -209,7 +218,7 @@ class _StreamingRunner(_BaseRunner):
         self, env, stdoutw, stderrw, printer, slow_secs,
         filter_match, filter_names, abort_at, break_at,
     ):
-        _BaseRunner.__init__(
+        BaseRunner.__init__(
             self, env=env, stdoutw=stdoutw, stderrw=stderrw,
             slow_secs=slow_secs, filter_match=filter_match,
             filter_names=filter_names, abort_at=abort_at,
@@ -220,7 +229,7 @@ class _StreamingRunner(_BaseRunner):
     def on_declaration(self, decl):
         self.n_seen += 1
         self._poll_progress(decl)
-        if self._should_skip(decl):
+        if self.should_skip(decl):
             return False
         self.n_checked += 1
         if self.break_at is not None and self.break_at in decl.name.str():
@@ -249,8 +258,8 @@ class _StreamingRunner(_BaseRunner):
             pdb.set_trace()
 
 
-class _DeclChunkRunner(_parallel.ChunkRunner):
-    """Per-worker declaration checker for ``_ParallelRunner``."""
+class DeclChunkRunner(_parallel.ChunkRunner):
+    """Per-worker declaration checker for ``ParallelRunner``."""
 
     _attrs_ = [
         'env', 'batch', 'stdout_formatter', 'stderr_formatter',
@@ -304,20 +313,20 @@ class _DeclChunkRunner(_parallel.ChunkRunner):
             i += 1
 
 
-class _ParallelRunner(_BaseRunner):
+class ParallelRunner(BaseRunner):
     """Pipelined batched fork-pool runner preserving deterministic order."""
 
     _attrs_ = [
         'jobs', 'min_fork_decls', 'print_mode', '_batch', '_batch_size',
         '_max_batch_size', '_batch_start_live', '_inflight', '_inflight_batch',
-        '_gc_paused', '_gc_next_collect', '_prev_cow', '_prev_env_cow',
+        '_gc_paused', '_gc_next_collect', '_prev_cow_state',
     ]
 
     def __init__(
         self, env, stdoutw, stderrw, slow_secs, filter_match, filter_names,
         abort_at, jobs, print_mode, batch_size=0, min_fork_decls=0,
     ):
-        _BaseRunner.__init__(
+        BaseRunner.__init__(
             self, env=env, stdoutw=stdoutw, stderrw=stderrw,
             slow_secs=slow_secs, filter_match=filter_match,
             filter_names=filter_names, abort_at=abort_at,
@@ -339,13 +348,12 @@ class _ParallelRunner(_BaseRunner):
         self._inflight_batch = None
         self._gc_paused = False
         self._gc_next_collect = GC_INITIAL_COLLECT_THRESHOLD
-        self._prev_cow = _COW_FLAG.enabled
-        self._prev_env_cow = env.cow_mode
+        self._prev_cow_state = -1
 
     def on_declaration(self, decl):
         self.n_seen += 1
         self._poll_progress(decl)
-        if self._should_skip(decl):
+        if self.should_skip(decl):
             return False
         batch = self._batch
         batch.append(decl)
@@ -385,8 +393,9 @@ class _ParallelRunner(_BaseRunner):
         return False
 
     def _restore_cow(self):
-        self.env.cow_mode = self._prev_env_cow
-        _COW_FLAG.enabled = self._prev_cow
+        if self._prev_cow_state >= 0:
+            self.env.restore_cow_mode(self._prev_cow_state)
+            self._prev_cow_state = -1
 
     def finish(self):
         try:
@@ -430,9 +439,8 @@ class _ParallelRunner(_BaseRunner):
             and len(batch) >= self.min_fork_decls
             and len(batch) > 0
         )
-        if will_fork and not self.env.cow_mode:
-            self.env.cow_mode = True
-            _COW_FLAG.enabled = True
+        if will_fork and self._prev_cow_state < 0:
+            self._prev_cow_state = self.env.set_cow_mode(True)
         # Pause incremental major GC in the parent while forked children share
         # COW pages (minor nursery collections remain active), avoiding
         # parent-side mark/sweep writes across the entire COW heap.
@@ -440,7 +448,7 @@ class _ParallelRunner(_BaseRunner):
         if pause_gc and not self._gc_paused and rgc.isenabled():
             rgc.disable()
             self._gc_paused = True
-        runner = _DeclChunkRunner(
+        runner = DeclChunkRunner(
             env=self.env,
             batch=batch,
             stdout_formatter=self.stdoutw.formatter,
@@ -557,10 +565,10 @@ class _ParallelRunner(_BaseRunner):
         return aborted
 
 
-class _CheckRun(object):
+class CheckRun(object):
     """
     The option set shared by ``check`` and ``ffi check``, parsed once, plus
-    the builder/checker wiring derived from it.
+    the builder/runner wiring derived from it.
 
     ``check`` calls ``start`` once per export file (each file is its own
     environment); ``ffi check`` calls it once per invocation.
@@ -631,7 +639,7 @@ class _CheckRun(object):
 
     def start(self, abort_at):
         """
-        A fresh ``(env, checker, tracer)`` wired with the parsed limits.
+        A fresh ``(env, runner, tracer)`` wired with the parsed limits.
 
         ``abort_at`` is the failure count at which to stop (0 means unlimited).
         """
@@ -652,7 +660,7 @@ class _CheckRun(object):
             else 1
         )
         if effective_jobs > 1:
-            runner = _ParallelRunner(
+            runner = ParallelRunner(
                 env=env,
                 stdoutw=self.stdoutw,
                 stderrw=self.stderrw,
@@ -665,7 +673,7 @@ class _CheckRun(object):
                 min_fork_decls=self.min_fork_decls,
             )
         else:
-            runner = _StreamingRunner(
+            runner = StreamingRunner(
                 env=env,
                 stdoutw=self.stdoutw,
                 stderrw=self.stderrw,
@@ -678,15 +686,15 @@ class _CheckRun(object):
             )
         return env, runner, tracer
 
-    def summarize(self, checker, tracer, bytes_at_start):
+    def summarize(self, runner, tracer, bytes_at_start):
         if self.stats and tracer is not None:
             tracer.print_summary(self.stderrw)
         if we_are_translated():
             _MB = 1024 * 1024
             self.stderrw.write_plain(
                 "summary: %d/%d decls checked, peak %d MB, allocated %d MB\n" % (
-                    checker.n_checked,
-                    checker.n_seen,
+                    runner.n_checked,
+                    runner.n_seen,
                     rgcstats.peak_memory() // _MB,
                     (rgcstats.bytes_allocated() - bytes_at_start) // _MB,
                 )
@@ -694,7 +702,7 @@ class _CheckRun(object):
         else:
             self.stderrw.write_plain(
                 "summary: %d/%d decls checked\n" % (
-                    checker.n_checked,
-                    checker.n_seen,
+                    runner.n_checked,
+                    runner.n_seen,
                 )
             )

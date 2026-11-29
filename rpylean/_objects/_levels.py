@@ -4,9 +4,8 @@ and global level interning tables.
 """
 
 from rpython.rlib.jit import elidable
-from rpython.rlib.objectmodel import always_inline
 
-from rpylean._names import (
+from rpylean._objects._names import (
     Name,
     _Item,
     _attach_methods,
@@ -111,7 +110,7 @@ def _mk_level_param(name):
 
 
 
-def leq(fn):
+def _leq(fn):
     def leq(self, other, balance=0):
         if self is other or syntactic_eq(self, other):
             return balance >= 0
@@ -300,7 +299,7 @@ class LevelZero(Level):
     def __repr__(self):
         return "<Level 0>"
 
-    @leq
+    @_leq
     def leq(self, other, balance):
         if balance >= 0:
             return True
@@ -358,7 +357,7 @@ class LevelSucc(Level):
         joined = " + ".join(str(part) for part in self.pretty_parts() if part)
         return "<Level {}>".format(joined)
 
-    @leq
+    @_leq
     def leq(self, other, balance):
         return self.parent.leq(other, balance - 1)
 
@@ -439,7 +438,7 @@ class LevelMax(Level):
     def __repr__(self):
         return "<Level max({!r} {!r})>".format(self.lhs, self.rhs)
 
-    @leq
+    @_leq
     def leq(self, other, balance):
         return self.lhs.leq(other, balance) and self.rhs.leq(other, balance)
 
@@ -577,7 +576,7 @@ class LevelIMax(Level):
     def __repr__(self):
         return "<Level imax({!r} {!r})>".format(self.lhs, self.rhs)
 
-    @leq
+    @_leq
     def leq(self, other, balance):
         # A max on the right may contain this imax outright; look
         # there before decomposing the imax, which loses information.
@@ -670,7 +669,7 @@ class LevelParam(Level):
     def __repr__(self):
         return "<Level {}>".format(self.name.str())
 
-    @leq
+    @_leq
     def leq(self, other, balance):
         if isinstance(other, LevelZero):
             return False

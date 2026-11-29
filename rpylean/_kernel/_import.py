@@ -24,6 +24,7 @@ from rpylean.objects import (
     Sort,
     _SHARED_BIT,
     _next_cache_gen,
+    expr_id_dict,
     syntactic_eq,
 )
 
@@ -41,8 +42,6 @@ from rpylean._kernel._ll import (
     _canonical_const,
     _canonical_sort,
     _check_stack_arena,
-    _expr_id_hash,
-    _expr_is,
     _s32,
     _subst_lvl_inline,
     _u32,
@@ -175,7 +174,7 @@ class _ImportMixin(object):
             # bypass `Expr.__eq__`.
             dm = mm[depth] = (
                 {} if we_are_translated()
-                else r_dict(_expr_is, _expr_id_hash)
+                else expr_id_dict()
             )
         dm[e] = h
         return mm

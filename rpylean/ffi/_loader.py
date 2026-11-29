@@ -484,7 +484,7 @@ class FFI(object):
                 n = self._name_mk_string(n, self._make_string(part.suffix))
             else:
                 assert isinstance(part, NumName)
-                small = part._small_idx
+                small = part.small_idx()
                 if small >= 0 and small < (1 << 62):
                     nat_obj = _lean.box(small)
                 else:

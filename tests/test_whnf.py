@@ -4,7 +4,7 @@ Tests for weak head normal form (WHNF) reduction.
 
 from textwrap import dedent
 
-from rpylean._tokens import BufferTokenWriter
+from rpylean._display._tokens import BufferTokenWriter
 from rpylean.environment import Environment, StreamTracer, Tracer
 from rpylean.objects import (
     BOOL_FALSE,

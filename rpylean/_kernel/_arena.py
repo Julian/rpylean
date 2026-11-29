@@ -184,12 +184,12 @@ class ExprArena(object):
         #: Flat array for small bound-variable leaf handles (`id < 256`).
         self._bvar_arr = _alloc_words(_BVAR_ARR_LEN)
         self._bvar_max = 0
-        #: Per-store `FVar._uid -> leaf handle` map (preserves FVar identity
+        #: Per-arena `FVar._uid -> leaf handle` map (preserves FVar identity
         #: even when multiple `ExprArena`s coexist).
         self._fvar_uid = U32Map(1 << 8, keep_cap=1 << 12)
         #: `(e.hash() & 0x7FFFFFFF or 1) -> first canonical leaf handle`.
         self._content_head = U32Map(1 << 11, keep_cap=1 << 15)
-        #: Unique generation tag stamping `Expr._cache` for this store epoch.
+        #: Unique generation tag stamping `Expr._cache` for this arena epoch.
         self._arena_gen = _next_cache_gen()
         self._import_spine = [None] * 64
         self._import_spine_len = 0
@@ -432,9 +432,9 @@ class ExprArena(object):
 
     def reset(self):
         """
-        Empty the store for another declaration, keeping its memory:
+        Empty the arena for another declaration, keeping its memory:
         nearly every declaration is small, and allocating and growing
-        a store for each costs more than checking most of them does.
+        an arena for each costs more than checking most of them does.
         What is cleared is what was used, not what there is room for.
         """
         n = self.nrecs
@@ -1362,7 +1362,7 @@ class ExprArena(object):
         return self._fvar_uid.get(fvar._uid, 0) != 0
 
     def _new_fvar_leaf(self, fvar):
-        """Register a free variable known not to have a leaf in this store yet."""
+        """Register a free variable known not to have a leaf in this arena yet."""
         assert isinstance(fvar, FVar)
         h = self._new_leaf(fvar)
         self._fvar_uid.set(fvar._uid, h)
@@ -1493,8 +1493,8 @@ class ExprArena(object):
 
     def unapp_push(self, h):
         """Push the application spine of ``h`` onto `_spine_buf` outermost-first
-        and return the head handle. Caller captures ``mark = store._spine_top``
-        before calling, reads ``count = store._spine_top - mark``, and restores
+        and return the head handle. Caller captures ``mark = arena._spine_top``
+        before calling, reads ``count = arena._spine_top - mark``, and restores
         via ``unapp_pop(mark)``."""
         recs = self.recs
         top = self._spine_top

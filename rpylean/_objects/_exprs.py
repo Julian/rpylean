@@ -3,27 +3,24 @@ Lean kernel `Expr` & `Binder` AST hierarchy, native `Nat` operations,
 AST sharing/caching helpers, and `Telescope` / `arrow` builders.
 """
 
-from rpython.rlib.jit import elidable, unroll_safe
+from rpython.rlib.jit import unroll_safe
 from rpython.rlib.objectmodel import (
     always_inline, compute_hash, instantiate, newlist_hint,
-    not_rpython, r_dict, we_are_translated,
+    not_rpython, r_dict, specialize, we_are_translated,
 )
 from rpython.rlib.rbigint import rbigint
 
-from rpylean._levels import (
+from rpylean._objects._levels import (
     LEVEL_ONE,
     LEVEL_ZERO,
     Level,
-    LevelZero,
-    _mk_level_param,
 )
-from rpylean._names import (
+from rpylean._objects._names import (
     Name,
     _COW_FLAG,
     _Item,
     _attach_methods,
     _mix1,
-    _mix2,
     _next_cache_gen,
     _next_uid,
     name_eq,
@@ -293,6 +290,9 @@ class Binder(_Item):
     def style(self):
         return self._pos_style & 3
 
+    def fvar_id(self):
+        return self._pos_style >> 2
+
     def get_binder(self):
         return self
 
@@ -458,13 +458,13 @@ class Expr(_Item):
             expr = expr.fn
         return expr, args
 
-    def whnf(self, checker):
-        """The weak head normal form of this expression."""
-        return checker.whnf(self)
+    def whnf(self, env):
+        """The weak head normal form of this expression in ``env``."""
+        return env.whnf(self)
 
-    def infer(self, checker):
-        """The type of this expression, checking it along the way."""
-        return checker.infer(self)
+    def infer(self, env):
+        """The type of this expression in ``env``, checking it along the way."""
+        return env.infer(self)
 
     def subst_levels(self, substs):
         return self
@@ -858,6 +858,8 @@ BOOL_FALSE = BOOL.child("false")
 _NAT_NAME = NAT.name
 _NAT_SUCC_NAME = NAT_SUCC.name
 _NAT_REC_NAME = _NAT_NAME.child("rec")
+_QUOT_LIFT_NAME = Name.from_str("Quot.lift")
+_QUOT_MK_NAME = Name.from_str("Quot.mk")
 
 _BIG_ZERO = rbigint.fromint(0)
 _BIG_ONE = rbigint.fromint(1)
@@ -931,7 +933,7 @@ NAT_OP_SHR = 14
 
 def nat_op_id(name):
     """Tag identifying a kernel native binary Nat op, or `NAT_OP_NONE`."""
-    # Use `name_eq` (`@elidable`) so a promoted name folds in the JIT.
+    # Use `name_eq` (`@always_inline` pointer identity) so a promoted name folds in the JIT.
     if name_eq(name, NAT_ADD.name):
         return NAT_OP_ADD
     if name_eq(name, NAT_SUB.name):
@@ -1333,9 +1335,6 @@ class App(Expr):
             rhs = rhs.fn
         return syntactic_eq(lhs, rhs)
 
-    _QUOT_LIFT = Name.from_str("Quot.lift")
-    _QUOT_MK = Name.from_str("Quot.mk")
-
     def instantiate(self, expr, depth=0):
         if self.loose_bvar_range() <= depth:
             return self
@@ -1374,6 +1373,12 @@ def _expr_is(a, b):
 
 def _expr_id_hash(e):
     return e.hash()
+
+
+@specialize.call_location()
+def expr_id_dict():
+    """A fresh empty identity-keyed `r_dict` for `Expr` DAG memos."""
+    return r_dict(_expr_is, _expr_id_hash)
 
 
 def _canonical_const(const):

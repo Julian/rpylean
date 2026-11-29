@@ -2,12 +2,12 @@
 Declaration-level kernel checking (`check_declaration` and quotient rules).
 """
 
-from rpylean._inductive import (
+from rpylean._env._inductive import (
     check_constructor,
     check_inductive,
     check_recursor,
 )
-from rpylean._lookup import find_decl
+from rpylean._env._lookup import find_decl
 from rpylean.exceptions import (
     CheckError,
     InvalidQuotient,
@@ -25,6 +25,8 @@ from rpylean.objects import (
     Quotient,
     Recursor,
     Theorem,
+    _QUOT_LIFT_NAME,
+    _QUOT_MK_NAME,
     _arrow,
     forall_fvars,
     name_eq,
@@ -32,8 +34,6 @@ from rpylean.objects import (
 
 
 _QUOT_NAME = Name.simple("Quot")
-_QUOT_MK_NAME = _QUOT_NAME.child("mk")
-_QUOT_LIFT_NAME = _QUOT_NAME.child("lift")
 _QUOT_IND_NAME = _QUOT_NAME.child("ind")
 _EQ_NAME = Name.simple("Eq")
 

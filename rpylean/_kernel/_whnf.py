@@ -6,16 +6,9 @@ and import-time factories for `KernelChecker`.
 from rpython.rlib.objectmodel import always_inline, dont_inline
 from rpython.rlib.rbigint import rbigint
 
-from rpylean._analyses import init_cases_body, simple_minor
-from rpylean._scalar_vm import eval_closed_scalar
-from rpylean._lookup import constructor_decls, find_decl, get_decl
-from rpylean._tracer import (
-    KLIKE_BAIL_CTORS,
-    KLIKE_BAIL_DEFEQ,
-    KLIKE_BAIL_HEAD,
-    KLIKE_BAIL_MUTUAL,
-    KLIKE_FIRED,
-)
+from rpylean._env._analyses import init_cases_body, simple_minor
+from rpylean._env._lookup import constructor_decls, find_decl, get_decl
+from rpylean._scalar._vm import eval_closed_scalar
 from rpylean.objects import (
     NAT_ZERO,
     App,
@@ -1145,26 +1138,26 @@ class _WhnfMixin(object):
         old_const = arena.const_leaf(arena.head(old_ty))
         if old_const is None:
             if tracer.recording:
-                tracer.klike(KLIKE_BAIL_HEAD)
+                tracer.klike(tracer.KLIKE_BAIL_HEAD)
             return 0
         if len(rec.all) != 1:
             if tracer.recording:
-                tracer.klike(KLIKE_BAIL_MUTUAL)
+                tracer.klike(tracer.KLIKE_BAIL_MUTUAL)
             return 0
         if not old_const.name.syntactic_eq(rec.all[0]):
             if tracer.recording:
-                tracer.klike(KLIKE_BAIL_HEAD)
+                tracer.klike(tracer.KLIKE_BAIL_HEAD)
             return 0
         ind_kind = get_decl(self.declarations, rec.all[0]).kind
         assert isinstance(ind_kind, Inductive)
         if len(ind_kind.ctor_names) != 1:
             if tracer.recording:
-                tracer.klike(KLIKE_BAIL_CTORS)
+                tracer.klike(tracer.KLIKE_BAIL_CTORS)
             return 0
         ctor_decl = get_decl(self.declarations, ind_kind.ctor_names[0])
         if len(old_const.levels) != len(ctor_decl.levels):
             if tracer.recording:
-                tracer.klike(KLIKE_BAIL_HEAD)
+                tracer.klike(tracer.KLIKE_BAIL_HEAD)
             return 0
         ctor_kind = ctor_decl.kind
         assert isinstance(ctor_kind, Constructor)
@@ -1177,10 +1170,10 @@ class _WhnfMixin(object):
         new_ty = self.infer(ctor, False)
         if not self.def_eq(old_ty, new_ty):
             if tracer.recording:
-                tracer.klike(KLIKE_BAIL_DEFEQ)
+                tracer.klike(tracer.KLIKE_BAIL_DEFEQ)
             return 0
         if tracer.recording:
-            tracer.klike(KLIKE_FIRED)
+            tracer.klike(tracer.KLIKE_FIRED)
         return ctor
 
     def _to_cnstr_when_structure(self, rec_decl, rec, major):

@@ -4,7 +4,7 @@ Structure projection and `_CtorBody` lazy/fused projection mixin for `KernelChec
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
-from rpylean._analyses import (
+from rpylean._env._analyses import (
     init_ctor_body,
     pack_proj_chain_key,
     simple_proj,

@@ -123,11 +123,6 @@ class WorkerSink(object):
                 self.outputs = outputs
             outputs[idx] = text
 
-    def build_payload(self):
-        buf = self._buf
-        assert buf is not None
-        return _pack_u32(self.n_checked) + buf.build()
-
     def write_payload(self, fd):
         buf = self._buf
         assert buf is not None

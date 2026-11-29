@@ -507,12 +507,12 @@ def test_swar_read_and_skip_uint_edge_cases():
         spos = parser._skip_uint(buf, 0, len(buf))
         assert spos == expected_pos, (buf, spos)
         if len(buf) >= 8:
-            from rpylean._swar_parser import _read_uint_swar, _skip_uint_swar
+            from rpylean._parser._swar import _read_uint_swar, _skip_uint_swar
             assert _read_uint_swar(buf, 0, len(buf)) == (expected_val, expected_pos), buf
             assert _skip_uint_swar(buf, 0, len(buf)) == expected_pos, buf
 
     # 11-digit integer and <8-byte tail bail cleanly to (-1, pos) / -1
-    from rpylean._swar_parser import _read_uint_swar, _skip_uint_swar
+    from rpylean._parser._swar import _read_uint_swar, _skip_uint_swar
     assert _read_uint_swar("12345678901,", 0, 12) == (-1, 10) or _read_uint_swar("12345678901,", 0, 12)[0] == -1
     assert _skip_uint_swar("12345678901,", 0, 12) == -1
     assert _read_uint_swar("123}", 0, 4)[0] == -1
@@ -778,7 +778,7 @@ def test_rc_shared_bit_and_dead_expr_skip():
 def test_swar_uint_exhaustive_non_digit_bytes():
     """Verify XOR+0x06/0xF0 SWAR digit detection rejects every non-digit byte
     (0x00..0xFF minus '0'..'9') at every lane 0..7 without cross-lane borrow."""
-    from rpylean._swar_parser import (
+    from rpylean._parser._swar import (
         _read_uint,
         _read_uint_swar,
         _skip_uint,

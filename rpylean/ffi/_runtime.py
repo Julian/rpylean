@@ -105,8 +105,8 @@ from rpylean.objects import (
 # tree's sharing factor.
 #
 # The cache is valid for as long as the underlying lean_object pointers
-# are: from `FFI.import_modules` through `FFI.release(env_obj)`. The
-# CLI is expected to call `reset_walk_caches()` at session entry. Held
+# are: from `FFI.import_modules` through `FFI.release(env_obj)`. `FFI`
+# calls `reset_walk_caches()` automatically at session entry. Held
 # on a small singleton because RPython forbids rebinding module
 # globals at runtime — `.clear()` on dict attributes is fine.
 

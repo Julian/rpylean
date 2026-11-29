@@ -18,23 +18,34 @@ from rpython.rlib import streamio
 from rpython.rlib.objectmodel import (
     newlist_hint, not_rpython, specialize, we_are_translated,
 )
+from rpython.rlib.rarithmetic import intmask
 from rpython.rlib.rbigint import rbigint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean import objects
-from rpylean._prescan import (
+from rpylean._parser._prescan import (
     _prescan_line,
     _prescan_line_general,
 )
-from rpylean._refcount import (
+from rpylean._parser._refcount import (
     RefCountTable,
     _MAX_CAP,
-    _RC_SAT,
     _SCAN_SCAFFOLD,
     _bad_index,
     _get_level,
     _get_name,
     _register_at,
+)
+from rpylean._parser._swar import (
+    _STREAM_BUF_CAP,
+    _find_nl,
+    _parse_chunk_fast,
+    _parse_chunk_fast_raw,
+    _prescan_chunk_fast,
+    _prescan_chunk_fast_raw,
+    _read_uint,
+    _rfind_nl,
+    _skip_uint,
 )
 from rpylean._rlib.rjson import Cursor, JSONError
 from rpylean._rlib.rposix import raw_read as _raw_read_fd
@@ -45,48 +56,12 @@ from rpylean._rlib.rraw import (
     move_raw_buf as _move_raw_buf,
     slice_buf as _slice_buf,
 )
-from rpylean._swar_parser import (
-    _STREAM_BUF_CAP,
-    _USE_FAST_WORDS,
-    _find_nl,
-    _parse_chunk_fast,
-    _parse_chunk_fast_raw,
-    _parse_chunk_fast_rc_raw,
-    _prescan_chunk_fast,
-    _prescan_chunk_fast_raw,
-    _read_uint,
-    _rfind_nl,
-    _skip_uint,
-)
 from rpylean.environment import NO_GROUP, Environment
 from rpylean.exceptions import (
-    ExportError, MalformedLine, ReflexiveKError, UnknownQuotient,
+    ExportError, ExportVersionError, MalformedLine, ReflexiveKError,
+    UnknownQuotient,
 )
 from rpylean.exporter import EXPORT_VERSION
-
-
-class ExportVersionError(ExportError):
-    """
-    The export file version doesn't match one we know how to parse.
-    """
-
-    _attrs_ = ['got']
-
-    def __init__(self, got):
-        self.got = got
-
-    def tokens(self):
-        from rpylean._tokens import ERROR
-
-        return [
-            ERROR.emit(
-                "Expected export format version %s but got %s"
-                % (
-                    EXPORT_VERSION,
-                    "no export metadata" if self.got is None else self.got,
-                )
-            ),
-        ]
 
 
 # ---- EnvironmentBuilder & public entry points ----------------------------
@@ -148,6 +123,10 @@ class EnvironmentBuilder(object):
         """Configure this builder as the reference-counting pre-pass."""
         self._scanning = True
         self._refcount = RefCountTable(4096)
+
+    def clear_refcount(self):
+        """Detach any attached `RefCountTable` (caller frees the table)."""
+        self._refcount = None
 
     def set_refcount(self, counts):
         """Attach pre-scanned reference counts and pre-size the expr/name pools."""
@@ -329,10 +308,10 @@ def validate_export_metadata(stream):
     """
     line = stream.readline()
     if not line:
-        raise ExportVersionError(None)
+        raise ExportVersionError(None, EXPORT_VERSION)
     version = _parse_metadata_version(line)
     if version != "" and version != EXPORT_VERSION:
-        raise ExportVersionError(version)
+        raise ExportVersionError(version, EXPORT_VERSION)
 
 
 
@@ -1490,3 +1469,42 @@ def prescan_refcounts(stream, size_hint=65536):
     except:
         counts.free()
         raise
+
+
+def try_prescan_refcounts(stream):
+    """
+    Scan seekable ``stream`` once at raw-byte level to tally, per expression
+    index, how many times the real parse will reference it, then rewind
+    ``stream`` back to its starting offset.
+
+    Returns the ``RefCountTable``, or ``None`` if the stream is not seekable
+    (e.g. a pipe, FIFO, or ``/dev/fd/N``) or if the metadata line or any
+    record is malformed (the real pass will report the error).
+    """
+    try:
+        start_pos = stream.tell()
+        stream.seek(0, 2)
+        file_size = stream.tell() - start_pos
+        stream.seek(start_pos, 0)
+    except OSError:
+        return None
+    est = intmask(file_size // 50) + 1024
+    size_hint = est if est > 4096 else 4096
+    counts = None
+    try:
+        validate_export_metadata(stream)
+        counts = prescan_refcounts(stream, size_hint)
+    except ExportError:
+        if counts is not None:
+            counts.free()
+        # Any malformed line makes the scan's counts unusable; fall
+        # back to the unpruned path and let the real parse surface the
+        # error (it is the authority on both checking and reporting).
+        counts = None
+    try:
+        stream.seek(start_pos, 0)
+    except:
+        if counts is not None:
+            counts.free()
+        raise
+    return counts

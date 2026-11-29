@@ -11,7 +11,7 @@ from rpython.rlib.rbigint import rbigint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean import objects
-from rpylean._refcount import (
+from rpylean._parser._refcount import (
     _MAX_DIV10,
     _MAX_MOD10,
     _RC_SAT,

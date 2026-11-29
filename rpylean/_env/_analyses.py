@@ -11,7 +11,7 @@ Static AST analyses used by `rpylean._kernel`:
 
 from rpython.rlib.objectmodel import always_inline, dont_inline, r_dict
 
-from rpylean._lookup import find_decl
+from rpylean._env._lookup import find_decl
 from rpylean.objects import (
     App,
     Axiom,

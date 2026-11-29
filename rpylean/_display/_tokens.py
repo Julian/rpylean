@@ -3,6 +3,7 @@ from __future__ import print_function
 from functools import wraps
 from rpython.rlib.rstring import StringBuilder
 
+from rpylean._rlib.rcli import UsageError
 from rpylean._rlib.rterminal import ANSI_RESET, ansi_fg_rgb
 from rpylean._rlib.rutf8 import codepoint_count
 
@@ -44,7 +45,7 @@ ERROR = Token("error", default_color="cc0000")
 PROMPT = Token("prompt", default_color="908084")
 
 #: Heat tokens for `--print dots` color coding. Buckets are log-scale on
-#: elapsed wall time; see `_heat_level` in `cli.py`.
+#: elapsed wall time; see `_heat_level` in `rpylean._display._printers`.
 HEAT_0 = Token("heat0", default_color="606060")            # dim grey
 HEAT_1 = Token("heat1")                                    # default
 HEAT_2 = Token("heat2", default_color="d7d75f")            # yellow
@@ -315,7 +316,5 @@ def writer_from_arg(string, stream):
     elif string == "no":
         formatter = FORMAT_PLAIN
     else:
-        from rpylean._rlib.rcli import UsageError
-
         raise UsageError("Unknown color choice: %s" % (string,))
     return TokenWriter(stream, formatter)

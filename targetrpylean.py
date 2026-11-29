@@ -40,8 +40,8 @@ print(
     file=sys.stderr,
 )
 
-from rpylean._scalar_vm import configure_jit_defaults
 from rpylean._rlib import rstack
+from rpylean._scalar._vm import configure_jit_defaults
 from rpylean.cli import cli
 
 

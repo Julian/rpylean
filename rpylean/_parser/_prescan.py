@@ -3,8 +3,8 @@ General whitespace/key-order-agnostic NDJSON expression reference-count
 pre-scanner (fallback when SWAR compact matching misses).
 """
 
+from rpylean._parser._swar import _prescan_chunk_fast
 from rpylean._rlib.rjson import JSONError
-from rpylean._swar_parser import _prescan_chunk_fast
 from rpylean.exceptions import MalformedLine
 
 

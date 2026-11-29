@@ -1,16 +1,17 @@
 """
 Persistent immutable CodeNode representation, value/continuation types,
 native Nat arithmetic helpers, and AST/ExprArena -> CodeNode compiler
-for rpylean's JIT-traced scalar VM (`rpylean._scalar_vm`).
+for rpylean's JIT-traced scalar VM (`rpylean._scalar._vm`).
 """
 
 import sys
 
 from rpython.rlib import jit
-from rpython.rlib.objectmodel import always_inline, r_dict
+from rpython.rlib.objectmodel import r_dict
 from rpython.rlib.rarithmetic import LONG_BIT, ovfcheck
 from rpython.rlib.rbigint import rbigint
 
+from rpylean._env._lookup import find_decl
 from rpylean._kernel._ll import (
     KIND_APP,
     KIND_LAMBDA,
@@ -18,7 +19,6 @@ from rpylean._kernel._ll import (
     KIND_PROJ,
     is_leaf,
 )
-from rpylean._lookup import find_decl
 from rpylean.objects import (
     BOOL_FALSE,
     BOOL_TRUE,
@@ -50,13 +50,14 @@ from rpylean.objects import (
     Proj,
     Quotient,
     Recursor,
-    _CANON_BIT,
+    _BIG_ONE,
+    _BIG_ZERO,
     _NAT_REC_NAME,
     _NAT_SUCC_NAME,
+    _QUOT_LIFT_NAME,
+    _QUOT_MK_NAME,
     _canonical_const,
-    _expr_id_hash,
-    _expr_is,
-    _mk_litnat,
+    expr_id_dict,
     nat_op_bigint,
     nat_op_id,
     syntactic_eq,
@@ -124,8 +125,6 @@ class VSmallNat(Val):
 
 
 _MAX_SMALL_NAT = rbigint.fromint((1 << (LONG_BIT - 3)) - 1)
-_BIG_ZERO = rbigint.fromint(0)
-_BIG_ONE = rbigint.fromint(1)
 _SMALL_NATS = [VSmallNat(i) for i in range(256)]
 _NAT_ZERO_VAL = _SMALL_NATS[0]
 
@@ -938,7 +937,7 @@ class CodeCache(object):
             self._str_vals[lit.val] = val
         return val
 
-    def _refresh_bools(self):
+    def refresh_bools(self):
         if self.v_true is None:
             node = self.const_node(BOOL_TRUE)
             if isinstance(node, CCtor) and node.singleton_val is not None:
@@ -971,12 +970,12 @@ class CodeCache(object):
             raise _EvalBail()
         kind = decl.kind
         if isinstance(kind, Quotient):
-            if kind.kind == Quotient.KIND_LIFT and name.syntactic_eq(App._QUOT_LIFT):
+            if kind.kind == Quotient.KIND_LIFT and name.syntactic_eq(_QUOT_LIFT_NAME):
                 if len(const.levels) != 2:
                     raise _EvalBail()
                 self._consts[const] = _C_QUOT_LIFT
                 return _C_QUOT_LIFT
-            if kind.kind == Quotient.KIND_CTOR and name.syntactic_eq(App._QUOT_MK):
+            if kind.kind == Quotient.KIND_CTOR and name.syntactic_eq(_QUOT_MK_NAME):
                 if len(const.levels) != 1:
                     raise _EvalBail()
                 node = CCtor(
@@ -1145,7 +1144,7 @@ class CodeCache(object):
     @jit.dont_look_inside
     def compile_expr(self, expr, level_subst):
         """Iteratively compile an `Expr` DAG into immutable `CodeNode`s."""
-        memo = r_dict(_expr_is, _expr_id_hash)
+        memo = expr_id_dict()
         return self._compile_expr_iter(expr, level_subst, memo)
 
     def _compile_expr_iter(self, root, level_subst, memo):

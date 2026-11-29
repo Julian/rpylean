@@ -117,10 +117,6 @@ def box(n):
     return rffi.cast(Object, (r_uint(n) << 1) | r_uint(1))
 
 
-def io_mk_world():
-    return box(0)
-
-
 def is_scalar(o):
     return (rffi.cast(lltype.Unsigned, o) & 1) == 1
 

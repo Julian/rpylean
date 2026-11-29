@@ -162,17 +162,17 @@ def _classify_sym(sym: str) -> str:
         return "Arena / Tables"
     if any(k in s for k in ("infer", "_ensure_sort", "check_value", "_check_value", "_check_leaf", "check_reference", "check_level")):
         return "Infer / Check"
-    if any(k in s for k in ("def_eq", "_proj_lazy", "_try_lazy_delta", "_find", "_union")):
+    if any(k in s for k in ("def_eq", "_proj_lazy", "_try_lazy_delta", "__find", "__union")):
         return "DefEq"
-    if any(k in s for k in ("whnf", "unfold", "proj", "iota", "beta", "ctor_body", "_peel_nested")):
-        return "WHNF / Unfold / Proj"
     if any(k in s for k in (
         "portal", "handle_jitexception", "execute_nonspec", "MetaInterp", "Blackhole",
         "Jit", "Assembler", "Regalloc", "OptHeap", "Optimizer_", "eval_whnf",
-        "eval_closed_scalar", "ScalarVM", "CodeCache", "compile_handle", "compile_expr_id",
+        "eval_closed_scalar", "ScalarVM", "scalar_vm", "CodeCache", "compile_expr_id",
         "dispatch_loop",
     )):
         return "JIT / ScalarVM"
+    if any(k in s for k in ("whnf", "unfold", "proj", "iota", "beta", "ctor_body", "_peel_nested")):
+        return "WHNF / Unfold / Proj"
     if any(k in s for k in ("parse", "prescan", "read_", "EnvironmentBuilder", "Stream", "FDFile", "read")):
         return "Parser / IO"
     if any(k in s for k in (
@@ -361,8 +361,8 @@ sys.path.insert(0, rpylean_repo)
 from rpython.rlib.streamio import open_file_as_stream
 from rpylean import parser
 from rpylean.parser import EnvironmentBuilder
-from rpylean._analyses import init_ctor_body
-from rpylean._lookup import find_decl
+from rpylean._env._analyses import init_ctor_body
+from rpylean._env._lookup import find_decl
 from rpylean.objects import (
     App, Const, Constructor, Definition, Lambda, Let,
     Proj, Recursor,
@@ -580,7 +580,7 @@ for d in decls[start:actual_end]:
         if len(errors) >= 5:
             break
 
-from rpylean.kernel import _SPARE
+from rpylean._kernel._checker import _SPARE
 if _SPARE.checker is not None:
     total_recs_reset[0] += _SPARE.checker.arena.nrecs
 

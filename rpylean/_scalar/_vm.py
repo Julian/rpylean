@@ -18,21 +18,13 @@ checking pays negligible JIT bookkeeping overhead.
 """
 
 from rpython.rlib import jit
-from rpython.rlib.objectmodel import always_inline
+from rpython.rlib.objectmodel import always_inline, dont_inline
 from rpython.rlib.rbigint import rbigint
 
-from rpylean.objects import (
-    BOOL_FALSE,
-    BOOL_TRUE,
-    NAT_OP_NONE as OP_NONE,
-    _mk_litnat,
-)
-from rpylean._scalar_code import (
+from rpylean._scalar._code import (
     CTOR_BOOL_FALSE,
     CTOR_BOOL_TRUE,
     CTOR_NAT_SUCC,
-    CTOR_NAT_ZERO,
-    CTOR_NORMAL,
     CTOR_QUOT_MK,
     TAG_APP,
     TAG_BVAR,
@@ -42,7 +34,6 @@ from rpylean._scalar_code import (
     TAG_LAM,
     TAG_LET,
     TAG_NAT_OP,
-    TAG_OPAQUE,
     TAG_PROJ,
     TAG_QUOT_LIFT,
     TAG_REC,
@@ -57,16 +48,11 @@ from rpylean._scalar_code import (
     CLam,
     CLet,
     CNatOp,
-    COpaque,
     CProj,
-    CQuotLift,
     CRec,
     CThunk,
     CVal,
     CodeCache,
-    CodeNode,
-    Cont,
-    Env,
     KNatOp1,
     KNatOp2,
     KNatSucc,
@@ -75,9 +61,7 @@ from rpylean._scalar_code import (
     KRecMajor,
     KUpdate,
     RecNatThunk,
-    Slot,
     Thunk,
-    VAtom,
     VBigNat,
     VClosure,
     VCtor,
@@ -92,7 +76,6 @@ from rpylean._scalar_code import (
     _BIG_ONE,
     _BIG_ZERO,
     _EvalBail,
-    _NAT_ZERO_VAL,
     _V_ATOM,
     _add_small_int,
     _eval_nat_op,
@@ -100,6 +83,10 @@ from rpylean._scalar_code import (
     lookup_env,
     mk_nat_from_bigint,
     mk_small_nat,
+)
+from rpylean.objects import (
+    NAT_OP_NONE as OP_NONE,
+    _mk_litnat,
 )
 
 
@@ -1019,7 +1006,7 @@ class ScalarVM(object):
         in ``checker.arena``, or return 0 if evaluation bails or yields a
         non-scalar."""
         cache = self.code_cache
-        cache._refresh_bools()
+        cache.refresh_bools()
         try:
             root = cache.compile_expr_id(checker.arena, expr_id)
             val = eval_whnf(root, cache, checker)
@@ -1042,14 +1029,10 @@ class ScalarVM(object):
         return 0
 
 
+@dont_inline
 def eval_closed_scalar(checker, expr_id):
     """
     Evaluate a closed term `ExprId` to a Bool or Nat scalar `ExprId` in
     ``checker.arena``, or return 0 if evaluation bails or yields a non-scalar.
     """
-    env = checker.env
-    vm = env._scalar_vm
-    if vm is None:
-        vm = ScalarVM(env.declarations)
-        env._scalar_vm = vm
-    return vm.eval_closed(checker, expr_id)
+    return checker.env.scalar_vm().eval_closed(checker, expr_id)

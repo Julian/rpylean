@@ -8,13 +8,15 @@ from time import clock
 from rpython.rlib.objectmodel import dont_inline, import_from_mixin
 from rpython.rlib.rstack import stack_almost_full
 
-from rpylean._analyses import (
+from rpylean._env._analyses import (
     _PROP_MASK_DONE,
     _PROP_MASK_PLANS,
     init_prop_mask,
 )
-from rpylean._lookup import find_decl
+from rpylean._env._inductive import STAGE_IND_ONLY, STAGE_PRE_BLOCK
+from rpylean._env._lookup import find_decl
 from rpylean._rlib import rgcstats
+from rpylean._scalar._vm import eval_closed_scalar
 from rpylean.exceptions import (
     DeepRecursion,
     IncorrectLevelCount,
@@ -36,8 +38,6 @@ from rpylean.objects import (
     NAT_ZERO,
     PROP,
     SAFETY_SAFE,
-    STAGE_IND_ONLY,
-    STAGE_PRE_BLOCK,
     STRING,
     App,
     BVar,
@@ -52,6 +52,8 @@ from rpylean.objects import (
     Quotient,
     Recursor,
     _NAT_SUCC_NAME,
+    _QUOT_LIFT_NAME,
+    _QUOT_MK_NAME,
     _next_cache_gen,
     is_nat_binop,
 )
@@ -109,7 +111,6 @@ from rpylean._kernel._whnf import (
     _install_nat_reducers,
     _install_unfold_fast,
 )
-from rpylean._scalar_vm import eval_closed_scalar
 
 
 class KernelChecker(object):
@@ -568,9 +569,9 @@ class KernelChecker(object):
             elif isinstance(dk, Constructor):
                 flags |= _LF_CTOR
             elif isinstance(dk, Quotient):
-                if dk.kind == Quotient.KIND_LIFT and name.syntactic_eq(App._QUOT_LIFT):
+                if dk.kind == Quotient.KIND_LIFT and name.syntactic_eq(_QUOT_LIFT_NAME):
                     flags |= _LF_QUOT_LIFT
-                elif dk.kind == Quotient.KIND_CTOR and name.syntactic_eq(App._QUOT_MK):
+                elif dk.kind == Quotient.KIND_CTOR and name.syntactic_eq(_QUOT_MK_NAME):
                     flags |= _LF_QUOT_MK
             elif isinstance(dk, Definition):
                 if (dk.get_delta_reduce_target() is not None

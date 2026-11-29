@@ -44,6 +44,7 @@ Typical workflow (`/*rpylean-c*` is gitignored):
 
 from __future__ import annotations
 
+import contextlib
 import glob
 import hashlib
 import json
@@ -58,6 +59,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -1399,6 +1401,40 @@ def render_summary(
     return regressions
 
 
+@contextlib.contextmanager
+def _caffeinate_guard(enabled: bool) -> Iterator[None]:
+    """Prevent macOS idle sleep while long A/B benchmarks are running."""
+    proc: subprocess.Popen[bytes] | None = None
+    if enabled and platform.system() == "Darwin":
+        caffeinate = shutil.which("caffeinate")
+        if caffeinate is not None:
+            try:
+                proc = subprocess.Popen(
+                    [caffeinate, "-i", "-w", str(os.getpid())],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                proc = None
+    try:
+        yield
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+            except OSError:
+                pass
+
+
 @click.command(context_settings={"help_option_names": ["-h", "--help"]})
 @click.argument("baseline", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.argument(
@@ -1564,6 +1600,11 @@ def render_summary(
     help="Optional: exit 2 if end-of-run GC committed snapshot (`rgc.TOTAL_ALLOCATED_MEMORY`) rises by more than PCT% (phase-sensitive; off by default).",
 )
 @click.option(
+    "--no-caffeinate",
+    is_flag=True,
+    help="Do not spawn macOS `caffeinate -i` to prevent idle sleep during benchmarking.",
+)
+@click.option(
     "--json",
     "json_out",
     type=click.Path(dir_okay=False, path_type=Path),
@@ -1598,6 +1639,7 @@ def main(
     max_foot_regression: float | None,
     max_gc_peak_regression: float | None,
     max_gc_alloc_regression: float | None,
+    no_caffeinate: bool,
     json_out: Path | None,
 ) -> None:
     """Run soundness checks and sequential A/B benchmarks on rpylean-c.
@@ -1688,181 +1730,181 @@ def main(
                 "re-run full gate before final sign-off."
             )
 
-    regressions: list[str] = []
-    jit_perf_data: dict[str, dict[str, object]] = {}
-    if not skip_perf:
-        perf_regs, jit_perf_data = run_perf_fixtures(
-            new_bin,
-            resolved_tests_dir,
-            baseline=old_bin if refactor_gate else None,
-            check_cow_perf=refactor_gate or parallel_check,
-            jit_runs=min(eff_runs, 3) if refactor_gate else 1,
-        )
-        regressions.extend(perf_regs)
-    if not skip_translated:
-        run_translated_tests(new_bin, translated_k=translated_k)
-
-    corpus_specs = corpora if corpora else DEFAULT_CORPORA
-    resolved_corpora = [resolve_corpus(spec, resolved_tests_dir) for spec in corpus_specs]
-
-    if (stats_parity or (refactor_gate and not skip_stats_parity)) and resolved_corpora:
-        sp_name, sp_path = resolved_corpora[0]
-        if resolved_tests_dir is not None and (resolved_tests_dir / "init.ndjson").is_file() and not corpora:
-            sp_name, sp_path = "init", resolved_tests_dir / "init.ndjson"
-        regressions.extend(run_stats_parity_check(old_bin, new_bin, sp_name, sp_path))
-
-    if refactor_gate and not skip_perf and resolved_corpora:
-        lim_name, lim_path = resolved_corpora[0]
-        if resolved_tests_dir is not None and (resolved_tests_dir / "init.ndjson").is_file() and not corpora:
-            lim_name, lim_path = "init", resolved_tests_dir / "init.ndjson"
-        jit_fix = (resolved_tests_dir / "perf" / "magma-list-deep-n36.ndjson") if resolved_tests_dir is not None else None
-        regressions.extend(run_limits_check(old_bin, new_bin, lim_name, lim_path, jit_fixture=jit_fix))
-
-    results: dict[str, tuple[AggregateMetrics, AggregateMetrics]] = {}
-    for corpus_name, corpus_path in resolved_corpora:
-        if warmup:
-            run_one(
-                new_label, new_bin, corpus_name, corpus_path,
-                extra=new_jobs_extra, quiet=True, parallel_mode=primary_parallel,
+    with _caffeinate_guard(not no_caffeinate):
+        regressions: list[str] = []
+        jit_perf_data: dict[str, dict[str, object]] = {}
+        if not skip_perf:
+            perf_regs, jit_perf_data = run_perf_fixtures(
+                new_bin,
+                resolved_tests_dir,
+                baseline=old_bin if refactor_gate else None,
+                check_cow_perf=refactor_gate or parallel_check,
+                jit_runs=min(eff_runs, 3) if refactor_gate else 1,
             )
-        old_runs: list[RunMetrics] = []
-        new_runs: list[RunMetrics] = []
-        for i in range(eff_runs):
-            # Alternate A/B then B/A across passes to cancel thermal/load drift.
-            if i % 2 == 0:
-                old_runs.append(run_one(old_label, old_bin, corpus_name, corpus_path, extra=old_jobs_extra, parallel_mode=primary_parallel))
-                new_runs.append(run_one(new_label, new_bin, corpus_name, corpus_path, extra=new_jobs_extra, parallel_mode=primary_parallel))
-            else:
-                new_runs.append(run_one(new_label, new_bin, corpus_name, corpus_path, extra=new_jobs_extra, parallel_mode=primary_parallel))
-                old_runs.append(run_one(old_label, old_bin, corpus_name, corpus_path, extra=old_jobs_extra, parallel_mode=primary_parallel))
-        results[corpus_name] = (aggregate(old_runs), aggregate(new_runs))
+            regressions.extend(perf_regs)
+        if not skip_translated:
+            run_translated_tests(new_bin, translated_k=translated_k)
 
-    if stats and resolved_corpora:
-        last_name, last_path = resolved_corpora[-1]
-        run_one(f"{new_label}-st", new_bin, last_name, last_path, extra=new_jobs_extra + ("--stats",))
+        corpus_specs = corpora if corpora else DEFAULT_CORPORA
+        resolved_corpora = [resolve_corpus(spec, resolved_tests_dir) for spec in corpus_specs]
 
-    regressions.extend(
-        render_summary(
-            old_label,
-            new_label,
-            results,
-            eff_runs,
-            max_inst_regression,
-            max_cyc_regression,
-            max_foot_regression,
-            max_wall_reg=max_wall_regression,
-            max_user_reg=max_user_regression,
-            max_reclaims_reg=max_reclaims_regression,
-            max_gc_peak_reg=max_gc_peak_regression,
-            max_gc_alloc_reg=max_gc_alloc_regression,
-            gc_abs_floor_mb=16 if primary_parallel else 4,
-            require_gc_present=refactor_gate,
-            check_jit_drop=refactor_gate,
-            parallel_mode=primary_parallel,
-            title_suffix=f" (-j {jobs})",
-        )
-    )
+        if (stats_parity or (refactor_gate and not skip_stats_parity)) and resolved_corpora:
+            sp_name, sp_path = resolved_corpora[0]
+            if resolved_tests_dir is not None and (resolved_tests_dir / "init.ndjson").is_file() and not corpora:
+                sp_name, sp_path = "init", resolved_tests_dir / "init.ndjson"
+            regressions.extend(run_stats_parity_check(old_bin, new_bin, sp_name, sp_path))
 
-    parallel_results: dict[str, tuple[AggregateMetrics, AggregateMetrics]] = {}
-    if parallel_check and not primary_parallel:
-        if not (old_has_jobs and new_has_jobs):
-            console.print("[yellow]NOTE:[/yellow] skipping parallel check (baseline or candidate lacks --jobs).")
-        else:
-            par_specs = corpora if corpora else DEFAULT_PARALLEL_CORPORA
-            par_corpora = [resolve_corpus(spec, resolved_tests_dir) for spec in par_specs]
-            console.print("\n[bold]Parallel & COW Regression Check (`-j auto`):[/bold]")
-            par_extra = ("-j", "auto")
-            for corpus_name, corpus_path in par_corpora:
-                old_runs = []
-                new_runs = []
-                for i in range(eff_runs):
-                    if i % 2 == 0:
-                        old_runs.append(run_one(old_label, old_bin, corpus_name, corpus_path, extra=par_extra, parallel_mode=True))
-                        new_runs.append(run_one(new_label, new_bin, corpus_name, corpus_path, extra=par_extra, parallel_mode=True))
-                    else:
-                        new_runs.append(run_one(new_label, new_bin, corpus_name, corpus_path, extra=par_extra, parallel_mode=True))
-                        old_runs.append(run_one(old_label, old_bin, corpus_name, corpus_path, extra=par_extra, parallel_mode=True))
-                parallel_results[corpus_name] = (aggregate(old_runs), aggregate(new_runs))
+        if refactor_gate and not skip_perf and resolved_corpora:
+            lim_name, lim_path = resolved_corpora[0]
+            if resolved_tests_dir is not None and (resolved_tests_dir / "init.ndjson").is_file() and not corpora:
+                lim_name, lim_path = "init", resolved_tests_dir / "init.ndjson"
+            jit_fix = (resolved_tests_dir / "perf" / "magma-list-deep-n36.ndjson") if resolved_tests_dir is not None else None
+            regressions.extend(run_limits_check(old_bin, new_bin, lim_name, lim_path, jit_fixture=jit_fix))
 
-            p_wall = max_wall_regression if max_wall_regression is not None else (5.0 if refactor_gate else None)
-            p_user = max_user_regression if max_user_regression is not None else (3.0 if refactor_gate else None)
-            p_recl = max_reclaims_regression if max_reclaims_regression is not None else (5.0 if refactor_gate else None)
-            p_foot = max(max_foot_regression or 0.0, 32.0) if refactor_gate else max_foot_regression
-            p_gc_peak = max(max_gc_peak_regression or 0.0, 5.0) if refactor_gate else max_gc_peak_regression
-            p_gc_alloc = max_gc_alloc_regression
-            regressions.extend(
-                render_summary(
-                    old_label,
-                    new_label,
-                    parallel_results,
-                    eff_runs,
-                    None,
-                    None,
-                    p_foot,
-                    max_wall_reg=p_wall,
-                    max_user_reg=p_user,
-                    max_reclaims_reg=p_recl,
-                    max_gc_peak_reg=p_gc_peak,
-                    max_gc_alloc_reg=p_gc_alloc,
-                    gc_abs_floor_mb=16,
-                    require_gc_present=refactor_gate,
-                    parallel_mode=True,
-                    title_suffix=" (-j auto, COW/parallel)",
-                )
-            )
-
-    if jit_ab:
-        jit_results: dict[str, tuple[AggregateMetrics, AggregateMetrics]] = {}
-        console.print("\n[bold]JIT Impact Check (`--jit off` vs `JIT on` on candidate):[/bold]")
+        results: dict[str, tuple[AggregateMetrics, AggregateMetrics]] = {}
         for corpus_name, corpus_path in resolved_corpora:
-            off_m = run_one(f"{new_label}:off", new_bin, corpus_name, corpus_path, extra=new_jobs_extra, pre_args=("--jit", "off"), track_jit=False, parallel_mode=primary_parallel)
-            jit_results[corpus_name] = (aggregate([off_m]), results[corpus_name][1])
-        render_summary(f"{new_label} (--jit off)", f"{new_label} (JIT on)", jit_results, 1, None, None, None, parallel_mode=primary_parallel)
+            if warmup:
+                run_one(
+                    new_label, new_bin, corpus_name, corpus_path,
+                    extra=new_jobs_extra, quiet=True, parallel_mode=primary_parallel,
+                )
+            old_runs: list[RunMetrics] = []
+            new_runs: list[RunMetrics] = []
+            for i in range(eff_runs):
+                # Alternate A/B then B/A across passes to cancel thermal/load drift.
+                if i % 2 == 0:
+                    old_runs.append(run_one(old_label, old_bin, corpus_name, corpus_path, extra=old_jobs_extra, parallel_mode=primary_parallel))
+                    new_runs.append(run_one(new_label, new_bin, corpus_name, corpus_path, extra=new_jobs_extra, parallel_mode=primary_parallel))
+                else:
+                    new_runs.append(run_one(new_label, new_bin, corpus_name, corpus_path, extra=new_jobs_extra, parallel_mode=primary_parallel))
+                    old_runs.append(run_one(old_label, old_bin, corpus_name, corpus_path, extra=old_jobs_extra, parallel_mode=primary_parallel))
+            results[corpus_name] = (aggregate(old_runs), aggregate(new_runs))
 
-    if json_out is not None:
-        payload = {
-            "host": {"system": platform.system(), "machine": platform.machine()},
-            "jobs": jobs,
-            "baseline": {"path": str(old_bin), "sha256": old_sha, "version": old_ver},
-            "candidate": {"path": str(new_bin), "sha256": new_sha, "version": new_ver},
-            "runs": eff_runs,
-            "jit_perf_fixtures": jit_perf_data,
-            "corpora": {
-                c: {
-                    "baseline": asdict(o.median),
-                    "candidate": asdict(n.median),
-                    "baseline_runs": [asdict(r) for r in o.runs],
-                    "candidate_runs": [asdict(r) for r in n.runs],
-                }
-                for c, (o, n) in results.items()
-            },
-            "parallel_corpora": {
-                c: {
-                    "baseline": asdict(o.median),
-                    "candidate": asdict(n.median),
-                    "baseline_runs": [asdict(r) for r in o.runs],
-                    "candidate_runs": [asdict(r) for r in n.runs],
-                }
-                for c, (o, n) in parallel_results.items()
-            },
-            "regressions": regressions,
-        }
-        json_out.write_text(json.dumps(payload, indent=2) + "\n")
-        console.print(f"Wrote JSON report to {json_out}")
+        if stats and resolved_corpora:
+            last_name, last_path = resolved_corpora[-1]
+            run_one(f"{new_label}-st", new_bin, last_name, last_path, extra=new_jobs_extra + ("--stats",))
 
-    if regressions:
-        console.print("\n[bold red]REGRESSION GATE FAILED:[/bold red]")
-        for msg in regressions:
-            console.print(f"  [red]- {msg}[/red]")
-        sys.exit(2)
-    elif refactor_gate:
-        if skipped_notes:
-            console.print(
-                f"\n[bold yellow]REFACTOR GATE PASSED (PARTIAL: {', '.join(skipped_notes)})[/bold yellow]"
+        regressions.extend(
+            render_summary(
+                old_label,
+                new_label,
+                results,
+                eff_runs,
+                max_inst_regression,
+                max_cyc_regression,
+                max_foot_regression,
+                max_wall_reg=max_wall_regression,
+                max_user_reg=max_user_regression,
+                max_reclaims_reg=max_reclaims_regression,
+                max_gc_peak_reg=max_gc_peak_regression,
+                max_gc_alloc_reg=max_gc_alloc_regression,
+                gc_abs_floor_mb=16 if primary_parallel else 4,
+                require_gc_present=refactor_gate,
+                check_jit_drop=refactor_gate,
+                parallel_mode=primary_parallel,
+                title_suffix=f" (-j {jobs})",
             )
-        else:
-            console.print("\n[bold green]REFACTOR GATE PASSED[/bold green]")
+        )
 
+        parallel_results: dict[str, tuple[AggregateMetrics, AggregateMetrics]] = {}
+        if parallel_check and not primary_parallel:
+            if not (old_has_jobs and new_has_jobs):
+                console.print("[yellow]NOTE:[/yellow] skipping parallel check (baseline or candidate lacks --jobs).")
+            else:
+                par_specs = corpora if corpora else DEFAULT_PARALLEL_CORPORA
+                par_corpora = [resolve_corpus(spec, resolved_tests_dir) for spec in par_specs]
+                console.print("\n[bold]Parallel & COW Regression Check (`-j auto`):[/bold]")
+                par_extra = ("-j", "auto")
+                for corpus_name, corpus_path in par_corpora:
+                    old_runs = []
+                    new_runs = []
+                    for i in range(eff_runs):
+                        if i % 2 == 0:
+                            old_runs.append(run_one(old_label, old_bin, corpus_name, corpus_path, extra=par_extra, parallel_mode=True))
+                            new_runs.append(run_one(new_label, new_bin, corpus_name, corpus_path, extra=par_extra, parallel_mode=True))
+                        else:
+                            new_runs.append(run_one(new_label, new_bin, corpus_name, corpus_path, extra=par_extra, parallel_mode=True))
+                            old_runs.append(run_one(old_label, old_bin, corpus_name, corpus_path, extra=par_extra, parallel_mode=True))
+                    parallel_results[corpus_name] = (aggregate(old_runs), aggregate(new_runs))
+
+                p_wall = max_wall_regression if max_wall_regression is not None else (5.0 if refactor_gate else None)
+                p_user = max_user_regression if max_user_regression is not None else (3.0 if refactor_gate else None)
+                p_recl = max_reclaims_regression if max_reclaims_regression is not None else (5.0 if refactor_gate else None)
+                p_foot = max(max_foot_regression or 0.0, 32.0) if refactor_gate else max_foot_regression
+                p_gc_peak = max(max_gc_peak_regression or 0.0, 5.0) if refactor_gate else max_gc_peak_regression
+                p_gc_alloc = max_gc_alloc_regression
+                regressions.extend(
+                    render_summary(
+                        old_label,
+                        new_label,
+                        parallel_results,
+                        eff_runs,
+                        None,
+                        None,
+                        p_foot,
+                        max_wall_reg=p_wall,
+                        max_user_reg=p_user,
+                        max_reclaims_reg=p_recl,
+                        max_gc_peak_reg=p_gc_peak,
+                        max_gc_alloc_reg=p_gc_alloc,
+                        gc_abs_floor_mb=16,
+                        require_gc_present=refactor_gate,
+                        parallel_mode=True,
+                        title_suffix=" (-j auto, COW/parallel)",
+                    )
+                )
+
+        if jit_ab:
+            jit_results: dict[str, tuple[AggregateMetrics, AggregateMetrics]] = {}
+            console.print("\n[bold]JIT Impact Check (`--jit off` vs `JIT on` on candidate):[/bold]")
+            for corpus_name, corpus_path in resolved_corpora:
+                off_m = run_one(f"{new_label}:off", new_bin, corpus_name, corpus_path, extra=new_jobs_extra, pre_args=("--jit", "off"), track_jit=False, parallel_mode=primary_parallel)
+                jit_results[corpus_name] = (aggregate([off_m]), results[corpus_name][1])
+            render_summary(f"{new_label} (--jit off)", f"{new_label} (JIT on)", jit_results, 1, None, None, None, parallel_mode=primary_parallel)
+
+        if json_out is not None:
+            payload = {
+                "host": {"system": platform.system(), "machine": platform.machine()},
+                "jobs": jobs,
+                "baseline": {"path": str(old_bin), "sha256": old_sha, "version": old_ver},
+                "candidate": {"path": str(new_bin), "sha256": new_sha, "version": new_ver},
+                "runs": eff_runs,
+                "jit_perf_fixtures": jit_perf_data,
+                "corpora": {
+                    c: {
+                        "baseline": asdict(o.median),
+                        "candidate": asdict(n.median),
+                        "baseline_runs": [asdict(r) for r in o.runs],
+                        "candidate_runs": [asdict(r) for r in n.runs],
+                    }
+                    for c, (o, n) in results.items()
+                },
+                "parallel_corpora": {
+                    c: {
+                        "baseline": asdict(o.median),
+                        "candidate": asdict(n.median),
+                        "baseline_runs": [asdict(r) for r in o.runs],
+                        "candidate_runs": [asdict(r) for r in n.runs],
+                    }
+                    for c, (o, n) in parallel_results.items()
+                },
+                "regressions": regressions,
+            }
+            json_out.write_text(json.dumps(payload, indent=2) + "\n")
+            console.print(f"Wrote JSON report to {json_out}")
+
+        if regressions:
+            console.print("\n[bold red]REGRESSION GATE FAILED:[/bold red]")
+            for msg in regressions:
+                console.print(f"  [red]- {msg}[/red]")
+            sys.exit(2)
+        elif refactor_gate:
+            if skipped_notes:
+                console.print(
+                    f"\n[bold yellow]REFACTOR GATE PASSED (PARTIAL: {', '.join(skipped_notes)})[/bold yellow]"
+                )
+            else:
+                console.print("\n[bold green]REFACTOR GATE PASSED[/bold green]")
 
 if __name__ == "__main__":
     main()

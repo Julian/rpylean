@@ -4,8 +4,8 @@ Core closed/open/application/binder/projection type inference mixin for `KernelC
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
-from rpylean._analyses import init_proj_cache
-from rpylean._lookup import _decl_visible, find_decl, get_decl
+from rpylean._env._analyses import init_proj_cache
+from rpylean._env._lookup import _decl_visible, find_decl, get_decl
 from rpylean.exceptions import (
     InvalidProjection,
     LooseBoundVariable,

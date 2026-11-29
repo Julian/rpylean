@@ -28,11 +28,9 @@ from rpylean.objects import (
     FVar,
     LevelParam,
     LevelSucc,
-    _CANON_BIT,
     _canonical_const,
     _canonical_sort,
-    _expr_id_hash,
-    _expr_is,
+    expr_id_dict,
 )
 
 
@@ -439,7 +437,7 @@ def _make_cow_cache_class(name, cap, set_mask, dirty_cap, shift):
                 # `incminimark.identityhash`, which allocates old-gen shadows
                 # and sets `GCFLAG_HAS_SHADOW` on shared nursery COW pages in
                 # forked workers, adding ~200K COW page reclaims on Mathlib.
-                d = ovf[gen] = r_dict(_expr_is, _expr_id_hash)
+                d = ovf[gen] = expr_id_dict()
             d[e] = h
 
         @always_inline
@@ -559,7 +557,7 @@ _BOOL_NOT_NAME = Name.from_str("Bool.not")
 _AND_NAME = Name.simple("and")
 _OR_NAME = Name.simple("or")
 
-#: How many records a declaration's store holds before the types of
+#: How many records a declaration's arena holds before the types of
 #: heavy terms under binders are inferred without substituting into
 #: them. Few declarations get there, and those that don't are spared
 #: finding out what is heavy.

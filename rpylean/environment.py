@@ -9,10 +9,16 @@ from rpython.rlib import rgc
 from rpython.rlib.listsort import make_timsort_class
 from rpython.rlib.objectmodel import not_rpython, we_are_translated
 
-from rpylean._inductive import recursors_of
-from rpylean._lookup import get_decl
+from rpylean._display._tracer import StreamTracer, Tracer  # noqa: F401 (re-exported)
+from rpylean._env._inductive import recursors_of
+from rpylean._env._lookup import (  # noqa: F401 (Resolver/using_resolver re-exported)
+    Resolver,
+    find_decl,
+    get_decl,
+    using_resolver,
+)
 from rpylean._rlib import r_dict_eq, rgcstats
-from rpylean._tracer import StreamTracer, Tracer  # noqa: F401 (re-exported)
+from rpylean._scalar._vm import ScalarVM
 from rpylean.exceptions import (
     AlreadyDeclared,
     CheckError,
@@ -29,6 +35,7 @@ from rpylean.objects import (
     Constructor,
     Inductive,
     Name,
+    _COW_FLAG,
     name_dict,
 )
 
@@ -287,9 +294,47 @@ class Environment(object):
             _link_inductive_groups(env, decls)
         return env
 
+    def find(self, name):
+        """Return the declaration named ``name`` (consulting any active
+        `Resolver`), or ``None`` if absent."""
+        return find_decl(self.declarations, name)
+
+    def set_cow_mode(self, enabled):
+        """Enable or disable COW-safe checking on this environment and process
+        AST caches, returning a saved state token for `restore_cow_mode`."""
+        prev = (1 if self.cow_mode else 0) | (2 if _COW_FLAG.enabled else 0)
+        self.cow_mode = enabled
+        _COW_FLAG.enabled = enabled
+        return prev
+
+    def restore_cow_mode(self, prev):
+        """Restore the COW state saved by `set_cow_mode`."""
+        self.cow_mode = (prev & 1) != 0
+        _COW_FLAG.enabled = (prev & 2) != 0
+
+    def cached_recursors(self, first):
+        """Return the cached `RecursorSpec` list for inductive block ``first``,
+        or ``None`` on miss."""
+        if self._inductive_cache_first is first:
+            return self._inductive_cache_specs
+        return None
+
+    def cache_recursors(self, first, specs):
+        """Remember the generated `RecursorSpec` list for inductive block ``first``."""
+        self._inductive_cache_first = first
+        self._inductive_cache_specs = specs
+
     def checker(self, decl=None, allow_warm=False):
         """Acquire a pooled `KernelChecker` for this environment (use as a context manager)."""
         return acquire(self, decl, allow_warm=allow_warm)
+
+    def scalar_vm(self):
+        """Return the lazily-created `ScalarVM` for this environment."""
+        vm = self._scalar_vm
+        if vm is None:
+            vm = ScalarVM(self.declarations)
+            self._scalar_vm = vm
+        return vm
 
     def _first_inductive(self, ind_decl):
         kind = ind_decl.kind
@@ -307,8 +352,8 @@ class Environment(object):
     def recursors_for(self, ind_decl):
         """Generate the kernel recursor `Declaration`s for ``ind_decl``."""
         first = self._first_inductive(ind_decl)
-        with self.checker(first) as tc:
-            specs = recursors_of(first, tc)
+        with self.checker(first) as checker:
+            specs = recursors_of(first, checker)
         return [spec.to_declaration(first) for spec in specs]
 
     def add_recursors(self, ind_decl):
@@ -319,8 +364,8 @@ class Environment(object):
         that reference the generated recursors.
         """
         first = self._first_inductive(ind_decl)
-        with self.checker(first) as tc:
-            specs = recursors_of(first, tc)
+        with self.checker(first) as checker:
+            specs = recursors_of(first, checker)
         recs = [spec.to_declaration(first) for spec in specs]
         ordered = first.index >= 0
         for rec in recs:

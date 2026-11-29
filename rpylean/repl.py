@@ -5,18 +5,17 @@ Interactive REPL for rpylean.
 from __future__ import print_function
 from rpython.rlib.rfile import create_stdio
 
-from rpylean._lookup import find_decl
-from rpylean._pretty import decl_tokens, name_tokens
-from rpylean._rlib import rlineedit
-from rpylean._rlib.rterminal import ANSI_RESET
-from rpylean._tokens import (
+from rpylean._display._pretty import decl_tokens, name_tokens
+from rpylean._display._tokens import (
     DEFAULT_THEME,
     ERROR,
     FORMAT_COLOR,
     PROMPT,
     writer_from_arg,
 )
-from rpylean._tracer import StreamTracer
+from rpylean._display._tracer import StreamTracer
+from rpylean._rlib import rlineedit
+from rpylean._rlib.rterminal import ANSI_RESET
 from rpylean.exceptions import KernelError
 from rpylean.objects import Name
 
@@ -24,7 +23,7 @@ from rpylean.objects import Name
 COMMANDS, HELP = {}, {}
 
 
-class _Quit(Exception):
+class Quit(Exception):
     """Raised by a command to unwind out of the REPL loop with an exit code."""
 
     _attrs_ = ['exit_code']
@@ -89,7 +88,7 @@ def command(names, nargs=0, help=None):
 
 def _lookup_decl(env, name_str, stderrw):
     name = Name.from_str(name_str)
-    declaration = find_decl(env.declarations, name)
+    declaration = env.find(name)
     if declaration is None:
         stderrw.write_plain("%s does not exist in the environment.\n" % name.str())
     return declaration
@@ -231,7 +230,7 @@ def help(_, __, ___, stdoutw, ____):
 
 @command(["exit", "quit"], help="Quit the REPL.")
 def quit(*args):
-    raise _Quit()
+    raise Quit()
 
 
 def dispatch(env, input, stdin, stdoutw, stderrw):
@@ -240,7 +239,7 @@ def dispatch(env, input, stdin, stdoutw, stderrw):
 
     The exit code is ``0`` if the command ran (regardless of what it did) or
     ``1`` if the command name was unknown. A ``quit``/``exit`` command instead
-    raises ``_Quit``, whose ``exit_code`` carries the status to leave with.
+    raises ``Quit``, whose ``exit_code`` carries the status to leave with.
     """
     stripped = input.strip()
     if not stripped:
@@ -370,7 +369,7 @@ def interact(env, color="auto"):
             last = input
             try:
                 dispatch(env, input, stdin, stdoutw, stderrw)
-            except _Quit:
+            except Quit:
                 return
     finally:
         _state.env = None

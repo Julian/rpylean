@@ -6,7 +6,15 @@ from textwrap import dedent
 
 import pytest
 
-from rpylean._tokens import (
+from rpylean._display._pretty import (
+    binder_tokens,
+    decl_tokens,
+    expr_tokens,
+    name_with_levels,
+    pretty,
+    tokens as render_tokens,
+)
+from rpylean._display._tokens import (
     DECL_NAME,
     FORMAT_PLAIN,
     KEYWORD,
@@ -15,14 +23,6 @@ from rpylean._tokens import (
     PLAIN,
     PUNCT,
     SORT,
-)
-from rpylean._pretty import (
-    binder_tokens,
-    decl_tokens,
-    expr_tokens,
-    name_with_levels,
-    pretty,
-    tokens as render_tokens,
 )
 from rpylean.objects import (
     LEVEL_ONE,
@@ -1072,7 +1072,7 @@ class TestWaveB2PrettyFixes(object):
         assert pretty(op) == "def o : Nat"
 
     def test_mark_top_level_expr_and_binder(self):
-        from rpylean._tokens import NO_SPAN
+        from rpylean._display._tokens import NO_SPAN
 
         sh = [NO_SPAN]
         expr = a.const()
@@ -1094,7 +1094,7 @@ class TestWaveB2PrettyFixes(object):
         assert pretty(decl) == "axiom a : Nat"
 
     def test_mark_trailing_lambda_and_explicit_mask_head(self):
-        from rpylean._tokens import NO_SPAN
+        from rpylean._display._tokens import NO_SPAN
 
         id_name = Name.simple("id")
         u_name = Name.simple("u")
@@ -1121,7 +1121,7 @@ class TestWaveB2PrettyFixes(object):
         assert "fun x ↦ x" in FORMAT_PLAIN(toks_l[sh_lam[0][0]:sh_lam[0][1]])
 
     def test_dag_bvar_and_shifted_eq_terminate(self):
-        from rpylean._pretty import _shifted_syntactic_eq
+        from rpylean._display._pretty import _shifted_syntactic_eq
         from rpylean.objects import expr_has_bvar_lt
 
         e = BVar(1)
@@ -1136,7 +1136,7 @@ class TestWaveB2PrettyFixes(object):
         assert _shifted_syntactic_eq(e, 1, e2, 0)
 
     def test_pretty_width_restores_on_exception(self):
-        from rpylean import _format
+        from rpylean._display import _format
 
         original = _format.get_render_width()
         with pytest.raises(TypeError):

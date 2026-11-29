@@ -1,5 +1,5 @@
 """
-Tests for the JIT scalar VM (`rpylean._scalar_vm`).
+Tests for the JIT scalar VM (`rpylean._scalar`).
 """
 
 import pytest
@@ -312,7 +312,7 @@ def test_direct_lam_def_and_rec_binding_paths():
 
     # def_eq caches M_WHNF for closed compound scalar comparisons
     with env.checker() as kc:
-        from rpylean.kernel import M_WHNF
+        from rpylean._kernel._ll import M_WHNF
 
         h = kc.arena.import_expr(
             tri.app(LitNat.int(6), LitNat.int(7), LitNat.int(3)),
@@ -325,8 +325,9 @@ def test_direct_lam_def_and_rec_binding_paths():
 def test_unused_binders_bvar_closure_and_canon_bit():
     """Unused lambda/let/Nat.casesOn binders skip argument/IH thunks, CBVar
     closures bind directly, and `_CANON_BIT` preserves level normalization."""
-    from rpylean.kernel import _canonical_const, _canonical_sort
-    from rpylean.objects import Let, LevelMax, _CANON_BIT
+    from rpylean.objects import (
+        Let, LevelMax, _CANON_BIT, _canonical_const, _canonical_sort,
+    )
 
     a, b, f, n, ih, x = names("a", "b", "f", "n", "ih", "x")
     # Function with unused first & third parameters and higher-order CBVar call:
@@ -386,7 +387,8 @@ def test_unused_binders_bvar_closure_and_canon_bit():
 
 
 def test_eval_shl_overflow_proj_validation_and_succ_peeling():
-    from rpylean._scalar_vm import CodeCache, _EvalBail, eval_whnf, lookup_env
+    from rpylean._scalar._code import CodeCache, _EvalBail, lookup_env
+    from rpylean._scalar._vm import eval_whnf
     from rpython.rlib.rarithmetic import LONG_BIT
     from rpython.rlib.rbigint import rbigint
 

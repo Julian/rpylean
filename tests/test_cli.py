@@ -3,13 +3,13 @@ import os
 import threading
 
 from rpylean import exporter
-from rpylean._runner import (
-    MIN_FORK_DECLS, _DeclChunkRunner, _ParallelRunner, _parse_bytes,
-    _parse_seconds, _write_progress_heap_dump,
-)
-from rpylean._printers import Printer, _HEAT_LEVELS, _heat_level
+from rpylean._display._printers import Printer, _HEAT_LEVELS, _heat_level
+from rpylean._display._tokens import BufferTokenWriter, FORMAT_COLOR, FORMAT_PLAIN
 from rpylean._rlib.rcli import CLI, Args, UsageError
-from rpylean._tokens import BufferTokenWriter, FORMAT_COLOR, FORMAT_PLAIN
+from rpylean._runner._batch import (
+    MIN_FORK_DECLS, DeclChunkRunner, ParallelRunner, StreamingRunner,
+    _parse_bytes, _parse_seconds, _write_progress_heap_dump,
+)
 from rpylean.cli import _module_name_from_path, cli as rpylean_cli
 from rpylean.environment import CheckResult, Environment
 from rpylean.objects import (
@@ -701,7 +701,6 @@ class TestCheckCLI(object):
         assert _module_name_from_path("a?b.lean") == "_stdin"
 
     def test_ffi_collector_skipped_then_dep_checked_no_double_n_seen(self):
-        from rpylean._runner import _StreamingRunner
         from rpylean.cli import _FFICollector
 
         A = Name.simple("A")
@@ -711,23 +710,23 @@ class TestCheckCLI(object):
         decl_b = B.axiom(type=TYPE)
         outw = BufferTokenWriter()
         errw = BufferTokenWriter()
-        checker = _StreamingRunner(
+        runner = StreamingRunner(
             env=env, stdoutw=outw, stderrw=errw, printer=None,
             slow_secs=-1.0, filter_match="B", filter_names=None,
             abort_at=0, break_at=None,
         )
-        collector = _FFICollector(env, checker)
-        assert not collector._handle(decl_a)  # skipped
-        assert not collector._handle(decl_b)  # checked
-        assert checker.n_seen == 2 and checker.n_checked == 1
+        collector = _FFICollector(env, runner)
+        assert not collector.handle(decl_a)  # skipped
+        assert not collector.handle(decl_b)  # checked
+        assert runner.n_seen == 2 and runner.n_checked == 1
         # Now simulate `--check-deps` drain with filter cleared: A is checked,
         # and `n_seen` must remain 2 rather than incrementing to 3.
-        checker.filter_match = None
-        assert not collector._handle(decl_a)
-        assert checker.n_seen == 2 and checker.n_checked == 2
+        runner.clear_filters()
+        assert not collector.handle(decl_a)
+        assert runner.n_seen == 2 and runner.n_checked == 2
         # Duplicate call on A is a no-op.
-        assert not collector._handle(decl_a)
-        assert checker.n_seen == 2 and checker.n_checked == 2
+        assert not collector.handle(decl_a)
+        assert runner.n_seen == 2 and runner.n_checked == 2
 
 
 class TestPrinter(object):
@@ -795,7 +794,7 @@ class TestPrinter(object):
         # top of each record so a parser can short-circuit on failure.
         class FakeError(object):
             def tokens(self):
-                from rpylean._tokens import PLAIN
+                from rpylean._display._tokens import PLAIN
                 return [PLAIN.emit("oops")]
 
         out = self._run("jsonl", result=CheckResult(error=FakeError()))
@@ -804,7 +803,7 @@ class TestPrinter(object):
     def test_jsonl_failure_includes_error(self):
         class FakeError(object):
             def tokens(self):
-                from rpylean._tokens import PLAIN
+                from rpylean._display._tokens import PLAIN
                 return [PLAIN.emit("boom\nline2")]
 
         out = self._run("jsonl", result=CheckResult(error=FakeError()))
@@ -955,7 +954,7 @@ class TestFFICollector(object):
         env.register_declaration(registered, ordered=False)
 
         hook = Record()
-        aborted = _FFICollector(env, hook)._handle(A.axiom(type=TYPE))
+        aborted = _FFICollector(env, hook).handle(A.axiom(type=TYPE))
 
         assert not aborted
         assert hook.seen == (registered,)
@@ -992,8 +991,8 @@ class TestShortOptionsAndJobs(object):
         assert "-j, --jobs:" in err
 
     def test_parse_jobs_values(self):
-        from rpylean._parallel import parse_jobs, parse_jobs_spec
         from rpylean._rlib.rposix import cpu_count
+        from rpylean._runner._parallel import parse_jobs, parse_jobs_spec
 
         assert parse_jobs(None) == cpu_count()
         assert parse_jobs("1") == 1
@@ -1035,13 +1034,13 @@ class TestShortOptionsAndJobs(object):
         )
         assert out == ""
         assert "8/8 decls checked" in err
-        runner = _DeclChunkRunner(
+        runner = DeclChunkRunner(
             Environment.EMPTY, [], FORMAT_PLAIN, FORMAT_PLAIN, "none", -1.0,
         )
         assert runner.print_mode is None
 
     def test_parallel_child_base_exception_exits_nonzero(self):
-        from rpylean._parallel import (
+        from rpylean._runner._parallel import (
             ChunkRunner, finish_parallel_batch, start_parallel_batch,
         )
 
@@ -1083,7 +1082,7 @@ class TestShortOptionsAndJobs(object):
         assert "--break-at cannot be combined with --jobs > 1" in err
 
     def test_auto_default_skips_fork_for_tiny_batches(self, tmpdir):
-        from rpylean._parallel import start_parallel_batch, finish_parallel_batch
+        from rpylean._runner._parallel import start_parallel_batch, finish_parallel_batch
 
         path = self._write_multi_export(tmpdir)
         # Default (no -j) runs cleanly on tiny exports (< MIN_FORK_DECLS) without forking.
@@ -1098,7 +1097,7 @@ class TestShortOptionsAndJobs(object):
             Name.simple("B").axiom(type=PROP),
         ]
         env = Environment.having(tiny)
-        runner = _DeclChunkRunner(env, tiny, FORMAT_PLAIN, FORMAT_PLAIN, None, -1.0)
+        runner = DeclChunkRunner(env, tiny, FORMAT_PLAIN, FORMAT_PLAIN, None, -1.0)
         inflight = start_parallel_batch(tiny, 4, runner, min_fork_decls=MIN_FORK_DECLS)
         assert inflight.work_r == -1
         res = finish_parallel_batch(inflight)
@@ -1238,7 +1237,7 @@ class TestShortOptionsAndJobs(object):
         export.write(src.to_export_str())
         env = Environment()
         stdoutw, stderrw = BufferTokenWriter(), BufferTokenWriter()
-        checker = _ParallelRunner(
+        runner = ParallelRunner(
             env=env,
             stdoutw=stdoutw,
             stderrw=stderrw,
@@ -1253,12 +1252,12 @@ class TestShortOptionsAndJobs(object):
         stream = open_file_as_stream(str(export), "r", 0)
         try:
             validate_export_metadata(stream)
-            EnvironmentBuilder(env=env).consume(stream, hook=checker)
-            checker.finish()
+            EnvironmentBuilder(env=env).consume(stream, hook=runner)
+            runner.finish()
         finally:
             stream.close()
-        assert checker.failures == 0, stderrw.getvalue()
-        assert checker.n_checked == 7
+        assert runner.failures == 0, stderrw.getvalue()
+        assert runner.n_checked == 7
         assert not env.cow_mode
         for tname in ["T1", "T2", "T3", "T4"]:
             wk = env.declarations[Name.simple(tname)].kind
@@ -1330,21 +1329,23 @@ class TestShortOptionsAndJobs(object):
             type=use_type, value=use_val, hint=HINT_ABBREV,
         )
         env = Environment.having([id_decl, use_decl])
-        env.cow_mode = True
+        prev_cow = env.set_cow_mode(True)
+        try:
+            # Ensure every Expr starts with _cache == 0
+            all_exprs = [
+                sort_u, id_type, id_type.body, id_val, id_val.body,
+                id_prop, PROP, shared, body, body.type, body.body,
+                use_type, use_val,
+            ]
+            for e in all_exprs:
+                e._cache = 0
 
-        # Ensure every Expr starts with _cache == 0
-        all_exprs = [
-            sort_u, id_type, id_type.body, id_val, id_val.body,
-            id_prop, PROP, shared, body, body.type, body.body,
-            use_type, use_val,
-        ]
-        for e in all_exprs:
-            e._cache = 0
-
-        res1 = env.type_check_one(id_decl)
-        res2 = env.type_check_one(use_decl)
-        assert res1.error is None
-        assert res2.error is None
-        for e in all_exprs:
-            assert e._cache == 0, "cow_mode wrote _cache on %r" % (e,)
-        reset_spare()
+            res1 = env.type_check_one(id_decl)
+            res2 = env.type_check_one(use_decl)
+            assert res1.error is None
+            assert res2.error is None
+            for e in all_exprs:
+                assert e._cache == 0, "cow_mode wrote _cache on %r" % (e,)
+        finally:
+            env.restore_cow_mode(prev_cow)
+            reset_spare()

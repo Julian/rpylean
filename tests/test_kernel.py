@@ -5,18 +5,16 @@ and `KernelChecker` lifecycle, inference, reduction, and definitional equality.
 
 import pytest
 
-from rpylean.kernel import (
+from rpylean._kernel._ll import (
     KIND_APP,
     KIND_FORALL,
     KIND_LAMBDA,
     KIND_LET,
     KIND_PROJ,
-    IntMap,
-    PairMap,
     SubstMemo,
-    ExprArena,
-    is_leaf,
 )
+from rpylean._rlib.rrawmap import IntMap, PairMap
+from rpylean.kernel import ExprArena, is_leaf
 from rpylean.objects import (
     LEVEL_ONE,
     LEVEL_ZERO,
@@ -76,7 +74,7 @@ class TestIntMap(object):
         m.free()
 
     def test_context_managers_free_on_exception(self):
-        from rpylean.kernel import IntSet, U32Map
+        from rpylean._rlib.rrawmap import IntSet, U32Map
 
         for cls in (IntMap, IntSet, PairMap, U32Map, SubstMemo):
             with pytest.raises(RuntimeError):
@@ -435,7 +433,7 @@ class TestImportConstTerm(object):
 
 class TestU32Map(object):
     def test_basic_grow_clear_and_overflow(self):
-        from rpylean.kernel import U32Map
+        from rpylean._rlib.rrawmap import U32Map
         with U32Map(capacity=4, keep_cap=8) as m:
             for k in range(1, 100):
                 m.set(k, k * 3)
@@ -643,7 +641,7 @@ class TestU32Map(object):
                 store.unapp_pop(mark)
 
     def test_recursive_rec_rule_simple_minor(self):
-        from rpylean._analyses import simple_minor
+        from rpylean._env._analyses import simple_minor
         from rpylean.objects import RecRule, BVar, Lambda, LEVEL_ZERO
         u = Name.simple("u")
         v = Name.simple("v")
@@ -890,7 +888,7 @@ class TestJointCheckAndInferExpected(object):
             NotYetDeclared,
             UnsafeReference,
         )
-        from rpylean.kernel import M_CHECKED_GEN, MEMO_SLOTS, _CHECKED_PERM, rec_index, _s32
+        from rpylean._kernel._ll import M_CHECKED_GEN, MEMO_SLOTS, _CHECKED_PERM, rec_index, _s32
         from rpylean.objects import (
             SAFETY_SAFE,
             SAFETY_UNSAFE,
@@ -962,7 +960,7 @@ class TestJointCheckAndInferExpected(object):
 
         # Safe cohort reuse & _CHECKED_PERM preservation across check_gen bump
         assert env.type_check_one(d3, measure=False).error is None
-        from rpylean.kernel import _SPARE
+        from rpylean._kernel._checker import _SPARE
         m = _SPARE.checker
         assert m is not None
         g_after_d3 = m.check_gen
@@ -1258,7 +1256,7 @@ class TestJointCheckAndInferExpected(object):
             assert m.try_proj(p_wrap, False) == h_a
 
     def test_static_prop_mask_soundness_and_plans(self):
-        from rpylean._analyses import _PROP_MASK_DONE
+        from rpylean._env._analyses import _PROP_MASK_DONE
         from rpylean.environment import Environment
 
         u_name = Name.simple("u")
@@ -1525,7 +1523,7 @@ class TestJointCheckAndInferExpected(object):
 
     def test_infer_app_unchecked_strips_forall_domains(self):
         from rpylean.environment import Environment
-        from rpylean.kernel import _s32, leaf_index
+        from rpylean._kernel._ll import _s32, leaf_index
         from rpylean.exceptions import NotAFunction, TypeMismatch
         from rpylean.objects import Const
 
@@ -1656,7 +1654,7 @@ class TestJointCheckAndInferExpected(object):
 
     def test_check_value_joint_ast_skips_bvar_records_and_reuses_top_fvars(self):
         from rpylean.environment import Environment
-        from rpylean.kernel import KIND_FORALL, KIND_LAMBDA
+        from rpylean._kernel._ll import KIND_FORALL, KIND_LAMBDA
         from rpylean.exceptions import TypeMismatch, UnsafeReference
         from rpylean.objects import (
             SAFETY_SAFE,
@@ -1759,7 +1757,7 @@ class TestJointCheckAndInferExpected(object):
         res_bad = env.type_check_one(d_safe_bad, measure=False)
         assert isinstance(res_bad.error, UnsafeReference)
         assert env.type_check_one(d_safe_ok1, measure=False).error is None
-        from rpylean.kernel import _SPARE
+        from rpylean._kernel._checker import _SPARE
         recs_after_1 = _SPARE.checker.arena.nrecs
         assert env.type_check_one(d_safe_ok2, measure=False).error is None
         # Second declaration with identical prefix & body allocates ZERO new records!
@@ -1962,7 +1960,7 @@ class TestJointCheckAndInferExpected(object):
             assert m.try_proj(pl1, False) == store.import_expr(dead_let.app(A))
 
             # 7. Self-recursive cycle terminates cleanly with _NO_CTOR_BODY (m == -1).
-            from rpylean._analyses import init_ctor_body
+            from rpylean._env._analyses import init_ctor_body
             assert init_ctor_body(cyc.kind, m.declarations).m == -1
 
     def test_infer_app_const_ast_skips_domain_imports_and_checks_soundly(self):
@@ -1974,7 +1972,7 @@ class TestJointCheckAndInferExpected(object):
             TypeMismatch,
             UnsafeReference,
         )
-        from rpylean.kernel import (
+        from rpylean._kernel._ll import (
             KIND_FORALL, _LEAF_INFER_PROMOTE, _LEAF_INFER_SEEN, _s32, leaf_index,
         )
         from rpylean.objects import (
@@ -2065,7 +2063,7 @@ class TestJointCheckAndInferExpected(object):
             assert _s32(store.leaf_infer[leaf_index(pf_head)]) == _LEAF_INFER_SEEN
             # Applications 2..6 stay on AST-direct; the 7th promotes `leaf_infer`
             # to a real imported handle (`0 < li < _LEAF_INFER_SEEN`).
-            from rpylean.kernel import M_CHECKED_GEN, M_INFER, MEMO_SLOTS, _u32, rec_index
+            from rpylean._kernel._ll import M_CHECKED_GEN, M_INFER, MEMO_SLOTS, _u32, rec_index
             expected_my = store.import_expr(
                 res_decl.const([LEVEL_ZERO]).app(NAT, a_my.const()),
             )
@@ -2117,7 +2115,7 @@ class TestJointCheckAndInferExpected(object):
 
     def test_import_const_subst_buf_and_adaptive_one_shot_unfold(self):
         from rpylean.environment import Environment
-        from rpylean.kernel import _DB_SEEN_TAG, _LEAF_INFER_SEEN, leaf_index
+        from rpylean._kernel._ll import _DB_SEEN_TAG, _LEAF_INFER_SEEN, leaf_index
 
         u_n = Name.simple("u")
         u_l = u_n.as_level_param()
@@ -2244,7 +2242,7 @@ class TestJointCheckAndInferExpected(object):
     def test_cases_on_direct_iota_fusion(self):
         from rpython.rlib.rbigint import rbigint
         from rpylean.environment import Environment
-        from rpylean.kernel import _LF_CASES, leaf_index
+        from rpylean._kernel._ll import _LF_CASES, leaf_index
 
         b3 = BVar(3)
         nat_n = NAT.name
@@ -2368,7 +2366,7 @@ class TestJointCheckAndInferExpected(object):
 
     def test_anon_fvar_leaf_avoids_alloc_and_exports_distinct(self):
         from rpylean.environment import Environment
-        from rpylean.kernel import _ANON_FVAR, leaf_index
+        from rpylean._kernel._ll import _ANON_FVAR, leaf_index
         from rpylean.objects import FVar
 
         env = Environment.having([NAT.name.axiom(type=TYPE)])
@@ -2698,7 +2696,8 @@ class TestKernelCheckerLifecycle(object):
 
     def test_pooled_session_rebind_and_unbind(self):
         from rpylean.environment import Environment
-        from rpylean.kernel import KernelChecker, _SPARE, reset_spare
+        from rpylean._kernel._checker import _SPARE
+        from rpylean.kernel import KernelChecker, reset_spare
 
         d1 = Name.simple("d1").definition(type=TYPE, value=PROP)
         u_name = Name.simple("u")
@@ -2760,7 +2759,8 @@ class TestKernelCheckerLifecycle(object):
 
     def test_nested_checker_overflow_frees_raw_memory(self):
         from rpylean.environment import Environment
-        from rpylean.kernel import _SPARE, reset_spare
+        from rpylean._kernel._checker import _SPARE
+        from rpylean.kernel import reset_spare
 
         env = Environment.having([])
         reset_spare()
@@ -2799,7 +2799,7 @@ class TestKernelCheckerLifecycle(object):
             assert arena._cow_mode is False
 
     def test_scalar_vm_lazy_init_and_boundary_methods(self):
-        from rpylean._scalar_vm import ScalarVM
+        from rpylean._scalar._vm import ScalarVM
         from rpylean.environment import Environment
         from rpylean.objects import NAT_ADD
 
@@ -2811,10 +2811,20 @@ class TestKernelCheckerLifecycle(object):
             ),
         ])
         assert env._scalar_vm is None
+        # Direct lazy initialization on a fresh Environment.
+        vm0 = env.scalar_vm()
+        assert isinstance(vm0, ScalarVM)
+        assert vm0.code_cache.declarations is env.declarations
+        assert env.scalar_vm() is vm0
+        # Clearing the cache (as on MemoryExceeded) lazily recreates a new VM.
+        env._scalar_vm = None
         expr = NAT_ADD.app(LitNat.int(3), LitNat.int(4))
         with env.checker() as kc:
             assert syntactic_eq(kc.eval_scalar_expr(expr), LitNat.int(7))
-            assert isinstance(env._scalar_vm, ScalarVM)
+            vm = env.scalar_vm()
+            assert isinstance(vm, ScalarVM)
+            assert vm is not vm0
+            assert env.scalar_vm() is vm
             assert kc.def_eq_expr(expr, LitNat.int(7))
             assert syntactic_eq(kc.whnf_expr(expr), LitNat.int(7))
             assert syntactic_eq(kc.infer_expr(LitNat.int(7)), NAT)

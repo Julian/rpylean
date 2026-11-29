@@ -2,10 +2,10 @@ from textwrap import dedent
 
 import pytest
 
-from rpylean._lookup import Resolver, get_resolver, using_resolver
-from rpylean._tokens import FORMAT_PLAIN, MESSAGE
-from rpylean._tracer import StreamTracer
-from rpylean.environment import CheckResult, Environment
+from rpylean._display._tokens import FORMAT_PLAIN, MESSAGE
+from rpylean._display._tracer import StreamTracer
+from rpylean._env._lookup import get_resolver
+from rpylean.environment import CheckResult, Environment, Resolver, using_resolver
 from rpylean.exceptions import (
     AlreadyDeclared,
     DuplicateLevels,
@@ -22,7 +22,6 @@ from rpylean.exceptions import (
     NotASort,
     NotYetDeclared,
     TypeMismatch,
-    UniverseTooHigh,
     UnsafeReference,
 )
 from rpylean.objects import (
@@ -1899,7 +1898,7 @@ class TestPublicDeclarations(object):
 
 class TestInvalidDeclarationBudget(object):
     def test_tokens_renders_diagnostic_once_and_resets_budget(self):
-        from rpylean._format import _RENDER_BUDGET
+        from rpylean._display._format import _RENDER_BUDGET
 
         bad = Name.simple("bad").axiom(type=Name.simple("Missing").const())
         calls = []
@@ -1917,7 +1916,7 @@ class TestInvalidDeclarationBudget(object):
         assert "Missing" in FORMAT_PLAIN(tokens)
 
     def test_budget_resets_on_exception(self):
-        from rpylean._format import _RENDER_BUDGET
+        from rpylean._display._format import _RENDER_BUDGET
 
         bad = Name.simple("bad").axiom(type=PROP)
 
@@ -2125,7 +2124,8 @@ class TestEnvironmentAPI(object):
         assert urecs[0].group == -1
 
     def test_checker_exit_resets_warm_checker_on_exception(self):
-        from rpylean.kernel import _SPARE, reset_spare
+        from rpylean._kernel._checker import _SPARE
+        from rpylean.kernel import reset_spare
 
         d = Name.simple("warm_decl").definition(type=TYPE, value=PROP)
         env = Environment.having([d])
@@ -2139,11 +2139,11 @@ class TestEnvironmentAPI(object):
 
 
 class TestInductiveDagMemos(object):
-    """Intrusive `_cache` DAG memos in `rpylean._inductive`: simultaneous
+    """Intrusive `_cache` DAG memos in `rpylean._env._inductive`: simultaneous
     multi-instantiation, multi-depth sharing, and multi-partner `alpha_eq`."""
 
     def test_instantiate_multi_dag_and_multi_depth_collision(self):
-        from rpylean._inductive import (
+        from rpylean._env._inductive import (
             _instantiate_dag,
             _instantiate_multi_dag,
             _mk_pi,
@@ -2174,7 +2174,7 @@ class TestInductiveDagMemos(object):
         assert alpha_eq(pi_combined, pi_nested)
 
     def test_alpha_eq_multi_partner_overflow(self):
-        from rpylean._inductive import alpha_eq
+        from rpylean._env._inductive import alpha_eq
 
         f = Name.simple("f").const()
         lam_a = fun(x.binder(type=NAT))(BVar(0))
@@ -2280,19 +2280,19 @@ class TestP0CrashFixes(object):
         assert subst == fv.app(PROP)
 
     def test_inductive_cache_isolated_per_environment(self):
-        from rpylean._inductive import recursors_of
+        from rpylean._env._inductive import recursors_of
 
         T_name = Name.simple("Solo")
         c = T_name.child("mk").constructor(type=T_name.const())
         ind = T_name.structure(type=PROP, constructor=c)
         env1 = Environment.having([ind])
         env2 = Environment.having([ind])
-        with env1.checker(ind) as tc1, env2.checker(ind) as tc2:
-            s1 = recursors_of(ind, tc1)
-            assert env1._inductive_cache_first is ind
-            assert env2._inductive_cache_first is None
-            s2 = recursors_of(ind, tc2)
-            assert env2._inductive_cache_first is ind
+        with env1.checker(ind) as kc1, env2.checker(ind) as kc2:
+            s1 = recursors_of(ind, kc1)
+            assert env1.cached_recursors(ind) is s1
+            assert env2.cached_recursors(ind) is None
+            s2 = recursors_of(ind, kc2)
+            assert env2.cached_recursors(ind) is s2
             assert s1 is not s2
 
 
@@ -2420,7 +2420,7 @@ class TestWaveA1SoundnessHardening(object):
 
     def test_huge_proj_field_index_does_not_oom_in_ctor_body(self):
         """Out-of-bounds huge `Proj.field_index` must not allocate huge lists in `_CtorBody`."""
-        from rpylean._analyses import init_ctor_body
+        from rpylean._env._analyses import init_ctor_body
         Box = Name.simple("Box")
         box_mk = Box.child("mk").constructor(type=arrow(NAT, Box.const()))
         box_decl = Box.structure(type=TYPE, constructor=box_mk)
@@ -2626,7 +2626,7 @@ class TestWaveB2Fixes(object):
         assert "diagnostic truncated" in str(exc_info.value)
 
     def test_render_budget_restores_previous_value(self):
-        from rpylean._format import _RENDER_BUDGET
+        from rpylean._display._format import _RENDER_BUDGET
         from rpylean.exceptions import DeepRecursion, _render_budgeted
 
         _RENDER_BUDGET.remaining = 42
@@ -2690,7 +2690,7 @@ class TestWaveB2Fixes(object):
         assert tracer._arg_marks == []
 
     def test_init_ctor_body_no_depth_poisoning(self):
-        from rpylean._analyses import init_ctor_body
+        from rpylean._env._analyses import init_ctor_body
 
         Box = Name.simple("Box")
         box_mk = Box.child("mk").constructor(type=arrow(NAT, Box.const()))

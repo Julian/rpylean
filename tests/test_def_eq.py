@@ -5,7 +5,7 @@ Tests for definitional equality of Lean objects.
 
 import pytest
 
-from rpylean._tokens import BufferTokenWriter
+from rpylean._display._tokens import BufferTokenWriter
 from rpylean.environment import Environment, StreamTracer
 from rpylean.objects import (
     LEVEL_ONE,

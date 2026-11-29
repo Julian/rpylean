@@ -2,7 +2,7 @@ from __future__ import print_function
 
 from StringIO import StringIO
 
-from rpylean._tokens import (
+from rpylean._display._tokens import (
     BufferTokenWriter,
     DEFAULT_THEME,
     Diagnostic,
@@ -130,7 +130,7 @@ class TestFormatWith(object):
         assert "^" in d.format_with(FORMAT_COLOR)
 
     def test_color_multiline_message_and_tokens_no_split_ansi(self):
-        from rpylean._tokens import MESSAGE
+        from rpylean._display._tokens import MESSAGE
 
         tokens = [SORT.emit("A\nB"), PLAIN.emit(" "), SORT.emit("Type")]
         msg = [MESSAGE.emit("\nhas type\n  "), SORT.emit("Prop")]

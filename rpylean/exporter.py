@@ -69,11 +69,11 @@ from rpylean.objects import (
     Recursor,
     Sort,
     Theorem,
-    _expr_id_hash,
-    _expr_is,
+    expr_id_dict,
     name_dict,
     syntactic_eq,
 )
+from rpylean import __version__ as _RPYLEAN_VERSION
 
 
 EXPORT_VERSION = "3.1.0"
@@ -104,7 +104,7 @@ def _expr_dict():
 def _collect_consts_into(expr, out, seen):
     """Append every `Const` name (and `Proj.struct_name`) reachable from
     ``expr`` into ``out``, using ``seen`` (a name-keyed dict) to dedup."""
-    visited = r_dict(_expr_is, _expr_id_hash)
+    visited = expr_id_dict()
     stack = [expr]
     while stack:
         cur = stack.pop()
@@ -130,12 +130,6 @@ def _collect_consts_into(expr, out, seen):
                 seen[cur.struct_name] = True
                 out.append(cur.struct_name)
             stack.append(cur.struct_expr)
-
-
-try:
-    from rpylean._version import __version__ as _RPYLEAN_VERSION
-except ImportError:
-    _RPYLEAN_VERSION = "unknown"
 
 
 def _meta_line(lean_version, lean_githash):

@@ -5,9 +5,9 @@ equality mixin and factory for `KernelChecker`.
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
-from rpylean._analyses import init_ctor_body
-from rpylean._scalar_vm import eval_closed_scalar
-from rpylean._lookup import constructor_decls, find_decl
+from rpylean._env._analyses import init_ctor_body
+from rpylean._env._lookup import constructor_decls
+from rpylean._scalar._vm import eval_closed_scalar
 from rpylean.objects import (
     HINT_ABBREV,
     Const,

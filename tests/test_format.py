@@ -4,9 +4,9 @@ The Wadler-style ``Format`` document algebra and its renderer.
 
 import pytest
 
-from rpylean import _format
-from rpylean._format import pretty
-from rpylean._tokens import FORMAT_PLAIN, NO_SPAN, PLAIN, KEYWORD, PUNCT
+from rpylean._display import _format
+from rpylean._display._format import pretty
+from rpylean._display._tokens import FORMAT_PLAIN, NO_SPAN, PLAIN, KEYWORD, PUNCT
 
 
 def t(s, token=PLAIN):

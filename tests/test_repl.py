@@ -7,11 +7,11 @@ from textwrap import dedent
 
 import pytest
 
+from rpylean._display._tokens import BufferTokenWriter
 from rpylean._rlib.rlineedit import _bare_prompt, _marked_prompt
-from rpylean._tokens import BufferTokenWriter
 from rpylean.environment import Environment
 from rpylean.objects import NAT, Name
-from rpylean.repl import _Quit, _matching_completions, dispatch
+from rpylean.repl import Quit, _matching_completions, dispatch
 
 
 def _writers():
@@ -67,9 +67,9 @@ class TestDispatch(object):
         assert out.getvalue() == ""
 
     def test_quit_raises_quit_with_success(self):
-        """``exit``/``quit`` unwinds the loop via ``_Quit`` with exit code 0."""
+        """``exit``/``quit`` unwinds the loop via ``Quit`` with exit code 0."""
         out, err = _writers()
-        with pytest.raises(_Quit) as exc:
+        with pytest.raises(Quit) as exc:
             dispatch(Environment.EMPTY, "exit", BytesIO(), out, err)
         assert exc.value.exit_code == 0
 

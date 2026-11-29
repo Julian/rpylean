@@ -18,7 +18,7 @@ constructors. Members found this way get the recursors `T.rec_1`,
 
 from rpython.rlib.objectmodel import r_dict
 
-from rpylean._lookup import _decl_visible, find_decl, get_decl
+from rpylean._env._lookup import _decl_visible, find_decl, get_decl
 from rpylean.exceptions import (
     UnknownDeclaration,
     ConstructorFieldCountMismatch,
@@ -31,9 +31,6 @@ from rpylean.exceptions import (
 from rpylean.objects import (
     Binder,
     Name,
-    STAGE_ALL,
-    STAGE_IND_ONLY,
-    STAGE_PRE_BLOCK,
     App,
     BVar,
     Const,
@@ -52,18 +49,20 @@ from rpylean.objects import (
     LEVEL_ZERO,
     _COW_FLAG,
     _DepthMemo,
-    _bind_fvars_prefix,
-    _expr_id_hash,
-    _expr_is,
     _mk_binders,
     _mk_bvar,
-    _mk_forall,
-    _mk_lambda,
     _next_cache_gen,
+    expr_id_dict,
     forall_fvars,
     name_dict,
     syntactic_eq,
 )
+
+
+#: How much of an inductive block is already in scope during a check.
+STAGE_ALL = 0
+STAGE_PRE_BLOCK = 1
+STAGE_IND_ONLY = 2
 
 
 _OPT_PARAM = Name.simple("optParam")
@@ -503,15 +502,15 @@ _NESTED_SEEN = 8
 
 class _Block(object):
     _attrs_ = [
-        'tc', 'env', 'first', 'first_kind', 'num_params', 'unsafe',
+        'checker', 'env', 'first', 'first_kind', 'num_params', 'unsafe',
         'level_names', 'levels', 'params', 'members', 'num_declared',
         'result_level', 'elim_name', 'elim_level', '_occ_gen',
         'block_min_index', 'stage',
     ]
 
-    def __init__(self, first, tc):
-        self.tc = tc
-        self.env = tc.env
+    def __init__(self, first, checker):
+        self.checker = checker
+        self.env = checker.env
         self.first = first
         kind = first.kind
         assert isinstance(kind, Inductive)
@@ -601,10 +600,10 @@ class _Block(object):
         gen = self._occ_gen
         if gen > 0:
             return self._has_occurrence_gen(expr, gen)
-        return self._has_occurrence_memo(expr, r_dict(_expr_is, _expr_id_hash))
+        return self._has_occurrence_memo(expr, expr_id_dict())
 
     def collect_members(self):
-        declarations = self.tc.declarations
+        declarations = self.checker.declarations
         all = self.first_kind.all
         if not all or not all[0].syntactic_eq(self.first.name):
             raise self.fail("the block does not begin with its first type")
@@ -648,13 +647,13 @@ class _Block(object):
             )
         self.num_declared = len(self.members)
 
-        tc = self.tc
-        prev_block = tc.stage_block
-        prev_levels = tc.allowed_levels
+        checker = self.checker
+        prev_block = checker.stage_block
+        prev_levels = checker.allowed_levels
         prev_stage = self.stage
         self.stage = STAGE_PRE_BLOCK
-        tc.stage_block = self
-        tc.allowed_levels = self.level_names
+        checker.stage_block = self
+        checker.allowed_levels = self.level_names
         try:
             for i in range(self.num_declared):
                 decl_type = self.members[i].decl.type
@@ -663,13 +662,13 @@ class _Block(object):
                         "the type of an inductive may not mention the "
                         "types being declared",
                     )
-                err = tc.ensure_sort_expr(decl_type)
+                err = checker.ensure_sort_expr(decl_type)
                 if err is not None:
                     raise err
         finally:
             self.stage = prev_stage
-            tc.allowed_levels = prev_levels
-            tc.stage_block = prev_block
+            checker.allowed_levels = prev_levels
+            checker.stage_block = prev_block
 
         cur = self.first.type
         pending = []
@@ -678,7 +677,7 @@ class _Block(object):
                 if pending:
                     cur = _instantiate_multi_dag(cur, pending)
                     del pending[:]
-                cur = self.tc.whnf_expr(cur)
+                cur = self.checker.whnf_expr(cur)
             if not isinstance(cur, ForAll):
                 raise self.fail("the type has fewer binders than parameters")
             binder = cur.get_binder()
@@ -788,11 +787,11 @@ class _Block(object):
                 if declared:
                     self.check_uniform_occurrences(
                         type, ctor_decl.type,
-                        None if occ_gen > 0 else r_dict(_expr_is, _expr_id_hash),
+                        None if occ_gen > 0 else expr_id_dict(),
                     )
                 self.find_nested(
                     type,
-                    None if occ_gen > 0 else r_dict(_expr_is, _expr_id_hash),
+                    None if occ_gen > 0 else expr_id_dict(),
                 )
                 member.ctors.append(_Ctor(ctor_decl, member.levels, type))
             qhead += 1
@@ -878,7 +877,7 @@ class _Block(object):
             return False
         if self.is_declared_name(head.name):
             return False
-        decl = find_decl(self.tc.declarations, head.name)
+        decl = find_decl(self.checker.declarations, head.name)
         if decl is None:
             return False
         if self.block_min_index >= 0 and decl.index >= self.block_min_index:
@@ -911,7 +910,7 @@ class _Block(object):
                 "%s occurs at the wrong number of universe levels"
                 % head.name.str(),
             )
-        declarations = self.tc.declarations
+        declarations = self.checker.declarations
         for name in kind.all:
             sibling = get_decl(declarations, name)
             if not isinstance(sibling.kind, Inductive):
@@ -986,7 +985,7 @@ class _Block(object):
                     if pending:
                         cur = _instantiate_multi_dag(cur, pending)
                         del pending[:]
-                    cur = self.tc.whnf_expr(cur)
+                    cur = self.checker.whnf_expr(cur)
                 if not isinstance(cur, ForAll):
                     raise self.fail(
                         "%s has fewer binders than parameters"
@@ -998,9 +997,9 @@ class _Block(object):
                         _instantiate_multi_dag(cur.type, pending)
                         if pending else cur.type
                     )
-                    if not self.tc.def_eq_expr(
+                    if not self.checker.def_eq_expr(
                         _consume_type_annotations(
-                            dom, self.tc.declarations, self.first,
+                            dom, self.checker.declarations, self.first,
                         ),
                         arg.binder.type,
                     ):
@@ -1010,13 +1009,13 @@ class _Block(object):
                 pending.append(arg)
                 cur = cur.body
             type = _instantiate_multi_dag(cur, pending) if pending else cur
-            type = self.tc.whnf_expr(type)
+            type = self.checker.whnf_expr(type)
             while isinstance(type, ForAll):
                 index = _local_for(
-                    type.get_binder(), self.tc.declarations, self.first,
+                    type.get_binder(), self.checker.declarations, self.first,
                 )
                 member.indices.append(index)
-                type = self.tc.whnf_expr(_instantiate_dag(type.body, index))
+                type = self.checker.whnf_expr(_instantiate_dag(type.body, index))
             if not isinstance(type, Sort):
                 raise self.fail(
                     "%s is not a family of types" % member.name.str(),
@@ -1048,7 +1047,7 @@ class _Block(object):
     # -- the constructors ---------------------------------------------
 
     def check_constructors(self):
-        tc = self.tc
+        checker = self.checker
         recursive = False
         for i in range(len(self.members)):
             member = self.members[i]
@@ -1078,7 +1077,7 @@ class _Block(object):
                     if field_type is not binder.type:
                         binder = binder.with_type(field_type)
                     field = _local_for(
-                        binder, self.tc.declarations, self.first,
+                        binder, self.checker.declarations, self.first,
                     )
                     fields.append(field)
                     if self.has_occurrence(field_type):
@@ -1105,20 +1104,20 @@ class _Block(object):
                         % (ctor.name.str(), member.name.str()),
                     )
                 if declared:
-                    prev_block = tc.stage_block
-                    prev_levels = tc.allowed_levels
+                    prev_block = checker.stage_block
+                    prev_levels = checker.allowed_levels
                     prev_stage = self.stage
                     self.stage = STAGE_IND_ONLY
-                    tc.stage_block = self
-                    tc.allowed_levels = self.level_names
+                    checker.stage_block = self
+                    checker.allowed_levels = self.level_names
                     try:
-                        err = tc.ensure_sort_expr(ctor.decl.type)
+                        err = checker.ensure_sort_expr(ctor.decl.type)
                         if err is not None:
                             raise err
                         if not self.result_level.eq(LEVEL_ZERO):
                             for field in ctor.fields:
                                 assert isinstance(field, FVar)
-                                f_sort = tc.infer_sort_expr(field.binder.type)
+                                f_sort = checker.infer_sort_expr(field.binder.type)
                                 if f_sort is None:
                                     raise self.fail(
                                         "a field of %s is not a type"
@@ -1133,8 +1132,8 @@ class _Block(object):
                                     )
                     finally:
                         self.stage = prev_stage
-                        tc.allowed_levels = prev_levels
-                        tc.stage_block = prev_block
+                        checker.allowed_levels = prev_levels
+                        checker.stage_block = prev_block
                 _, args = _args_of(type)
                 ctor.result_indices = _drop(args, len(member.args))
         for i in range(self.num_declared):
@@ -1149,9 +1148,9 @@ class _Block(object):
         A field mentioning the block must mention it strictly
         positively; a field which ends in a member is a recursive one.
         """
-        tc = self.tc
+        checker = self.checker
         xs = []
-        type = tc.whnf_expr(type)
+        type = checker.whnf_expr(type)
         while self.has_occurrence(type):
             if isinstance(type, ForAll):
                 if self.has_occurrence(type.type) and not self.unsafe:
@@ -1165,10 +1164,10 @@ class _Block(object):
                         "the types being declared" % (number, ctor.name.str()),
                     )
                 x = _local_for(
-                    type.get_binder(), self.tc.declarations, self.first,
+                    type.get_binder(), self.checker.declarations, self.first,
                 )
                 xs.append(x)
-                type = tc.whnf_expr(_instantiate_dag(type.body, x))
+                type = checker.whnf_expr(_instantiate_dag(type.body, x))
                 continue
             index = self.valid_app(type)
             if index < 0:
@@ -1213,10 +1212,10 @@ class _Block(object):
         if len(ctors) == 0:
             return False
         ctor = ctors[0]
-        tc = self.tc
+        checker = self.checker
         for field in ctor.fields:
             assert isinstance(field, FVar)
-            sort = tc.infer_sort_expr(field.binder.type)
+            sort = checker.infer_sort_expr(field.binder.type)
             if sort is None:
                 raise self.fail(
                     "a field of %s is not a type" % ctor.name.str(),
@@ -1328,7 +1327,7 @@ class _Block(object):
                 rules.append(RecRule(ctor.name, len(ctor.fields), rhs))
                 minor_index += 1
 
-            existing = find_decl(self.tc.declarations, member.rec_name)
+            existing = find_decl(self.checker.declarations, member.rec_name)
             if existing is not None:
                 ek = existing.kind
                 if (not isinstance(ek, Recursor)
@@ -1353,12 +1352,12 @@ class _Block(object):
         return specs
 
 
-def generate(first, tc):
+def generate(first, checker):
     """
     The recursors of the block whose first type is the declaration
     ``first``, or a `InvalidInductive` raised if it can have none.
     """
-    block = _Block(first, tc)
+    block = _Block(first, checker)
     block.collect_members()
     block.check_types()
     block.check_constructors()
@@ -1366,20 +1365,20 @@ def generate(first, tc):
     return block.recursors()
 
 
-def recursors_of(first, tc):
-    """`generate`, remembering the last block checked in ``tc.env``."""
-    env = tc.env
-    if env._inductive_cache_first is not first:
-        specs = generate(first, tc)
-        env._inductive_cache_first = first
-        env._inductive_cache_specs = specs
-    return env._inductive_cache_specs
+def recursors_of(first, checker):
+    """`generate`, remembering the last block checked in ``checker.env``."""
+    env = checker.env
+    specs = env.cached_recursors(first)
+    if specs is None:
+        specs = generate(first, checker)
+        env.cache_recursors(first, specs)
+    return specs
 
 
-def check_inductive(kind, type, tc):
+def check_inductive(kind, type, checker):
     """Type-check an `Inductive` declaration kind."""
-    decls = tc.declarations
-    if tc.decl is not None and not kind.name.syntactic_eq(tc.decl.name):
+    decls = checker.declarations
+    if checker.decl is not None and not kind.name.syntactic_eq(checker.decl.name):
         return InvalidInductive(
             decls,
             "%s does not match its declaration name" % kind.name.str(),
@@ -1397,7 +1396,7 @@ def check_inductive(kind, type, tc):
             "%s is not listed in its own block" % kind.name.str(),
         )
     first = find_decl(decls, kind.all[0])
-    if first is None or not _decl_visible(tc.decl, first):
+    if first is None or not _decl_visible(checker.decl, first):
         return InvalidInductive(
             decls,
             "%s is not declared" % kind.all[0].str(),
@@ -1413,26 +1412,28 @@ def check_inductive(kind, type, tc):
             decls,
             "%s disagrees with its block" % kind.name.str(),
         )
-    if tc.decl is not None and tc.decl.safety != first.safety:
+    if checker.decl is not None and checker.decl.safety != first.safety:
         return InvalidInductive(
             decls,
             "%s differs in safety from its block" % kind.name.str(),
         )
-    if tc.decl is not None and first.group >= 0 and tc.decl.group != first.group:
+    if (checker.decl is not None
+            and first.group >= 0
+            and checker.decl.group != first.group):
         return InvalidInductive(
             decls,
             "%s does not belong to %s's block"
             % (kind.name.str(), kind.all[0].str()),
         )
-    recursors_of(first, tc)
+    recursors_of(first, checker)
     return None
 
 
-def check_constructor(kind, type, tc):
+def check_constructor(kind, type, checker):
     """Type-check a `Constructor` declaration kind."""
-    decls = tc.declarations
+    decls = checker.declarations
     ind_decl = find_decl(decls, kind.induct)
-    if ind_decl is None or not _decl_visible(tc.decl, ind_decl):
+    if ind_decl is None or not _decl_visible(checker.decl, ind_decl):
         return InvalidConstructorResult(decls, type)
     ind_kind = ind_decl.kind
     if not isinstance(ind_kind, Inductive):
@@ -1440,28 +1441,30 @@ def check_constructor(kind, type, tc):
     if not ind_kind.all:
         return InvalidInductive(decls, "inductive block is empty")
     first = find_decl(decls, ind_kind.all[0])
-    if first is None or not _decl_visible(tc.decl, first):
+    if first is None or not _decl_visible(checker.decl, first):
         return InvalidConstructorResult(decls, type)
     first_kind = first.kind
     if not isinstance(first_kind, Inductive) or not _names_eq(first_kind.all, ind_kind.all):
         return InvalidConstructorResult(decls, type)
-    if tc.decl is not None and first.group >= 0 and tc.decl.group != first.group:
+    if (checker.decl is not None
+            and first.group >= 0
+            and checker.decl.group != first.group):
         return InvalidConstructorResult(decls, type)
     for i in range(len(ind_kind.ctor_names)):
-        if ind_kind.ctor_names[i].syntactic_eq(tc.decl.name):
+        if ind_kind.ctor_names[i].syntactic_eq(checker.decl.name):
             if kind.cidx != i:
                 return InvalidInductive(
                     decls,
                     "%s has constructor index %d, expected %d"
-                    % (tc.decl.name.str(), kind.cidx, i),
+                    % (checker.decl.name.str(), kind.cidx, i),
                 )
             return None
     return InvalidConstructorResult(decls, type)
 
 
-def check_recursor(kind, type, tc):
+def check_recursor(kind, type, checker):
     """Type-check a `Recursor` declaration kind."""
-    decls = tc.declarations
+    decls = checker.declarations
     if not kind.all:
         return InvalidRecursorRule(
             decls, "recursor targets no inductive types",
@@ -1474,7 +1477,7 @@ def check_recursor(kind, type, tc):
             "recursor refers to %s which is not declared"
             % kind.all[0].str(),
         )
-    if not _decl_visible(tc.decl, first):
+    if not _decl_visible(checker.decl, first):
         return InvalidRecursorRule(
             decls,
             "recursor refers to %s which is not declared"
@@ -1487,7 +1490,7 @@ def check_recursor(kind, type, tc):
             "recursor refers to %s which is not an inductive"
             % kind.all[0].str(),
         )
-    if tc.decl.safety != first.safety:
+    if checker.decl.safety != first.safety:
         return InvalidRecursorRule(
             decls, "recursor and inductive differ in safety",
         )
@@ -1495,24 +1498,24 @@ def check_recursor(kind, type, tc):
         return InvalidRecursorRule(
             decls, "recursor and inductive disagree on their block",
         )
-    if first.group >= 0 and tc.decl.group != first.group:
+    if first.group >= 0 and checker.decl.group != first.group:
         return InvalidRecursorRule(
             decls,
             "recursor %s is not in %s's inductive block"
-            % (tc.decl.name.str(), kind.all[0].str()),
+            % (checker.decl.name.str(), kind.all[0].str()),
         )
 
-    specs = recursors_of(first, tc)
+    specs = recursors_of(first, checker)
     spec = None
     for each in specs:
-        if each.name.syntactic_eq(tc.decl.name):
+        if each.name.syntactic_eq(checker.decl.name):
             spec = each
             break
     if spec is None:
         return InvalidRecursorRule(
             decls,
             "recursor %s is not a name the kernel generates for %s"
-            % (tc.decl.name.str(), kind.all[0].str()),
+            % (checker.decl.name.str(), kind.all[0].str()),
         )
     # Nested inductives generate auxiliary recursors (`T.rec_1`, ...) that
     # `T.rec`'s rules reference directly. Require every generated nested
@@ -1523,7 +1526,7 @@ def check_recursor(kind, type, tc):
         for i in range(num_declared, len(specs)):
             aux_name = specs[i].name
             aux = find_decl(decls, aux_name)
-            if aux is None or not _decl_visible(tc.decl, aux):
+            if aux is None or not _decl_visible(checker.decl, aux):
                 return InvalidRecursorRule(
                     decls,
                     "nested recursor %s is missing or invalid for %s"
@@ -1540,7 +1543,7 @@ def check_recursor(kind, type, tc):
                     % (aux_name.str(), kind.all[0].str()),
                 )
 
-    levels = tc.decl.levels
+    levels = checker.decl.levels
     expected_type = spec.type
     substs = None
     offset = 0
@@ -1590,7 +1593,7 @@ def check_recursor(kind, type, tc):
             decls, "recursor is wrong about supporting K-like reduction",
         )
     if not alpha_eq(type, expected_type):
-        if tc.infer_sort_expr(type) is None or not tc.def_eq_expr(
+        if checker.infer_sort_expr(type) is None or not checker.def_eq_expr(
             type, expected_type,
         ):
             return InvalidRecursorRule(
@@ -1628,10 +1631,9 @@ def check_recursor(kind, type, tc):
         if substs is not None:
             rhs = rhs.subst_levels(substs)
         if not alpha_eq(rule.rhs, rhs):
-            rhs_type = tc.infer_expr(rule.rhs)
-            if not tc.def_eq_expr(rhs_type, tc.infer_expr(rhs)) or not tc.def_eq_expr(
-                rule.rhs, rhs,
-            ):
+            rhs_type = checker.infer_expr(rule.rhs)
+            if (not checker.def_eq_expr(rhs_type, checker.infer_expr(rhs))
+                    or not checker.def_eq_expr(rule.rhs, rhs)):
                 return InvalidRecursorRule(
                     decls,
                     "rule for %s is not the one its inductive gives "

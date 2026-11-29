@@ -25,7 +25,7 @@ def _safety_of(is_unsafe):
     return SAFETY_UNSAFE if is_unsafe else SAFETY_SAFE
 
 
-# 30-bit cap: COW caches in `machine.py` reserve bits 62..63 (`_COW_OVF_BIT`
+# 30-bit cap: COW caches in `rpylean._kernel._ll` reserve bits 62..63 (`_COW_OVF_BIT`
 # and sign) and mask slot-0 generations with `_COW_GEN_MASK = 0x3FFFFFFF`.
 _CACHE_GEN_LIMIT = 1 << 30
 
@@ -280,7 +280,7 @@ _NUM_NAME_TABLE = _NumNameTable(1 << 12)
 
 # A process-global monotonic id stamped on every `Expr` at
 # construction: a cheap, stable per-node integer for identity-keyed
-# tables (the machine's import memo), where the GC's identity hash would
+# tables (the kernel's import memo), where the GC's identity hash would
 # force a shadow object and an address lookup per node. Two
 # structurally-equal-but-distinct nodes get distinct uids.
 _EXPR_UID = count(1)
@@ -403,8 +403,8 @@ class Name(_Item):
         self._empty_const = None
         # Inline cache for `get_decl`: the declarations dict this name
         # was last resolved in, and the declaration it resolved to.
-        # Names are interned, so this turns the hot Name-keyed r_dict
-        # probe (indirect hash/eq calls) into two field reads. Sound for
+        # Names are interned, so this turns the hot Name-keyed dict
+        # probe into two field reads. Sound for
         # the same reason `_get_decl` may be `@elidable`: a registered
         # binding is never replaced (`AlreadyDeclared`), and the dict
         # identity check keeps distinct environments apart.
@@ -540,7 +540,7 @@ class Name(_Item):
         parts = []
         cur = self
         while not cur.is_anonymous():
-            parts.append(cur._part_str())
+            parts.append(cur.part_str())
             cur = cur.parent
         # parts is leaf-first; reverse to render root-first.
         parts.reverse()
@@ -580,7 +580,7 @@ class _AnonymousName(Name):
     def has_macro_scopes(self):
         return False
 
-    def _part_str(self):
+    def part_str(self):
         # Anonymous never contributes a part to `str()` — the iterative
         # walk in `Name.str()` stops before calling this.
         return ""
@@ -610,7 +610,7 @@ class StrName(Name):
     def is_at_marker(self):
         return self.suffix == "_@"
 
-    def _part_str(self):
+    def part_str(self):
         # Lean's `escapePart`: wrap suffix in `«»` if any non-identifier
         # character is present.
         s = self.suffix
@@ -652,7 +652,11 @@ class NumName(Name):
     def idx_int(self):
         return self._small_idx
 
-    def _part_str(self):
+    def small_idx(self):
+        """Machine-word index if non-negative, or -1 for `_BigNumName`."""
+        return self._small_idx
+
+    def part_str(self):
         return self.idx_str()
 
 

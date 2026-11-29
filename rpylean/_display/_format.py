@@ -32,8 +32,8 @@ same representation the rest of rpylean already consumes -- so nothing
 downstream needs to change.
 """
 
+from rpylean._display._tokens import FORMAT_PLAIN, NO_SPAN, PLAIN
 from rpylean._rlib.rutf8 import codepoint_count
-from rpylean._tokens import FORMAT_PLAIN, MESSAGE, NO_SPAN, PLAIN
 
 #: ``group`` behaviors, mirroring Lean's ``Format.FlattenBehavior``.
 ALL_OR_NONE = 0  # every soft line in the group breaks, or none do
@@ -57,7 +57,7 @@ class _RenderWidth(object):
         self.width = DEFAULT_WIDTH
 
 
-#: The width :func:`rpylean.objects` renders declarations at. The CLI sets
+#: The width `rpylean._display._pretty` renders declarations at. The CLI sets
 #: this once at startup from ``--width`` or the detected terminal size.
 RENDER_WIDTH = _RenderWidth()
 
@@ -116,6 +116,24 @@ _RENDER_BUDGET = _RenderBudget()
 #: enough for the megabyte-scale statements BVDecide lemmas print,
 #: while bounding the un-shared walk.
 _DIAGNOSTIC_RENDER_LIMIT = 200000
+
+
+class using_render_budget(object):
+    """Temporarily arm the diagnostic render-visit budget within a ``with`` block."""
+
+    _attrs_ = ['_limit', '_prev']
+
+    def __init__(self, limit=_DIAGNOSTIC_RENDER_LIMIT):
+        self._limit = limit
+        self._prev = -1
+
+    def __enter__(self):
+        self._prev = _RENDER_BUDGET.remaining
+        _RENDER_BUDGET.remaining = self._limit
+        return self._limit
+
+    def __exit__(self, *args):
+        _RENDER_BUDGET.remaining = self._prev
 
 
 class Format(object):

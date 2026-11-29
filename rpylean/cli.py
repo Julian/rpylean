@@ -8,20 +8,18 @@ from time import time
 import errno
 import os
 
-from rpython.rlib.objectmodel import r_dict
-from rpython.rlib.rarithmetic import intmask
 from rpython.rlib.rdynload import DLOpenError
 from rpython.rlib.streamio import fdopen_as_stream, open_file_as_stream
 
-from rpylean import _format, parser
-from rpylean._runner import _BaseRunner, _CheckRun
-from rpylean._lookup import Resolver, using_resolver
-from rpylean._pretty import decl_tokens
+from rpylean import __version__ as _VERSION, parser
+from rpylean._display import _format
+from rpylean._display._pretty import decl_tokens
+from rpylean._display._tokens import writer_from_arg
 from rpylean._rlib import rgcstats, rsignal
 from rpylean._rlib.rcli import CLI, UsageError
 from rpylean._rlib.rterminal import terminal_width
-from rpylean._tokens import writer_from_arg
-from rpylean.environment import Environment
+from rpylean._runner._batch import BaseRunner, CheckRun
+from rpylean.environment import Environment, Resolver, using_resolver
 from rpylean.exceptions import ExportError
 from rpylean.exporter import Exporter
 from rpylean.ffi import FFI, FFIError, detect_prefix, read_constant_info, read_name
@@ -40,17 +38,11 @@ from rpylean.objects import (
     Proj,
     Recursor,
     Theorem,
-    _expr_id_hash,
-    _expr_is,
+    expr_id_dict,
     name_dict,
 )
 from rpylean.parser import EnvironmentBuilder, from_export
 
-
-try:
-    from rpylean._version import __version__ as _VERSION
-except ImportError:
-    _VERSION = "unknown"
 
 cli = CLI(
     tagline="A type checker for the Lean theorem prover.",
@@ -65,7 +57,8 @@ COLOR = (
 WIDTH = (
     "width",
     "wrap pretty-printed output at this many columns "
-    "(default: the terminal width, or 100 when not a terminal)",
+    "(default: the terminal width, or %d when not a terminal)"
+    % (_format.DEFAULT_WIDTH,),
 )
 
 
@@ -94,7 +87,7 @@ def apply_width(width_arg, stdout):
     _format.set_render_width(_format.DEFAULT_WIDTH)
 
 
-#: The options shared by ``check`` and ``ffi check``, parsed by ``_CheckRun``.
+#: The options shared by ``check`` and ``ffi check``, parsed by ``CheckRun``.
 CHECK_OPTIONS = [
     (
         "max-fail",
@@ -192,7 +185,7 @@ def check(self, args, stdin, stdout, stderr):
     # per declaration, zero work on the no-signal path.
     rsignal.install_flag()
 
-    run = _CheckRun(args, stdoutw, stderrw)
+    run = CheckRun(args, stdoutw, stderrw)
     failures = 0
     for path in args.varargs:
         start = time()
@@ -211,45 +204,6 @@ def check(self, args, stdin, stdout, stderr):
     return 1 if failures else 0
 
 
-def _prescan_refcounts(stream):
-    """
-    Scan seekable ``stream`` once at raw-byte level to tally, per expression
-    index, how many times the real parse will reference it, then rewind
-    ``stream`` back to its starting offset.
-
-    Returns the ``RefCountTable``, or ``None`` if the stream is not seekable
-    (e.g. a pipe, FIFO, or ``/dev/fd/N``) or if the metadata line or any
-    record is malformed (the real pass will report the error).
-    """
-    try:
-        start_pos = stream.tell()
-        stream.seek(0, 2)
-        file_size = stream.tell() - start_pos
-        stream.seek(start_pos, 0)
-    except OSError:
-        return None
-    est = intmask(file_size // 50) + 1024
-    size_hint = est if est > 4096 else 4096
-    counts = None
-    try:
-        parser.validate_export_metadata(stream)
-        counts = parser.prescan_refcounts(stream, size_hint)
-    except ExportError:
-        if counts is not None:
-            counts.free()
-        # Any malformed line makes the scan's counts unusable; fall
-        # back to the unpruned path and let the real parse surface the
-        # error (it is the authority on both checking and reporting).
-        counts = None
-    try:
-        stream.seek(start_pos, 0)
-    except:
-        if counts is not None:
-            counts.free()
-        raise
-    return counts
-
-
 def _check_one_file(path, stdin, stderr, run, abort_at):
     """
     Stream-check a single export file, returning the number of new failures.
@@ -266,13 +220,13 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
         # `/dev/fd/N`) keep the single-pass path without reopening `path`.
         if path != "-":
             try:
-                refcount = _prescan_refcounts(file)
+                refcount = parser.try_prescan_refcounts(file)
             except OSError as err:
                 raise UsageError(
                     "Could not read `%s`: %s" % (path, os.strerror(err.errno))
                 )
 
-        env, checker, tracer = run.start(abort_at)
+        env, runner, tracer = run.start(abort_at)
         builder = EnvironmentBuilder(env=env)
         if refcount is not None:
             builder.set_refcount(refcount)
@@ -280,14 +234,14 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
         try:
             try:
                 parser.validate_export_metadata(file)
-                builder.consume(file, hook=checker)
-                checker.finish()
+                builder.consume(file, hook=runner)
+                runner.finish()
             except ExportError as err:
-                if checker.finish():
-                    return checker.failures
+                if runner.finish():
+                    return runner.failures
                 run.stderrw.writeline(err.tokens())
                 run.stderrw.write_plain("\n")
-                return checker.failures + 1
+                return runner.failures + 1
             except OSError as err:
                 raise UsageError(
                     "Could not read `%s`: %s" % (path, os.strerror(err.errno))
@@ -298,13 +252,13 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
                 stderr.write("Unexpected error during type checking\n")
                 raise
         finally:
-            checker.abort()
+            runner.abort()
             if refcount is not None:
-                builder._refcount = None
+                builder.clear_refcount()
                 refcount.free()
                 refcount = None
-            run.summarize(checker, tracer, bytes_at_start)
-        return checker.failures
+            run.summarize(runner, tracer, bytes_at_start)
+        return runner.failures
     finally:
         if refcount is not None:
             refcount.free()
@@ -385,7 +339,7 @@ def _run_repl(environment, args, stdin, stdout, stderr):
         stderrw = writer_from_arg(color, stderr)
         try:
             return repl.dispatch(environment, command, stdin, stdoutw, stderrw)
-        except repl._Quit as quit:
+        except repl.Quit as quit:
             return quit.exit_code
 
     repl.interact(environment, color=color)
@@ -402,7 +356,7 @@ def repl(self, args, stdin, stdout, stderr):
     try:
         environment = environment_from(path=path, stdin=stdin)
     except ExportError as err:
-        stderrw = writer_from_arg("auto", stderr)
+        stderrw = writer_from_arg(args.options["color"], stderr)
         stderrw.writeline(err.tokens())
         stderrw.write_plain("\n")
         return 1
@@ -579,7 +533,7 @@ def _read_lean_source(path, stdin):
 
 
 def _check_ffi_env(
-    ffi_obj, env_obj, env, checker, run, local_only, check_deps, stderr,
+    ffi_obj, env_obj, env, runner, run, local_only, check_deps, stderr,
 ):
     """Type-check declarations from an FFI ``Lean.Kernel.Environment``.
 
@@ -594,7 +548,7 @@ def _check_ffi_env(
         or run.filter_match is not None
     )
     dep_queue = [] if need_dep_queue else None
-    collector = _FFICollector(env, checker)
+    collector = _FFICollector(env, runner)
     missing = 0
     with using_resolver(_FFIResolver(ffi_obj, env_obj, env, loaded=dep_queue)):
         aborted = False
@@ -607,7 +561,7 @@ def _check_ffi_env(
                     stderr.write("%s: not found\n" % fname.str())
                     missing += 1
                     continue
-                if collector._handle(decl):
+                if collector.handle(decl):
                     aborted = True
                     break
         elif local_only:
@@ -618,13 +572,12 @@ def _check_ffi_env(
         if need_dep_queue and not aborted and dep_queue is not None:
             # Check every imported/referenced declaration that was demand-loaded
             # while checking the roots, bypassing root-level filters.
-            checker.filter_names = None
-            checker.filter_match = None
+            runner.clear_filters()
             i = 0
             while i < len(dep_queue):
                 dep = dep_queue[i]
                 i += 1
-                if collector._handle(dep):
+                if collector.handle(dep):
                     break
     return missing
 
@@ -634,13 +587,13 @@ def _ffi_check_modules(prefix, targets, run, check_deps, stderr):
     abort_at = run.max_fail if run.max_fail > 0 else 0
     with FFI.from_prefix(prefix) as ffi_obj:
         env_obj = ffi_obj.import_modules(targets)
-        env, checker, tracer = run.start(abort_at)
+        env, runner, tracer = run.start(abort_at)
         bytes_at_start = rgcstats.bytes_allocated()
         missing = 0
         try:
             try:
                 missing = _check_ffi_env(
-                    ffi_obj, env_obj, env, checker, run,
+                    ffi_obj, env_obj, env, runner, run,
                     local_only=False,
                     check_deps=check_deps,
                     stderr=stderr,
@@ -648,9 +601,9 @@ def _ffi_check_modules(prefix, targets, run, check_deps, stderr):
             finally:
                 ffi_obj.release(env_obj)
         finally:
-            run.summarize(checker, tracer, bytes_at_start)
+            run.summarize(runner, tracer, bytes_at_start)
     stderr.write("checked in %fs\n" % (time() - start,))
-    return 1 if (checker.failures or missing) else 0
+    return 1 if (runner.failures or missing) else 0
 
 
 def _ffi_check_files(prefix, sources, run, check_deps, check_imports, stderr):
@@ -672,13 +625,13 @@ def _ffi_check_files(prefix, sources, run, check_deps, check_imports, stderr):
                 if 0 < run.max_fail <= failures:
                     break
                 continue
-            env, checker, tracer = run.start(abort_at)
+            env, runner, tracer = run.start(abort_at)
             bytes_at_start = rgcstats.bytes_allocated()
             missing = 0
             try:
                 try:
                     missing = _check_ffi_env(
-                        ffi_obj, env_obj, env, checker, run,
+                        ffi_obj, env_obj, env, runner, run,
                         local_only=not check_imports,
                         check_deps=check_deps,
                         stderr=stderr,
@@ -686,9 +639,9 @@ def _ffi_check_files(prefix, sources, run, check_deps, check_imports, stderr):
                 finally:
                     ffi_obj.release(env_obj)
             finally:
-                run.summarize(checker, tracer, bytes_at_start)
+                run.summarize(runner, tracer, bytes_at_start)
             stderr.write("checked in %fs\n" % (time() - start,))
-            failures += checker.failures + missing
+            failures += runner.failures + missing
             if 0 < run.max_fail <= failures:
                 break
     return 1 if failures else 0
@@ -715,7 +668,7 @@ def ffi_check(self, args, stdin, stdout, stderr):
     stdoutw, stderrw = _setup_writers(args, stdout, stderr)
     rsignal.install_flag()
 
-    run = _CheckRun(args, stdoutw, stderrw)
+    run = CheckRun(args, stdoutw, stderrw)
     check_deps = bool(args.options["check-deps"])
     check_imports = bool(args.options["check-imports"])
 
@@ -842,7 +795,7 @@ def _collect_export_expr_deps(expr, queue, seen, lit_flags):
     """Enqueue constants reachable from ``expr``, including kernel-reduction
     dependencies of `LitNat` (`Nat`) and `LitStr` (`String`, `String.ofList`,
     `List`, `Char`, `Char.ofNat`)."""
-    visited = r_dict(_expr_is, _expr_id_hash)
+    visited = expr_id_dict()
     stack = [expr]
     while stack:
         cur = stack.pop()
@@ -1054,9 +1007,9 @@ class _FFICollectorBase(object):
     _attrs_ = []
 
     def on_constant(self, name_obj, ci_obj):
-        return self._handle(read_constant_info(ci_obj))
+        return self.handle(read_constant_info(ci_obj))
 
-    def _handle(self, decl):
+    def handle(self, decl):
         raise NotImplementedError
 
 
@@ -1068,7 +1021,7 @@ class _ExportCollector(_FFICollectorBase):
     def __init__(self, exporter):
         self.exporter = exporter
 
-    def _handle(self, decl):
+    def handle(self, decl):
         self.exporter.register(decl)
         return False
 
@@ -1082,7 +1035,7 @@ class _LocalExportCollector(_FFICollectorBase):
         self.exporter = exporter
         self.roots = []
 
-    def _handle(self, decl):
+    def handle(self, decl):
         self.exporter.register(decl)
         if not decl.name.is_internal and not decl.is_unsafe():
             self.roots.append(decl.name)
@@ -1097,7 +1050,7 @@ class _FFILoader(_FFICollectorBase):
     def __init__(self, env):
         self.env = env
 
-    def _handle(self, decl):
+    def handle(self, decl):
         self.env.register_declaration(decl, ordered=False)
         return False
 
@@ -1105,11 +1058,11 @@ class _FFILoader(_FFICollectorBase):
 class _FFICollector(_FFICollectorBase):
     """Register -> stream-check, one declaration at a time, deduplicated."""
 
-    _attrs_ = ['env', 'checker', 'checked', 'skipped']
+    _attrs_ = ['env', 'runner', 'checked', 'skipped']
 
-    def __init__(self, env, checker):
+    def __init__(self, env, runner):
         self.env = env
-        self.checker = checker
+        self.runner = runner
         self.checked = name_dict()
         self.skipped = name_dict()
 
@@ -1119,42 +1072,39 @@ class _FFICollector(_FFICollectorBase):
             return False
         existing = self.env.declarations.get(name, None)
         if existing is not None:
-            return self._check_decl(existing)
-        return self._handle(read_constant_info(ci_obj))
+            return self._finish_decl(existing)
+        return self.handle(read_constant_info(ci_obj))
 
     def _should_skip(self, decl):
         return (
-            isinstance(self.checker, _BaseRunner)
-            and self.checker._should_skip(decl)
+            isinstance(self.runner, BaseRunner)
+            and self.runner.should_skip(decl)
         )
 
-    def _handle(self, decl):
+    def handle(self, decl):
         name = decl.name
         if name in self.checked:
             return False
         if self._should_skip(decl):
             self.skipped[name] = True
-            return self.checker.on_declaration(decl)
+            return self.runner.on_declaration(decl)
         declarations = self.env.declarations
         if name in declarations:
             decl = declarations[name]
         else:
             self.env.register_declaration(decl, ordered=False)
-        if name in self.skipped and isinstance(self.checker, _BaseRunner):
-            # Avoid double-counting `n_seen` when a previously-skipped local
-            # decl is later checked as a transitive dependency.
-            self.checker.n_seen -= 1
-        self.checked[name] = True
-        return self.checker.on_declaration(decl)
+        return self._finish_decl(decl)
 
-    def _check_decl(self, decl):
+    def _finish_decl(self, decl):
         if self._should_skip(decl):
             self.skipped[decl.name] = True
-            return self.checker.on_declaration(decl)
-        if decl.name in self.skipped and isinstance(self.checker, _BaseRunner):
-            self.checker.n_seen -= 1
+            return self.runner.on_declaration(decl)
+        if decl.name in self.skipped and isinstance(self.runner, BaseRunner):
+            # Avoid double-counting `n_seen` when a previously-skipped local
+            # decl is later checked as a transitive dependency.
+            self.runner.uncount_skipped()
         self.checked[decl.name] = True
-        return self.checker.on_declaration(decl)
+        return self.runner.on_declaration(decl)
 
 
 class _FFIResolver(Resolver):

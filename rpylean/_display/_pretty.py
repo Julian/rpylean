@@ -1,14 +1,14 @@
 """
 Pretty-printing of Lean names, binders, expressions, and declarations
-using `rpylean._format` and a local bound-variable stack (no AST-copying
+using `rpylean._display._format` and a local bound-variable stack (no AST-copying
 `instantiate` walks on printed terms).
 """
 
 from rpython.rlib.objectmodel import not_rpython, r_dict
 
-from rpylean import _format
-from rpylean._format import _RENDER_BUDGET
-from rpylean._tokens import (
+from rpylean._display import _format
+from rpylean._display._format import _RENDER_BUDGET
+from rpylean._display._tokens import (
     BINDER_NAME,
     DECL_NAME,
     FORMAT_PLAIN,
@@ -90,7 +90,7 @@ class _Marker(object):
                 and bvar_env is not None
                 and 0 <= expr.id < len(bvar_env)):
             binder = bvar_env[len(bvar_env) - 1 - expr.id]
-            return mark.id == (binder._pos_style >> 2)
+            return mark.id == binder.fvar_id()
         return False
 
 
@@ -804,7 +804,7 @@ def _decl_with_value_format(keyword, name, levels, type, value, constants, marke
 def _constructor_format(ctor_decl, inductive, constants, marker):
     constructor_name = ctor_decl.name
     if constructor_name.parent.syntactic_eq(inductive.name):
-        short = constructor_name._part_str()
+        short = constructor_name.part_str()
     else:
         short = constructor_name.str()
     parts = [_format.text(PUNCT, "| "), _format.text(DECL_NAME, short)]

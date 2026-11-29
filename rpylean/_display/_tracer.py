@@ -2,8 +2,8 @@
 Reduction and def_eq tracing hooks for `Environment`.
 """
 
-from rpylean._pretty import expr_tokens
-from rpylean._tokens import TRACE
+from rpylean._display._pretty import expr_tokens
+from rpylean._display._tokens import TRACE
 from rpylean.objects import name_dict
 
 KLIKE_FIRED = 0
@@ -22,6 +22,12 @@ class Tracer(object):
     the default `Tracer` incurs only a predicted-not-taken flag check.
     """
 
+    KLIKE_FIRED = KLIKE_FIRED
+    KLIKE_BAIL_HEAD = KLIKE_BAIL_HEAD
+    KLIKE_BAIL_MUTUAL = KLIKE_BAIL_MUTUAL
+    KLIKE_BAIL_CTORS = KLIKE_BAIL_CTORS
+    KLIKE_BAIL_DEFEQ = KLIKE_BAIL_DEFEQ
+
     _attrs_ = ['_writer', '_depth', 'recording', 'writes']
 
     def __init__(self, writer=None):
@@ -29,7 +35,7 @@ class Tracer(object):
         self._depth = 0
         # Whether this tracer renders terms (a stream is attached).
         # A counting-only tracer must not be handed rendered terms: the
-        # machine would have to export both sides of every comparison
+        # kernel would have to export both sides of every comparison
         # just to be counted.
         self.writes = False
         # Whether this tracer records anything. The hottest call sites

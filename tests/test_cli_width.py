@@ -4,7 +4,8 @@ The ``--width`` option and terminal-width fallback (``cli.apply_width``).
 
 import pytest
 
-from rpylean import _format, cli
+from rpylean import cli
+from rpylean._display import _format
 from rpylean._rlib.rcli import UsageError
 
 

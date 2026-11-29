@@ -7,8 +7,8 @@ Lean kernel `Declaration` & `DeclarationKind` classes (`Inductive`,
 from rpython.rlib.jit import unroll_safe
 from rpython.rlib.objectmodel import not_rpython
 
-from rpylean._exprs import Const, ForAll
-from rpylean._names import (
+from rpylean._objects._exprs import Const, ForAll
+from rpylean._objects._names import (
     Name,
     SAFETY_PARTIAL,
     SAFETY_SAFE,
@@ -42,11 +42,6 @@ class RecRule(_Item):
         self._rec_fields = None
 
 
-#: How much of an inductive block is already in scope during a check.
-STAGE_ALL = 0
-STAGE_PRE_BLOCK = 1
-STAGE_IND_ONLY = 2
-
 class Declaration(_Item):
     _attrs_ = [
         'name', 'type', 'kind', 'levels', 'safety', 'index', 'group',
@@ -72,7 +67,7 @@ class Declaration(_Item):
         #: mutual block, share a group and may use each other regardless
         #: of `index`. -1 when the declaration belongs to no block.
         self.group = -1
-        #: Cached prop-argument bitmask across store resets:
+        #: Cached prop-argument bitmask across arena resets:
         #:   0   = uncomputed
         #:   >0  = permanent level-independent `_PROP_MASK_DONE | mask`
         #:   -1  = requires dynamic computation

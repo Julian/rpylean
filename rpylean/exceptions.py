@@ -1,8 +1,8 @@
 from __future__ import print_function
 
-from rpylean._format import _DIAGNOSTIC_RENDER_LIMIT, _RENDER_BUDGET
-from rpylean._pretty import decl_tokens, expr_tokens, name_tokens
-from rpylean._tokens import (
+from rpylean._display._format import using_render_budget
+from rpylean._display._pretty import decl_tokens, expr_tokens, name_tokens
+from rpylean._display._tokens import (
     DECL_NAME,
     Diagnostic,
     ERROR,
@@ -31,6 +31,29 @@ class ExportError(Exception):
         Return a token list describing this error.  Must be overridden.
         """
         raise NotImplementedError
+
+
+class ExportVersionError(ExportError):
+    """
+    The export file version doesn't match one we know how to parse.
+    """
+
+    _attrs_ = ['got', 'expected']
+
+    def __init__(self, got, expected):
+        self.got = got
+        self.expected = expected
+
+    def tokens(self):
+        return [
+            ERROR.emit(
+                "Expected export format version %s but got %s"
+                % (
+                    self.expected,
+                    "no export metadata" if self.got is None else self.got,
+                )
+            ),
+        ]
 
 
 class MalformedLine(ExportError):
@@ -63,14 +86,10 @@ class AlreadyDeclared(ExportError):
         self.constants = constants
 
     def tokens(self):
-        prev = _RENDER_BUDGET.remaining
-        _RENDER_BUDGET.remaining = _DIAGNOSTIC_RENDER_LIMIT
-        try:
+        with using_render_budget():
             reason = [ERROR.emit("already declared as ")] + (
                 decl_tokens(self.existing, self.constants)
             )
-        finally:
-            _RENDER_BUDGET.remaining = prev
         return [
             ERROR.emit("Invalid declaration "),
             DECL_NAME.emit(self.name.str()),
@@ -150,12 +169,8 @@ class UnknownQuotient(ExportError):
 
 
 def _render_budgeted(err):
-    prev = _RENDER_BUDGET.remaining
-    _RENDER_BUDGET.remaining = _DIAGNOSTIC_RENDER_LIMIT
-    try:
+    with using_render_budget():
         return err.as_diagnostic()
-    finally:
-        _RENDER_BUDGET.remaining = prev
 
 
 def _error_diagnostic(declaration, name, expr, prefix, message, declarations):
@@ -827,7 +842,7 @@ class DeepRecursion(CheckError):
     _attrs_ = ['operation']
 
     def __init__(self, operation, name=None):
-        #: What was recursing: the machine operation that ran out of stack.
+        #: What was recursing: the kernel operation that ran out of stack.
         self.operation = operation
         self.name = name
 
