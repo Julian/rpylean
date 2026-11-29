@@ -29,18 +29,23 @@ def _bad_index(what, idx):
     return MalformedLine("invalid %s index %d" % (what, idx))
 
 
+@dont_inline
+def _raise_bad_index(what, idx):
+    raise MalformedLine("invalid %s index %d" % (what, idx))
+
+
 @always_inline
 def _get_name(names, idx):
-    if idx < 0 or idx >= len(names):
-        raise _bad_index("name", idx)
+    if r_uint(idx) >= r_uint(len(names)):
+        _raise_bad_index("name", idx)
     assert idx >= 0
     return names[idx]
 
 
 @always_inline
 def _get_level(levels, idx):
-    if idx < 0 or idx >= len(levels):
-        raise _bad_index("level", idx)
+    if r_uint(idx) >= r_uint(len(levels)):
+        _raise_bad_index("level", idx)
     assert idx >= 0
     return levels[idx]
 

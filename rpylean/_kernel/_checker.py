@@ -140,7 +140,7 @@ class KernelChecker(object):
         'arena', '_rule_memo', '_fvars', '_top_fvars',
         '_open_memo', '_decl_start_recs',
         '_eqv_count', '_neq', '_failed',
-        '_ld_h1', '_ld_h2', '_proj_rem',
+        '_ld_h1', '_ld_h2', '_proj_rem', '_rem_plen',
         '_stack_tick', '_freed',
         'check_gen', '_last_env', '_is_clean', 'recheck_on_error',
         '_warm_max_index', '_warm_levels', '_warm_safe_cohort',
@@ -193,6 +193,7 @@ class KernelChecker(object):
         self._ld_h1 = 0
         self._ld_h2 = 0
         self._proj_rem = 0
+        self._rem_plen = 0
         self._stack_tick = 0
         self._freed = False
         #: Generation tag for `check=True` memos so warm cross-declaration

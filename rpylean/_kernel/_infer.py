@@ -456,10 +456,7 @@ class _InferMixin(object):
                 self._ensure_sort(type_h, True)
                 value_type = self.infer(value, True)
                 if not self.def_eq(value_type, type_h):
-                    raise TypeMismatch(
-                        self.declarations, self.export_expr(value), self.export_expr(type_h),
-                        inferred_type=self.export_expr(value_type),
-                    )
+                    self._raise_type_mismatch(value, type_h, value_type)
             chain = self._push(ctx, chain, value)
             pushed += 1
             h = arena.field_b(pair)
@@ -567,6 +564,39 @@ class _InferMixin(object):
             )
         return sort.level
 
+    @dont_inline
+    def _raise_type_mismatch(self, term, expected, inferred):
+        raise TypeMismatch(
+            self.declarations, self.export_expr(term), self.export_expr(expected),
+            inferred_type=self.export_expr(inferred),
+        )
+
+    @dont_inline
+    def _raise_not_a_function(self, fn, fn_type):
+        raise NotAFunction(
+            self.declarations, self.export_expr(fn),
+            inferred_type=self.export_expr(fn_type),
+        )
+
+    @dont_inline
+    def _finish_app_rem(self, fn_type, mark, plen,
+                        expected, exp_start, exp_n):
+        arena = self.arena
+        if is_leaf(fn_type):
+            bid = (_s32(arena.leaf_meta[leaf_index(fn_type)]) >> 1) - 1
+            return arena.spine_arg(mark + bid) if bid < plen else arena.bvar(bid - plen)
+        if expected != 0 and not self.def_eq_hooked:
+            if exp_n == 0:
+                if (not is_leaf(expected)
+                        and arena.inst_eq_buf(fn_type, mark, plen, expected)):
+                    return expected
+            elif arena.inst_eq_inst_buf(
+                    fn_type, mark, plen, expected, exp_start, exp_n):
+                return 0
+        if plen == 1:
+            return arena.instantiate(fn_type, arena.spine_arg(mark), 0)
+        return arena.instantiate_multi_buf(fn_type, mark, plen, 0)
+
     def _infer_app(self, h, check, expected=0, exp_start=0, exp_n=0):
         arena = self.arena
         tracer = self.tracer
@@ -586,7 +616,7 @@ class _InferMixin(object):
                                 _LEAF_INFER_SEEN if fn_type == 0 else fn_type + 1,
                             )
                             return self._infer_app1_const_ast(
-                                fn, j, e, arg, expected, exp_start, exp_n,
+                                fn, e, arg, expected, exp_start, exp_n,
                             )
                     fn_type = self._infer_leaf(fn, True)
                 elif check:
@@ -600,10 +630,7 @@ class _InferMixin(object):
             if arena.kind(fn_type) != KIND_FORALL:
                 fn_type = self.whnf(fn_type)
                 if arena.kind(fn_type) != KIND_FORALL:
-                    raise NotAFunction(
-                        self.declarations, self.export_expr(fn),
-                        inferred_type=self.export_expr(fn_type),
-                    )
+                    self._raise_not_a_function(fn, fn_type)
             if check:
                 domain = arena.field_a(fn_type)
                 arg_type = self.infer_expected(arg, domain)
@@ -614,10 +641,7 @@ class _InferMixin(object):
                 if tracing:
                     tracer.end_argcheck(self._head_label(fn), 0)
                 if not ok:
-                    raise TypeMismatch(
-                        self.declarations, self.export_expr(arg), self.export_expr(domain),
-                        inferred_type=self.export_expr(arg_type),
-                    )
+                    self._raise_type_mismatch(arg, domain, arg_type)
             body = arena.field_b(fn_type)
             if arena.loose_bvar_range(body) == 0:
                 return body
@@ -667,7 +691,7 @@ class _InferMixin(object):
                                 _LEAF_INFER_SEEN if fn_type == 0 else fn_type + 1,
                             )
                             return self._infer_app_const_ast_buf(
-                                head, j, e, mark, n, expected, exp_start, exp_n,
+                                head, e, mark, n, expected, exp_start, exp_n,
                             )
                     fn_type = self._infer_leaf(head, True)
                 else:
@@ -678,17 +702,33 @@ class _InferMixin(object):
                         self._saw_nonperm = True
             else:
                 fn_type = self.infer(head, True)
-            return self._infer_app_rem_buf(
-                head, mark, n, n - 1, 0, fn_type, expected, exp_start, exp_n,
-            )
+            fn_type = self._infer_app_rem_buf(head, mark, n, n - 1, 0, fn_type)
+            plen = self._rem_plen
+            if plen > 0:
+                if is_leaf(fn_type):
+                    bid = (_s32(arena.leaf_meta[leaf_index(fn_type)]) >> 1) - 1
+                    return arena.spine_arg(mark + bid) if bid < plen else arena.bvar(bid - plen)
+                if expected != 0 and not self.def_eq_hooked:
+                    if exp_n == 0:
+                        if (not is_leaf(expected)
+                                and arena.inst_eq_buf(fn_type, mark, plen, expected)):
+                            return expected
+                    elif arena.inst_eq_inst_buf(
+                            fn_type, mark, plen, expected, exp_start, exp_n):
+                        return 0
+                if plen == 1:
+                    return arena.instantiate(fn_type, arena.spine_arg(mark), 0)
+                return arena.instantiate_multi_buf(fn_type, mark, plen, 0)
+            return fn_type
         finally:
             arena.unapp_pop(mark)
 
-    def _infer_app_rem_buf(self, head, mark, n, start_i, plen, fn_type,
-                           expected, exp_start, exp_n):
+    def _infer_app_rem_buf(self, head, mark, n, start_i, plen, fn_type):
         """Check arguments ``start_i .. 0`` of ``head`` (sitting at
         `_spine_buf[mark:mark+n]`) against the imported type handle ``fn_type``
-        with ``plen`` pending substitutions."""
+        with ``plen`` pending substitutions. Writes final ``plen`` to
+        ``self._rem_plen`` and returns the un-instantiated codomain ``fn_type``
+        (keeping arguments at 7 registers with zero stack-arg spills)."""
         arena = self.arena
         tracer = self.tracer
         i = start_i
@@ -770,41 +810,51 @@ class _InferMixin(object):
             if tracing:
                 tracer.end_argcheck(self._head_label(head), n - 1 - i)
             if not ok:
-                raise TypeMismatch(
-                    self.declarations, self.export_expr(arg), self.export_expr(domain),
-                    inferred_type=self.export_expr(arg_type),
-                )
+                self._raise_type_mismatch(arg, domain, arg_type)
             fn_type = arena.field_b(fn_type)
             if arena.loose_bvar_range(fn_type) == 0:
                 plen = 0
             else:
                 plen += 1
             i -= 1
-        if plen > 0:
-            if is_leaf(fn_type):
-                bid = (_s32(arena.leaf_meta[leaf_index(fn_type)]) >> 1) - 1
-                return arena.spine_arg(mark + bid) if bid < plen else arena.bvar(bid - plen)
-            if expected != 0 and not self.def_eq_hooked:
-                if exp_n == 0:
-                    if (not is_leaf(expected)
-                            and arena.inst_eq_buf(fn_type, mark, plen, expected)):
-                        return expected
-                elif arena.inst_eq_inst_buf(
-                        fn_type, mark, plen, expected, exp_start, exp_n):
-                    return 0
-            if plen == 1:
-                fn_type = arena.instantiate(fn_type, arena.spine_arg(mark), 0)
-            else:
-                fn_type = arena.instantiate_multi_buf(fn_type, mark, plen, 0)
+        self._rem_plen = plen
         return fn_type
 
     @dont_inline
-    def _infer_app1_const_ast(self, fn, j, e, arg, expected, exp_start, exp_n):
+    def _infer_app1_const_ast_nonforall(self, fn, j, e, decl, arg):
+        arena = self.arena
+        tracer = self.tracer
+        fn_type = arena.import_const_expr(e, decl, decl.type)
+        arena.leaf_infer[j] = _u32(fn_type)
+        fn_type = self.whnf(fn_type)
+        if arena.kind(fn_type) != KIND_FORALL:
+            self._raise_not_a_function(fn, fn_type)
+        domain = arena.field_a(fn_type)
+        arg_type = self.infer_expected(arg, domain)
+        tracing = tracer.recording
+        if tracing:
+            tracer.begin_argcheck()
+        ok = self.def_eq(domain, arg_type)
+        if tracing:
+            tracer.end_argcheck(self._head_label(fn), 0)
+        if not ok:
+            self._raise_type_mismatch(arg, domain, arg_type)
+        body = arena.field_b(fn_type)
+        if arena.loose_bvar_range(body) == 0:
+            return body
+        if is_leaf(body):
+            bid = (_s32(arena.leaf_meta[leaf_index(body)]) >> 1) - 1
+            return arg if bid == 0 else arena.bvar(bid - 1)
+        return arena.instantiate(body, arg, 0)
+
+    @dont_inline
+    def _infer_app1_const_ast(self, fn, e, arg, expected, exp_start, exp_n):
         """Check 1-arg application ``fn arg`` directly on ``decl.type`` AST
         when ``fn`` is an unimported `Const` leaf (``leaf_infer[j] == 0``),
         avoiding importing unused binder domains and `KIND_FORALL` records."""
         arena = self.arena
         tracer = self.tracer
+        j = leaf_index(fn)
         decl = self._leaf_decl(fn, e)
         if decl is None:
             decl = get_decl(self.declarations, e.name)
@@ -815,34 +865,7 @@ class _InferMixin(object):
             self._saw_nonperm = True
         dt = decl.type
         if not isinstance(dt, ForAll):
-            fn_type = arena.import_const_expr(e, decl, dt)
-            arena.leaf_infer[j] = _u32(fn_type)
-            fn_type = self.whnf(fn_type)
-            if arena.kind(fn_type) != KIND_FORALL:
-                raise NotAFunction(
-                    self.declarations, self.export_expr(fn),
-                    inferred_type=self.export_expr(fn_type),
-                )
-            domain = arena.field_a(fn_type)
-            arg_type = self.infer_expected(arg, domain)
-            tracing = tracer.recording
-            if tracing:
-                tracer.begin_argcheck()
-            ok = self.def_eq(domain, arg_type)
-            if tracing:
-                tracer.end_argcheck(self._head_label(fn), 0)
-            if not ok:
-                raise TypeMismatch(
-                    self.declarations, self.export_expr(arg), self.export_expr(domain),
-                    inferred_type=self.export_expr(arg_type),
-                )
-            body = arena.field_b(fn_type)
-            if arena.loose_bvar_range(body) == 0:
-                return body
-            if is_leaf(body):
-                bid = (_s32(arena.leaf_meta[leaf_index(body)]) >> 1) - 1
-                return arg if bid == 0 else arena.bvar(bid - 1)
-            return arena.instantiate(body, arg, 0)
+            return self._infer_app1_const_ast_nonforall(fn, j, e, decl, arg)
         params = decl.levels
         clevels = e.levels
         dom_ast = dt.type
@@ -872,10 +895,7 @@ class _InferMixin(object):
             if tracing:
                 tracer.end_argcheck(self._head_label(fn), 0)
             if not ok:
-                raise TypeMismatch(
-                    self.declarations, self.export_expr(arg), self.export_expr(domain),
-                    inferred_type=self.export_expr(arg_type),
-                )
+                self._raise_type_mismatch(arg, domain, arg_type)
         body_ast = dt.body
         if body_ast.loose_bvar_range() == 0:
             if expected != 0:
@@ -906,7 +926,7 @@ class _InferMixin(object):
             arena.unapp_pop(sm)
 
     @dont_inline
-    def _infer_app_const_ast_buf(self, head, j, e, mark, n,
+    def _infer_app_const_ast_buf(self, head, e, mark, n,
                                  expected, exp_start, exp_n):
         """Check multi-arg application ``head args`` (at `_spine_buf[mark:mark+n]`)
         directly on ``decl.type`` AST when ``head`` is an unimported `Const`
@@ -915,6 +935,7 @@ class _InferMixin(object):
         imported into `ExprArena`."""
         arena = self.arena
         tracer = self.tracer
+        j = leaf_index(head)
         decl = self._leaf_decl(head, e)
         if decl is None:
             decl = get_decl(self.declarations, e.name)
@@ -927,8 +948,12 @@ class _InferMixin(object):
         if not isinstance(cur, ForAll):
             fn_type = arena.import_const_expr(e, decl, cur)
             arena.leaf_infer[j] = _u32(fn_type)
-            return self._infer_app_rem_buf(
-                head, mark, n, n - 1, 0, fn_type, expected, exp_start, exp_n,
+            fn_type = self._infer_app_rem_buf(head, mark, n, n - 1, 0, fn_type)
+            rem_plen = self._rem_plen
+            if rem_plen == 0:
+                return fn_type
+            return self._finish_app_rem(
+                fn_type, mark, rem_plen, expected, exp_start, exp_n,
             )
         params = decl.levels
         clevels = e.levels
@@ -937,8 +962,14 @@ class _InferMixin(object):
         while i >= 0:
             if not isinstance(cur, ForAll):
                 fn_type = arena.import_const_expr(e, decl, cur)
-                return self._infer_app_rem_buf(
-                    head, mark, n, i, plen, fn_type, expected, exp_start, exp_n,
+                fn_type = self._infer_app_rem_buf(
+                    head, mark, n, i, plen, fn_type,
+                )
+                rem_plen = self._rem_plen
+                if rem_plen == 0:
+                    return fn_type
+                return self._finish_app_rem(
+                    fn_type, mark, rem_plen, expected, exp_start, exp_n,
                 )
             arg = arena.spine_arg(mark + i)
             dom_ast = cur.type
@@ -1006,10 +1037,7 @@ class _InferMixin(object):
             if tracing:
                 tracer.end_argcheck(self._head_label(head), n - 1 - i)
             if not ok:
-                raise TypeMismatch(
-                    self.declarations, self.export_expr(arg), self.export_expr(domain),
-                    inferred_type=self.export_expr(arg_type),
-                )
+                self._raise_type_mismatch(arg, domain, arg_type)
             cur = cur.body
             if cur.loose_bvar_range() == 0:
                 plen = 0
@@ -1061,10 +1089,7 @@ class _InferMixin(object):
         if arena.kind(fn_type) != KIND_FORALL:
             fn_type = self.whnf(fn_type)
             if arena.kind(fn_type) != KIND_FORALL:
-                raise NotAFunction(
-                    self.declarations, self.export_expr(fn),
-                    inferred_type=self.export_expr(fn_type),
-                )
+                self._raise_not_a_function(fn, fn_type)
         body = arena.field_b(fn_type)
         if arena.loose_bvar_range(body) == 0:
             return body
@@ -1320,10 +1345,7 @@ class _InferMixin(object):
             self._ensure_sort(type_h, True)
             value_type = self.infer_expected(value, type_h)
             if not self.def_eq(value_type, type_h):
-                raise TypeMismatch(
-                    self.declarations, self.export_expr(value), self.export_expr(type_h),
-                    inferred_type=self.export_expr(value_type),
-                )
+                self._raise_type_mismatch(value, type_h, value_type)
         return self.infer(arena.instantiate(body, value, 0), check)
 
     def _infer_proj(self, h, ctx, chain, check):

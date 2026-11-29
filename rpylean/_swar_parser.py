@@ -15,9 +15,9 @@ from rpylean._refcount import (
     _MAX_DIV10,
     _MAX_MOD10,
     _RC_SAT,
-    _bad_index,
     _get_level,
     _get_name,
+    _raise_bad_index,
 )
 from rpylean._rlib.rraw import (
     IS_64BIT as _IS_64BIT,
@@ -53,9 +53,10 @@ _MASK48 = r_uint(0xffffffffffff) if _IS_64BIT else r_uint(0)
 _MASK56 = r_uint(0xffffffffffffff) if _IS_64BIT else r_uint(0)
 _U64_NL = r_uint(0x0a0a0a0a0a0a0a0a) if _IS_64BIT else r_uint(0)
 _U64_01 = r_uint(0x0101010101010101) if _IS_64BIT else r_uint(0)
+_U64_06 = r_uint(0x0606060606060606) if _IS_64BIT else r_uint(0)
 _U64_30 = r_uint(0x3030303030303030) if _IS_64BIT else r_uint(0)
-_U64_46 = r_uint(0x4646464646464646) if _IS_64BIT else r_uint(0)
 _U64_80 = r_uint(0x8080808080808080) if _IS_64BIT else r_uint(0)
+_U64_F0 = r_uint(0xf0f0f0f0f0f0f0f0) if _IS_64BIT else r_uint(0)
 _U64_00FF = r_uint(0x00ff00ff00ff00ff) if _IS_64BIT else r_uint(0)
 _U64_0000FFFF = r_uint(0x0000ffff0000ffff) if _IS_64BIT else r_uint(0)
 
@@ -224,11 +225,10 @@ def _read_uint(line, p, end):
     """
     if _USE_FAST_WORDS and p + 8 <= end:
         w = _load_u64(line, p)
-        a = w - _U64_30
-        b = w + _U64_46
-        non_digit = (a | b) & _U64_80
+        a = w ^ _U64_30
+        non_digit = (a | (a + _U64_06)) & _U64_F0
         if non_digit != r_uint(0):
-            if (non_digit & r_uint(0x80)) != r_uint(0):
+            if (non_digit & r_uint(0xF0)) != r_uint(0):
                 return -1, p
             k = _first_msb_byte_idx(non_digit)
             a = a << ((8 - k) << 3)
@@ -265,9 +265,10 @@ def _skip_uint(line, p, end):
     Returns the new position, or ``-1`` if ``p`` is not a digit."""
     if _USE_FAST_WORDS and p + 8 <= end:
         w = _load_u64(line, p)
-        non_digit = ((w - _U64_30) | (w + _U64_46)) & _U64_80
+        a = w ^ _U64_30
+        non_digit = (a | (a + _U64_06)) & _U64_F0
         if non_digit != r_uint(0):
-            if (non_digit & r_uint(0x80)) != r_uint(0):
+            if (non_digit & r_uint(0xF0)) != r_uint(0):
                 return -1
             return p + _first_msb_byte_idx(non_digit)
         p += 8
@@ -342,23 +343,20 @@ def _read_uint_swar(line, p, end):
     returns ``(-1, p)`` otherwise so hot chunk loops never inline scalar tails."""
     if _USE_FAST_WORDS and p + 8 <= end:
         w = _load_u64(line, p)
-        a = w - _U64_30
-        b = w + _U64_46
-        non_digit = (a | b) & _U64_80
+        a = w ^ _U64_30
+        non_digit = (a | (a + _U64_06)) & _U64_F0
         if non_digit != r_uint(0):
-            if (non_digit & r_uint(0x80)) != r_uint(0):
+            if (non_digit & r_uint(0xF0)) != r_uint(0):
                 return -1, p
             k = _first_msb_byte_idx(non_digit)
             a = a << ((8 - k) << 3)
             p += k
-            v = ((a * r_uint(0x0A01)) >> 8) & _U64_00FF
-            v = ((v * r_uint(0x00640001)) >> 16) & _U64_0000FFFF
-            return intmask((v & r_uint(0xFFFF)) * r_uint(10000) + (v >> 32)), p
+        else:
+            p += 8
         v = ((a * r_uint(0x0A01)) >> 8) & _U64_00FF
         v = ((v * r_uint(0x00640001)) >> 16) & _U64_0000FFFF
         val = intmask((v & r_uint(0xFFFF)) * r_uint(10000) + (v >> 32))
-        p += 8
-        if p < end:
+        if non_digit == r_uint(0) and p < end:
             d = _load_u8(line, p) - 48
             if r_uint(d) <= r_uint(9):
                 val = val * 10 + d
@@ -380,9 +378,10 @@ def _skip_uint_swar(line, p, end):
     loops; returns ``-1`` when ``p + 8 > end`` or >= 11 digits need fallback."""
     if _USE_FAST_WORDS and p + 8 <= end:
         w = _load_u64(line, p)
-        non_digit = ((w - _U64_30) | (w + _U64_46)) & _U64_80
+        a = w ^ _U64_30
+        non_digit = (a | (a + _U64_06)) & _U64_F0
         if non_digit != r_uint(0):
-            if (non_digit & r_uint(0x80)) != r_uint(0):
+            if (non_digit & r_uint(0xF0)) != r_uint(0):
                 return -1
             return p + _first_msb_byte_idx(non_digit)
         p += 8
@@ -533,19 +532,19 @@ def _read_level_names(line, q, end, builder):
 def _ref_expr_rc(exprs, exprs_len, rc_data, eidx):
     # Caller invariant (maintained by `set_refcount` and `register_expr`):
     # `exprs_len == len(exprs) <= counts.length` and `eidx >= 0`.
-    if eidx < 0 or eidx >= exprs_len:
-        raise _bad_index("expr", eidx)
+    if r_uint(eidx) >= r_uint(exprs_len):
+        _raise_bad_index("expr", eidx)
     assert eidx >= 0
     e = exprs[eidx]
     if e is None:
-        raise _bad_index("expr", eidx)
+        _raise_bad_index("expr", eidx)
     c = rffi.cast(lltype.Signed, rc_data[eidx]) - 1
     if r_uint(c) < r_uint(_RC_SAT - 1):
         rc_data[eidx] = rffi.cast(rffi.UCHAR, c)
         if c == 0:
             exprs[eidx] = None
     elif c < 0:
-        raise _bad_index("expr", eidx)
+        _raise_bad_index("expr", eidx)
     return e
 
 
@@ -1151,6 +1150,116 @@ def _prescan_record2(target, rc_data, rc_len, rc_cap, eidx, a, b):
     return target.data, target.length, target.cap
 
 
+@dont_inline
+def _parse_non_app_rc(line, pos, end, target, stop_on_decl):
+    """Outlined run handler for non-`App` lines in `_parse_chunk_fast_rc_raw`
+    (`lam`, `forallE`, and compact rare records), keeping the 73%-common `App`
+    loop tiny and register-resident while amortizing call/shadowstack overhead
+    across consecutive runs of `in`/`il`/`const`/`lam`/`forallE` lines.
+
+    Returns ``pos << 1`` on hitting an `App` line or EOF, ``(pos << 1) | 1``
+    when ``stop_on_decl`` stops after a declaration, or ``~pos`` (< 0) when
+    general fallback parsing is needed."""
+    counts = target._refcount
+    assert counts is not None
+    rc_data = counts.data
+    exprs = target.exprs
+    exprs_len = len(exprs)
+    names = target.names
+    while pos + 8 <= end:
+        w0 = _load_u64(line, pos)
+        if w0 == _W8_APP_0:
+            return pos << 1
+        w6 = w0 & _MASK48
+        if w6 == _W6_IE:
+            eidx, q = _read_uint_swar(line, pos + 6, end)
+            if (eidx >= 0 and q + 22 <= end
+                    and _load_u64(line, q) == _W8_LAM_0
+                    and _load_u64(line, q + 8) == _W8_LAM_1
+                    and _load_u64(line, q + 14) == _W8_LAM_2):
+                bcode, q = _match_binfo_at(line, q + 22, end)
+                if bcode >= 0:
+                    body_eidx, name_idx, type_eidx, q = _match_binder_fields_swar(
+                        line, q, end,
+                    )
+                    if q >= 0:
+                        np = _match_close2_eol(line, q, end)
+                        if np >= 0:
+                            bname = _get_name(names, name_idx)
+                            type_expr = _ref_expr_rc(
+                                exprs, exprs_len, rc_data, type_eidx,
+                            )
+                            body_expr = _ref_expr_rc(
+                                exprs, exprs_len, rc_data, body_eidx,
+                            )
+                            if r_uint(eidx) < r_uint(exprs_len):
+                                assert eidx >= 0
+                                c = rffi.cast(lltype.Signed, rc_data[eidx])
+                                if c != 0:
+                                    exprs[eidx] = objects._mk_lambda_flat(
+                                        bname, bcode, type_expr, body_expr,
+                                        0 if c == 1 else objects._SHARED_BIT,
+                                    )
+                            else:
+                                _reg_lam_slow(
+                                    target, eidx, bname, bcode,
+                                    type_expr, body_expr,
+                                )
+                                exprs = target.exprs
+                                exprs_len = len(exprs)
+                            pos = np
+                            continue
+        elif w0 == _W8_FORALL_0:
+            if (pos + 26 <= end
+                    and _load_u64(line, pos + 8) == _W8_FORALL_1
+                    and _load_u64(line, pos + 16) == _W8_FORALL_2
+                    and _load_u16(line, pos + 24) == _W2_COL_Q):
+                bcode, q = _match_binfo_at(line, pos + 26, end)
+                if bcode >= 0:
+                    body_eidx, name_idx, type_eidx, q = _match_binder_fields_swar(
+                        line, q, end,
+                    )
+                    if q >= 0:
+                        eidx, np = _match_close_ie_eol_swar(line, q, end)
+                        if np >= 0:
+                            bname = _get_name(names, name_idx)
+                            type_expr = _ref_expr_rc(
+                                exprs, exprs_len, rc_data, type_eidx,
+                            )
+                            body_expr = _ref_expr_rc(
+                                exprs, exprs_len, rc_data, body_eidx,
+                            )
+                            if r_uint(eidx) < r_uint(exprs_len):
+                                assert eidx >= 0
+                                c = rffi.cast(lltype.Signed, rc_data[eidx])
+                                if c != 0:
+                                    exprs[eidx] = objects._mk_forall_flat(
+                                        bname, bcode, type_expr, body_expr,
+                                        0 if c == 1 else objects._SHARED_BIT,
+                                    )
+                            else:
+                                _reg_forall_slow(
+                                    target, eidx, bname, bcode,
+                                    type_expr, body_expr,
+                                )
+                                exprs = target.exprs
+                                exprs_len = len(exprs)
+                            pos = np
+                            continue
+            return ~pos
+        rr = _try_parse_compact_rare(line, pos, end, target)
+        if rr >= 0:
+            pos = rr >> 1
+            exprs = target.exprs
+            exprs_len = len(exprs)
+            names = target.names
+            if (rr & 1) and stop_on_decl:
+                return (pos << 1) | 1
+            continue
+        return ~pos
+    return (pos << 1) if pos >= end else ~pos
+
+
 def _make_chunk_fast(mode):
     """Import-time factory generating the 3 monomorphic hot SWAR chunk loops:
     ``_parse_chunk_fast_rc_raw`` (hoisted refcount registers),
@@ -1175,7 +1284,6 @@ def _make_chunk_fast(mode):
             rc_data = counts.data
             exprs = target.exprs
             exprs_len = len(exprs)
-            names = target.names
         if is_prescan:
             rc_data = target.data
             rc_len = target.length
@@ -1229,6 +1337,16 @@ def _make_chunk_fast(mode):
                                 pos = np
                                 continue
                 break
+            if is_rc:
+                nr = _parse_non_app_rc(line, pos, end, target, stop_on_decl)
+                if nr < 0:
+                    return nr
+                pos = nr >> 1
+                if nr & 1:
+                    return pos
+                exprs = target.exprs
+                exprs_len = len(exprs)
+                continue
             w6 = w0 & _MASK48
             if w6 == _W6_IE:
                 # {"ie":E,"lam":{"binderInfo":"...","body":B,"name":N,"type":T}}
@@ -1255,30 +1373,6 @@ def _make_chunk_fast(mode):
                                         target, rc_data, rc_len, rc_cap,
                                         eidx, type_eidx, body_eidx,
                                     )
-                                elif is_rc:
-                                    bname = _get_name(names, name_idx)
-                                    type_expr = _ref_expr_rc(
-                                        exprs, exprs_len, rc_data, type_eidx,
-                                    )
-                                    body_expr = _ref_expr_rc(
-                                        exprs, exprs_len, rc_data, body_eidx,
-                                    )
-                                    if r_uint(eidx) < r_uint(exprs_len):
-                                        assert eidx >= 0
-                                        c = rffi.cast(lltype.Signed, rc_data[eidx])
-                                        if c != 0:
-                                            exprs[eidx] = objects._mk_lambda_flat(
-                                                bname, bcode,
-                                                type_expr, body_expr,
-                                                0 if c == 1 else objects._SHARED_BIT,
-                                            )
-                                    else:
-                                        _reg_lam_slow(
-                                            target, eidx, bname, bcode,
-                                            type_expr, body_expr,
-                                        )
-                                        exprs = target.exprs
-                                        exprs_len = len(exprs)
                                 else:
                                     target.register_expr(
                                         eidx,
@@ -1315,30 +1409,6 @@ def _make_chunk_fast(mode):
                                         target, rc_data, rc_len, rc_cap,
                                         eidx, type_eidx, body_eidx,
                                     )
-                                elif is_rc:
-                                    bname = _get_name(names, name_idx)
-                                    type_expr = _ref_expr_rc(
-                                        exprs, exprs_len, rc_data, type_eidx,
-                                    )
-                                    body_expr = _ref_expr_rc(
-                                        exprs, exprs_len, rc_data, body_eidx,
-                                    )
-                                    if r_uint(eidx) < r_uint(exprs_len):
-                                        assert eidx >= 0
-                                        c = rffi.cast(lltype.Signed, rc_data[eidx])
-                                        if c != 0:
-                                            exprs[eidx] = objects._mk_forall_flat(
-                                                bname, bcode,
-                                                type_expr, body_expr,
-                                                0 if c == 1 else objects._SHARED_BIT,
-                                            )
-                                    else:
-                                        _reg_forall_slow(
-                                            target, eidx, bname, bcode,
-                                            type_expr, body_expr,
-                                        )
-                                        exprs = target.exprs
-                                        exprs_len = len(exprs)
                                 else:
                                     target.register_expr(
                                         eidx,

@@ -557,166 +557,117 @@ class _DefEqMixin(object):
                 self._ld_h2 = h2
                 return _LD_UNDEF
 
+            side = 0
+            new1 = 0
+            new2 = 0
+            check_proj = False
             if not d1:
-                new2 = self._unfold_or_nat(h2)
-                if new2 == 0:
-                    self._ld_h1 = h1
-                    self._ld_h2 = h2
-                    return _LD_UNDEF
-                if arena.kind(head1) == KIND_PROJ:
-                    c2 = self.whnf_core(new2, True)
-                    if self._def_eq_proj_lazy(h1, c2):
-                        return _LD_TRUE
-                    h2 = self.whnf_core(c2)
+                side = 2
+                check_proj = True
+            elif not d2:
+                side = 1
+                check_proj = True
+            else:
+                e1 = f1 >> _LF_HINT_SHIFT
+                e2 = f2 >> _LF_HINT_SHIFT
+                hint1 = (e1 - 2) if e1 < _LF_HINT_OVF else self._delta_hint_slow(head1)
+                hint2 = (e2 - 2) if e2 < _LF_HINT_OVF else self._delta_hint_slow(head2)
+                if hint1 == HINT_ABBREV and hint2 != HINT_ABBREV:
+                    side = 1
+                elif hint2 == HINT_ABBREV and hint1 != HINT_ABBREV:
+                    side = 2
                 else:
-                    h2 = self.whnf_core(new2)
-                continue
-            if not d2:
-                new1 = self._unfold_or_nat(h1)
-                if new1 == 0:
+                    # Unfold a closed-condition `ite`/`dite` before an unrelated
+                    # regular definition so taking a branch (e.g.
+                    # `if true = true then big else other = big`) resolves without
+                    # evaluating the taken branch.
+                    ite1 = self._is_closed_ite(h1, f1)
+                    ite2 = self._is_closed_ite(h2, f2)
+                    if ite1 and not ite2:
+                        new1 = self.try_unfold_head(h1)
+                    elif ite2 and not ite1:
+                        new2 = self.try_unfold_head(h2)
+                    if new1 == 0 and new2 == 0:
+                        if hint1 != HINT_ABBREV and self._same_const(head1, head2):
+                            # Short-circuit `Bool.and`/`Bool.or` when the first argument
+                            # is already a concrete Bool or boolean combinator, instead of
+                            # comparing potentially expensive discarded second arguments.
+                            skip_same_head = False
+                            if ((f1 & _LF_SHORT_BOOL) != 0
+                                    and arena.kind(h1) == KIND_APP
+                                    and arena.kind(h2) == KIND_APP):
+                                fn1 = arena.field_a(h1)
+                                fn2 = arena.field_a(h2)
+                                if (arena.kind(fn1) == KIND_APP
+                                        and arena.kind(fn2) == KIND_APP
+                                        and (self._bool_arg0_reducible(fn1)
+                                             or self._bool_arg0_reducible(fn2))):
+                                    skip_same_head = True
+                            if not skip_same_head:
+                                m1 = arena._spine_top
+                                arena.unapp_push(h1)
+                                try:
+                                    n1 = arena._spine_top - m1
+                                    m2 = arena._spine_top
+                                    arena.unapp_push(h2)
+                                    n2 = arena._spine_top - m2
+                                    if n1 == n2:
+                                        if not self._failed_before(h1, h2):
+                                            all_eq = True
+                                            pmask = -1
+                                            j = n1 - 1
+                                            k = 0
+                                            while j >= 0:
+                                                a1 = arena.spine_arg(m1 + j)
+                                                a2 = arena.spine_arg(m2 + j)
+                                                if a1 != a2:
+                                                    if pmask == -1:
+                                                        pmask = self._prop_mask_for(head1)
+                                                    if k < 62 and (pmask & (1 << k)) != 0:
+                                                        j -= 1
+                                                        k += 1
+                                                        continue
+                                                    if not self.def_eq(a1, a2):
+                                                        all_eq = False
+                                                        break
+                                                elif self.def_eq_hooked:
+                                                    if not self.def_eq(a1, a2):
+                                                        all_eq = False
+                                                        break
+                                                j -= 1
+                                                k += 1
+                                            if all_eq:
+                                                return _LD_TRUE
+                                            self._cache_failure(h1, h2)
+                                finally:
+                                    arena.unapp_pop(m1)
+
+                        # Unfold a regular non-Nat-binop definition before forcing native
+                        # Nat reduction on the other side's potentially expensive args
+                        # (e.g. `[slowA, 1].sum = slowA + (1 + 0)`).
+                        nat1 = (f1 & _LF_NAT_BINOP) != 0
+                        nat2 = (f2 & _LF_NAT_BINOP) != 0
+                        if nat2 and not nat1:
+                            new1 = self.try_unfold_head(h1)
+                        elif nat1 and not nat2:
+                            new2 = self.try_unfold_head(h2)
+                        if new1 == 0 and new2 == 0:
+                            if hint1 > hint2:
+                                side = 1
+                            elif hint1 < hint2:
+                                side = 2
+                            else:
+                                side = 3
+
+            if side != 0:
+                if side != 2:
+                    new1 = self._unfold_or_nat(h1)
+                if side >= 2:
+                    new2 = self._unfold_or_nat(h2)
+                if new1 == 0 and new2 == 0:
                     self._ld_h1 = h1
                     self._ld_h2 = h2
                     return _LD_UNDEF
-                if arena.kind(head2) == KIND_PROJ:
-                    c1 = self.whnf_core(new1, True)
-                    if self._def_eq_proj_lazy(c1, h2):
-                        return _LD_TRUE
-                    h1 = self.whnf_core(c1)
-                else:
-                    h1 = self.whnf_core(new1)
-                continue
-
-            e1 = f1 >> _LF_HINT_SHIFT
-            e2 = f2 >> _LF_HINT_SHIFT
-            hint1 = (e1 - 2) if e1 < _LF_HINT_OVF else self._delta_hint_slow(head1)
-            hint2 = (e2 - 2) if e2 < _LF_HINT_OVF else self._delta_hint_slow(head2)
-            if hint1 == HINT_ABBREV and hint2 != HINT_ABBREV:
-                new1 = self._unfold_or_nat(h1)
-                if new1 == 0:
-                    self._ld_h1 = h1
-                    self._ld_h2 = h2
-                    return _LD_UNDEF
-                h1 = self.whnf_core(new1)
-                continue
-            if hint2 == HINT_ABBREV and hint1 != HINT_ABBREV:
-                new2 = self._unfold_or_nat(h2)
-                if new2 == 0:
-                    self._ld_h1 = h1
-                    self._ld_h2 = h2
-                    return _LD_UNDEF
-                h2 = self.whnf_core(new2)
-                continue
-
-            # Unfold a closed-condition `ite`/`dite` before an unrelated
-            # regular definition so taking a branch (e.g.
-            # `if true = true then big else other = big`) resolves without
-            # evaluating the taken branch.
-            ite1 = self._is_closed_ite(h1, f1)
-            ite2 = self._is_closed_ite(h2, f2)
-            if ite1 and not ite2:
-                new1 = self.try_unfold_head(h1)
-                if new1 != 0:
-                    h1 = self.whnf_core(new1)
-                    continue
-            if ite2 and not ite1:
-                new2 = self.try_unfold_head(h2)
-                if new2 != 0:
-                    h2 = self.whnf_core(new2)
-                    continue
-
-            if hint1 != HINT_ABBREV and self._same_const(head1, head2):
-                # Short-circuit `Bool.and`/`Bool.or` when the first argument
-                # is already a concrete Bool or boolean combinator, instead of
-                # comparing potentially expensive discarded second arguments.
-                skip_same_head = False
-                if ((f1 & _LF_SHORT_BOOL) != 0
-                        and arena.kind(h1) == KIND_APP
-                        and arena.kind(h2) == KIND_APP):
-                    fn1 = arena.field_a(h1)
-                    fn2 = arena.field_a(h2)
-                    if (arena.kind(fn1) == KIND_APP
-                            and arena.kind(fn2) == KIND_APP
-                            and (self._bool_arg0_reducible(fn1)
-                                 or self._bool_arg0_reducible(fn2))):
-                        skip_same_head = True
-                if not skip_same_head:
-                    m1 = arena._spine_top
-                    arena.unapp_push(h1)
-                    try:
-                        n1 = arena._spine_top - m1
-                        m2 = arena._spine_top
-                        arena.unapp_push(h2)
-                        n2 = arena._spine_top - m2
-                        if n1 == n2:
-                            if not self._failed_before(h1, h2):
-                                all_eq = True
-                                pmask = -1
-                                j = n1 - 1
-                                k = 0
-                                while j >= 0:
-                                    a1 = arena.spine_arg(m1 + j)
-                                    a2 = arena.spine_arg(m2 + j)
-                                    if a1 != a2:
-                                        if pmask == -1:
-                                            pmask = self._prop_mask_for(head1)
-                                        if k < 62 and (pmask & (1 << k)) != 0:
-                                            j -= 1
-                                            k += 1
-                                            continue
-                                        if not self.def_eq(a1, a2):
-                                            all_eq = False
-                                            break
-                                    elif self.def_eq_hooked:
-                                        if not self.def_eq(a1, a2):
-                                            all_eq = False
-                                            break
-                                    j -= 1
-                                    k += 1
-                                if all_eq:
-                                    return _LD_TRUE
-                                self._cache_failure(h1, h2)
-                    finally:
-                        arena.unapp_pop(m1)
-
-            # Unfold a regular non-Nat-binop definition before forcing native
-            # Nat reduction on the other side's potentially expensive args
-            # (e.g. `[slowA, 1].sum = slowA + (1 + 0)`).
-            nat1 = (f1 & _LF_NAT_BINOP) != 0
-            nat2 = (f2 & _LF_NAT_BINOP) != 0
-            if nat2 and not nat1:
-                new1 = self.try_unfold_head(h1)
-                if new1 != 0:
-                    h1 = self.whnf_core(new1)
-                    continue
-            if nat1 and not nat2:
-                new2 = self.try_unfold_head(h2)
-                if new2 != 0:
-                    h2 = self.whnf_core(new2)
-                    continue
-
-            if hint1 > hint2:
-                new1 = self._unfold_or_nat(h1)
-                if new1 == 0:
-                    self._ld_h1 = h1
-                    self._ld_h2 = h2
-                    return _LD_UNDEF
-                h1 = self.whnf_core(new1)
-                continue
-            if hint1 < hint2:
-                new2 = self._unfold_or_nat(h2)
-                if new2 == 0:
-                    self._ld_h1 = h1
-                    self._ld_h2 = h2
-                    return _LD_UNDEF
-                h2 = self.whnf_core(new2)
-                continue
-
-            new1 = self._unfold_or_nat(h1)
-            new2 = self._unfold_or_nat(h2)
-            if new1 == 0 and new2 == 0:
-                self._ld_h1 = h1
-                self._ld_h2 = h2
-                return _LD_UNDEF
             if new1 != 0 and new2 != 0:
                 c1 = self.whnf_core(new1, True)
                 c2 = self.whnf_core(new2, True)
@@ -725,9 +676,21 @@ class _DefEqMixin(object):
                 h1 = self.whnf_core(c1)
                 h2 = self.whnf_core(c2)
             elif new1 != 0:
-                h1 = self.whnf_core(new1)
-            elif new2 != 0:
-                h2 = self.whnf_core(new2)
+                if check_proj and arena.kind(head2) == KIND_PROJ:
+                    c1 = self.whnf_core(new1, True)
+                    if self._def_eq_proj_lazy(c1, h2):
+                        return _LD_TRUE
+                    h1 = self.whnf_core(c1)
+                else:
+                    h1 = self.whnf_core(new1)
+            else:
+                if check_proj and arena.kind(head1) == KIND_PROJ:
+                    c2 = self.whnf_core(new2, True)
+                    if self._def_eq_proj_lazy(h1, c2):
+                        return _LD_TRUE
+                    h2 = self.whnf_core(c2)
+                else:
+                    h2 = self.whnf_core(new2)
         self._ld_h1 = h1
         self._ld_h2 = h2
         return _LD_UNDEF

@@ -1287,11 +1287,9 @@ class ExprArena(object):
         self.nleaves = j + 1
         return leaf_id(j)
 
-    def bvar(self, id):
+    @dont_inline
+    def _bvar_miss(self, id):
         if 0 <= id < _BVAR_ARR_LEN:
-            h = self._bvar_arr[id]
-            if h != 0:
-                return h
             h = self._new_leaf(BVar(id))
             self._bvar_arr[id] = h
             if id + 1 > self._bvar_max:
@@ -1305,9 +1303,23 @@ class ExprArena(object):
         return h
 
     @dont_inline
+    def bvar(self, id):
+        if 0 <= id < _BVAR_ARR_LEN:
+            h = self._bvar_arr[id]
+            if h != 0:
+                return h
+        return self._bvar_miss(id)
+
+    @dont_inline
     def _bvar_leaf_slow(self, e):
         assert isinstance(e, BVar)
         id = e.id
+        if 0 <= id < _BVAR_ARR_LEN:
+            h = self._new_leaf(e)
+            self._bvar_arr[id] = h
+            if id + 1 > self._bvar_max:
+                self._bvar_max = id + 1
+            return h
         h = self._bvar_leaves.get(id, 0)
         if h != 0:
             return h
@@ -1323,11 +1335,6 @@ class ExprArena(object):
             h = self._bvar_arr[bid]
             if h != 0:
                 return h
-            h = self._new_leaf(e)
-            self._bvar_arr[bid] = h
-            if bid + 1 > self._bvar_max:
-                self._bvar_max = bid + 1
-            return h
         return self._bvar_leaf_slow(e)
 
     @dont_inline

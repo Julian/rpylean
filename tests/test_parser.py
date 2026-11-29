@@ -773,3 +773,37 @@ def test_rc_shared_bit_and_dead_expr_skip():
     shared_app3 = app6.fn.arg
     assert shared_app3 is app6.arg.arg
     assert shared_app3.is_shared() is True
+
+
+def test_swar_uint_exhaustive_non_digit_bytes():
+    """Verify XOR+0x06/0xF0 SWAR digit detection rejects every non-digit byte
+    (0x00..0xFF minus '0'..'9') at every lane 0..7 without cross-lane borrow."""
+    from rpylean._swar_parser import (
+        _read_uint,
+        _read_uint_swar,
+        _skip_uint,
+        _skip_uint_swar,
+    )
+    for b in range(256):
+        ch = chr(b)
+        is_digit = 48 <= b <= 57
+        # Lane 0 (byte 0): must fail for every non-digit, succeed for digits
+        s0 = ch + "1234567,"
+        for fn in (_read_uint, _read_uint_swar):
+            v, q = fn(s0, 0, len(s0))
+            if is_digit:
+                assert (v, q) == (int(ch + "1234567"), 8)
+            else:
+                assert (v, q) == (-1, 0)
+        for fn in (_skip_uint, _skip_uint_swar):
+            assert fn(s0, 0, len(s0)) == (8 if is_digit else -1)
+        # Lanes 1..7: valid digits in 0..k-1 followed by test byte at lane k
+        if not is_digit:
+            for k in range(1, 8):
+                prefix = "1234567"[:k]
+                buf = prefix + ch + "99999999"
+                expected = int(prefix)
+                for fn in (_read_uint, _read_uint_swar):
+                    assert fn(buf, 0, len(buf)) == (expected, k)
+                for fn in (_skip_uint, _skip_uint_swar):
+                    assert fn(buf, 0, len(buf)) == k

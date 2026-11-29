@@ -5,7 +5,6 @@ for `KernelChecker`.
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
-from rpylean.exceptions import TypeMismatch
 from rpylean.objects import BVar, ForAll
 
 from rpylean._kernel._ll import (
@@ -92,10 +91,7 @@ class _InferPatMixin(object):
         self._ensure_sort(type_h, True)
         value_type = self.infer_expected(value, type_h)
         if not self.def_eq(value_type, type_h):
-            raise TypeMismatch(
-                self.declarations, self.export_expr(value), self.export_expr(type_h),
-                inferred_type=self.export_expr(value_type),
-            )
+            self._raise_type_mismatch(value, type_h, value_type)
         if arena.loose_bvar_range(body) > 0:
             body = arena.instantiate(body, value, 0)
         t = self.infer_expected(body, expected)
@@ -275,10 +271,7 @@ class _InferPatMixin(object):
         self._ensure_sort(type_h, True)
         value_type = self.infer_expected(value, type_h)
         if not self.def_eq(value_type, type_h):
-            raise TypeMismatch(
-                self.declarations, self.export_expr(value), self.export_expr(type_h),
-                inferred_type=self.export_expr(value_type),
-            )
+            self._raise_type_mismatch(value, type_h, value_type)
         if arena.loose_bvar_range(body) > 0:
             body = arena.instantiate(body, value, 0)
         if not is_leaf(body):
