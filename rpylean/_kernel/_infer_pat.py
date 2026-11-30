@@ -298,9 +298,10 @@ def _install_infer_lambda_expected(checker_cls):
     """Import-time factory installing `_infer_lambda_expected_pat` (`is_ast=False`)
     and `_infer_lambda_expected_ast` (`is_ast=True`) onto `KernelChecker`."""
     def _make(is_ast):
-        def _body(self, h, exp_pat, const_e, decl, dom_ast,
-                  params, clevels, exp_start, exp_n):
+        def _body(self, h, exp_pat, const_e, decl, dom_ast, exp_start, exp_n):
             arena = self.arena
+            params = decl.levels if is_ast else None
+            clevels = const_e.levels if is_ast else None
             ri = rec_index(h)
             mbase = ri * MEMO_SLOTS
             memos = arena.memos
@@ -612,13 +613,13 @@ def _install_infer_lambda_expected(checker_cls):
         if not is_ast:
             @dont_inline
             def _infer_lambda_expected_pat(self, h, exp_pat, exp_start, exp_n):
-                return _body(self, h, exp_pat, None, None, None, None, None, exp_start, exp_n)
+                return _body(self, h, exp_pat, None, None, None, exp_start, exp_n)
             return _infer_lambda_expected_pat
 
         @dont_inline
         def _infer_lambda_expected_ast(self, h, const_e, decl, dom_ast,
-                                       params, clevels, exp_start, exp_n):
-            return _body(self, h, 0, const_e, decl, dom_ast, params, clevels, exp_start, exp_n)
+                                       exp_start, exp_n):
+            return _body(self, h, 0, const_e, decl, dom_ast, exp_start, exp_n)
         return _infer_lambda_expected_ast
 
     checker_cls._infer_lambda_expected_pat = _make(False)

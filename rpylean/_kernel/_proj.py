@@ -144,15 +144,19 @@ class _ProjMixin(object):
         finally:
             arena.unapp_pop(mark)
 
-    def _eval_raw_field(self, j, const, decl, cb, raw_idx, raw_field,
-                        popped, arg_base, m, ptop, cur_nlets=-1):
+    def _eval_raw_field(self, j, const, decl, cb, raw_field, arg_base, meta):
         """Import and instantiate ``raw_field`` (originally ``cb.args[raw_idx]``,
-        after ``popped`` projection peels) in ``cb``'s environment with ``m``
-        lambda arguments at `_spine_buf[arg_base:arg_base+m]`."""
+        after ``self._proj_popped`` projection peels) in ``cb``'s environment
+        with ``cb.m`` lambda arguments at `_spine_buf[arg_base:arg_base+cb.m]`.
+        ``meta`` packs ``(raw_idx << 32) | (ptop << 8) | cur_nlets`` so the call
+        stays within ARM64's 8 register arguments."""
         arena = self.arena
+        m = cb.m
+        popped = self._proj_popped
         fidxs = self._proj_fidxs
+        ptop = (meta >> 8) & 0xFFFFFF
         let_vals = cb.let_vals
-        nlets = 0 if let_vals is None else (len(let_vals) if cur_nlets < 0 else cur_nlets)
+        nlets = 0 if let_vals is None else (meta & 0xFF)
         if nlets == 0:
             if isinstance(raw_field, BVar):
                 bid = raw_field.id
@@ -185,6 +189,7 @@ class _ProjMixin(object):
                 return arena.instantiate(fh, arena.spine_arg(arg_base), 0)
             return arena.instantiate_multi_buf(fh, arg_base, m, 0)
         assert let_vals is not None
+        raw_idx = meta >> 32
         if isinstance(raw_field, BVar):
             bid = raw_field.id
             if nlets <= bid < nlets + m:
@@ -308,9 +313,11 @@ class _ProjMixin(object):
             return arena.apply_buf_rev(res, mark, cur_extra - 1)
         return 0
 
-    def _eval_direct_ctor_proj(self, j, const, decl, cb, arg_base, m, pbase, ptop):
+    def _eval_direct_ctor_proj(self, j, const, decl, cb, arg_base, pb_pt):
         """Evaluate a direct `_CtorBody` (``cb.delegate_const is None``) with
-        its ``m`` lambda arguments sitting at `_spine_buf[arg_base:arg_base+m]`."""
+        its ``cb.m`` lambda arguments sitting at `_spine_buf[arg_base:arg_base+cb.m]`."""
+        pbase = pb_pt >> 24
+        ptop = pb_pt & 0xFFFFFF
         fidxs = self._proj_fidxs
         fidx = fidxs[ptop - 1]
         if fidx < 0:
@@ -318,6 +325,7 @@ class _ProjMixin(object):
         idx = cb.num_params + fidx
         if idx >= len(cb.args):
             return 0
+        m = cb.m
         raw = cb.args[idx]
         let_vals = cb.let_vals
         if let_vals is None and ptop == pbase + 1:
@@ -330,7 +338,7 @@ class _ProjMixin(object):
                 )
             self._proj_popped = 1
             return self._eval_raw_field(
-                j, const, decl, cb, idx, raw, 1, arg_base, m, ptop, 0,
+                j, const, decl, cb, raw, arg_base, (idx << 32) | (ptop << 8),
             )
         ckey = pack_proj_chain_key(fidxs, pbase, ptop)
         if ckey != 0:
@@ -362,14 +370,17 @@ class _ProjMixin(object):
                 )
         self._proj_popped = popped
         return self._eval_raw_field(
-            j, const, decl, cb, idx, raw_field,
-            popped, arg_base, m, ptop, cur_nlets,
+            j, const, decl, cb, raw_field, arg_base,
+            (idx << 32) | (ptop << 8) | (cur_nlets & 0xFF),
         )
 
-    def _eval_delegate_ctor_proj(self, j, const, decl, cb, arg_base, m, pbase, ptop):
+    def _eval_delegate_ctor_proj(self, j, const, decl, cb, arg_base, pb_pt):
         """Evaluate a delegating `_CtorBody` (`Outer := Inner a_0 ... a_{k-1}`)
         using cached static projection-chain peel/mask analysis on `_CtorBody`."""
         arena = self.arena
+        pbase = pb_pt >> 24
+        ptop = pb_pt & 0xFFFFFF
+        m = cb.m
         fidxs = self._proj_fidxs
         decls = self.declarations
         inner_decl = cb.delegate_decl
@@ -390,8 +401,8 @@ class _ProjMixin(object):
                 if peel.bvar_id >= 0 and peel.bvar_id < m:
                     return arena.spine_arg(arg_base + peel.bvar_id)
                 return self._eval_raw_field(
-                    j, const, decl, cb, peel.arg_idx, raw_field,
-                    popped, arg_base, m, ptop, peel.cur_nlets,
+                    j, const, decl, cb, raw_field, arg_base,
+                    (peel.arg_idx << 32) | (ptop << 8) | (peel.cur_nlets & 0xFF),
                 )
             inner_mask = peel.inner_mask
             if inner_mask < 0:
@@ -410,8 +421,8 @@ class _ProjMixin(object):
                 popped = ipop + extra
                 self._proj_popped = popped
                 return self._eval_raw_field(
-                    j, const, decl, cb, arg_idx, raw_field,
-                    popped, arg_base, m, ptop, cur_nlets,
+                    j, const, decl, cb, raw_field, arg_base,
+                    (arg_idx << 32) | (ptop << 8) | (cur_nlets & 0xFF),
                 )
             inner_mask = inner_cb.field_mask_chain(fidxs, pbase, ptop, decls)
             if inner_mask < 0:
@@ -505,14 +516,15 @@ class _ProjMixin(object):
                             )
                 arena._spine_buf[imark + bid] = _u32(ah)
                 bid += 1
+            ipb_pt = (pbase_eff << 24) | ptop
             if inner_cb.delegate_const is not None:
                 return self._eval_delegate_ctor_proj(
                     inner_j, inner_const, inner_decl, inner_cb,
-                    imark, inner_m, pbase_eff, ptop,
+                    imark, ipb_pt,
                 )
             return self._eval_direct_ctor_proj(
                 inner_j, inner_const, inner_decl, inner_cb,
-                imark, inner_m, pbase_eff, ptop,
+                imark, ipb_pt,
             )
         finally:
             arena.unapp_pop(save_top)
@@ -541,15 +553,16 @@ class _ProjMixin(object):
         m = cb.m
         if m < 0:
             return 0
+        pb_pt = (pbase << 24) | ptop
         if is_leaf(cur):
             if m != 0:
                 return 0
             if cb.delegate_const is not None:
                 return self._eval_delegate_ctor_proj(
-                    j, const, decl, cb, 0, 0, pbase, ptop,
+                    j, const, decl, cb, 0, pb_pt,
                 )
             return self._eval_direct_ctor_proj(
-                j, const, decl, cb, 0, 0, pbase, ptop,
+                j, const, decl, cb, 0, pb_pt,
             )
         mark = arena._spine_top
         arena.unapp_push(cur)
@@ -561,7 +574,7 @@ class _ProjMixin(object):
                 if n != m:
                     return 0
                 return self._eval_delegate_ctor_proj(
-                    j, const, decl, cb, mark, m, pbase, ptop,
+                    j, const, decl, cb, mark, pb_pt,
                 )
             if fidx < 0:
                 return 0
@@ -573,7 +586,7 @@ class _ProjMixin(object):
                 self._proj_popped = 1
                 return arena.spine_arg(mark + (nargs + n - m - 1 - idx))
             return self._eval_direct_ctor_proj(
-                j, const, decl, cb, mark + n - m, m, pbase, ptop,
+                j, const, decl, cb, mark + n - m, pb_pt,
             )
         finally:
             arena.unapp_pop(mark)

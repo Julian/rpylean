@@ -874,7 +874,7 @@ class _InferMixin(object):
                 and (_s32(arena.recs[rec_index(arg) << 2]) & _KIND_MASK) == KIND_LAMBDA
                 and isinstance(dom_ast, ForAll)):
             arg_type = self._infer_lambda_expected_ast(
-                arg, e, decl, dom_ast, params, clevels, 0, 0,
+                arg, e, decl, dom_ast, 0, 0,
             )
             if (arg_type == 0
                     or arena.ast_inst_eq_buf(dom_ast, params, clevels, 0, 0, arg_type)):
@@ -902,9 +902,9 @@ class _InferMixin(object):
                 if exp_n == 0:
                     if arena.ast_inst_eq_buf(body_ast, params, clevels, 0, 0, expected):
                         return expected
-                elif arena.ast_inst_eq_inst_buf(
-                        body_ast, params, clevels, 0, 0,
-                        expected, exp_start, exp_n):
+                elif arena._ast_inst_eq_inst_packed(
+                        body_ast, params, clevels, 0,
+                        expected, (exp_start << 32) | exp_n):
                     return 0
             return arena.import_const_expr(e, decl, body_ast)
         if body_ast.__class__ is BVar:
@@ -917,9 +917,9 @@ class _InferMixin(object):
                 if exp_n == 0:
                     if arena.ast_inst_eq_buf(body_ast, params, clevels, sm, 1, expected):
                         return expected
-                elif arena.ast_inst_eq_inst_buf(
-                        body_ast, params, clevels, sm, 1,
-                        expected, exp_start, exp_n):
+                elif arena._ast_inst_eq_inst_packed(
+                        body_ast, params, clevels, (sm << 32) | 1,
+                        expected, (exp_start << 32) | exp_n):
                     return 0
             return arena.import_const_subst_buf(e, decl, body_ast, sm, 1)
         finally:
@@ -986,8 +986,7 @@ class _InferMixin(object):
                     and isinstance(dom_ast, ForAll)):
                 dom_n = 0 if (plen == 0 or dom_ast.loose_bvar_range() == 0) else plen
                 arg_type = self._infer_lambda_expected_ast(
-                    arg, e, decl, dom_ast, params, clevels,
-                    mark + i + 1, dom_n,
+                    arg, e, decl, dom_ast, mark + i + 1, dom_n,
                 )
                 if (arg_type == 0
                         or arena.ast_inst_eq_buf(
@@ -1052,9 +1051,9 @@ class _InferMixin(object):
             if exp_n == 0:
                 if arena.ast_inst_eq_buf(cur, params, clevels, mark, plen, expected):
                     return expected
-            elif arena.ast_inst_eq_inst_buf(
-                    cur, params, clevels, mark, plen,
-                    expected, exp_start, exp_n):
+            elif arena._ast_inst_eq_inst_packed(
+                    cur, params, clevels, (mark << 32) | plen,
+                    expected, (exp_start << 32) | exp_n):
                 return 0
         if plen > 0:
             return arena.import_const_subst_buf(e, decl, cur, mark, plen)
@@ -1348,6 +1347,58 @@ class _InferMixin(object):
                 self._raise_type_mismatch(value, type_h, value_type)
         return self.infer(arena.instantiate(body, value, 0), check)
 
+    @dont_inline
+    def _raise_not_a_sort(self, expr_h, inferred_h):
+        raise NotASort(
+            self.declarations,
+            self.export_expr(expr_h),
+            inferred_type=self.export_expr(inferred_h),
+        )
+
+    @dont_inline
+    def _raise_invalid_proj(self, code, h, ctx, chain,
+                            extra1=0, extra2=0, other_name=None):
+        arena = self.arena
+        struct_name = arena.name_of(h)
+        field_index = arena.proj_index(h)
+        mat = self.export_expr(self._materialize(arena.field_a(h), ctx, chain))
+        if code == 0:
+            raise InvalidProjection.unknown_structure(
+                struct_name, field_index, mat,
+            )
+        if code == 1:
+            raise InvalidProjection.not_a_structure_type(
+                struct_name, field_index, mat,
+            )
+        if code == 2:
+            assert other_name is not None
+            raise InvalidProjection.mismatched_structure(
+                struct_name, field_index, other_name, mat,
+            )
+        if code == 3:
+            raise InvalidProjection.not_an_inductive(
+                struct_name, field_index, mat,
+            )
+        if code == 4:
+            raise InvalidProjection.not_a_structure(
+                struct_name, field_index, extra1, mat,
+            )
+        if code == 5:
+            raise InvalidProjection.indexed_structure(
+                struct_name, field_index, extra1, mat,
+            )
+        if code == 6:
+            raise InvalidProjection.param_count_mismatch(
+                struct_name, field_index, extra1, extra2, mat,
+            )
+        if code == 7:
+            raise InvalidProjection.out_of_bounds(
+                struct_name, field_index, extra1, mat,
+            )
+        raise InvalidProjection.non_prop_field(
+            struct_name, field_index, mat,
+        )
+
     def _infer_proj(self, h, ctx, chain, check):
         arena = self.arena
         struct = arena.field_a(h)
@@ -1366,63 +1417,33 @@ class _InferMixin(object):
             if struct_decl is not None and not _decl_visible(self.decl, struct_decl):
                 struct_decl = None
             if struct_decl is None:
-                raise InvalidProjection.unknown_structure(
-                    struct_name, field_index,
-                    self.export_expr(self._materialize(struct, ctx, chain)),
-                )
+                self._raise_invalid_proj(0, h, ctx, chain)
             if head_const is None:
-                raise InvalidProjection.not_a_structure_type(
-                    struct_name, field_index,
-                    self.export_expr(self._materialize(struct, ctx, chain)),
-                )
+                self._raise_invalid_proj(1, h, ctx, chain)
             if not head_const.is_named(struct_name):
-                raise InvalidProjection.mismatched_structure(
-                    struct_name, field_index, head_const.name,
-                    self.export_expr(self._materialize(struct, ctx, chain)),
-                )
+                self._raise_invalid_proj(2, h, ctx, chain, 0, 0, head_const.name)
             struct_kind = struct_decl.kind
             if not isinstance(struct_kind, Inductive):
-                raise InvalidProjection.not_an_inductive(
-                    struct_name, field_index,
-                    self.export_expr(self._materialize(struct, ctx, chain)),
-                )
+                self._raise_invalid_proj(3, h, ctx, chain)
             if len(struct_kind.ctor_names) != 1:
-                raise InvalidProjection.not_a_structure(
-                    struct_name, field_index, len(struct_kind.ctor_names),
-                    self.export_expr(self._materialize(struct, ctx, chain)),
-                )
+                self._raise_invalid_proj(4, h, ctx, chain, len(struct_kind.ctor_names))
             if struct_kind.num_indices != 0:
-                raise InvalidProjection.indexed_structure(
-                    struct_name, field_index, struct_kind.num_indices,
-                    self.export_expr(self._materialize(struct, ctx, chain)),
-                )
+                self._raise_invalid_proj(5, h, ctx, chain, struct_kind.num_indices)
             if nt != struct_kind.num_params:
-                raise InvalidProjection.param_count_mismatch(
-                    struct_name, field_index, struct_kind.num_params, nt,
-                    self.export_expr(self._materialize(struct, ctx, chain)),
-                )
+                self._raise_invalid_proj(6, h, ctx, chain, struct_kind.num_params, nt)
             if field_index < 0:
-                raise InvalidProjection.out_of_bounds(
-                    struct_name, field_index, 0,
-                    self.export_expr(self._materialize(struct, ctx, chain)),
-                )
+                self._raise_invalid_proj(7, h, ctx, chain, 0)
 
             ctor_decl = struct_kind._proj_ctor
             if ctor_decl is None:
                 ctor_decl = find_decl(self.declarations, struct_kind.ctor_names[0])
                 if ctor_decl is None:
-                    raise InvalidProjection.unknown_structure(
-                        struct_name, field_index,
-                        self.export_expr(self._materialize(struct, ctx, chain)),
-                    )
+                    self._raise_invalid_proj(0, h, ctx, chain)
             if (not _decl_visible(self.decl, ctor_decl)
                     or (self.decl is not None and self.decl.group >= 0
                         and ctor_decl.group == self.decl.group
                         and self.stage_block is not None)):
-                raise InvalidProjection.unknown_structure(
-                    struct_name, field_index,
-                    self.export_expr(self._materialize(struct, ctx, chain)),
-                )
+                self._raise_invalid_proj(0, h, ctx, chain)
             if struct_kind._proj_ctor is None:
                 init_proj_cache(struct_kind, struct_decl, ctor_decl)
             rsort = struct_kind._proj_result_sort
@@ -1440,10 +1461,7 @@ class _InferMixin(object):
                 st_sort_h = self.whnf(self.infer(struct_type, False))
                 ind_sort = arena.sort_leaf(st_sort_h)
                 if ind_sort is None:
-                    raise NotASort(
-                        self.declarations, self.export_expr(struct_type),
-                        inferred_type=self.export_expr(st_sort_h),
-                    )
+                    self._raise_not_a_sort(struct_type, st_sort_h)
                 is_prop_type = ind_sort.level.eq(LEVEL_ZERO)
             fields = struct_kind._proj_fields
             if (not is_prop_type
@@ -1504,10 +1522,7 @@ class _InferMixin(object):
                         plen = 0
                     ctor_type = self.whnf(ctor_type)
                     if arena.kind(ctor_type) != KIND_FORALL:
-                        raise InvalidProjection.out_of_bounds(
-                            struct_name, field_index, 0,
-                            self.export_expr(self._materialize(struct, ctx, chain)),
-                        )
+                        self._raise_invalid_proj(7, h, ctx, chain, 0)
                 ctor_type = arena.field_b(ctor_type)
                 if arena.loose_bvar_range(ctor_type) == 0:
                     plen = 0
@@ -1526,18 +1541,12 @@ class _InferMixin(object):
             if arena.kind(ctor_type) != KIND_FORALL:
                 ctor_type = self.whnf(ctor_type)
                 if arena.kind(ctor_type) != KIND_FORALL:
-                    raise InvalidProjection.out_of_bounds(
-                        struct_name, field_index, i,
-                        self.export_expr(self._materialize(struct, ctx, chain)),
-                    )
+                    self._raise_invalid_proj(7, h, ctx, chain, i)
             body = arena.field_b(ctor_type)
             if arena.loose_bvar_range(body) > 0:
                 if is_prop_type:
                     if not self._is_prop(arena.field_a(ctor_type), check):
-                        raise InvalidProjection.non_prop_field(
-                            struct_name, field_index,
-                            self.export_expr(self._materialize(struct, ctx, chain)),
-                        )
+                        self._raise_invalid_proj(8, h, ctx, chain)
                 if mat_struct == 0:
                     mat_struct = self._materialize(struct, ctx, chain)
                 ctor_type = arena.instantiate(
@@ -1548,17 +1557,11 @@ class _InferMixin(object):
         if arena.kind(ctor_type) != KIND_FORALL:
             ctor_type = self.whnf(ctor_type)
             if arena.kind(ctor_type) != KIND_FORALL:
-                raise InvalidProjection.out_of_bounds(
-                    struct_name, field_index, field_index,
-                    self.export_expr(self._materialize(struct, ctx, chain)),
-                )
+                self._raise_invalid_proj(7, h, ctx, chain, field_index)
         field_type = arena.field_a(ctor_type)
         if is_prop_type:
             if not self._is_prop(field_type, check):
-                raise InvalidProjection.non_prop_field(
-                    struct_name, field_index,
-                    self.export_expr(self._materialize(struct, ctx, chain)),
-                )
+                self._raise_invalid_proj(8, h, ctx, chain)
         return field_type
 
     def _is_prop(self, h, check):

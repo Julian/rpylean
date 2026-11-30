@@ -4,6 +4,8 @@ and global level interning tables.
 """
 
 from rpython.rlib.jit import elidable
+from rpython.rlib.objectmodel import dont_inline
+from rpython.rtyper.lltypesystem import rffi
 
 from rpylean._objects._names import (
     Name,
@@ -14,6 +16,15 @@ from rpylean._objects._names import (
     name_dict,
     syntactic_eq,
 )
+
+# 1-byte substitution fast-path tag packed alongside `has_param` in `Level`
+# struct padding (zero object growth):
+#   0 = closed (`not has_param`), 1 = `LevelParam`, 2 = `LevelSucc(LevelParam)`,
+#   3 = compound level with params (`LevelMax`, `LevelIMax`, deeper `LevelSucc`).
+_LVL_CLOSED = rffi.cast(rffi.UCHAR, 0)
+_LVL_PARAM = rffi.cast(rffi.UCHAR, 1)
+_LVL_SUCC_PARAM = rffi.cast(rffi.UCHAR, 2)
+_LVL_COMPLEX = rffi.cast(rffi.UCHAR, 3)
 
 
 _INTERN_LEVEL_SUCC = {}    # int -> list[LevelSucc]
@@ -121,14 +132,21 @@ def _leq(fn):
 
 # Based on https://github.com/gebner/trepplein/blob/c704ffe81941779dacf9efa20a75bf22832f98a9/src/main/scala/trepplein/level.scala#L100
 class Level(_Item):
-    _attrs_ = ['_hash', '_normal', '_sort_cache', '_succ_cache', 'has_param']
-    _immutable_fields_ = ['_hash', 'has_param']
+    _attrs_ = [
+        '_hash', '_normal', '_sort_cache', '_succ_cache', '_param_name',
+        'has_param', '_subst_tag',
+    ]
+    _immutable_fields_ = ['_hash', '_param_name', 'has_param', '_subst_tag']
 
     #: The normal form, once computed (levels are immutable and
     #: interned, so it never changes).
     _normal = None
     _sort_cache = None
     _succ_cache = None
+    #: Parameter `Name` for `LevelParam` and `LevelSucc(LevelParam)` (None
+    #: otherwise), enabling branchless fast-path substitution without subclass
+    #: downcasts.
+    _param_name = None
     #: Whether `LevelSucc(self)` is already in normal form when `self` is.
     _normal_under_succ = True
 
@@ -239,6 +257,17 @@ class Level(_Item):
             self._succ_cache = s
         return s
 
+    @dont_inline
+    def _succ_miss(self):
+        """Out-of-line slow path for `_subst_level_fast` (lives in
+        `rpylean__objects.c` so clang never inlines it into `_ll.py`)."""
+        return self.succ()
+
+    @dont_inline
+    def _subst_slow(self, params, clevels):
+        """Out-of-line slow path for `_subst_level_fast` on compound levels."""
+        return self.subst_levels_lists(params, clevels)
+
     def gt(self, other, balance):
         """Whether ``other + balance ≤ self``; every `leq` is
         ``self ≤ other + balance``, so the two convert with a sign flip."""
@@ -296,6 +325,7 @@ class LevelZero(Level):
     def __init__(self):
         self._hash = 0x4C5A  # arbitrary distinct from other level kinds
         self.has_param = False
+        self._subst_tag = _LVL_CLOSED
         self._normal = self
 
     def __repr__(self):
@@ -344,6 +374,13 @@ class LevelSucc(Level):
     def __init__(self, parent):
         self.parent = parent
         self.has_param = parent.has_param
+        if not parent.has_param:
+            self._subst_tag = _LVL_CLOSED
+        elif isinstance(parent, LevelParam):
+            self._subst_tag = _LVL_SUCC_PARAM
+            self._param_name = parent._param_name
+        else:
+            self._subst_tag = _LVL_COMPLEX
         self._hash = ((parent.hash() * 1000003) ^ 0x53C7) & 0xFFFFFFFF
         if parent._normal is parent and parent._normal_under_succ:
             self._normal = self
@@ -424,7 +461,9 @@ class LevelMax(Level):
     def __init__(self, lhs, rhs):
         self.lhs = lhs
         self.rhs = rhs
-        self.has_param = lhs.has_param or rhs.has_param
+        hp = lhs.has_param or rhs.has_param
+        self.has_param = hp
+        self._subst_tag = _LVL_COMPLEX if hp else _LVL_CLOSED
         h = (lhs.hash() * 1000003) ^ rhs.hash()
         self._hash = ((h * 1000003) ^ 0x6D4A) & 0xFFFFFFFF
 
@@ -563,7 +602,9 @@ class LevelIMax(Level):
     def __init__(self, lhs, rhs):
         self.lhs = lhs
         self.rhs = rhs
-        self.has_param = lhs.has_param or rhs.has_param
+        hp = lhs.has_param or rhs.has_param
+        self.has_param = hp
+        self._subst_tag = _LVL_COMPLEX if hp else _LVL_CLOSED
         h = (lhs.hash() * 1000003) ^ rhs.hash()
         self._hash = ((h * 1000003) ^ 0x694D) & 0xFFFFFFFF
 
@@ -658,7 +699,9 @@ class LevelParam(Level):
 
     def __init__(self, name):
         self.name = name
+        self._param_name = name
         self.has_param = True
+        self._subst_tag = _LVL_PARAM
         self._hash = ((name.hash() * 1000003) ^ 0x5041) & 0xFFFFFFFF
         self._normal = self
 

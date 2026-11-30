@@ -159,7 +159,7 @@ class _SubstMixin(object):
                     h, buf, start, count, (gen << 8) | depth, 0,
                 )
             return self._inst_multi_buf_oneshot(
-                h, buf, start, count, depth, gen, ac, 0,
+                h, start, count, depth, gen, ac, 0,
             )
         finally:
             self._subst_top = 0
@@ -590,7 +590,7 @@ def _install_inst_family(arena_cls):
                     return self._inst_multi_buf_d0(x, buf, start, n, tag, nr)
                 if is_closed:
                     return self._inst_multi_buf_closed(x, buf, start, n, tag, nr)
-                return self._inst_multi_buf_oneshot(x, buf, start, n, depth, gen, all_closed, nr)
+                return self._inst_multi_buf_oneshot(x, start, n, depth, gen, all_closed, nr)
             if is_d0:
                 return self._inst_multi_rev_d0(x, substs, n, tag, nr)
             if is_closed:
@@ -618,7 +618,7 @@ def _install_inst_family(arena_cls):
                         return self._inst_multi_buf_closed(body, buf, start, n, tag | 1, nr)
                     return self._inst_multi_rev_closed(body, substs, n, tag | 1, nr)
                 if is_buf:
-                    return self._inst_multi_buf_oneshot(body, buf, start, n, 1, tag >> 8, False, nr)
+                    return self._inst_multi_buf_oneshot(body, start, n, 1, tag >> 8, False, nr)
                 return self._inst_multi_rev_oneshot(body, substs, n, 1, tag >> 8, False, nr)
             d1 = depth + 1
             if is_closed:
@@ -627,10 +627,10 @@ def _install_inst_family(arena_cls):
                         return self._inst_multi_buf_closed(body, buf, start, n, tag + 1, nr)
                     return self._inst_multi_rev_closed(body, substs, n, tag + 1, nr)
                 if is_buf:
-                    return self._inst_multi_buf_oneshot(body, buf, start, n, d1, tag >> 8, True, nr)
+                    return self._inst_multi_buf_oneshot(body, start, n, d1, tag >> 8, True, nr)
                 return self._inst_multi_rev_oneshot(body, substs, n, d1, tag >> 8, True, nr)
             if is_buf:
-                return self._inst_multi_buf_oneshot(body, buf, start, n, d1, gen, all_closed, nr)
+                return self._inst_multi_buf_oneshot(body, start, n, d1, gen, all_closed, nr)
             return self._inst_multi_rev_oneshot(body, substs, n, d1, gen, all_closed, nr)
 
         @always_inline
@@ -653,22 +653,32 @@ def _install_inst_family(arena_cls):
 
         let_helper = None
         if not is_single and not is_oneshot:
-            if is_buf and is_d0:
+            if is_buf:
                 @dont_inline
-                def _let_fn(self, h, ri, a, b, buf, start, n, tag, nr):
-                    return _let_body(self, h, ri, a, b, 0, buf, start, None, n, tag, 0, 0, True, nr)
-            elif is_buf and is_closed:
-                @dont_inline
-                def _let_fn(self, h, ri, a, b, buf, start, n, tag, depth, nr):
-                    return _let_body(self, h, ri, a, b, 0, buf, start, None, n, tag, depth, 0, True, nr)
-            elif not is_buf and is_d0:
-                @dont_inline
-                def _let_fn(self, h, ri, a, b, substs, n, tag, nr):
-                    return _let_body(self, h, ri, a, b, 0, None, 0, substs, n, tag, 0, 0, True, nr)
+                def _let_fn(self, h, start, n, tag, nr):
+                    ri = rec_index(h)
+                    recs = self.recs
+                    base = ri << 2
+                    a = _s32(recs[base + F_A])
+                    b = _s32(recs[base + F_B])
+                    d = 0 if is_d0 else (tag & 0xFF)
+                    return _let_body(
+                        self, h, ri, a, b, 0, self._spine_buf, start, None, n,
+                        tag, d, 0, True, nr,
+                    )
             else:
                 @dont_inline
-                def _let_fn(self, h, ri, a, b, substs, n, tag, depth, nr):
-                    return _let_body(self, h, ri, a, b, 0, None, 0, substs, n, tag, depth, 0, True, nr)
+                def _let_fn(self, h, substs, n, tag, nr):
+                    ri = rec_index(h)
+                    recs = self.recs
+                    base = ri << 2
+                    a = _s32(recs[base + F_A])
+                    b = _s32(recs[base + F_B])
+                    d = 0 if is_d0 else (tag & 0xFF)
+                    return _let_body(
+                        self, h, ri, a, b, 0, None, 0, substs, n,
+                        tag, d, 0, True, nr,
+                    )
             let_helper = _let_fn
 
         @always_inline
@@ -932,14 +942,10 @@ def _install_inst_family(arena_cls):
                     r = self.cons(KIND_PROJ, na, b, _s32(self.recs[(ri << 2) + F_INFO]))
             else:
                 if not is_single and not is_oneshot:
-                    if is_buf and is_d0:
-                        r = let_helper(self, h, ri, a, b, buf, start, n, tag, nr)
-                    elif is_buf and is_closed:
-                        r = let_helper(self, h, ri, a, b, buf, start, n, tag, depth, nr)
-                    elif not is_buf and is_d0:
-                        r = let_helper(self, h, ri, a, b, substs, n, tag, nr)
+                    if is_buf:
+                        r = let_helper(self, h, start, n, tag, nr)
                     else:
-                        r = let_helper(self, h, ri, a, b, substs, n, tag, depth, nr)
+                        r = let_helper(self, h, substs, n, tag, nr)
                 else:
                     assert kind == KIND_LET
                     r = _let_body(
@@ -985,8 +991,8 @@ def _install_inst_family(arena_cls):
                 fn.__name__ = "_inst_multi_buf_closed"
             else:
                 @dont_inline
-                def fn(self, h, buf, start, n, depth, gen, all_closed, rdepth):
-                    return _body(self, h, 0, buf, start, None, n, 0, depth, gen, all_closed, rdepth)
+                def fn(self, h, start, n, depth, gen, all_closed, rdepth):
+                    return _body(self, h, 0, self._spine_buf, start, None, n, 0, depth, gen, all_closed, rdepth)
                 fn.__name__ = "_inst_multi_buf_oneshot"
         else:
             if is_d0:

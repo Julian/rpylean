@@ -660,6 +660,52 @@ class TestLevel(object):
     def test_sort(self):
         assert LEVEL_ZERO.sort() == Sort(LEVEL_ZERO) == PROP
 
+    def test_subst_tag_and_fast_subst(self):
+        from rpython.rtyper.lltypesystem import lltype, rffi
+        from rpylean._kernel._ll import _subst_level_fast, _subst_lvl_inline
+
+        def tag(lvl):
+            return rffi.cast(lltype.Signed, lvl._subst_tag)
+
+        w = Name.simple("w").level()
+        z = Name.simple("z").level()
+        assert tag(LEVEL_ZERO) == 0
+        assert tag(LEVEL_ONE) == 0
+        assert tag(LEVEL_ONE.succ()) == 0
+        assert tag(LevelMax(LEVEL_ZERO, LEVEL_ONE)) == 0
+        assert tag(LevelIMax(LEVEL_ZERO, LEVEL_ONE)) == 0
+        assert tag(u) == 1
+        assert tag(u.succ()) == 2
+        assert tag(u.succ().succ()) == 3
+        assert tag(u.max(v)) == 3
+        assert tag(u.imax(v)) == 3
+        assert tag(LevelMax(LEVEL_ONE, u)) == 3
+        assert tag(LevelIMax(LEVEL_ONE, u)) == 3
+
+        params = [Name.simple("u"), Name.simple("v"), Name.simple("w"), Name.simple("z")]
+        clevels = [LEVEL_ONE, LEVEL_ONE.succ(), LEVEL_ZERO, LEVEL_ONE.succ().succ()]
+        for np in (1, 2, 3, 4):
+            ps = params[:np]
+            cs = clevels[:np]
+            for lvl in (
+                LEVEL_ZERO,
+                LEVEL_ONE,
+                u,
+                v,
+                w,
+                z,
+                u.succ(),
+                v.succ(),
+                w.succ(),
+                z.succ(),
+                u.succ().succ(),
+                u.max(v),
+                u.imax(v),
+            ):
+                expected = lvl.subst_levels_lists(ps, cs)
+                assert _subst_level_fast(lvl, ps, cs) == expected
+                assert _subst_lvl_inline(lvl, ps, cs, np) == expected
+
 
 class TestConst(object):
     def test_child(self):

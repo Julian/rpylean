@@ -26,7 +26,6 @@ from rpylean.objects import (
     Name,
     PROP,
     FVar,
-    LevelParam,
     LevelSucc,
     _canonical_const,
     _canonical_sort,
@@ -191,13 +190,18 @@ def _check_stack_arena(label):
         raise DeepRecursion(label)
 
 
+_LVL_TAG_CLOSED = 0
+_LVL_TAG_PARAM = 1
+_LVL_TAG_SUCC_PARAM = 2
+
+
 @always_inline
 def _subst_lvl_inline(lvl, params, clevels, np):
-    if not lvl.has_param:
+    tag = rffi.cast(lltype.Signed, lvl._subst_tag)
+    if tag == _LVL_TAG_CLOSED:
         return lvl
-    if lvl.__class__ is LevelParam:
-        assert isinstance(lvl, LevelParam)
-        lname = lvl.name
+    if tag == _LVL_TAG_PARAM:
+        lname = lvl._param_name
         if np == 1:
             return clevels[0] if lname is params[0] else lvl
         if np == 2:
@@ -217,85 +221,49 @@ def _subst_lvl_inline(lvl, params, clevels, np):
     return _subst_level_fast(lvl, params, clevels)
 
 
-@dont_inline
-def _level_succ_miss(sub):
-    return sub.succ()
-
-
-@dont_inline
-def _subst_level_slow(lvl, params, clevels):
-    return lvl.subst_levels_lists(params, clevels)
-
-
 def _subst_level_fast(lvl, params, clevels):
     """Fast 0-frame leaf level substitution for `LevelParam` and
-    `LevelSucc(LevelParam)` without virtual dispatch."""
-    if not lvl.has_param:
+    `LevelSucc(LevelParam)` using `Level._subst_tag` and `Level._param_name`
+    (no vtable/typeid checks; slow paths live in `_objects/_levels.py` so
+    clang keeps this function a 0-frame leaf)."""
+    tag = rffi.cast(lltype.Signed, lvl._subst_tag)
+    if tag == _LVL_TAG_CLOSED:
         return lvl
-    cls = lvl.__class__
-    if cls is LevelParam:
-        assert isinstance(lvl, LevelParam)
-        lname = lvl.name
+    if tag <= _LVL_TAG_SUCC_PARAM:
+        lname = lvl._param_name
         n = len(params)
+        sub = None
         if n == 1:
-            return clevels[0] if lname is params[0] else lvl
-        if n == 2:
             if lname is params[0]:
-                return clevels[0]
-            if lname is params[1]:
-                return clevels[1]
-            return lvl
-        if n == 3:
+                sub = clevels[0]
+        elif n == 2:
             if lname is params[0]:
-                return clevels[0]
-            if lname is params[1]:
-                return clevels[1]
-            if lname is params[2]:
-                return clevels[2]
+                sub = clevels[0]
+            elif lname is params[1]:
+                sub = clevels[1]
+        elif n == 3:
+            if lname is params[0]:
+                sub = clevels[0]
+            elif lname is params[1]:
+                sub = clevels[1]
+            elif lname is params[2]:
+                sub = clevels[2]
+        else:
+            i = 0
+            while i < n:
+                if lname is params[i]:
+                    sub = clevels[i]
+                    break
+                i += 1
+        if sub is None:
             return lvl
-        i = 0
-        while i < n:
-            if lname is params[i]:
-                return clevels[i]
-            i += 1
-        return lvl
-    if cls is LevelSucc:
-        assert isinstance(lvl, LevelSucc)
-        par = lvl.parent
-        if par.__class__ is LevelParam:
-            assert isinstance(par, LevelParam)
-            lname = par.name
-            n = len(params)
-            sub = None
-            if n == 1:
-                if lname is params[0]:
-                    sub = clevels[0]
-            elif n == 2:
-                if lname is params[0]:
-                    sub = clevels[0]
-                elif lname is params[1]:
-                    sub = clevels[1]
-            elif n == 3:
-                if lname is params[0]:
-                    sub = clevels[0]
-                elif lname is params[1]:
-                    sub = clevels[1]
-                elif lname is params[2]:
-                    sub = clevels[2]
-            else:
-                i = 0
-                while i < n:
-                    if lname is params[i]:
-                        sub = clevels[i]
-                        break
-                    i += 1
-            if sub is None or sub is par:
-                return lvl
-            sc = sub._succ_cache
-            if sc is not None:
-                return sc
-            return _level_succ_miss(sub)
-    return _subst_level_slow(lvl, params, clevels)
+        if tag == _LVL_TAG_PARAM:
+            return sub
+        sc = sub._succ_cache
+        if sc is not None:
+            return sc
+        return sub._succ_miss()
+    return lvl._subst_slow(params, clevels)
 
 
 def _level_subst_eq(lvl, params, clevels, target_lvl):
