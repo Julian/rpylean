@@ -203,7 +203,8 @@ _CANON_BIT = 1 << 59
 #: them at the same depth.
 _SHARED_BIT = _CANON_BIT
 _LOOSE_MASK = 0x03FFFFFF
-_NON_STYLE_UPPER_MASK = (_LOOSE_MASK << 33) | (1 << 32) | _LP_BIT
+_LOOSE_SHIFTED_MASK = _LOOSE_MASK << 33
+_NON_STYLE_UPPER_MASK = _LOOSE_SHIFTED_MASK | (1 << 32) | _LP_BIT
 
 
 @always_inline
@@ -1432,14 +1433,14 @@ class App(Expr):
         self.arg = arg
         fp = fn._packed
         ap = arg._packed
-        fn_range = (fp >> 33) & _LOOSE_MASK
-        arg_range = (ap >> 33) & _LOOSE_MASK
-        loose = fn_range if fn_range > arg_range else arg_range
+        fl = fp & _LOOSE_SHIFTED_MASK
+        al = ap & _LOOSE_SHIFTED_MASK
+        loose_sh = fl if fl > al else al
         flags = (fp | ap) & ((1 << 32) | _LP_BIT)
         h = ((fp & 0xFFFFFFFF) * 1000003) ^ (ap & 0xFFFFFFFF)
         self._packed = (
             (((h * 1000003) ^ 0xAB30) & 0xFFFFFFFF)
-            | (loose << 33)
+            | loose_sh
             | flags
             | shared_bit
         )

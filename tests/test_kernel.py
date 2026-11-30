@@ -2619,9 +2619,14 @@ class TestJointCheckAndInferExpected(object):
                     store.unapp_pop(mark)
                 assert c_rc == c_plain == h_plain
 
-        # 3. Exercise _CowTCache ways 0..3 + overflow (_get_rest, _put_rest, _ovf_put/get)
+        # 3. Exercise _CowTCache ways 0..3 + overflow (_get_slow, _put_slow, _ovf_put/get)
         cache = _CowTCache()
         try:
+            # First verify way-0 overwrite while way-1 is still empty does not duplicate
+            n0 = App(PROP, PROP)
+            cache.put(n0, 5, 5, 11)
+            cache.put(n0, 5, 5, 22)
+            assert cache.get(n0, 5, 5) == 22
             # 6 distinct App instances with the same content hash collide into one set!
             nodes = [App(PROP, PROP) for _ in range(6)]
             gen = 10
@@ -2629,10 +2634,12 @@ class TestJointCheckAndInferExpected(object):
                 cache.put(node, gen, gen, idx + 1)
             for idx, node in enumerate(nodes):
                 assert cache.get(node, gen, gen) == idx + 1
-            # Overwrite way 0 and a later way, verify update preserves overflow bit
+            # Overwrite way 0, way 1, and way 2; verify update preserves overflow bit
             cache.put(nodes[0], gen, gen, 100)
+            cache.put(nodes[1], gen, gen, 150)
             cache.put(nodes[2], gen, gen, 200)
             assert cache.get(nodes[0], gen, gen) == 100
+            assert cache.get(nodes[1], gen, gen) == 150
             assert cache.get(nodes[2], gen, gen) == 200
             assert cache.get(nodes[5], gen, gen) == 6
             assert cache.get(App(PROP, PROP), gen, gen) == 0

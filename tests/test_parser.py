@@ -807,3 +807,49 @@ def test_swar_uint_exhaustive_non_digit_bytes():
                     assert fn(buf, 0, len(buf)) == (expected, k)
                 for fn in (_skip_uint, _skip_uint_swar):
                     assert fn(buf, 0, len(buf)) == k
+
+
+def test_swar_rc_and_prescan_fast_app_and_tail_edge_cases():
+    """Exercise the unchecked `pos + 64 <= end` App hot loop, the `< 64`-byte
+    bounded tail, CRLF App lines, and `_read_uint_swar_u64` 1..11-digit cases."""
+    from rpylean._parser._swar import (
+        _parse_chunk_fast,
+        _prescan_chunk_fast,
+        _read_uint_swar_u64,
+    )
+
+    for s, exp in (
+        ("0,xxxxxxxxxx", (0, 1)),
+        ("42}xxxxxxxxx", (42, 2)),
+        ("12345678,xxx", (12345678, 8)),
+        ("123456789,xx", (123456789, 9)),
+        ("1234567890}x", (1234567890, 10)),
+    ):
+        assert _read_uint_swar_u64(s, 0) == exp
+    assert _read_uint_swar_u64("12345678901,", 0)[0] == -1
+    assert _read_uint_swar_u64(",1234567890x", 0)[0] == -1
+
+    # Multiple LF App lines (>= 64 bytes remaining -> unchecked loop), followed
+    # by a CRLF App line in the middle and a final App line within < 64 bytes
+    # of EOF (bounded tail).
+    lines = [
+        '{"in":1,"str":{"pre":0,"str":"f"}}\n',
+        '{"in":2,"str":{"pre":0,"str":"x"}}\n',
+        '{"const":{"name":1,"us":[]},"ie":0}\n',
+        '{"const":{"name":2,"us":[]},"ie":1}\n',
+        '{"app":{"arg":1,"fn":0},"ie":2}\n',
+        '{"app":{"arg":1,"fn":2},"ie":3}\n',
+        '{"app":{"arg":1,"fn":3},"ie":4}\r\n',
+        '{"app":{"arg":1,"fn":4},"ie":5}\n',
+        '{"app":{"arg":1,"fn":5},"ie":6}\n',
+        '{"thm":{"levelParams":[],"name":1,"type":6,"value":6}}\n',
+    ]
+    chunk = "".join(lines)
+    with parser.RefCountTable(16) as rc:
+        assert _prescan_chunk_fast(chunk, 0, len(chunk), rc) == len(chunk)
+        b_rc = EnvironmentBuilder()
+        b_rc.set_refcount(rc)
+        assert _parse_chunk_fast(chunk, 0, len(chunk), b_rc, False) == len(chunk)
+    b_plain = parse(chunk)
+    assert b_rc.declarations[0].type == b_plain.declarations[0].type
+    assert b_rc.declarations[0].kind.value == b_plain.declarations[0].kind.value

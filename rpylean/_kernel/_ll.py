@@ -9,7 +9,6 @@ from rpython.rlib.objectmodel import (
     r_dict,
 )
 from rpython.rlib.rarithmetic import intmask, r_uint
-from rpython.rlib.rstack import stack_almost_full
 from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean._rlib.rraw import make_raw_array_ops
@@ -20,7 +19,6 @@ from rpylean._rlib.rrawmap import (
     U32Map,
     mix_int as _spread,
 )
-from rpylean.exceptions import DeepRecursion
 from rpylean.objects import (
     Binder,
     Name,
@@ -182,12 +180,6 @@ _OTHER_SLOT_MASK = (1 << 20) - 1
 _BVAR_ARR_LEN = 256
 _LGEN_SIZE = 512
 _LGEN_MASK = _LGEN_SIZE - 1
-
-
-@dont_inline
-def _check_stack_arena(label):
-    if stack_almost_full():
-        raise DeepRecursion(label)
 
 
 _LVL_TAG_CLOSED = 0
@@ -417,6 +409,26 @@ def _make_cow_cache_class(name, cap, set_mask, dirty_cap, shift):
             elif dn == dirty_cap:
                 self.dirty_n = dirty_cap + 1
 
+        @dont_inline
+        def _get_slow(self, e, gen, floor, base, v0):
+            keys = self.keys
+            vals = self.vals
+            v2 = vals[base + 2]
+            g2 = v2 >> 32
+            if g2 < floor:
+                return 0
+            if g2 == gen and keys[base + 2] is e:
+                return v2 & _TABLE_SLOT_MASK
+            v3 = vals[base + 3]
+            g3 = v3 >> 32
+            if g3 < floor:
+                return 0
+            if g3 == gen and keys[base + 3] is e:
+                return v3 & _TABLE_SLOT_MASK
+            if (v0 & _COW_OVF_BIT) != 0 and self.ovf is not None:
+                return self._ovf_get(e, gen)
+            return 0
+
         @always_inline
         def get(self, e, gen, floor):
             if gen <= 0:
@@ -437,43 +449,23 @@ def _make_cow_cache_class(name, cap, set_mask, dirty_cap, shift):
                 return 0
             if g1 == gen and keys[base + 1] is e:
                 return v1 & _TABLE_SLOT_MASK
-            v2 = vals[base + 2]
-            g2 = v2 >> 32
-            if g2 < floor:
-                return 0
-            if g2 == gen and keys[base + 2] is e:
-                return v2 & _TABLE_SLOT_MASK
-            v3 = vals[base + 3]
-            g3 = v3 >> 32
-            if g3 < floor:
-                return 0
-            if g3 == gen and keys[base + 3] is e:
-                return v3 & _TABLE_SLOT_MASK
-            if (v0 & _COW_OVF_BIT) != 0 and self.ovf is not None:
-                return self._ovf_get(e, gen)
-            return 0
+            return self._get_slow(e, gen, floor, base, v0)
 
-        @always_inline
-        def put(self, e, gen, floor, h):
-            if gen <= 0:
-                return
+        @dont_inline
+        def _put_slow(self, e, gen, floor, h, base, v0):
             keys = self.keys
             vals = self.vals
-            hh = e.hash() ^ intmask(gen * 1000003)
-            base = ((hh ^ (hh >> shift)) << 2) & set_mask
             tagged = (gen << 32) | h
-            v0 = vals[base]
             g0 = (v0 >> 32) & _COW_GEN_MASK
-            if g0 < floor:
-                if keys[base] is None:
-                    self._record_dirty(base)
-                keys[base] = e
-                vals[base] = tagged
-                return
             if g0 == gen and keys[base] is e:
                 vals[base] = (v0 & _COW_OVF_BIT) | tagged
                 return
-            i = 1
+            slot1 = base + 1
+            v1 = vals[slot1]
+            if (v1 >> 32) == gen and keys[slot1] is e:
+                vals[slot1] = tagged
+                return
+            i = 2
             while i < 4:
                 slot = base + i
                 v = vals[slot]
@@ -490,6 +482,32 @@ def _make_cow_cache_class(name, cap, set_mask, dirty_cap, shift):
                 i += 1
             vals[base] = v0 | _COW_OVF_BIT
             self._ovf_put(e, gen, h)
+
+        @always_inline
+        def put(self, e, gen, floor, h):
+            if gen <= 0:
+                return
+            keys = self.keys
+            vals = self.vals
+            hh = e.hash() ^ intmask(gen * 1000003)
+            base = ((hh ^ (hh >> shift)) << 2) & set_mask
+            v0 = vals[base]
+            g0 = (v0 >> 32) & _COW_GEN_MASK
+            if g0 < floor:
+                if keys[base] is None:
+                    self._record_dirty(base)
+                keys[base] = e
+                vals[base] = (gen << 32) | h
+                return
+            if g0 != gen or keys[base] is not e:
+                slot1 = base + 1
+                if (vals[slot1] >> 32) < floor:
+                    if keys[slot1] is None:
+                        self._record_dirty(slot1)
+                    keys[slot1] = e
+                    vals[slot1] = (gen << 32) | h
+                    return
+            self._put_slow(e, gen, floor, h, base, v0)
 
     _CowCache.__name__ = name
     return _CowCache

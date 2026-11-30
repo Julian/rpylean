@@ -337,6 +337,43 @@ def _match_close_ie_eol(line, q, end):
 
 
 @always_inline
+def _swar_parse_8(a):
+    v = ((a * r_uint(0x0A01)) >> 8) & _U64_00FF
+    v = ((v * r_uint(0x00640001)) >> 16) & _U64_0000FFFF
+    return intmask((v & r_uint(0xFFFF)) * r_uint(10000) + (v >> 32))
+
+
+@always_inline
+def _read_uint_swar_u64(line, p):
+    """Unchecked 1..10-digit SWAR uint parser for callers guaranteeing
+    ``p + 11 <= end`` (inside the ``pos + 64 <= end`` `App` hot loop)."""
+    w = _load_u64(line, p)
+    a = w ^ _U64_30
+    non_digit = (a | (a + _U64_06)) & _U64_F0
+    if non_digit != r_uint(0):
+        if (non_digit & r_uint(0xF0)) != r_uint(0):
+            return -1, p
+        k = _first_msb_byte_idx(non_digit)
+        a = a << ((8 - k) << 3)
+        p += k
+    else:
+        p += 8
+    val = _swar_parse_8(a)
+    if non_digit == r_uint(0):
+        d = _load_u8(line, p) - 48
+        if r_uint(d) <= r_uint(9):
+            val = val * 10 + d
+            p += 1
+            d2 = _load_u8(line, p) - 48
+            if r_uint(d2) <= r_uint(9):
+                val = val * 10 + d2
+                p += 1
+                if r_uint(_load_u8(line, p) - 48) <= r_uint(9):
+                    return -1, p
+    return val, p
+
+
+@always_inline
 def _read_uint_swar(line, p, end):
     """Pure SWAR parser for 1..10 digit unsigned integers when ``p + 8 <= end``.
     Covers 9- and 10-digit `mathlib` indices (`>= 10^8`) with zero loops and
@@ -353,9 +390,7 @@ def _read_uint_swar(line, p, end):
             p += k
         else:
             p += 8
-        v = ((a * r_uint(0x0A01)) >> 8) & _U64_00FF
-        v = ((v * r_uint(0x00640001)) >> 16) & _U64_0000FFFF
-        val = intmask((v & r_uint(0xFFFF)) * r_uint(10000) + (v >> 32))
+        val = _swar_parse_8(a)
         if non_digit == r_uint(0) and p < end:
             d = _load_u8(line, p) - 48
             if r_uint(d) <= r_uint(9):
@@ -1260,6 +1295,170 @@ def _parse_non_app_rc(line, pos, end, target, stop_on_decl):
     return (pos << 1) if pos >= end else ~pos
 
 
+@dont_inline
+def _prescan_non_app_raw(line, pos, end, target):
+    """Outlined run handler for non-`App` lines in `_prescan_chunk_fast_raw`
+    (`lam`, `forallE`, `in`/`il` skip, and compact rare records), keeping the
+    73%-common `App` prescan loop tiny and register-resident."""
+    rc_data = target.data
+    rc_len = target.length
+    rc_cap = target.cap
+    while pos + 8 <= end:
+        w0 = _load_u64(line, pos)
+        if w0 == _W8_APP_0:
+            target.length = rc_len
+            return pos
+        w6 = w0 & _MASK48
+        if w6 == _W6_IE:
+            eidx, q = _read_uint_swar(line, pos + 6, end)
+            if (eidx >= 0 and q + 22 <= end
+                    and _load_u64(line, q) == _W8_LAM_0
+                    and _load_u64(line, q + 8) == _W8_LAM_1
+                    and _load_u64(line, q + 14) == _W8_LAM_2):
+                bcode, q = _match_binfo_at(line, q + 22, end)
+                if bcode >= 0:
+                    body_eidx, name_idx, type_eidx, q = (
+                        _match_binder_fields_prescan_swar(line, q, end)
+                    )
+                    if q >= 0:
+                        np = _match_close2_eol(line, q, end)
+                        if np >= 0:
+                            rc_data, rc_len, rc_cap = _prescan_record2(
+                                target, rc_data, rc_len, rc_cap,
+                                eidx, type_eidx, body_eidx,
+                            )
+                            pos = np
+                            continue
+        elif w0 == _W8_FORALL_0:
+            if (pos + 26 <= end
+                    and _load_u64(line, pos + 8) == _W8_FORALL_1
+                    and _load_u64(line, pos + 16) == _W8_FORALL_2
+                    and _load_u16(line, pos + 24) == _W2_COL_Q):
+                bcode, q = _match_binfo_at(line, pos + 26, end)
+                if bcode >= 0:
+                    body_eidx, name_idx, type_eidx, q = (
+                        _match_binder_fields_prescan_swar(line, q, end)
+                    )
+                    if q >= 0:
+                        eidx, np = _match_close_ie_eol_swar(line, q, end)
+                        if np >= 0:
+                            rc_data, rc_len, rc_cap = _prescan_record2(
+                                target, rc_data, rc_len, rc_cap,
+                                eidx, type_eidx, body_eidx,
+                            )
+                            pos = np
+                            continue
+            target.length = rc_len
+            return ~pos
+        elif w6 == _W6_IN or w6 == _W6_IL:
+            pos = _find_nl(line, pos + 6, end)
+            continue
+        target.length = rc_len
+        np = _try_prescan_compact_rare(line, pos, end, target)
+        rc_data = target.data
+        rc_len = target.length
+        rc_cap = target.cap
+        if np >= 0:
+            pos = np
+            continue
+        return ~pos
+    target.length = rc_len
+    return pos if pos >= end else ~pos
+
+
+@dont_inline
+def _parse_chunk_tail_rc(line, pos, end, target, stop_on_decl):
+    """Bounded tail/CRLF fallback for `_parse_chunk_fast_rc_raw` when fewer
+    than 64 bytes remain or an `App` line uses CRLF / >=11-digit indices."""
+    counts = target._refcount
+    assert counts is not None
+    rc_data = counts.data
+    exprs = target.exprs
+    exprs_len = len(exprs)
+    while pos < end:
+        if pos + 8 > end:
+            break
+        w0 = _load_u64(line, pos)
+        if w0 == _W8_APP_0:
+            if pos + 14 <= end and _load_u64(line, pos + 6) == _W8_APP_1:
+                arg_eidx, q = _read_uint_swar(line, pos + 14, end)
+                if (arg_eidx >= 0 and q + 8 <= end
+                        and (_load_u64(line, q) & _MASK48) == _W6_FN):
+                    fn_eidx, q = _read_uint_swar(line, q + 6, end)
+                    if fn_eidx >= 0:
+                        eidx, np = _match_close_ie_eol_swar(line, q, end)
+                        if np >= 0:
+                            fn_expr = _ref_expr_rc(
+                                exprs, exprs_len, rc_data, fn_eidx,
+                            )
+                            arg_expr = _ref_expr_rc(
+                                exprs, exprs_len, rc_data, arg_eidx,
+                            )
+                            if r_uint(eidx) < r_uint(exprs_len):
+                                assert eidx >= 0
+                                c = rffi.cast(lltype.Signed, rc_data[eidx])
+                                if c != 0:
+                                    exprs[eidx] = objects.App(
+                                        fn_expr, arg_expr,
+                                        0 if c == 1 else objects._SHARED_BIT,
+                                    )
+                            else:
+                                _reg_app_slow(target, eidx, fn_expr, arg_expr)
+                                exprs = target.exprs
+                                exprs_len = len(exprs)
+                            pos = np
+                            continue
+            break
+        nr = _parse_non_app_rc(line, pos, end, target, stop_on_decl)
+        if nr < 0:
+            return nr
+        pos = nr >> 1
+        if nr & 1:
+            return pos
+        exprs = target.exprs
+        exprs_len = len(exprs)
+    return pos if pos >= end else ~pos
+
+
+@dont_inline
+def _prescan_chunk_tail_raw(line, pos, end, target):
+    """Bounded tail/CRLF fallback for `_prescan_chunk_fast_raw` when fewer
+    than 64 bytes remain or an `App` line uses CRLF / >=11-digit indices."""
+    rc_data = target.data
+    rc_len = target.length
+    rc_cap = target.cap
+    while pos < end:
+        if pos + 8 > end:
+            break
+        w0 = _load_u64(line, pos)
+        if w0 == _W8_APP_0:
+            if pos + 14 <= end and _load_u64(line, pos + 6) == _W8_APP_1:
+                arg_eidx, q = _read_uint_swar(line, pos + 14, end)
+                if (arg_eidx >= 0 and q + 8 <= end
+                        and (_load_u64(line, q) & _MASK48) == _W6_FN):
+                    fn_eidx, q = _read_uint_swar(line, q + 6, end)
+                    if fn_eidx >= 0:
+                        eidx, np = _match_close_ie_eol_swar(line, q, end)
+                        if np >= 0:
+                            rc_data, rc_len, rc_cap = _prescan_record2(
+                                target, rc_data, rc_len, rc_cap,
+                                eidx, fn_eidx, arg_eidx,
+                            )
+                            pos = np
+                            continue
+            break
+        target.length = rc_len
+        res = _prescan_non_app_raw(line, pos, end, target)
+        if res < 0:
+            return res
+        pos = res
+        rc_data = target.data
+        rc_len = target.length
+        rc_cap = target.cap
+    target.length = rc_len
+    return pos if pos >= end else ~pos
+
+
 def _make_chunk_fast(mode):
     """Import-time factory generating the 3 monomorphic hot SWAR chunk loops:
     ``_parse_chunk_fast_rc_raw`` (hoisted refcount registers),
@@ -1270,9 +1469,8 @@ def _make_chunk_fast(mode):
     is_prescan = mode == _CHUNK_PRESCAN
 
     def _chunk_fast(line, pos, end, target, stop_on_decl=False):
-        if is_plain or is_prescan:
-            if not _USE_FAST_WORDS:
-                return ~pos
+        if not _USE_FAST_WORDS:
+            return ~pos
         if is_plain:
             if target._refcount is not None and not target._scanning:
                 return _parse_chunk_fast_rc_raw(
@@ -1288,6 +1486,75 @@ def _make_chunk_fast(mode):
             rc_data = target.data
             rc_len = target.length
             rc_cap = target.cap
+        if is_rc or is_prescan:
+            # Unchecked fast loop: any valid compact LF `App` line with <= 10-digit
+            # indices accesses strictly < pos + 59 bytes (< pos + 64 <= end),
+            # collapsing 9 bounds checks and 41 EOL instructions into 1+3.
+            while pos + 64 <= end:
+                w0 = _load_u64(line, pos)
+                if w0 == _W8_APP_0:
+                    if _load_u64(line, pos + 6) == _W8_APP_1:
+                        arg_eidx, q = _read_uint_swar_u64(line, pos + 14)
+                        if (arg_eidx >= 0
+                                and (_load_u64(line, q) & _MASK48) == _W6_FN):
+                            fn_eidx, q = _read_uint_swar_u64(line, q + 6)
+                            if (fn_eidx >= 0
+                                    and (_load_u64(line, q) & _MASK56) == _W7_IE):
+                                eidx, q = _read_uint_swar_u64(line, q + 7)
+                                if (eidx >= 0
+                                        and _load_u16(line, q) == _W2_CLOSE_NL):
+                                    if is_prescan:
+                                        rc_data, rc_len, rc_cap = _prescan_record2(
+                                            target, rc_data, rc_len, rc_cap,
+                                            eidx, fn_eidx, arg_eidx,
+                                        )
+                                    else:
+                                        fn_expr = _ref_expr_rc(
+                                            exprs, exprs_len, rc_data, fn_eidx,
+                                        )
+                                        arg_expr = _ref_expr_rc(
+                                            exprs, exprs_len, rc_data, arg_eidx,
+                                        )
+                                        if r_uint(eidx) < r_uint(exprs_len):
+                                            assert eidx >= 0
+                                            c = rffi.cast(lltype.Signed, rc_data[eidx])
+                                            if c != 0:
+                                                exprs[eidx] = objects.App(
+                                                    fn_expr, arg_expr,
+                                                    0 if c == 1 else objects._SHARED_BIT,
+                                                )
+                                        else:
+                                            _reg_app_slow(target, eidx, fn_expr, arg_expr)
+                                            exprs = target.exprs
+                                            exprs_len = len(exprs)
+                                    pos = q + 2
+                                    continue
+                    break
+                if is_rc:
+                    nr = _parse_non_app_rc(line, pos, end, target, stop_on_decl)
+                    if nr < 0:
+                        return nr
+                    pos = nr >> 1
+                    if nr & 1:
+                        return pos
+                    exprs = target.exprs
+                    exprs_len = len(exprs)
+                else:
+                    target.length = rc_len
+                    res = _prescan_non_app_raw(line, pos, end, target)
+                    if res < 0:
+                        return res
+                    pos = res
+                    rc_data = target.data
+                    rc_len = target.length
+                    rc_cap = target.cap
+            if is_prescan:
+                target.length = rc_len
+            if pos >= end:
+                return pos
+            if is_rc:
+                return _parse_chunk_tail_rc(line, pos, end, target, stop_on_decl)
+            return _prescan_chunk_tail_raw(line, pos, end, target)
         while pos < end:
             if pos + 8 > end:
                 break
@@ -1302,51 +1569,16 @@ def _make_chunk_fast(mode):
                         if fn_eidx >= 0:
                             eidx, np = _match_close_ie_eol_swar(line, q, end)
                             if np >= 0:
-                                if is_prescan:
-                                    rc_data, rc_len, rc_cap = _prescan_record2(
-                                        target, rc_data, rc_len, rc_cap,
-                                        eidx, fn_eidx, arg_eidx,
-                                    )
-                                elif is_rc:
-                                    fn_expr = _ref_expr_rc(
-                                        exprs, exprs_len, rc_data, fn_eidx,
-                                    )
-                                    arg_expr = _ref_expr_rc(
-                                        exprs, exprs_len, rc_data, arg_eidx,
-                                    )
-                                    if r_uint(eidx) < r_uint(exprs_len):
-                                        assert eidx >= 0
-                                        c = rffi.cast(lltype.Signed, rc_data[eidx])
-                                        if c != 0:
-                                            exprs[eidx] = objects.App(
-                                                fn_expr, arg_expr,
-                                                0 if c == 1 else objects._SHARED_BIT,
-                                            )
-                                    else:
-                                        _reg_app_slow(target, eidx, fn_expr, arg_expr)
-                                        exprs = target.exprs
-                                        exprs_len = len(exprs)
-                                else:
-                                    target.register_expr(
-                                        eidx,
-                                        objects.App(
-                                            target.ref_expr(fn_eidx),
-                                            target.ref_expr(arg_eidx),
-                                        ),
-                                    )
+                                target.register_expr(
+                                    eidx,
+                                    objects.App(
+                                        target.ref_expr(fn_eidx),
+                                        target.ref_expr(arg_eidx),
+                                    ),
+                                )
                                 pos = np
                                 continue
                 break
-            if is_rc:
-                nr = _parse_non_app_rc(line, pos, end, target, stop_on_decl)
-                if nr < 0:
-                    return nr
-                pos = nr >> 1
-                if nr & 1:
-                    return pos
-                exprs = target.exprs
-                exprs_len = len(exprs)
-                continue
             w6 = w0 & _MASK48
             if w6 == _W6_IE:
                 # {"ie":E,"lam":{"binderInfo":"...","body":B,"name":N,"type":T}}
@@ -1357,32 +1589,21 @@ def _make_chunk_fast(mode):
                         and _load_u64(line, q + 14) == _W8_LAM_2):
                     bcode, q = _match_binfo_at(line, q + 22, end)
                     if bcode >= 0:
-                        if is_prescan:
-                            body_eidx, name_idx, type_eidx, q = (
-                                _match_binder_fields_prescan_swar(line, q, end)
-                            )
-                        else:
-                            body_eidx, name_idx, type_eidx, q = (
-                                _match_binder_fields_swar(line, q, end)
-                            )
+                        body_eidx, name_idx, type_eidx, q = (
+                            _match_binder_fields_swar(line, q, end)
+                        )
                         if q >= 0:
                             np = _match_close2_eol(line, q, end)
                             if np >= 0:
-                                if is_prescan:
-                                    rc_data, rc_len, rc_cap = _prescan_record2(
-                                        target, rc_data, rc_len, rc_cap,
-                                        eidx, type_eidx, body_eidx,
-                                    )
-                                else:
-                                    target.register_expr(
-                                        eidx,
-                                        objects._mk_lambda_flat(
-                                            _get_name(target.names, name_idx),
-                                            bcode,
-                                            target.ref_expr(type_eidx),
-                                            target.ref_expr(body_eidx),
-                                        ),
-                                    )
+                                target.register_expr(
+                                    eidx,
+                                    objects._mk_lambda_flat(
+                                        _get_name(target.names, name_idx),
+                                        bcode,
+                                        target.ref_expr(type_eidx),
+                                        target.ref_expr(body_eidx),
+                                    ),
+                                )
                                 pos = np
                                 continue
             elif w0 == _W8_FORALL_0:
@@ -1393,58 +1614,31 @@ def _make_chunk_fast(mode):
                         and _load_u16(line, pos + 24) == _W2_COL_Q):
                     bcode, q = _match_binfo_at(line, pos + 26, end)
                     if bcode >= 0:
-                        if is_prescan:
-                            body_eidx, name_idx, type_eidx, q = (
-                                _match_binder_fields_prescan_swar(line, q, end)
-                            )
-                        else:
-                            body_eidx, name_idx, type_eidx, q = (
-                                _match_binder_fields_swar(line, q, end)
-                            )
+                        body_eidx, name_idx, type_eidx, q = (
+                            _match_binder_fields_swar(line, q, end)
+                        )
                         if q >= 0:
                             eidx, np = _match_close_ie_eol_swar(line, q, end)
                             if np >= 0:
-                                if is_prescan:
-                                    rc_data, rc_len, rc_cap = _prescan_record2(
-                                        target, rc_data, rc_len, rc_cap,
-                                        eidx, type_eidx, body_eidx,
-                                    )
-                                else:
-                                    target.register_expr(
-                                        eidx,
-                                        objects._mk_forall_flat(
-                                            _get_name(target.names, name_idx),
-                                            bcode,
-                                            target.ref_expr(type_eidx),
-                                            target.ref_expr(body_eidx),
-                                        ),
-                                    )
+                                target.register_expr(
+                                    eidx,
+                                    objects._mk_forall_flat(
+                                        _get_name(target.names, name_idx),
+                                        bcode,
+                                        target.ref_expr(type_eidx),
+                                        target.ref_expr(body_eidx),
+                                    ),
+                                )
                                 pos = np
                                 continue
                 break
-            elif is_prescan and (w6 == _W6_IN or w6 == _W6_IL):
-                # Name / Level lines have zero expr definitions and zero expr refs.
-                pos = _find_nl(line, pos + 6, end)
+            rr = _try_parse_compact_rare(line, pos, end, target)
+            if rr >= 0:
+                pos = rr >> 1
+                if (rr & 1) and stop_on_decl:
+                    return pos
                 continue
-            if is_prescan:
-                target.length = rc_len
-                np = _try_prescan_compact_rare(line, pos, end, target)
-                rc_data = target.data
-                rc_len = target.length
-                rc_cap = target.cap
-                if np >= 0:
-                    pos = np
-                    continue
-            else:
-                rr = _try_parse_compact_rare(line, pos, end, target)
-                if rr >= 0:
-                    pos = rr >> 1
-                    if (rr & 1) and stop_on_decl:
-                        return pos
-                    continue
             break
-        if is_prescan:
-            target.length = rc_len
         return pos if pos >= end else ~pos
 
     if is_rc:

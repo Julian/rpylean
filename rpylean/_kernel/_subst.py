@@ -18,7 +18,6 @@ from rpylean._kernel._ll import (
     KIND_PROJ,
     _KIND_MASK,
     _TABLE_SLOT_MASK,
-    _check_stack_arena,
     _grow_u32_uninit,
     _pack_key,
     _s32,
@@ -86,10 +85,10 @@ class _SubstMixin(object):
         gen = self._next_call_epoch()
         try:
             if depth == 0:
-                r = self._inst_d0(h, sub, gen << 8, 0)
+                r = self._inst_d0(h, sub, gen << 8)
             else:
                 r = self._inst_oneshot(
-                    h, sub, depth, gen, self.loose_bvar_range(sub) == 0, 0,
+                    h, sub, depth, gen, self.loose_bvar_range(sub) == 0,
                 )
         finally:
             self._subst_top = 0
@@ -152,14 +151,14 @@ class _SubstMixin(object):
         self._inst_all_closed = -1
         try:
             if depth == 0:
-                return self._inst_multi_buf_d0(h, buf, start, count, gen << 8, 0)
+                return self._inst_multi_buf_d0(h, buf, start, count, gen << 8)
             ac = self._buf_all_closed(buf, start, count)
             if ac and depth < 256:
                 return self._inst_multi_buf_closed(
-                    h, buf, start, count, (gen << 8) | depth, 0,
+                    h, buf, start, count, (gen << 8) | depth,
                 )
             return self._inst_multi_buf_oneshot(
-                h, start, count, depth, gen, ac, 0,
+                h, start, count, depth, gen, ac,
             )
         finally:
             self._subst_top = 0
@@ -188,14 +187,14 @@ class _SubstMixin(object):
         self._inst_all_closed = -1
         try:
             if depth == 0:
-                return self._inst_multi_rev_d0(h, substs, count, gen << 8, 0)
+                return self._inst_multi_rev_d0(h, substs, count, gen << 8)
             ac = self._list_all_closed(substs, count)
             if ac and depth < 256:
                 return self._inst_multi_rev_closed(
-                    h, substs, count, (gen << 8) | depth, 0,
+                    h, substs, count, (gen << 8) | depth,
                 )
             return self._inst_multi_rev_oneshot(
-                h, substs, count, depth, gen, ac, 0,
+                h, substs, count, depth, gen, ac,
             )
         finally:
             self._subst_top = 0
@@ -222,11 +221,11 @@ class _SubstMixin(object):
         smark = self._subst_top
         all_closed = self._list_all_closed(substs, n)
         try:
-            return self._instantiate_multi(h, substs, n, chain, 0, all_closed, 0)
+            return self._instantiate_multi(h, substs, n, chain, 0, all_closed)
         finally:
             self._subst_top = smark
 
-    def _instantiate_multi(self, h, substs, n, chain, depth, all_closed, rdepth):
+    def _instantiate_multi(self, h, substs, n, chain, depth, all_closed):
         if is_leaf(h):
             lo = _s32(self.leaf_meta[leaf_index(h)]) >> 1
             if lo <= depth:
@@ -249,12 +248,9 @@ class _SubstMixin(object):
             r = self._multi_memo.get_wide(h, chain, depth)
         if r != 0:
             return r
-        if (rdepth & 31) == 31:
-            _check_stack_arena("instantiate_multi")
         kind = hdr & _KIND_MASK
         a = _s32(recs[base + F_A])
         b = _s32(recs[base + F_B])
-        nr = rdepth + 1
         if kind == KIND_APP:
             if is_leaf(a):
                 alo = _s32(self.leaf_meta[leaf_index(a)]) >> 1
@@ -275,7 +271,7 @@ class _SubstMixin(object):
                 elif (ahdr & _KIND_MASK) != KIND_APP:
                     akey = _pack_key(a, chain, depth)
                     ar = self._multi_memo.get(akey, 0) if akey != 0 else 0
-                    na = ar if ar != 0 else self._instantiate_multi(a, substs, n, chain, depth, all_closed, nr)
+                    na = ar if ar != 0 else self._instantiate_multi(a, substs, n, chain, depth, all_closed)
                 else:
                     smark = self._subst_top
                     stop = smark
@@ -309,7 +305,7 @@ class _SubstMixin(object):
                             break
                         if (chdr & _KIND_MASK) != KIND_APP:
                             self._subst_top = stop
-                            na = self._instantiate_multi(cur, substs, n, chain, depth, all_closed, nr)
+                            na = self._instantiate_multi(cur, substs, n, chain, depth, all_closed)
                             break
                         if stop == self._subst_cap:
                             self._grow_subst_stack(stop)
@@ -344,7 +340,7 @@ class _SubstMixin(object):
                                 nb2 = br2
                             else:
                                 self._subst_top = stop
-                                nb2 = self._instantiate_multi(old_b, substs, n, chain, depth, all_closed, nr)
+                                nb2 = self._instantiate_multi(old_b, substs, n, chain, depth, all_closed)
                         na = node if (na == old_a and nb2 == old_b) else self.cons_app(na, nb2)
                         nkey = _pack_key(node, chain, depth)
                         if nkey != 0:
@@ -369,14 +365,14 @@ class _SubstMixin(object):
             else:
                 bkey = _pack_key(b, chain, depth)
                 br = self._multi_memo.get(bkey, 0) if bkey != 0 else 0
-                nb = br if br != 0 else self._instantiate_multi(b, substs, n, chain, depth, all_closed, nr)
+                nb = br if br != 0 else self._instantiate_multi(b, substs, n, chain, depth, all_closed)
             r = h if (na == a and nb == b) else self.cons_app(na, nb)
         elif kind == KIND_LAMBDA or kind == KIND_FORALL:
-            na = a if self.loose_bvar_range(a) <= depth else self._instantiate_multi(a, substs, n, chain, depth, all_closed, nr)
-            nb = b if self.loose_bvar_range(b) <= depth + 1 else self._instantiate_multi(b, substs, n, chain, depth + 1, all_closed, nr)
+            na = a if self.loose_bvar_range(a) <= depth else self._instantiate_multi(a, substs, n, chain, depth, all_closed)
+            nb = b if self.loose_bvar_range(b) <= depth + 1 else self._instantiate_multi(b, substs, n, chain, depth + 1, all_closed)
             r = h if (na == a and nb == b) else self.cons(kind, na, nb, _s32(self.recs[base + F_INFO]))
         elif kind == KIND_PROJ:
-            na = self._instantiate_multi(a, substs, n, chain, depth, all_closed, nr)
+            na = self._instantiate_multi(a, substs, n, chain, depth, all_closed)
             if na == a:
                 r = h
             else:
@@ -385,9 +381,9 @@ class _SubstMixin(object):
             assert kind == KIND_LET
             value = self.field_a(b)
             body = self.field_b(b)
-            na = self._instantiate_multi(a, substs, n, chain, depth, all_closed, nr)
-            nv = self._instantiate_multi(value, substs, n, chain, depth, all_closed, nr)
-            nbody = self._instantiate_multi(body, substs, n, chain, depth + 1, all_closed, nr)
+            na = self._instantiate_multi(a, substs, n, chain, depth, all_closed)
+            nv = self._instantiate_multi(value, substs, n, chain, depth, all_closed)
+            nbody = self._instantiate_multi(body, substs, n, chain, depth + 1, all_closed)
             if na == a and nv == value and nbody == body:
                 r = h
             else:
@@ -399,7 +395,7 @@ class _SubstMixin(object):
             self._multi_memo.set_wide(h, chain, depth, r)
         return r
 
-    def shift(self, h, count, depth=0, rdepth=0):
+    def shift(self, h, count, depth=0):
         """
         ``h`` with every bound variable at or above ``depth`` moved up
         by ``count`` (it is being placed under ``count`` more binders).
@@ -415,15 +411,12 @@ class _SubstMixin(object):
             r = self._shift_memo.get_wide(h, count, depth)
         if r != 0:
             return r
-        if (rdepth & 31) == 31:
-            _check_stack_arena("shift")
         recs = self.recs
         base = rec_index(h) << 2
         kind = _s32(recs[base]) & _KIND_MASK
         a = _s32(recs[base + F_A])
         b = _s32(recs[base + F_B])
         info = _s32(recs[base + F_INFO])
-        nr = rdepth + 1
         if kind == KIND_APP:
             if is_leaf(a):
                 alo = _s32(self.leaf_meta[leaf_index(a)]) >> 1
@@ -431,30 +424,30 @@ class _SubstMixin(object):
             elif (_s32(recs[rec_index(a) << 2]) >> 4) <= depth:
                 na = a
             else:
-                na = self.shift(a, count, depth, nr)
+                na = self.shift(a, count, depth)
             if is_leaf(b):
                 blo = _s32(self.leaf_meta[leaf_index(b)]) >> 1
                 nb = b if blo <= depth else self.bvar(blo - 1 + count)
             elif (_s32(self.recs[rec_index(b) << 2]) >> 4) <= depth:
                 nb = b
             else:
-                nb = self.shift(b, count, depth, nr)
+                nb = self.shift(b, count, depth)
             r = self.cons_app(na, nb)
         elif kind == KIND_LAMBDA or kind == KIND_FORALL:
-            na = a if self.loose_bvar_range(a) <= depth else self.shift(a, count, depth, nr)
-            nb = b if self.loose_bvar_range(b) <= depth + 1 else self.shift(b, count, depth + 1, nr)
+            na = a if self.loose_bvar_range(a) <= depth else self.shift(a, count, depth)
+            nb = b if self.loose_bvar_range(b) <= depth + 1 else self.shift(b, count, depth + 1)
             r = self.cons(kind, na, nb, info)
         elif kind == KIND_PROJ:
             r = self.cons(
-                KIND_PROJ, self.shift(a, count, depth, nr), b, info,
+                KIND_PROJ, self.shift(a, count, depth), b, info,
             )
         else:
             assert kind == KIND_LET
             value = self.field_a(b)
             body = self.field_b(b)
-            na = a if self.loose_bvar_range(a) <= depth else self.shift(a, count, depth, nr)
-            nv = value if self.loose_bvar_range(value) <= depth else self.shift(value, count, depth, nr)
-            nbody = body if self.loose_bvar_range(body) <= depth + 1 else self.shift(body, count, depth + 1, nr)
+            na = a if self.loose_bvar_range(a) <= depth else self.shift(a, count, depth)
+            nv = value if self.loose_bvar_range(value) <= depth else self.shift(value, count, depth)
+            nbody = body if self.loose_bvar_range(body) <= depth + 1 else self.shift(body, count, depth + 1)
             pair = self.cons(KIND_PAIR, nv, nbody)
             r = self.cons(KIND_LET, na, pair, info)
         if key != 0:
@@ -483,7 +476,7 @@ class _SubstMixin(object):
             return r
         gen = self._next_call_epoch()
         try:
-            r = self._bind_fvar_oneshot(h, fvar, depth, gen, 0)
+            r = self._bind_fvar_oneshot(h, fvar, depth, gen)
         finally:
             self._subst_top = 0
             if self._call_memo.size > 0:
@@ -526,7 +519,7 @@ class _SubstMixin(object):
         self._bind_span = r_uint(hi - lo)
         gen = self._next_call_epoch()
         try:
-            return self._bind_fvars_oneshot(h, fvars, n, depth, gen, 0)
+            return self._bind_fvars_oneshot(h, fvars, n, depth, gen)
         finally:
             self._subst_top = 0
             if self._call_memo.size > 0:
@@ -536,14 +529,13 @@ class _SubstMixin(object):
 def _install_inst_family(arena_cls):
     """Import-time factory installing the 8 instantiation walkers across
     `source in ('single', 'buf', 'rev')` and `mode in ('d0', 'closed', 'oneshot')`
-    plus outlined `_let` helpers onto `ExprArena`."""
+    plus outlined `_non_app` helpers onto `ExprArena`."""
     def _make_walker(source, mode):
         is_single = (source == 'single')
         is_buf = (source == 'buf')
         is_d0 = (mode == 'd0')
         is_closed = (mode == 'closed')
         is_oneshot = (mode == 'oneshot')
-        stack_label = "instantiate" if is_single else "instantiate_multi"
 
         @always_inline
         def _leaf_subst(self, x, sub, buf, start, substs, n, depth, all_closed):
@@ -580,31 +572,31 @@ def _install_inst_family(arena_cls):
             return (hdr >> 4) <= depth
 
         @always_inline
-        def _rec(self, x, sub, buf, start, substs, n, tag, depth, gen, all_closed, nr):
+        def _rec(self, x, sub, buf, start, substs, n, tag, depth, gen, all_closed):
             if is_single:
                 if is_d0:
-                    return self._inst_d0(x, sub, tag, nr)
-                return self._inst_oneshot(x, sub, depth, gen, all_closed, nr)
+                    return self._inst_d0(x, sub, tag)
+                return self._inst_oneshot(x, sub, depth, gen, all_closed)
             if is_buf:
                 if is_d0:
-                    return self._inst_multi_buf_d0(x, buf, start, n, tag, nr)
+                    return self._inst_multi_buf_d0(x, buf, start, n, tag)
                 if is_closed:
-                    return self._inst_multi_buf_closed(x, buf, start, n, tag, nr)
-                return self._inst_multi_buf_oneshot(x, start, n, depth, gen, all_closed, nr)
+                    return self._inst_multi_buf_closed(x, buf, start, n, tag)
+                return self._inst_multi_buf_oneshot(x, start, n, depth, gen, all_closed)
             if is_d0:
-                return self._inst_multi_rev_d0(x, substs, n, tag, nr)
+                return self._inst_multi_rev_d0(x, substs, n, tag)
             if is_closed:
-                return self._inst_multi_rev_closed(x, substs, n, tag, nr)
-            return self._inst_multi_rev_oneshot(x, substs, n, depth, gen, all_closed, nr)
+                return self._inst_multi_rev_closed(x, substs, n, tag)
+            return self._inst_multi_rev_oneshot(x, substs, n, depth, gen, all_closed)
 
         @always_inline
-        def _rec_body_d1(self, body, sub, buf, start, substs, n, tag, depth, gen, all_closed, nr):
+        def _rec_body_d1(self, body, sub, buf, start, substs, n, tag, depth, gen, all_closed):
             if is_single:
                 if is_d0:
                     return self._inst_oneshot(
-                        body, sub, 1, tag >> 8, self.loose_bvar_range(sub) == 0, nr,
+                        body, sub, 1, tag >> 8, self.loose_bvar_range(sub) == 0,
                     )
-                return self._inst_oneshot(body, sub, depth + 1, gen, all_closed, nr)
+                return self._inst_oneshot(body, sub, depth + 1, gen, all_closed)
             if is_d0:
                 ac = self._inst_all_closed
                 if ac < 0:
@@ -615,74 +607,177 @@ def _install_inst_family(arena_cls):
                     self._inst_all_closed = ac
                 if ac != 0:
                     if is_buf:
-                        return self._inst_multi_buf_closed(body, buf, start, n, tag | 1, nr)
-                    return self._inst_multi_rev_closed(body, substs, n, tag | 1, nr)
+                        return self._inst_multi_buf_closed(body, buf, start, n, tag | 1)
+                    return self._inst_multi_rev_closed(body, substs, n, tag | 1)
                 if is_buf:
-                    return self._inst_multi_buf_oneshot(body, start, n, 1, tag >> 8, False, nr)
-                return self._inst_multi_rev_oneshot(body, substs, n, 1, tag >> 8, False, nr)
+                    return self._inst_multi_buf_oneshot(body, start, n, 1, tag >> 8, False)
+                return self._inst_multi_rev_oneshot(body, substs, n, 1, tag >> 8, False)
             d1 = depth + 1
             if is_closed:
                 if d1 < 256:
                     if is_buf:
-                        return self._inst_multi_buf_closed(body, buf, start, n, tag + 1, nr)
-                    return self._inst_multi_rev_closed(body, substs, n, tag + 1, nr)
+                        return self._inst_multi_buf_closed(body, buf, start, n, tag + 1)
+                    return self._inst_multi_rev_closed(body, substs, n, tag + 1)
                 if is_buf:
-                    return self._inst_multi_buf_oneshot(body, start, n, d1, tag >> 8, True, nr)
-                return self._inst_multi_rev_oneshot(body, substs, n, d1, tag >> 8, True, nr)
+                    return self._inst_multi_buf_oneshot(body, start, n, d1, tag >> 8, True)
+                return self._inst_multi_rev_oneshot(body, substs, n, d1, tag >> 8, True)
             if is_buf:
-                return self._inst_multi_buf_oneshot(body, start, n, d1, gen, all_closed, nr)
-            return self._inst_multi_rev_oneshot(body, substs, n, d1, gen, all_closed, nr)
+                return self._inst_multi_buf_oneshot(body, start, n, d1, gen, all_closed)
+            return self._inst_multi_rev_oneshot(body, substs, n, d1, gen, all_closed)
 
         @always_inline
-        def _let_body(self, h, ri, a, b, sub, buf, start, substs, n, tag, depth, gen, all_closed, nr):
+        def _store_slot(self, ri, h, tag, depth, gen, r):
+            if is_d0:
+                self.call_slot[ri] = (tag << 32) | r
+            elif is_closed:
+                call_slot = self.call_slot
+                if (call_slot[ri] >> 40) != (tag >> 8):
+                    call_slot[ri] = (tag << 32) | r
+                else:
+                    self._call_memo.set((h << 16) | depth, r)
+            else:
+                if tag != 0:
+                    call_slot = self.call_slot
+                    if (call_slot[ri] >> 40) != gen:
+                        call_slot[ri] = (tag << 32) | r
+                    else:
+                        self._call_memo.set((h << 16) | depth, r)
+                elif depth < (1 << 16):
+                    self._call_memo.set((h << 16) | depth, r)
+
+        @always_inline
+        def _non_app_body(self, h, ri, kind, a, b, sub, buf, start, substs, n, tag, depth, gen, all_closed):
+            if kind == KIND_LAMBDA or kind == KIND_FORALL:
+                if is_leaf(a):
+                    na = _leaf_subst(self, a, sub, buf, start, substs, n, depth, all_closed)
+                else:
+                    ari = rec_index(a)
+                    if _is_closed_hdr(_s32(self.recs[ari << 2]), depth):
+                        na = a
+                    else:
+                        if not is_oneshot:
+                            aentry = self.call_slot[ari]
+                            if (aentry >> 32) == tag:
+                                na = aentry & _TABLE_SLOT_MASK
+                            else:
+                                na = _rec(self, a, sub, buf, start, substs, n, tag, depth, gen, all_closed)
+                        else:
+                            aentry = self.call_slot[ari] if tag != 0 else 0
+                            if tag != 0 and (aentry >> 32) == tag:
+                                na = aentry & _TABLE_SLOT_MASK
+                            else:
+                                na = _rec(self, a, sub, buf, start, substs, n, tag, depth, gen, all_closed)
+                d1 = 1 if is_d0 else depth + 1
+                if is_single and is_d0:
+                    if self.loose_bvar_range(b) <= 1:
+                        nb = b
+                    else:
+                        nb = _rec_body_d1(self, b, sub, buf, start, substs, n, tag, depth, gen, all_closed)
+                elif is_leaf(b):
+                    blo = _s32(self.leaf_meta[leaf_index(b)]) >> 1
+                    if blo <= d1:
+                        nb = b
+                    else:
+                        bid = blo - 1
+                        if is_single:
+                            if bid == d1:
+                                nb = sub if all_closed else self.shift(sub, d1, 0)
+                            else:
+                                nb = self.bvar(bid - 1)
+                        else:
+                            brel = bid - d1
+                            if brel < n:
+                                bsub = _s32(buf[start + brel]) if is_buf else substs[n - 1 - brel]
+                                if is_closed:
+                                    nb = bsub
+                                elif is_d0:
+                                    nb = bsub if self.loose_bvar_range(bsub) == 0 else self.shift(bsub, 1, 0)
+                                else:
+                                    nb = bsub if all_closed else self.shift(bsub, d1, 0)
+                            else:
+                                nb = self.bvar(bid - n)
+                elif (_s32(self.recs[rec_index(b) << 2]) >> 4) <= d1:
+                    nb = b
+                else:
+                    nb = _rec_body_d1(self, b, sub, buf, start, substs, n, tag, depth, gen, all_closed)
+                if na == a and nb == b:
+                    return h
+                return self.cons(kind, na, nb, _s32(self.recs[(ri << 2) + F_INFO]))
+            if kind == KIND_PROJ:
+                na = _rec(self, a, sub, buf, start, substs, n, tag, depth, gen, all_closed)
+                if na == a:
+                    return h
+                return self.cons(KIND_PROJ, na, b, _s32(self.recs[(ri << 2) + F_INFO]))
+            assert kind == KIND_LET
             value = self.field_a(b)
             body = self.field_b(b)
-            na = _rec(self, a, sub, buf, start, substs, n, tag, depth, gen, all_closed, nr)
-            nv = _rec(self, value, sub, buf, start, substs, n, tag, depth, gen, all_closed, nr)
+            na = _rec(self, a, sub, buf, start, substs, n, tag, depth, gen, all_closed)
+            nv = _rec(self, value, sub, buf, start, substs, n, tag, depth, gen, all_closed)
             d1 = 1 if is_d0 else depth + 1
             if not is_oneshot and self.loose_bvar_range(body) <= d1:
                 nbody = body
             else:
                 nbody = _rec_body_d1(
-                    self, body, sub, buf, start, substs, n, tag, depth, gen, all_closed, nr,
+                    self, body, sub, buf, start, substs, n, tag, depth, gen, all_closed,
                 )
             if na == a and nv == value and nbody == body:
                 return h
             pair = self.cons(KIND_PAIR, nv, nbody)
             return self.cons(KIND_LET, na, pair, _s32(self.recs[(ri << 2) + F_INFO]))
 
-        let_helper = None
-        if not is_single and not is_oneshot:
-            if is_buf:
+        non_app_helper = None
+        if not is_oneshot:
+            if is_single:
                 @dont_inline
-                def _let_fn(self, h, start, n, tag, nr):
+                def _non_app_fn(self, h, sub, tag):
                     ri = rec_index(h)
                     recs = self.recs
                     base = ri << 2
+                    kind = _s32(recs[base]) & _KIND_MASK
+                    a = _s32(recs[base + F_A])
+                    b = _s32(recs[base + F_B])
+                    r = _non_app_body(
+                        self, h, ri, kind, a, b, sub, None, 0, None, 1,
+                        tag, 0, 0, True,
+                    )
+                    _store_slot(self, ri, h, tag, 0, 0, r)
+                    return r
+            elif is_buf:
+                @dont_inline
+                def _non_app_fn(self, h, start, n, tag):
+                    ri = rec_index(h)
+                    recs = self.recs
+                    base = ri << 2
+                    kind = _s32(recs[base]) & _KIND_MASK
                     a = _s32(recs[base + F_A])
                     b = _s32(recs[base + F_B])
                     d = 0 if is_d0 else (tag & 0xFF)
-                    return _let_body(
-                        self, h, ri, a, b, 0, self._spine_buf, start, None, n,
-                        tag, d, 0, True, nr,
+                    r = _non_app_body(
+                        self, h, ri, kind, a, b, 0, self._spine_buf, start, None, n,
+                        tag, d, 0, True,
                     )
+                    _store_slot(self, ri, h, tag, d, 0, r)
+                    return r
             else:
                 @dont_inline
-                def _let_fn(self, h, substs, n, tag, nr):
+                def _non_app_fn(self, h, substs, n, tag):
                     ri = rec_index(h)
                     recs = self.recs
                     base = ri << 2
+                    kind = _s32(recs[base]) & _KIND_MASK
                     a = _s32(recs[base + F_A])
                     b = _s32(recs[base + F_B])
                     d = 0 if is_d0 else (tag & 0xFF)
-                    return _let_body(
-                        self, h, ri, a, b, 0, None, 0, substs, n,
-                        tag, d, 0, True, nr,
+                    r = _non_app_body(
+                        self, h, ri, kind, a, b, 0, None, 0, substs, n,
+                        tag, d, 0, True,
                     )
-            let_helper = _let_fn
+                    _store_slot(self, ri, h, tag, d, 0, r)
+                    return r
+            non_app_helper = _non_app_fn
 
         @always_inline
-        def _body(self, h, sub, buf, start, substs, n, tag, depth, gen, all_closed, rdepth):
+        def _body(self, h, sub, buf, start, substs, n, tag, depth, gen, all_closed):
             if is_closed:
                 depth = tag & 0xFF
             if is_leaf(h):
@@ -722,13 +817,16 @@ def _install_inst_family(arena_cls):
                         r = self._call_memo.get((h << 16) | depth, 0)
                         if r != 0:
                             return r
-            if (rdepth & 31) == 31:
-                _check_stack_arena(stack_label)
             kind = hdr & _KIND_MASK
+            if not is_oneshot and kind != KIND_APP:
+                if is_single:
+                    return non_app_helper(self, h, sub, tag)
+                if is_buf:
+                    return non_app_helper(self, h, start, n, tag)
+                return non_app_helper(self, h, substs, n, tag)
             a = _s32(recs[base + F_A])
             b = _s32(recs[base + F_B])
-            nr = rdepth + 1
-            if kind == KIND_APP:
+            if not is_oneshot or kind == KIND_APP:
                 if is_leaf(a):
                     na = _leaf_subst(self, a, sub, buf, start, substs, n, depth, all_closed)
                 else:
@@ -742,13 +840,13 @@ def _install_inst_family(arena_cls):
                             if (aentry >> 32) == tag:
                                 na = aentry & _TABLE_SLOT_MASK
                             else:
-                                na = _rec(self, a, sub, buf, start, substs, n, tag, depth, gen, all_closed, nr)
+                                na = _rec(self, a, sub, buf, start, substs, n, tag, depth, gen, all_closed)
                         else:
                             aentry = call_slot[ari] if tag != 0 else 0
                             if tag != 0 and (aentry >> 32) == tag:
                                 na = aentry & _TABLE_SLOT_MASK
                             else:
-                                na = _rec(self, a, sub, buf, start, substs, n, tag, depth, gen, all_closed, nr)
+                                na = _rec(self, a, sub, buf, start, substs, n, tag, depth, gen, all_closed)
                     else:
                         smark = self._subst_top
                         stop = smark
@@ -795,7 +893,7 @@ def _install_inst_family(arena_cls):
                                         break
                             if (chdr & _KIND_MASK) != KIND_APP:
                                 self._subst_top = stop
-                                na = _rec(self, cur, sub, buf, start, substs, n, tag, depth, gen, all_closed, nr)
+                                na = _rec(self, cur, sub, buf, start, substs, n, tag, depth, gen, all_closed)
                                 break
                             if stop == self._subst_cap:
                                 self._grow_subst_stack(stop)
@@ -828,14 +926,14 @@ def _install_inst_family(arena_cls):
                                             nb2 = bentry2 & _TABLE_SLOT_MASK
                                         else:
                                             self._subst_top = stop
-                                            nb2 = _rec(self, old_b, sub, buf, start, substs, n, tag, depth, gen, all_closed, nr)
+                                            nb2 = _rec(self, old_b, sub, buf, start, substs, n, tag, depth, gen, all_closed)
                                     else:
                                         bentry2 = self.call_slot[bri2] if tag != 0 else 0
                                         if tag != 0 and (bentry2 >> 32) == tag:
                                             nb2 = bentry2 & _TABLE_SLOT_MASK
                                         else:
                                             self._subst_top = stop
-                                            nb2 = _rec(self, old_b, sub, buf, start, substs, n, tag, depth, gen, all_closed, nr)
+                                            nb2 = _rec(self, old_b, sub, buf, start, substs, n, tag, depth, gen, all_closed)
                             if is_oneshot:
                                 na = node if (na == old_a and nb2 == old_b) else self.cons_app(na, nb2)
                                 if tag != 0:
@@ -869,148 +967,62 @@ def _install_inst_family(arena_cls):
                             if (bentry >> 32) == tag:
                                 nb = bentry & _TABLE_SLOT_MASK
                             else:
-                                nb = _rec(self, b, sub, buf, start, substs, n, tag, depth, gen, all_closed, nr)
+                                nb = _rec(self, b, sub, buf, start, substs, n, tag, depth, gen, all_closed)
                         else:
                             bentry = self.call_slot[bri] if tag != 0 else 0
                             if tag != 0 and (bentry >> 32) == tag:
                                 nb = bentry & _TABLE_SLOT_MASK
                             else:
-                                nb = _rec(self, b, sub, buf, start, substs, n, tag, depth, gen, all_closed, nr)
+                                nb = _rec(self, b, sub, buf, start, substs, n, tag, depth, gen, all_closed)
                 r = (h if (na == a and nb == b) else self.cons_app(na, nb)) if is_oneshot else self.cons_app(na, nb)
-            elif kind == KIND_LAMBDA or kind == KIND_FORALL:
-                if is_leaf(a):
-                    na = _leaf_subst(self, a, sub, buf, start, substs, n, depth, all_closed)
-                else:
-                    ari = rec_index(a)
-                    if _is_closed_hdr(_s32(recs[ari << 2]), depth):
-                        na = a
-                    else:
-                        if not is_oneshot:
-                            aentry = call_slot[ari]
-                            if (aentry >> 32) == tag:
-                                na = aentry & _TABLE_SLOT_MASK
-                            else:
-                                na = _rec(self, a, sub, buf, start, substs, n, tag, depth, gen, all_closed, nr)
-                        else:
-                            aentry = call_slot[ari] if tag != 0 else 0
-                            if tag != 0 and (aentry >> 32) == tag:
-                                na = aentry & _TABLE_SLOT_MASK
-                            else:
-                                na = _rec(self, a, sub, buf, start, substs, n, tag, depth, gen, all_closed, nr)
-                d1 = 1 if is_d0 else depth + 1
-                if is_single and is_d0:
-                    if self.loose_bvar_range(b) <= 1:
-                        nb = b
-                    else:
-                        nb = _rec_body_d1(self, b, sub, buf, start, substs, n, tag, depth, gen, all_closed, nr)
-                elif is_leaf(b):
-                    blo = _s32(self.leaf_meta[leaf_index(b)]) >> 1
-                    if blo <= d1:
-                        nb = b
-                    else:
-                        bid = blo - 1
-                        if is_single:
-                            if bid == d1:
-                                nb = sub if all_closed else self.shift(sub, d1, 0)
-                            else:
-                                nb = self.bvar(bid - 1)
-                        else:
-                            brel = bid - d1
-                            if brel < n:
-                                bsub = _s32(buf[start + brel]) if is_buf else substs[n - 1 - brel]
-                                if is_closed:
-                                    nb = bsub
-                                elif is_d0:
-                                    nb = bsub if self.loose_bvar_range(bsub) == 0 else self.shift(bsub, 1, 0)
-                                else:
-                                    nb = bsub if all_closed else self.shift(bsub, d1, 0)
-                            else:
-                                nb = self.bvar(bid - n)
-                elif (_s32(self.recs[rec_index(b) << 2]) >> 4) <= d1:
-                    nb = b
-                else:
-                    nb = _rec_body_d1(self, b, sub, buf, start, substs, n, tag, depth, gen, all_closed, nr)
-                if na == a and nb == b:
-                    r = h
-                else:
-                    r = self.cons(kind, na, nb, _s32(self.recs[(ri << 2) + F_INFO]))
-            elif kind == KIND_PROJ:
-                na = _rec(self, a, sub, buf, start, substs, n, tag, depth, gen, all_closed, nr)
-                if na == a:
-                    r = h
-                else:
-                    r = self.cons(KIND_PROJ, na, b, _s32(self.recs[(ri << 2) + F_INFO]))
             else:
-                if not is_single and not is_oneshot:
-                    if is_buf:
-                        r = let_helper(self, h, start, n, tag, nr)
-                    else:
-                        r = let_helper(self, h, substs, n, tag, nr)
-                else:
-                    assert kind == KIND_LET
-                    r = _let_body(
-                        self, h, ri, a, b, sub, buf, start, substs, n,
-                        tag, depth, gen, all_closed, nr,
-                    )
-            if is_d0:
-                self.call_slot[ri] = (tag << 32) | r
-            elif is_closed:
-                call_slot = self.call_slot
-                if (call_slot[ri] >> 40) != (tag >> 8):
-                    call_slot[ri] = (tag << 32) | r
-                else:
-                    self._call_memo.set((h << 16) | depth, r)
-            else:
-                if tag != 0:
-                    call_slot = self.call_slot
-                    if (call_slot[ri] >> 40) != gen:
-                        call_slot[ri] = (tag << 32) | r
-                    else:
-                        self._call_memo.set((h << 16) | depth, r)
-                elif depth < (1 << 16):
-                    self._call_memo.set((h << 16) | depth, r)
+                r = _non_app_body(
+                    self, h, ri, kind, a, b, sub, buf, start, substs, n,
+                    tag, depth, gen, all_closed,
+                )
+            _store_slot(self, ri, h, tag, depth, gen, r)
             return r
 
         if is_single:
             if is_d0:
-                def fn(self, h, sub, tag, rdepth):
-                    return _body(self, h, sub, None, 0, None, 1, tag, 0, 0, True, rdepth)
+                def fn(self, h, sub, tag):
+                    return _body(self, h, sub, None, 0, None, 1, tag, 0, 0, True)
                 fn.__name__ = "_inst_d0"
             else:
-                def fn(self, h, sub, depth, gen, sub_closed, rdepth):
-                    return _body(self, h, sub, None, 0, None, 1, 0, depth, gen, sub_closed, rdepth)
+                def fn(self, h, sub, depth, gen, sub_closed):
+                    return _body(self, h, sub, None, 0, None, 1, 0, depth, gen, sub_closed)
                 fn.__name__ = "_inst_oneshot"
         elif is_buf:
             if is_d0:
-                def fn(self, h, buf, start, n, tag, rdepth):
-                    return _body(self, h, 0, buf, start, None, n, tag, 0, 0, True, rdepth)
+                def fn(self, h, buf, start, n, tag):
+                    return _body(self, h, 0, buf, start, None, n, tag, 0, 0, True)
                 fn.__name__ = "_inst_multi_buf_d0"
             elif is_closed:
-                def fn(self, h, buf, start, n, tag, rdepth):
-                    return _body(self, h, 0, buf, start, None, n, tag, 0, 0, True, rdepth)
+                def fn(self, h, buf, start, n, tag):
+                    return _body(self, h, 0, buf, start, None, n, tag, 0, 0, True)
                 fn.__name__ = "_inst_multi_buf_closed"
             else:
                 @dont_inline
-                def fn(self, h, start, n, depth, gen, all_closed, rdepth):
-                    return _body(self, h, 0, self._spine_buf, start, None, n, 0, depth, gen, all_closed, rdepth)
+                def fn(self, h, start, n, depth, gen, all_closed):
+                    return _body(self, h, 0, self._spine_buf, start, None, n, 0, depth, gen, all_closed)
                 fn.__name__ = "_inst_multi_buf_oneshot"
         else:
             if is_d0:
-                def fn(self, h, substs, n, tag, rdepth):
-                    return _body(self, h, 0, None, 0, substs, n, tag, 0, 0, True, rdepth)
+                def fn(self, h, substs, n, tag):
+                    return _body(self, h, 0, None, 0, substs, n, tag, 0, 0, True)
                 fn.__name__ = "_inst_multi_rev_d0"
             elif is_closed:
-                def fn(self, h, substs, n, tag, rdepth):
-                    return _body(self, h, 0, None, 0, substs, n, tag, 0, 0, True, rdepth)
+                def fn(self, h, substs, n, tag):
+                    return _body(self, h, 0, None, 0, substs, n, tag, 0, 0, True)
                 fn.__name__ = "_inst_multi_rev_closed"
             else:
                 @dont_inline
-                def fn(self, h, substs, n, depth, gen, all_closed, rdepth):
-                    return _body(self, h, 0, None, 0, substs, n, 0, depth, gen, all_closed, rdepth)
+                def fn(self, h, substs, n, depth, gen, all_closed):
+                    return _body(self, h, 0, None, 0, substs, n, 0, depth, gen, all_closed)
                 fn.__name__ = "_inst_multi_rev_oneshot"
-        if let_helper is not None:
-            let_helper.__name__ = fn.__name__ + "_let"
-        return fn, let_helper
+        if non_app_helper is not None:
+            non_app_helper.__name__ = fn.__name__ + "_non_app"
+        return fn, non_app_helper
 
     for source, modes in (
         ('single', ('d0', 'oneshot')),
@@ -1018,17 +1030,16 @@ def _install_inst_family(arena_cls):
         ('rev', ('d0', 'closed', 'oneshot')),
     ):
         for mode in modes:
-            fn, let_helper = _make_walker(source, mode)
+            fn, non_app_helper = _make_walker(source, mode)
             setattr(arena_cls, fn.__name__, fn)
-            if let_helper is not None:
-                setattr(arena_cls, let_helper.__name__, let_helper)
+            if non_app_helper is not None:
+                setattr(arena_cls, non_app_helper.__name__, non_app_helper)
 
 
 def _install_bind_fvar_family(arena_cls):
     """Import-time factory installing `_bind_fvar_oneshot` and
     `_bind_fvars_oneshot` onto `ExprArena`."""
     def _make_bind(multi):
-        stack_label = "bind_fvars" if multi else "bind_fvar"
 
         @always_inline
         def _leaf_bind(self, x, fvar, fvars, n, depth, bind_lo, bind_span):
@@ -1043,13 +1054,13 @@ def _install_bind_fvar_family(arena_cls):
             return x
 
         @always_inline
-        def _rec(self, x, fvar, fvars, n, depth, gen, nr):
+        def _rec(self, x, fvar, fvars, n, depth, gen):
             if not multi:
-                return self._bind_fvar_oneshot(x, fvar, depth, gen, nr)
-            return self._bind_fvars_oneshot(x, fvars, n, depth, gen, nr)
+                return self._bind_fvar_oneshot(x, fvar, depth, gen)
+            return self._bind_fvars_oneshot(x, fvars, n, depth, gen)
 
         @always_inline
-        def _body(self, h, fvar, fvars, n, depth, gen, rdepth):
+        def _body(self, h, fvar, fvars, n, depth, gen):
             if multi:
                 if is_leaf(h):
                     return _leaf_bind(self, h, fvar, fvars, n, depth, self._bind_lo, self._bind_span)
@@ -1076,15 +1087,12 @@ def _install_bind_fvar_family(arena_cls):
                     r = self._call_memo.get((h << 16) | depth, 0)
                     if r != 0:
                         return r
-            if (rdepth & 31) == 31:
-                _check_stack_arena(stack_label)
             recs = self.recs
             base = ri << 2
             kind = _s32(recs[base]) & _KIND_MASK
             a = _s32(recs[base + F_A])
             b = _s32(recs[base + F_B])
             info = _s32(recs[base + F_INFO])
-            nr = rdepth + 1
             if kind == KIND_APP:
                 bind_lo = self._bind_lo if multi else 0
                 bind_span = self._bind_span if multi else r_uint(0)
@@ -1099,7 +1107,7 @@ def _install_bind_fvar_family(arena_cls):
                         if multi and tag != 0 and (self.call_slot[ari] >> 32) == tag:
                             na = self.call_slot[ari] & _TABLE_SLOT_MASK
                         else:
-                            na = _rec(self, a, fvar, fvars, n, depth, gen, nr)
+                            na = _rec(self, a, fvar, fvars, n, depth, gen)
                     else:
                         smark = self._subst_top
                         stop = smark
@@ -1131,7 +1139,7 @@ def _install_bind_fvar_family(arena_cls):
                                     break
                             if (chdr & _KIND_MASK) != KIND_APP:
                                 self._subst_top = stop
-                                na = _rec(self, cur, fvar, fvars, n, depth, gen, nr)
+                                na = _rec(self, cur, fvar, fvars, n, depth, gen)
                                 break
                             if stop == self._subst_cap:
                                 self._grow_subst_stack(stop)
@@ -1157,7 +1165,7 @@ def _install_bind_fvar_family(arena_cls):
                                 elif tag != 0 and (self.call_slot[bri2] >> 32) == tag:
                                     nb2 = self.call_slot[bri2] & _TABLE_SLOT_MASK
                                 else:
-                                    nb2 = _rec(self, old_b, fvar, fvars, n, depth, gen, nr)
+                                    nb2 = _rec(self, old_b, fvar, fvars, n, depth, gen)
                             na = node if (na == old_a and nb2 == old_b) else self.cons_app(na, nb2)
                             if tag != 0:
                                 call_slot = self.call_slot
@@ -1176,22 +1184,22 @@ def _install_bind_fvar_family(arena_cls):
                     elif tag != 0 and (self.call_slot[bri] >> 32) == tag:
                         nb = self.call_slot[bri] & _TABLE_SLOT_MASK
                     else:
-                        nb = _rec(self, b, fvar, fvars, n, depth, gen, nr)
+                        nb = _rec(self, b, fvar, fvars, n, depth, gen)
                 r = h if (na == a and nb == b) else self.cons_app(na, nb)
             elif kind == KIND_LAMBDA or kind == KIND_FORALL:
-                na = a if not self.has_fvar(a) else _rec(self, a, fvar, fvars, n, depth, gen, nr)
-                nb = b if not self.has_fvar(b) else _rec(self, b, fvar, fvars, n, depth + 1, gen, nr)
+                na = a if not self.has_fvar(a) else _rec(self, a, fvar, fvars, n, depth, gen)
+                nb = b if not self.has_fvar(b) else _rec(self, b, fvar, fvars, n, depth + 1, gen)
                 r = h if (na == a and nb == b) else self.cons(kind, na, nb, info)
             elif kind == KIND_PROJ:
-                na = _rec(self, a, fvar, fvars, n, depth, gen, nr)
+                na = _rec(self, a, fvar, fvars, n, depth, gen)
                 r = h if na == a else self.cons(KIND_PROJ, na, b, info)
             else:
                 assert kind == KIND_LET
                 value = self.field_a(b)
                 body = self.field_b(b)
-                na = _rec(self, a, fvar, fvars, n, depth, gen, nr)
-                nv = _rec(self, value, fvar, fvars, n, depth, gen, nr)
-                nbody = _rec(self, body, fvar, fvars, n, depth + 1, gen, nr)
+                na = _rec(self, a, fvar, fvars, n, depth, gen)
+                nv = _rec(self, value, fvar, fvars, n, depth, gen)
+                nbody = _rec(self, body, fvar, fvars, n, depth + 1, gen)
                 if na == a and nv == value and nbody == body:
                     r = h
                 else:
@@ -1208,12 +1216,12 @@ def _install_bind_fvar_family(arena_cls):
             return r
 
         if not multi:
-            def _bind_fvar_oneshot(self, h, fvar, depth, gen, rdepth):
-                return _body(self, h, fvar, None, 1, depth, gen, rdepth)
+            def _bind_fvar_oneshot(self, h, fvar, depth, gen):
+                return _body(self, h, fvar, None, 1, depth, gen)
             return _bind_fvar_oneshot
 
-        def _bind_fvars_oneshot(self, h, fvars, n, depth, gen, rdepth):
-            return _body(self, h, 0, fvars, n, depth, gen, rdepth)
+        def _bind_fvars_oneshot(self, h, fvars, n, depth, gen):
+            return _body(self, h, 0, fvars, n, depth, gen)
         return _bind_fvars_oneshot
 
     arena_cls._bind_fvar_oneshot = _make_bind(False)

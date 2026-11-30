@@ -2,6 +2,8 @@
 Declaration-level kernel checking (`check_declaration` and quotient rules).
 """
 
+from rpython.rlib.rstackovf import StackOverflow, check_stack_overflow
+
 from rpylean._env._inductive import (
     check_constructor,
     check_inductive,
@@ -10,6 +12,7 @@ from rpylean._env._inductive import (
 from rpylean._env._lookup import find_decl
 from rpylean.exceptions import (
     CheckError,
+    DeepRecursion,
     InvalidQuotient,
     LooseBoundVariable,
 )
@@ -248,6 +251,12 @@ def check_declaration(decl, checker):
         else:
             error = None
     except CheckError as error:
+        error.name = decl.name
+        error.declaration = decl
+        return error
+    except StackOverflow:
+        check_stack_overflow()
+        error = DeepRecursion("kernel")
         error.name = decl.name
         error.declaration = decl
         return error
