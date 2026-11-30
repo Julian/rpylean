@@ -397,14 +397,21 @@ def _mk_vctor_from_all_args(ctor_node, all_args):
     if nf == 0:
         return ctor_node.zero_field_val
     np = ctor_node.num_params
+    pmask = ctor_node.prop_field_mask
     if nf == 1:
-        return VCtor1(ctor_node, all_args[np])
+        f0 = _V_ATOM if (pmask & 1) != 0 else all_args[np]
+        return VCtor1(ctor_node, f0)
     if nf == 2:
-        return VCtor2(ctor_node, all_args[np], all_args[np + 1])
+        f0 = _V_ATOM if (pmask & 1) != 0 else all_args[np]
+        f1 = _V_ATOM if (pmask & 2) != 0 else all_args[np + 1]
+        return VCtor2(ctor_node, f0, f1)
     fields = [None] * nf
     i = 0
     while i < nf:
-        fields[i] = all_args[np + i]
+        if i < 61 and (pmask & (1 << i)) != 0:
+            fields[i] = _V_ATOM
+        else:
+            fields[i] = all_args[np + i]
         i += 1
     return VCtorN(ctor_node, fields)
 

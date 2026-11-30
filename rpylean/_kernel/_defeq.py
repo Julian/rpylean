@@ -18,6 +18,8 @@ from rpylean.objects import (
     LitNat,
     LitStr,
     Sort,
+    nat_op_bigint,
+    nat_op_id,
 )
 
 from rpylean._kernel._ll import (
@@ -47,6 +49,7 @@ _OFFSET_TRUE = 1
 _OFFSET_FALSE = 2
 _LD_TRUE = 1
 _LD_UNDEF = 0
+_NAT_BINOP_DEPTH_LIMIT = 8
 
 
 class _DefEqMixin(object):
@@ -468,8 +471,88 @@ class _DefEqMixin(object):
         if arena.kind(h) == KIND_APP and not arena.has_fvar(h):
             reduced = self.try_reduce_nat(h)
             if reduced != 0:
+                if not self.tracer.recording:
+                    arena.set_memo(h, M_WHNF, reduced)
                 return reduced
         return self.try_unfold_head(h)
+
+    @dont_inline
+    def _cheap_nat_val(self, h, budget):
+        """Reduce ``h`` to a `rbigint` Nat value within a small step budget
+        (unfolding thin typeclass wrappers like `HAdd.hAdd`/`OfNat.ofNat`
+        without invoking recursor reduction), or return `None`."""
+        arena = self.arena
+        while True:
+            v = self._nat_value_cheap(h)
+            if v is not None:
+                return v
+            if budget <= 0:
+                return None
+            if is_leaf(h):
+                if self.tracer.recording or (self._leaf_flags(h) & _LF_DELTA) == 0:
+                    return None
+                u = self.try_unfold_head(h)
+                if u == 0:
+                    return None
+                h = u
+                budget -= 1
+                continue
+            kind = arena.kind(h)
+            if kind == KIND_APP:
+                fn = arena.field_a(h)
+                if arena.kind(fn) == KIND_APP:
+                    head = arena.field_a(fn)
+                    if (self._leaf_flags(head) & _LF_NAT_BINOP) != 0:
+                        if budget < 2:
+                            return None
+                        v1 = self._cheap_nat_val(arena.field_b(fn), budget - 2)
+                        if v1 is None:
+                            return None
+                        v2 = self._cheap_nat_val(arena.field_b(h), budget - 2)
+                        if v2 is None:
+                            return None
+                        const = arena.leaves[leaf_index(head)]
+                        assert isinstance(const, Const)
+                        return nat_op_bigint(nat_op_id(const.name), v1, v2)
+                if self.tracer.recording:
+                    return None
+                u = self.try_unfold_head(h)
+                if u == 0:
+                    head = arena.head(h)
+                    if not is_leaf(head):
+                        u = self._whnf_core_step(h, True)
+                if u == 0:
+                    return None
+                h = u
+                budget -= 1
+                continue
+            if kind == KIND_PROJ and not self.tracer.recording:
+                u = self.try_proj(h, True)
+                if u == 0:
+                    return None
+                h = u
+                budget -= 1
+                continue
+            return None
+
+    @dont_inline
+    def _nat_binop_args_unequal(self, a1, a2, b1, b2):
+        """Fast refutation of same-head closed Nat binop arguments when either
+        pair reduces cheaply to distinct Nat literals (e.g. `(slowA + 1) + (1 + 0)`
+        vs `slowA + (2 + 0)`), avoiding symbolic peeling of `slowA`."""
+        if b1 != b2:
+            v1 = self._cheap_nat_val(b1, 8)
+            if v1 is not None:
+                v2 = self._cheap_nat_val(b2, 8)
+                if v2 is not None and not v1.eq(v2):
+                    return True
+        if a1 != a2:
+            v1 = self._cheap_nat_val(a1, 8)
+            if v1 is not None:
+                v2 = self._cheap_nat_val(a2, 8)
+                if v2 is not None and not v1.eq(v2):
+                    return True
+        return False
 
     def _is_closed_ite(self, h, flags):
         """Whether ``h`` is a fully-applied `ite`/`dite` whose `Decidable`
@@ -500,6 +583,45 @@ class _DefEqMixin(object):
         if arg0 == self.h_true or arg0 == self.h_false:
             return True
         return (self._leaf_flags(arena.head(arg0)) & _LF_BOOL_ARG0) != 0
+
+    @dont_inline
+    def _same_nat_binop_eq(self, h1, h2):
+        """Compare arguments of two closed same-head Nat binop applications,
+        refuting cheaply unequal arguments before recursing and bounding
+        nested symbolic peeling depth so `slowA + 1 =?= slowA` falls back to
+        native/scalar evaluation instead of peeling one `+ 1` per frame."""
+        if self._nat_binop_depth >= _NAT_BINOP_DEPTH_LIMIT:
+            return False
+        arena = self.arena
+        if arena.kind(h1) != KIND_APP or arena.kind(h2) != KIND_APP:
+            return False
+        fn1 = arena.field_a(h1)
+        fn2 = arena.field_a(h2)
+        if arena.kind(fn1) != KIND_APP or arena.kind(fn2) != KIND_APP:
+            return False
+        if not is_leaf(arena.field_a(fn1)) or not is_leaf(arena.field_a(fn2)):
+            return False
+        if self._failed_before(h1, h2):
+            return False
+        a1 = arena.field_b(fn1)
+        a2 = arena.field_b(fn2)
+        b1 = arena.field_b(h1)
+        b2 = arena.field_b(h2)
+        if self._nat_binop_args_unequal(a1, a2, b1, b2):
+            self._cache_failure(h1, h2)
+            return False
+        self._nat_binop_depth += 1
+        try:
+            ok = (
+                (a1 == a2 or self.def_eq(a1, a2))
+                and (b1 == b2 or self.def_eq(b1, b2))
+            )
+        finally:
+            self._nat_binop_depth -= 1
+        if ok:
+            return True
+        self._cache_failure(h1, h2)
+        return False
 
     def _try_lazy_delta(self, h1, h2):
         arena = self.arena
@@ -603,6 +725,13 @@ class _DefEqMixin(object):
                                         and (self._bool_arg0_reducible(fn1)
                                              or self._bool_arg0_reducible(fn2))):
                                     skip_same_head = True
+                            if ((f1 & _LF_NAT_BINOP) != 0
+                                    and not self.tracer.recording
+                                    and not arena.has_fvar(h1)
+                                    and not arena.has_fvar(h2)):
+                                if self._same_nat_binop_eq(h1, h2):
+                                    return _LD_TRUE
+                                skip_same_head = True
                             if not skip_same_head:
                                 m1 = arena._spine_top
                                 arena.unapp_push(h1)
@@ -647,10 +776,11 @@ class _DefEqMixin(object):
                         # (e.g. `[slowA, 1].sum = slowA + (1 + 0)`).
                         nat1 = (f1 & _LF_NAT_BINOP) != 0
                         nat2 = (f2 & _LF_NAT_BINOP) != 0
-                        if nat2 and not nat1:
-                            new1 = self.try_unfold_head(h1)
-                        elif nat1 and not nat2:
-                            new2 = self.try_unfold_head(h2)
+                        if self._nat_binop_depth < _NAT_BINOP_DEPTH_LIMIT:
+                            if nat2 and not nat1:
+                                new1 = self.try_unfold_head(h1)
+                            elif nat1 and not nat2:
+                                new2 = self.try_unfold_head(h2)
                         if new1 == 0 and new2 == 0:
                             if hint1 > hint2:
                                 side = 1

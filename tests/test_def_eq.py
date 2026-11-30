@@ -887,3 +887,67 @@ class TestProofArgSkipping(object):
         )
         assert e.type_check_one(thm).error is None
         assert e.tracer.pi_hit_count == 0
+
+
+def test_nat_binop_fallback_avoids_deep_peeling():
+    """Closed same-head `Nat.add` comparisons whose arguments differ fall back
+    cleanly to scalar evaluation instead of peeling `slowA` one `+ 1` per stack
+    frame (regression test for `unfold-before-literal-fallback`)."""
+    from rpylean.objects import NAT_ADD
+
+    n, ih, k = names("n", "ih", "k")
+    nat_zero = NAT_ZERO.name.constructor(type=NAT, cidx=0)
+    nat_succ = NAT_SUCC.name.constructor(type=arrow(NAT, NAT), cidx=1)
+    nat_ind = NAT.name.inductive(
+        type=TYPE,
+        constructors=[nat_zero, nat_succ],
+        is_recursive=True,
+    )
+    nat_add_def = NAT_ADD.name.definition(
+        type=arrow(NAT, NAT, NAT),
+        value=fun(x.binder(NAT), y.binder(NAT))(
+            NAT.name.child("rec").const([LEVEL_ONE]).app(
+                fun(k.binder(NAT))(NAT),
+                BVar(1),
+                fun(n.binder(NAT), ih.binder(NAT))(NAT_SUCC.app(BVar(0))),
+                BVar(0),
+            ),
+        ),
+    )
+    # g n a = a + 2^n via Nat.rec (same shape as unfold-before-literal-fallback)
+    g_def = Name.simple("g").definition(
+        type=arrow(NAT, NAT, NAT),
+        value=fun(n.binder(NAT))(
+            NAT.name.child("rec").const([LEVEL_ONE]).app(
+                fun(k.binder(NAT))(arrow(NAT, NAT)),
+                fun(a.binder(NAT))(NAT_ADD.app(BVar(0), LitNat.int(1))),
+                fun(k.binder(NAT), ih.binder(arrow(NAT, NAT)), a.binder(NAT))(
+                    BVar(1).app(BVar(1).app(BVar(0))),
+                ),
+                BVar(0),
+            ),
+        ),
+    )
+    # slowA = g 12 0 = 4096 (deep enough to blow symbolic peeling, fast in ScalarVM)
+    slowA = Name.simple("slowA").definition(
+        type=NAT,
+        value=g_def.app(LitNat.int(12), LitNat.int(0)),
+    )
+    e = Environment.having([nat_ind, nat_add_def, g_def, slowA])
+    e.add_recursors(nat_ind)
+    sA = slowA.const()
+
+    # 1. Cheap-arg refutation fallback: (slowA + 1) + (1 + 0) = slowA + (2 + 0)
+    lhs = NAT_ADD.app(NAT_ADD.app(sA, LitNat.int(1)), NAT_ADD.app(LitNat.int(1), LitNat.int(0)))
+    rhs = NAT_ADD.app(sA, NAT_ADD.app(LitNat.int(2), LitNat.int(0)))
+    assert e.def_eq(lhs, rhs)
+    assert e.def_eq(rhs, lhs)
+
+    # 2. No cheap-arg refutation (depth-capped fallback): (slowA + 1) + (slowA + 0) = slowA + (slowA + 1)
+    lhs2 = NAT_ADD.app(NAT_ADD.app(sA, LitNat.int(1)), NAT_ADD.app(sA, LitNat.int(0)))
+    rhs2 = NAT_ADD.app(sA, NAT_ADD.app(sA, LitNat.int(1)))
+    assert e.def_eq(lhs2, rhs2)
+
+    # 3. Soundness: distinct totals must still be rejected
+    bad_rhs = NAT_ADD.app(sA, NAT_ADD.app(LitNat.int(3), LitNat.int(0)))
+    assert not e.def_eq(lhs, bad_rhs)

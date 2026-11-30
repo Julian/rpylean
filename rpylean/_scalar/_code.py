@@ -11,6 +11,11 @@ from rpython.rlib.objectmodel import r_dict
 from rpython.rlib.rarithmetic import LONG_BIT, ovfcheck
 from rpython.rlib.rbigint import rbigint
 
+from rpylean._env._analyses import (
+    _PROP_MASK_PLANS,
+    _pm_decl_ret_sort,
+    init_prop_mask,
+)
 from rpylean._env._lookup import find_decl
 from rpylean._kernel._ll import (
     KIND_APP,
@@ -43,6 +48,7 @@ from rpylean.objects import (
     Const,
     Constructor,
     Definition,
+    Inductive,
     Lambda,
     Let,
     LitNat,
@@ -528,15 +534,17 @@ class CProj(CodeNode):
 class CCtor(CodeNode):
     _attrs_ = [
         'cidx', 'ctor_id', 'induct_id', 'num_params', 'num_fields',
-        'total_arity', 'tag_kind', 'zero_field_val', 'singleton_val',
+        'total_arity', 'tag_kind', 'prop_field_mask',
+        'zero_field_val', 'singleton_val',
     ]
     _immutable_fields_ = [
         'cidx', 'ctor_id', 'induct_id', 'num_params', 'num_fields',
-        'total_arity', 'tag_kind', 'zero_field_val', 'singleton_val',
+        'total_arity', 'tag_kind', 'prop_field_mask',
+        'zero_field_val', 'singleton_val',
     ]
 
     def __init__(self, cidx, ctor_id, induct_id, num_params, num_fields,
-                 tag_kind):
+                 tag_kind, prop_field_mask=0):
         self.tag = TAG_CTOR
         self._bvar_mask = 0
         self.cidx = cidx
@@ -546,6 +554,7 @@ class CCtor(CodeNode):
         self.num_fields = num_fields
         self.total_arity = num_params + num_fields
         self.tag_kind = tag_kind
+        self.prop_field_mask = prop_field_mask
         if tag_kind == CTOR_NAT_ZERO:
             self.zero_field_val = _NAT_ZERO_VAL
             self.singleton_val = _NAT_ZERO_VAL
@@ -861,14 +870,199 @@ def _code_has_rec(root):
     return False
 
 
+def _rewrite_skip(node, d, is_swap):
+    bm = node._bvar_mask
+    if (bm & _BVAR_OVERFLOW_BIT) != 0:
+        return False
+    if d >= 61:
+        return True
+    if is_swap:
+        if d == 60:
+            return (bm & (1 << 60)) == 0
+        return (bm & (3 << d)) == 0
+    return (bm >> d) == 0
+
+
+def _rewrite_bvars(root, is_swap):
+    """Iteratively rewrite free de Bruijn indices in a `CodeNode` DAG:
+    - `is_swap=False`: shift down by 1 every free `BVar(idx)` with `idx > d`
+      (assumes `BVar(d)` does not occur free).
+    - `is_swap=True`: swap free `BVar(d)` and `BVar(d + 1)`.
+    """
+    if _rewrite_skip(root, 0, is_swap):
+        return root
+    memos = [{}]
+    stack_n = [root]
+    stack_d = [0]
+    stack_st = [0]
+    while stack_n:
+        n = stack_n.pop()
+        d = stack_d.pop()
+        st = stack_st.pop()
+        while d >= len(memos):
+            memos.append({})
+        memo = memos[d]
+        if n in memo:
+            continue
+        if _rewrite_skip(n, d, is_swap):
+            memo[n] = n
+            continue
+        tag = n.tag
+        if st == 0:
+            if tag == TAG_BVAR:
+                assert isinstance(n, CBVar)
+                idx = n.idx
+                if is_swap:
+                    if idx == d:
+                        memo[n] = _mk_bvar(d + 1)
+                    elif idx == d + 1:
+                        memo[n] = _mk_bvar(d)
+                    else:
+                        memo[n] = n
+                else:
+                    memo[n] = _mk_bvar(idx - 1) if idx > d else n
+            elif tag == TAG_LAM:
+                assert isinstance(n, CLam)
+                stack_n.append(n)
+                stack_d.append(d)
+                stack_st.append(1)
+                stack_n.append(n.body)
+                stack_d.append(d + 1)
+                stack_st.append(0)
+            elif tag == TAG_APP:
+                assert isinstance(n, CApp)
+                stack_n.append(n)
+                stack_d.append(d)
+                stack_st.append(1)
+                stack_n.append(n.fn)
+                stack_d.append(d)
+                stack_st.append(0)
+                for a in n.args:
+                    stack_n.append(a)
+                    stack_d.append(d)
+                    stack_st.append(0)
+            elif tag == TAG_LET:
+                assert isinstance(n, CLet)
+                stack_n.append(n)
+                stack_d.append(d)
+                stack_st.append(1)
+                stack_n.append(n.val_code)
+                stack_d.append(d)
+                stack_st.append(0)
+                stack_n.append(n.body)
+                stack_d.append(d + 1)
+                stack_st.append(0)
+            elif tag == TAG_PROJ:
+                assert isinstance(n, CProj)
+                stack_n.append(n)
+                stack_d.append(d)
+                stack_st.append(1)
+                stack_n.append(n.struct_code)
+                stack_d.append(d)
+                stack_st.append(0)
+            elif tag == TAG_FULL_CTOR:
+                assert isinstance(n, CFullCtor)
+                stack_n.append(n)
+                stack_d.append(d)
+                stack_st.append(1)
+                for f in n.field_codes:
+                    stack_n.append(f)
+                    stack_d.append(d)
+                    stack_st.append(0)
+            else:
+                memo[n] = n
+        else:
+            if tag == TAG_LAM:
+                assert isinstance(n, CLam)
+                nb = memos[d + 1][n.body]
+                memo[n] = n if nb is n.body else CLam(nb)
+            elif tag == TAG_APP:
+                assert isinstance(n, CApp)
+                nfn = memo[n.fn]
+                changed = nfn is not n.fn
+                old_args = n.args
+                m = len(old_args)
+                new_args = [None] * m
+                i = 0
+                while i < m:
+                    na = memo[old_args[i]]
+                    if na is not old_args[i]:
+                        changed = True
+                    new_args[i] = na
+                    i += 1
+                memo[n] = CApp(nfn, new_args) if changed else n
+            elif tag == TAG_LET:
+                assert isinstance(n, CLet)
+                nv = memo[n.val_code]
+                nb = memos[d + 1][n.body]
+                memo[n] = (
+                    n if (nv is n.val_code and nb is n.body) else CLet(nv, nb)
+                )
+            elif tag == TAG_PROJ:
+                assert isinstance(n, CProj)
+                ns = memo[n.struct_code]
+                memo[n] = (
+                    n if ns is n.struct_code
+                    else CProj(ns, n.struct_id, n.field_idx)
+                )
+            elif tag == TAG_FULL_CTOR:
+                assert isinstance(n, CFullCtor)
+                old_fc = n.field_codes
+                m = len(old_fc)
+                new_fc = [None] * m
+                changed = False
+                i = 0
+                while i < m:
+                    nf = memo[old_fc[i]]
+                    if nf is not old_fc[i]:
+                        changed = True
+                    new_fc[i] = nf
+                    i += 1
+                memo[n] = (
+                    CFullCtor(n.ctor_node, new_fc) if changed else n
+                )
+            else:
+                memo[n] = n
+    return memos[0][root]
+
+
+def _mk_lam(body):
+    """Construct `CLam(body)`, floating non-trivial `CLet` bindings that do
+    not depend on `BVar(0)` outside the lambda (full laziness)."""
+    floated = None
+    cur = body
+    while isinstance(cur, CLet) and cur.uses_val:
+        vc = cur.val_code
+        vtag = vc.tag
+        if ((vtag == TAG_APP or vtag == TAG_LET or vtag == TAG_PROJ)
+                and (vc._bvar_mask & (1 | _BVAR_OVERFLOW_BIT)) == 0):
+            if floated is None:
+                floated = []
+            floated.append(_rewrite_bvars(vc, False))
+            cur = _rewrite_bvars(cur.body, True)
+        else:
+            break
+    res = CLam(cur)
+    if floated is not None:
+        i = len(floated) - 1
+        while i >= 0:
+            res = CLet(floated[i], res)
+            i -= 1
+    return res
+
+
 def _compile_full_ctor(fn_node, cargs, fields_closed):
     nf = fn_node.num_fields
     if nf == 0:
         return CVal(fn_node.zero_field_val)
     np = fn_node.num_params
+    pmask = fn_node.prop_field_mask
     field_codes = [None] * nf
     for i in range(nf):
-        field_codes[i] = cargs[np + i]
+        if i < 61 and (pmask & (1 << i)) != 0:
+            field_codes[i] = _C_ATOM
+        else:
+            field_codes[i] = cargs[np + i]
     if fields_closed:
         if fn_node.tag_kind == CTOR_NAT_SUCC and nf == 1:
             fc0 = field_codes[0]
@@ -955,6 +1149,49 @@ class CodeCache(object):
         table[name] = idx
         return idx
 
+    def _ctor_prop_field_mask(self, decl, kind, const):
+        """Bitmask of `Prop`-typed fields on a constructor of a non-`Prop`
+        inductive (erased to `_V_ATOM` so unforced proof thunks inside `Type`
+        values like `Decidable`/`Fin`/`Subtype` cannot pin environments)."""
+        nf = kind.num_fields
+        if nf <= 0:
+            return 0
+        ind_decl = find_decl(self.declarations, kind.induct)
+        if (ind_decl is None
+                or not isinstance(ind_decl.kind, Inductive)
+                or len(ind_decl.levels) != len(const.levels)):
+            return 0
+        m, rlvl = _pm_decl_ret_sort(ind_decl)
+        if m < 0 or rlvl is None:
+            return 0
+        ind_lvl = (
+            rlvl.subst_levels_lists(ind_decl.levels, const.levels)
+            if ind_decl.levels else rlvl
+        )
+        if not ind_lvl.is_not_zero():
+            return 0
+        dm = decl._prop_mask
+        if dm == 0:
+            dm = init_prop_mask(decl, self.declarations)
+        pmask = 0
+        if dm > 0:
+            pmask = dm
+        elif dm <= -2:
+            pmask = _PROP_MASK_PLANS.get((-dm) - 2).eval(
+                decl.levels, const.levels,
+            )
+        if pmask == 0:
+            return 0
+        np = kind.num_params
+        fmask = 0
+        fi = 0
+        while fi < nf and fi < 61:
+            arg_pos = np + fi
+            if arg_pos < 62 and (pmask & (1 << arg_pos)) != 0:
+                fmask |= (1 << fi)
+            fi += 1
+        return fmask
+
     @jit.dont_look_inside
     def const_node(self, const):
         const = _canonical_const(const)
@@ -1002,6 +1239,10 @@ class CodeCache(object):
                         tag_kind = CTOR_NAT_ZERO
                 elif kind.num_fields == 1 and name.syntactic_eq(_NAT_SUCC_NAME):
                     tag_kind = CTOR_NAT_SUCC
+            prop_field_mask = (
+                self._ctor_prop_field_mask(decl, kind, const)
+                if tag_kind == CTOR_NORMAL else 0
+            )
             node = CCtor(
                 cidx=kind.cidx,
                 ctor_id=self._intern_id(self._ctor_ids, name),
@@ -1009,6 +1250,7 @@ class CodeCache(object):
                 num_params=kind.num_params,
                 num_fields=kind.num_fields,
                 tag_kind=tag_kind,
+                prop_field_mask=prop_field_mask,
             )
             self._consts[const] = node
             return node
@@ -1218,7 +1460,11 @@ class CodeCache(object):
                     if isinstance(fn_node, CCtor) and n == fn_node.total_arity:
                         fields_closed = True
                         np = fn_node.num_params
+                        pmask = fn_node.prop_field_mask
                         for i in range(np, n):
+                            fi = i - np
+                            if fi < 61 and (pmask & (1 << fi)) != 0:
+                                continue
                             ae = rev_args[n - 1 - i]
                             if ae.loose_bvar_range() != 0 or ae.has_fvar():
                                 fields_closed = False
@@ -1233,7 +1479,7 @@ class CodeCache(object):
                         )
                 elif cls is Lambda:
                     assert isinstance(e, Lambda)
-                    memo[e] = CLam(memo[e.body])
+                    memo[e] = _mk_lam(memo[e.body])
                 elif cls is Let:
                     assert isinstance(e, Let)
                     node = CLet(memo[e.value], memo[e.body])
@@ -1335,7 +1581,11 @@ class CodeCache(object):
                         if isinstance(fn_node, CCtor) and n == fn_node.total_arity:
                             fields_closed = True
                             np = fn_node.num_params
+                            pmask = fn_node.prop_field_mask
                             for i in range(np, n):
+                                fi = i - np
+                                if fi < 61 and (pmask & (1 << fi)) != 0:
+                                    continue
                                 ah = rev_args[n - 1 - i]
                                 if (arena.loose_bvar_range(ah) != 0
                                         or arena.has_fvar(ah)):
@@ -1347,7 +1597,7 @@ class CodeCache(object):
                         else:
                             memo[h] = _wrap_closed(CApp(fn_node, cargs), closed)
                     elif kind == KIND_LAMBDA:
-                        memo[h] = CLam(memo[arena.field_b(h)])
+                        memo[h] = _mk_lam(memo[arena.field_b(h)])
                     elif kind == KIND_LET:
                         pair = arena.field_b(h)
                         node = CLet(

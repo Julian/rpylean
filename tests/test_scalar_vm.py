@@ -192,7 +192,8 @@ def test_litstr_lazy_expansion():
     u_lvl = u.as_level_param()
     alpha, a, h, t, cs = names("α", "a", "h", "t", "cs")
     List = Name.simple("List")
-    alpha_fv = alpha.binder(u_lvl.sort()).fvar()
+    type_u = u_lvl.succ().sort()
+    alpha_fv = alpha.binder(type_u).fvar()
     list_u = List.const([u_lvl])
     list_nil = List.child("nil").constructor(
         levels=[u],
@@ -209,7 +210,7 @@ def test_litstr_lazy_expansion():
         num_params=1, cidx=1,
     )
     list_ind = List.inductive(
-        levels=[u], type=arrow(u_lvl.sort(), u_lvl.sort()),
+        levels=[u], type=arrow(type_u, type_u),
         constructors=[list_nil, list_cons],
         num_params=1, is_recursive=True,
     )
@@ -437,3 +438,158 @@ def test_eval_shl_overflow_proj_validation_and_succ_peeling():
         # Negative field_index bails at compile time
         with pytest.raises(_EvalBail):
             cache.compile_expr(s1.proj(-1, s1_mk.app(LitNat.int(7))), None)
+
+
+def test_prop_field_erasure():
+    """Prop fields on non-Prop constructors are erased to `_V_ATOM` while
+    Prop-inductive constructors keep their fields intact."""
+    from rpylean._scalar._code import (
+        CLam,
+        CodeCache,
+        VCtor1,
+        VCtor2,
+        _EvalBail,
+        _V_ATOM,
+    )
+    from rpylean._scalar._vm import eval_whnf
+    from rpylean.objects import PROP
+
+    p, n, h = names("p", "n", "h")
+    # Non-Prop inductive with a Prop field: BoxProp (p : Prop) : Type
+    #   BoxProp.mk (p : Prop) (val : Nat) (h : p) : BoxProp p
+    p_fv = p.binder(type=PROP).fvar()
+    box_name = Name.simple("BoxProp")
+    box_mk = box_name.child("mk").constructor(
+        type=forall(p_fv, n.binder(type=NAT), h.binder(type=p_fv))(box_name.app(p_fv)),
+        num_params=1,
+    )
+    box_ind = box_name.structure(type=arrow(PROP, TYPE), constructor=box_mk, num_params=1)
+
+    # Prop inductive with a Prop field: MyAcc (p : Prop) : Prop
+    #   MyAcc.intro (p : Prop) (h : p) : MyAcc p
+    acc_name = Name.simple("MyAcc")
+    acc_intro = acc_name.child("intro").constructor(
+        type=forall(p_fv, h.binder(type=p_fv))(acc_name.app(p_fv)),
+        num_params=1,
+    )
+    acc_ind = acc_name.inductive(type=arrow(PROP, PROP), constructors=[acc_intro], num_params=1)
+
+    # Non-Prop constructor whose ONLY field is Prop (like Decidable.isTrue)
+    dec_name = Name.simple("MyDec")
+    dec_true = dec_name.child("isTrue").constructor(
+        type=forall(p_fv, h.binder(type=p_fv))(dec_name.app(p_fv)),
+        cidx=0,
+        num_params=1,
+    )
+    dec_ind = dec_name.inductive(type=arrow(PROP, TYPE), constructors=[dec_true], num_params=1)
+
+    P_ax = Name.simple("P").axiom(type=PROP)
+    hp_ax = Name.simple("hp").axiom(type=P_ax.const())
+
+    env = _bool_nat_env(extra=[box_ind, acc_ind, dec_ind, P_ax, hp_ax])
+    cache = CodeCache(env.declarations)
+    box_cnode = cache.const_node(box_mk.const())
+    acc_cnode = cache.const_node(acc_intro.const())
+    dec_cnode = cache.const_node(dec_true.const())
+
+    assert box_cnode.prop_field_mask == 2  # field 0 (Nat) kept, field 1 (Prop) erased
+    assert acc_cnode.prop_field_mask == 0  # Prop inductive never erased
+    assert dec_cnode.prop_field_mask == 1  # sole Prop field erased
+
+    with env.checker() as tc:
+        # Constructing BoxProp.mk P 42 hp puts _V_ATOM in field 1 and projects field 0 cleanly
+        mk_expr = box_mk.app(P_ax.const(), LitNat.int(42), hp_ax.const())
+        v = eval_whnf(cache.compile_expr(mk_expr, None), cache, tc)
+        assert isinstance(v, VCtor2)
+        assert v.f0.n == 42
+        assert v.f1 is _V_ATOM
+
+        # Decidable-like constructor with open proof argument still folds to constant CVal
+        lam_dec = fun(h.binder(type=P_ax.const()))(dec_true.app(P_ax.const(), BVar(0)))
+        lam_code = cache.compile_expr(lam_dec, None)
+        assert isinstance(lam_code, CLam)
+        assert not lam_code.uses_arg
+        v_dec = eval_whnf(cache.compile_expr(lam_dec.app(hp_ax.const()), None), cache, tc)
+        assert isinstance(v_dec, VCtor1)
+        assert v_dec.f0 is _V_ATOM
+
+        # Projecting the erased Prop field returns _V_ATOM; attempting to apply it bails cleanly
+        proj_h = box_name.proj(1, mk_expr)
+        assert eval_whnf(cache.compile_expr(proj_h, None), cache, tc) is _V_ATOM
+        with pytest.raises(_EvalBail):
+            eval_whnf(cache.compile_expr(proj_h.app(LitNat.int(0)), None), cache, tc)
+
+
+def test_let_floating_full_laziness():
+    """Non-trivial `let` bindings independent of inner lambda parameters float
+    outside `CLam` so partial applications share their evaluated thunk."""
+    from rpylean._scalar._code import CLam, CLet, CodeCache, CThunk, VClosure
+    from rpylean._scalar._vm import eval_whnf
+    from rpylean.objects import Let
+
+    s, i, j, a, b, f_n = names("s", "i", "j", "a", "b", "f")
+    # f (s i j : Nat) :=
+    #   let a := s + 1
+    #   let b := a * 2
+    #   let c := i + j
+    #   (b + c) + s
+    f_def = f_n.definition(
+        type=arrow(NAT, NAT, NAT, NAT),
+        value=fun(s.binder(NAT), i.binder(NAT), j.binder(NAT))(
+            Let(
+                a, NAT, NAT_ADD.app(BVar(2), LitNat.int(1)),
+                Let(
+                    b, NAT, NAT_MUL.app(BVar(0), LitNat.int(2)),
+                    Let(
+                        Name.simple("c"), NAT, NAT_ADD.app(BVar(3), BVar(2)),
+                        NAT_ADD.app(NAT_ADD.app(BVar(1), BVar(0)), BVar(5)),
+                    ),
+                ),
+            ),
+        ),
+    )
+    env = _bool_nat_env(extra=[f_def])
+    cache = CodeCache(env.declarations)
+    f_node = cache.const_node(f_def.const())
+    body = cache.ensure_def_body(f_node)
+
+    # Expect: λ s. let a := s + 1 in let b := a * 2 in λ i. λ j. let c := i + j in ...
+    assert isinstance(body, CLam)
+    assert isinstance(body.body, CLet)
+    assert isinstance(body.body.body, CLet)
+    assert isinstance(body.body.body.body, CLam)
+    assert isinstance(body.body.body.body.body, CLam)
+
+    # Partial application `let g := f 10 in g 1 2 + g 3 4`:
+    # a = 11, b = 22, s = 10 -> g 1 2 = 22 + 3 + 10 = 35, g 3 4 = 22 + 7 + 10 = 39 -> 74
+    g_n = Name.simple("g")
+    partial_expr = Let(
+        g_n, arrow(NAT, NAT, NAT), f_def.app(LitNat.int(10)),
+        NAT_ADD.app(
+            BVar(0).app(LitNat.int(1), LitNat.int(2)),
+            BVar(0).app(LitNat.int(3), LitNat.int(4)),
+        ),
+    )
+    assert syntactic_eq(env.eval_scalar(partial_expr), LitNat.int(74))
+    # Direct saturated call also matches
+    assert syntactic_eq(
+        env.eval_scalar(f_def.app(LitNat.int(10), LitNat.int(1), LitNat.int(2))),
+        LitNat.int(35),
+    )
+
+    # Verify the partial application's closure caches the floated thunks directly
+    with env.checker() as tc:
+        pcode = cache.compile_expr(f_def.app(LitNat.int(10)), None)
+        clos = eval_whnf(pcode, cache, tc)
+        assert isinstance(clos, VClosure)
+        # env has [b_thunk, a_thunk, 10]
+        b_th = clos.env.slot
+        a_th = clos.env.prev.slot
+        assert b_th.val is None and a_th.val is None
+        # Force once via applying (1, 2)
+        from rpylean._scalar._code import CVal, CApp
+        app1 = CApp(CVal(clos), [cache.compile_expr(LitNat.int(1), None), cache.compile_expr(LitNat.int(2), None)])
+        assert eval_whnf(app1, cache, tc).n == 35
+        # Both floated thunks are now memoized on the shared closure!
+        assert a_th.val.n == 11
+        assert b_th.val.n == 22

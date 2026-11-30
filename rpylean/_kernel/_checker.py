@@ -142,7 +142,7 @@ class KernelChecker(object):
         '_open_memo', '_decl_start_recs',
         '_eqv_count', '_neq', '_failed',
         '_ld_h1', '_ld_h2', '_proj_rem', '_rem_plen',
-        '_stack_tick', '_freed',
+        '_stack_tick', '_nat_binop_depth', '_freed',
         'check_gen', '_last_env', '_is_clean', 'recheck_on_error',
         '_warm_max_index', '_warm_levels', '_warm_safe_cohort',
         '_can_perm', '_saw_nonperm',
@@ -196,6 +196,7 @@ class KernelChecker(object):
         self._proj_rem = 0
         self._rem_plen = 0
         self._stack_tick = 0
+        self._nat_binop_depth = 0
         self._freed = False
         #: Generation tag for `check=True` memos so warm cross-declaration
         #: caches re-verify reference ordering, safety, and universe params
@@ -221,6 +222,7 @@ class KernelChecker(object):
         self.start_time = clock() if env.max_wall_time > 0.0 else 0.0
         self.start_peak = rgcstats.peak_memory() if env.max_memory > 0 else 0
         self._whnf_tick = 0
+        self._nat_binop_depth = 0
         self._keep_warm = allow_warm
         self._released = False
         self.stage_block = None
@@ -397,6 +399,7 @@ class KernelChecker(object):
         self._rule_memo.clear()
         self._proj_field_cache.clear()
         self._proj_fidx_top = 0
+        self._nat_binop_depth = 0
         self._fvars.clear()
         self._top_fvars.clear()
         self._eqv_count = 0
