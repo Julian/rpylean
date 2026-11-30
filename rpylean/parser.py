@@ -77,6 +77,13 @@ class DeclarationHook(object):
         """Return a truthy value to abort the consume loop early."""
         return False
 
+    def should_skip(self, decl):
+        """Whether ``decl`` is filtered out before type-checking."""
+        return False
+
+    def uncount_skipped(self):
+        """Undo a prior seen-count increment when a skipped decl is re-queued."""
+
     def finish(self):
         """Flush any buffered work at end-of-stream. Return truthy if aborted."""
         return False

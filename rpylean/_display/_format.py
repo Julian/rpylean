@@ -139,13 +139,58 @@ class using_render_budget(object):
 class Format(object):
     _attrs_ = []
 
+    def space_step(self, fl, stack, state, w):
+        """Advance `_space_upto_line` by one node; return True when finished."""
+        raise NotImplementedError
+
+    def render_step(self, renderer, item, group, rest_items, rest_groups):
+        """Advance `_Renderer.be` by one node, returning the next group stack."""
+        raise NotImplementedError
+
 
 class _Nil(Format):
     _attrs_ = []
 
+    def space_step(self, fl, stack, state, w):
+        return False
+
+    def render_step(self, renderer, item, group, rest_items, rest_groups):
+        renderer.end_tags(item.active_tags)
+        return renderer.with_items(group, rest_items, rest_groups)
+
 
 class _Line(Format):
     _attrs_ = []
+
+    def space_step(self, fl, stack, state, w):
+        if fl:
+            state.space += 1
+            return state.space > w
+        state.found_line = True
+        return True
+
+    def render_step(self, renderer, item, group, rest_items, rest_groups):
+        if group.flb == ALL_OR_NONE:
+            if _should_flatten(group.fla):
+                renderer.push_output(PLAIN.name, " ")
+            else:
+                renderer.push_newline(item.indent)
+            renderer.end_tags(item.active_tags)
+            return renderer.with_items(group, rest_items, rest_groups)
+        # FILL
+        if _should_flatten(group.fla):
+            trial = renderer.push_group(
+                FILL, rest_items, rest_groups, renderer.width - 1,
+            )
+            if _should_flatten(trial.head.fla):
+                renderer.push_output(PLAIN.name, " ")
+                renderer.end_tags(item.active_tags)
+                return trial
+        renderer.push_newline(item.indent)
+        renderer.end_tags(item.active_tags)
+        return renderer.push_group(
+            FILL, rest_items, rest_groups, renderer.width,
+        )
 
 
 class _Text(Format):
@@ -156,6 +201,41 @@ class _Text(Format):
         self.tag = tag
         self.string = string
 
+    def space_step(self, fl, stack, state, w):
+        s = self.string
+        nl = s.find("\n")
+        if nl < 0:
+            state.space += codepoint_count(s)
+            return state.space > w
+        state.found_line = True
+        state.found_flat_hard = fl
+        state.space += codepoint_count(s[:nl])
+        return True
+
+    def render_step(self, renderer, item, group, rest_items, rest_groups):
+        s = self.string
+        nl = s.find("\n")
+        if nl < 0:
+            renderer.push_output(self.tag, s)
+            renderer.end_tags(item.active_tags)
+            return renderer.with_items(group, rest_items, rest_groups)
+        # A hard line break embedded in text.
+        if nl > 0:
+            renderer.push_output(self.tag, s[:nl])
+        renderer.push_newline(item.indent)
+        if nl + 1 < len(s):
+            tail_text = _Text(self.tag, s[nl + 1:])
+            remainder = _WorkItem(tail_text, item.indent, item.active_tags)
+            new_items = _icons(remainder, rest_items)
+        else:
+            renderer.end_tags(item.active_tags)
+            new_items = rest_items
+        if group.fla == _DISALLOW:
+            return renderer.with_items(group, new_items, rest_groups)
+        return renderer.push_group(
+            group.flb, new_items, rest_groups, renderer.width,
+        )
+
 
 class _Append(Format):
     _attrs_ = ['left', 'right']
@@ -164,6 +244,18 @@ class _Append(Format):
     def __init__(self, left, right):
         self.left = left
         self.right = right
+
+    def space_step(self, fl, stack, state, w):
+        stack.append((self.right, fl))
+        stack.append((self.left, fl))
+        return False
+
+    def render_step(self, renderer, item, group, rest_items, rest_groups):
+        a = _WorkItem(self.left, item.indent, 0)
+        b = _WorkItem(self.right, item.indent, item.active_tags)
+        return renderer.with_items(
+            group, _icons(a, _icons(b, rest_items)), rest_groups,
+        )
 
 
 class _Nest(Format):
@@ -174,6 +266,16 @@ class _Nest(Format):
         self.indent = indent
         self.inner = inner
 
+    def space_step(self, fl, stack, state, w):
+        stack.append((self.inner, fl))
+        return False
+
+    def render_step(self, renderer, item, group, rest_items, rest_groups):
+        inner = _WorkItem(self.inner, item.indent + self.indent, item.active_tags)
+        return renderer.with_items(
+            group, _icons(inner, rest_items), rest_groups,
+        )
+
 
 class _Group(Format):
     _attrs_ = ['inner', 'behavior']
@@ -183,6 +285,21 @@ class _Group(Format):
         self.inner = inner
         self.behavior = behavior
 
+    def space_step(self, fl, stack, state, w):
+        stack.append((self.inner, True))
+        return False
+
+    def render_step(self, renderer, item, group, rest_items, rest_groups):
+        inner = _WorkItem(self.inner, item.indent, item.active_tags)
+        if _should_flatten(group.fla):
+            return renderer.with_items(
+                group, _icons(inner, rest_items), rest_groups,
+            )
+        tail_gs = renderer.with_items(group, rest_items, rest_groups)
+        return renderer.push_group(
+            self.behavior, _icons(inner, None), tail_gs, renderer.width,
+        )
+
 
 class _Tag(Format):
     _attrs_ = ['tag_id', 'inner']
@@ -191,6 +308,17 @@ class _Tag(Format):
     def __init__(self, tag_id, inner):
         self.tag_id = tag_id
         self.inner = inner
+
+    def space_step(self, fl, stack, state, w):
+        stack.append((self.inner, fl))
+        return False
+
+    def render_step(self, renderer, item, group, rest_items, rest_groups):
+        renderer.start_tag()
+        inner = _WorkItem(self.inner, item.indent, item.active_tags + 1)
+        return renderer.with_items(
+            group, _icons(inner, rest_items), rest_groups,
+        )
 
 
 NIL = _Nil()
@@ -204,9 +332,9 @@ def text(token, string):
 
 def append(left, right):
     """Concatenate two documents, dropping ``NIL`` operands."""
-    if isinstance(left, _Nil):
+    if left is NIL:
         return right
-    if isinstance(right, _Nil):
+    if right is NIL:
         return left
     return _Append(left, right)
 
@@ -262,42 +390,13 @@ def _space_upto_line(f, flatten, w):
     Columns ``f`` consumes up to its first line break, measured as if its
     enclosing group is ``flatten``ed, stopping once ``w`` is exceeded.
     """
-    space = 0
+    state = _SpaceResult()
     stack = [(f, flatten)]
     while stack:
         cur, fl = stack.pop()
-        if isinstance(cur, _Nil):
-            continue
-        if isinstance(cur, _Line):
-            if fl:
-                space += 1
-                if space > w:
-                    return _SpaceResult(space=space)
-                continue
-            return _SpaceResult(found_line=True, space=space)
-        if isinstance(cur, _Text):
-            s = cur.string
-            nl = s.find("\n")
-            if nl < 0:
-                space += codepoint_count(s)
-                if space > w:
-                    return _SpaceResult(space=space)
-                continue
-            return _SpaceResult(
-                found_line=True,
-                found_flat_hard=fl,
-                space=space + codepoint_count(s[:nl]),
-            )
-        if isinstance(cur, _Append):
-            stack.append((cur.right, fl))
-            stack.append((cur.left, fl))
-        elif isinstance(cur, _Nest):
-            stack.append((cur.inner, fl))
-        elif isinstance(cur, _Group):
-            stack.append((cur.inner, True))
-        elif isinstance(cur, _Tag):
-            stack.append((cur.inner, fl))
-    return _SpaceResult(space=space)
+        if cur.space_step(fl, stack, state, w):
+            return state
+    return state
 
 
 # -- Work lists (cons cells, matching Lean's purely-functional stacks) --------
@@ -442,122 +541,18 @@ class _Renderer(object):
 
     # The core layout loop -------------------------------------------------
 
-    def _with_items(self, g, items, rest_groups):
+    def with_items(self, g, items, rest_groups):
         """Replace ``g``'s items, returning the new group stack."""
         return _gcons(_WorkGroup(g.fla, g.flb, items), rest_groups)
 
     def be(self, gs):
-        while True:
-            if gs is None:
-                return
+        while gs is not None:
             g = gs.head
-            rest_groups = gs.tail
             if g.items is None:
-                gs = rest_groups
+                gs = gs.tail
                 continue
-            i = g.items.head
-            rest_items = g.items.tail
-            f = i.f
-
-            if isinstance(f, _Nil):
-                self.end_tags(i.active_tags)
-                gs = self._with_items(g, rest_items, rest_groups)
-                continue
-
-            if isinstance(f, _Tag):
-                self.start_tag()
-                inner = _WorkItem(f.inner, i.indent, i.active_tags + 1)
-                gs = self._with_items(
-                    g, _icons(inner, rest_items), rest_groups,
-                )
-                continue
-
-            if isinstance(f, _Append):
-                a = _WorkItem(f.left, i.indent, 0)
-                b = _WorkItem(f.right, i.indent, i.active_tags)
-                gs = self._with_items(
-                    g, _icons(a, _icons(b, rest_items)), rest_groups,
-                )
-                continue
-
-            if isinstance(f, _Nest):
-                inner = _WorkItem(f.inner, i.indent + f.indent, i.active_tags)
-                gs = self._with_items(
-                    g, _icons(inner, rest_items), rest_groups,
-                )
-                continue
-
-            if isinstance(f, _Text):
-                s = f.string
-                nl = s.find("\n")
-                if nl < 0:
-                    self.push_output(f.tag, s)
-                    self.end_tags(i.active_tags)
-                    gs = self._with_items(g, rest_items, rest_groups)
-                    continue
-                # A hard line break embedded in text.
-                if nl > 0:
-                    self.push_output(f.tag, s[:nl])
-                self.push_newline(i.indent)
-                if nl + 1 < len(s):
-                    tail_text = _Text(f.tag, s[nl + 1:])
-                    remainder = _WorkItem(tail_text, i.indent, i.active_tags)
-                    new_items = _icons(remainder, rest_items)
-                else:
-                    self.end_tags(i.active_tags)
-                    new_items = rest_items
-                if g.fla == _DISALLOW:
-                    gs = self._with_items(g, new_items, rest_groups)
-                else:
-                    gs = self.push_group(
-                        g.flb, new_items, rest_groups, self.width,
-                    )
-                continue
-
-            if isinstance(f, _Line):
-                if g.flb == ALL_OR_NONE:
-                    if _should_flatten(g.fla):
-                        self.push_output(PLAIN.name, " ")
-                        self.end_tags(i.active_tags)
-                    else:
-                        self.push_newline(i.indent)
-                        self.end_tags(i.active_tags)
-                    gs = self._with_items(g, rest_items, rest_groups)
-                    continue
-                # FILL
-                if _should_flatten(g.fla):
-                    trial = self.push_group(
-                        FILL, rest_items, rest_groups, self.width - 1,
-                    )
-                    if _should_flatten(trial.head.fla):
-                        self.push_output(PLAIN.name, " ")
-                        self.end_tags(i.active_tags)
-                        gs = trial
-                        continue
-                self.push_newline(i.indent)
-                self.end_tags(i.active_tags)
-                gs = self.push_group(
-                    FILL, rest_items, rest_groups, self.width,
-                )
-                continue
-
-            if isinstance(f, _Group):
-                if _should_flatten(g.fla):
-                    inner = _WorkItem(f.inner, i.indent, i.active_tags)
-                    gs = self._with_items(
-                        g, _icons(inner, rest_items), rest_groups,
-                    )
-                else:
-                    inner = _WorkItem(f.inner, i.indent, i.active_tags)
-                    tail_gs = self._with_items(g, rest_items, rest_groups)
-                    gs = self.push_group(
-                        f.behavior, _icons(inner, None), tail_gs, self.width,
-                    )
-                continue
-
-            # Unreachable: every Format constructor is handled above.
-            self.end_tags(i.active_tags)
-            gs = self._with_items(g, rest_items, rest_groups)
+            item = g.items.head
+            gs = item.f.render_step(self, item, g, g.items.tail, gs.tail)
 
 
 def render(f, width=DEFAULT_WIDTH):

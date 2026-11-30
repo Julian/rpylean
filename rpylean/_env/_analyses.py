@@ -14,22 +14,18 @@ from rpython.rlib.objectmodel import always_inline, dont_inline, r_dict
 from rpylean._env._lookup import find_decl
 from rpylean.objects import (
     App,
-    Axiom,
     BVar,
     Const,
     Constructor,
     Definition,
     ForAll,
     FunBase,
-    Inductive,
     LEVEL_ZERO,
     Lambda,
     Let,
     LevelParam,
     LevelZero,
-    Opaque,
     Proj,
-    Quotient,
     Recursor,
     Sort,
     _COW_FLAG,
@@ -271,23 +267,12 @@ def _pm_unwrap_id_wrapper(e, declarations):
     return e
 
 
-def _pm_is_opaque_type_head(kind):
-    if (isinstance(kind, Inductive)
-            or isinstance(kind, Constructor)
-            or isinstance(kind, Axiom)
-            or isinstance(kind, Opaque)):
-        return True
-    if isinstance(kind, Quotient) and kind.kind == Quotient.KIND_TYPE:
-        return True
-    return False
-
-
 def _pm_const_tail_safe(const_e, nargs, declarations, depth, allow_set_alias=False):
     hd = find_decl(declarations, const_e.name)
     if hd is None:
         return False
     kind = hd.kind
-    if _pm_is_opaque_type_head(kind):
+    if kind.is_opaque_type_head():
         return True
     if depth <= 0 or not isinstance(kind, Definition):
         return False

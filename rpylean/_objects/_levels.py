@@ -129,6 +129,8 @@ class Level(_Item):
     _normal = None
     _sort_cache = None
     _succ_cache = None
+    #: Whether `LevelSucc(self)` is already in normal form when `self` is.
+    _normal_under_succ = True
 
     def check_params(self, allowed):
         """Return the first `LevelParam` name not in ``allowed``, or None."""
@@ -343,9 +345,7 @@ class LevelSucc(Level):
         self.parent = parent
         self.has_param = parent.has_param
         self._hash = ((parent.hash() * 1000003) ^ 0x53C7) & 0xFFFFFFFF
-        if (parent._normal is parent
-                and not isinstance(parent, LevelMax)
-                and not isinstance(parent, LevelIMax)):
+        if parent._normal is parent and parent._normal_under_succ:
             self._normal = self
 
     def check_params(self, allowed):
@@ -419,6 +419,7 @@ class LevelSucc(Level):
 class LevelMax(Level):
     _attrs_ = ['lhs', 'rhs']
     _immutable_fields_ = ['lhs', 'rhs']
+    _normal_under_succ = False
 
     def __init__(self, lhs, rhs):
         self.lhs = lhs
@@ -557,6 +558,7 @@ class LevelMax(Level):
 class LevelIMax(Level):
     _attrs_ = ['lhs', 'rhs']
     _immutable_fields_ = ['lhs', 'rhs']
+    _normal_under_succ = False
 
     def __init__(self, lhs, rhs):
         self.lhs = lhs

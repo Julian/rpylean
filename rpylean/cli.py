@@ -18,26 +18,15 @@ from rpylean._display._tokens import writer_from_arg
 from rpylean._rlib import rgcstats, rsignal
 from rpylean._rlib.rcli import CLI, UsageError
 from rpylean._rlib.rterminal import terminal_width
-from rpylean._runner._batch import BaseRunner, CheckRun
+from rpylean._runner._batch import CheckRun
 from rpylean.environment import Environment, Resolver, using_resolver
 from rpylean.exceptions import ExportError
 from rpylean.exporter import Exporter
 from rpylean.ffi import FFI, FFIError, detect_prefix, read_constant_info, read_name
 from rpylean.objects import (
-    App,
-    Const,
-    Constructor,
-    Definition,
-    FunBase,
-    Inductive,
-    Let,
-    LitNat,
-    LitStr,
+    DeclKindWalker,
+    ExprWalker,
     Name,
-    Opaque,
-    Proj,
-    Recursor,
-    Theorem,
     expr_id_dict,
     name_dict,
 )
@@ -791,77 +780,106 @@ def _enqueue_name(name, queue, seen):
         queue.append(name)
 
 
-def _collect_export_expr_deps(expr, queue, seen, lit_flags):
-    """Enqueue constants reachable from ``expr``, including kernel-reduction
-    dependencies of `LitNat` (`Nat`) and `LitStr` (`String`, `String.ofList`,
-    `List`, `Char`, `Char.ofNat`)."""
-    visited = expr_id_dict()
-    stack = [expr]
-    while stack:
-        cur = stack.pop()
-        if cur in visited:
-            continue
-        visited[cur] = True
-        if isinstance(cur, Const):
-            _enqueue_name(cur.name, queue, seen)
-        elif isinstance(cur, App):
-            stack.append(cur.arg)
-            stack.append(cur.fn)
-        elif isinstance(cur, FunBase):
-            stack.append(cur.body)
-            stack.append(cur.type)
-        elif isinstance(cur, Let):
-            stack.append(cur.body)
-            stack.append(cur.value)
-            stack.append(cur.type)
-        elif isinstance(cur, Proj):
-            _enqueue_name(cur.struct_name, queue, seen)
-            stack.append(cur.struct_expr)
-        elif isinstance(cur, LitNat):
-            lit_flags[0] = True
-            _enqueue_name(_NAT_NAME, queue, seen)
-        elif isinstance(cur, LitStr):
-            lit_flags[1] = True
-            _enqueue_name(_STRING_NAME, queue, seen)
-            _enqueue_name(_STRING_OF_LIST_NAME, queue, seen)
-            _enqueue_name(_LIST_NAME, queue, seen)
-            _enqueue_name(_CHAR_NAME, queue, seen)
-            _enqueue_name(_CHAR_OF_NAT_NAME, queue, seen)
+class _ExportExprDepCollector(ExprWalker):
+    _attrs_ = ['queue', 'seen', 'lit_flags', 'stack']
+
+    def __init__(self, queue, seen, lit_flags):
+        self.queue = queue
+        self.seen = seen
+        self.lit_flags = lit_flags
+        self.stack = []
+
+    def collect(self, expr):
+        visited = expr_id_dict()
+        stack = self.stack
+        stack.append(expr)
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited[cur] = True
+            cur.accept(self)
+
+    def visit_const(self, expr):
+        _enqueue_name(expr.name, self.queue, self.seen)
+
+    def visit_app(self, expr):
+        self.stack.append(expr.arg)
+        self.stack.append(expr.fn)
+
+    def visit_fun(self, expr):
+        self.stack.append(expr.body)
+        self.stack.append(expr.type)
+
+    def visit_let(self, expr):
+        self.stack.append(expr.body)
+        self.stack.append(expr.value)
+        self.stack.append(expr.type)
+
+    def visit_proj(self, expr):
+        _enqueue_name(expr.struct_name, self.queue, self.seen)
+        self.stack.append(expr.struct_expr)
+
+    def visit_lit_nat(self, expr):
+        self.lit_flags[0] = True
+        _enqueue_name(_NAT_NAME, self.queue, self.seen)
+
+    def visit_lit_str(self, expr):
+        self.lit_flags[1] = True
+        _enqueue_name(_STRING_NAME, self.queue, self.seen)
+        _enqueue_name(_STRING_OF_LIST_NAME, self.queue, self.seen)
+        _enqueue_name(_LIST_NAME, self.queue, self.seen)
+        _enqueue_name(_CHAR_NAME, self.queue, self.seen)
+        _enqueue_name(_CHAR_OF_NAT_NAME, self.queue, self.seen)
 
 
-def _enqueue_decl_deps(decl, queue, seen, lit_flags):
-    _collect_export_expr_deps(decl.type, queue, seen, lit_flags)
-    kind = decl.kind
-    if isinstance(kind, Definition):
-        _collect_export_expr_deps(kind.value, queue, seen, lit_flags)
+class _DeclDepEnqueuer(DeclKindWalker):
+    _attrs_ = ['queue', 'seen', 'expr_collector']
+
+    def __init__(self, queue, seen, lit_flags):
+        self.queue = queue
+        self.seen = seen
+        self.expr_collector = _ExportExprDepCollector(queue, seen, lit_flags)
+
+    def enqueue(self, decl):
+        self.expr_collector.collect(decl.type)
+        decl.kind.accept(self)
+
+    def visit_definition(self, kind):
+        self.expr_collector.collect(kind.value)
         if kind.all is not None:
             for n in kind.all:
-                _enqueue_name(n, queue, seen)
-    elif isinstance(kind, Theorem):
+                _enqueue_name(n, self.queue, self.seen)
+
+    def visit_theorem(self, kind):
         if kind.value is not None:
-            _collect_export_expr_deps(kind.value, queue, seen, lit_flags)
-    elif isinstance(kind, Opaque):
+            self.expr_collector.collect(kind.value)
+
+    def visit_opaque(self, kind):
         if kind.value is not None:
-            _collect_export_expr_deps(kind.value, queue, seen, lit_flags)
-    elif isinstance(kind, Inductive):
+            self.expr_collector.collect(kind.value)
+
+    def visit_inductive(self, kind):
         for n in kind.all:
-            _enqueue_name(n, queue, seen)
-            _enqueue_name(n.child("rec"), queue, seen)
+            _enqueue_name(n, self.queue, self.seen)
+            _enqueue_name(n.child("rec"), self.queue, self.seen)
         if kind.num_nested > 0 and kind.all:
             first_ind = kind.all[0]
             for k in range(1, kind.num_nested + 1):
-                _enqueue_name(first_ind.child("rec_%d" % k), queue, seen)
+                _enqueue_name(first_ind.child("rec_%d" % k), self.queue, self.seen)
         for cname in kind.ctor_names:
-            _enqueue_name(cname, queue, seen)
-    elif isinstance(kind, Constructor):
+            _enqueue_name(cname, self.queue, self.seen)
+
+    def visit_constructor(self, kind):
         if kind.induct is not None:
-            _enqueue_name(kind.induct, queue, seen)
-    elif isinstance(kind, Recursor):
+            _enqueue_name(kind.induct, self.queue, self.seen)
+
+    def visit_recursor(self, kind):
         for n in kind.all:
-            _enqueue_name(n, queue, seen)
+            _enqueue_name(n, self.queue, self.seen)
         for rule in kind.rules:
-            _enqueue_name(rule.ctor_name, queue, seen)
-            _collect_export_expr_deps(rule.rhs, queue, seen, lit_flags)
+            _enqueue_name(rule.ctor_name, self.queue, self.seen)
+            self.expr_collector.collect(rule.rhs)
 
 
 def _load_export_closure(ffi_obj, env_obj, exporter, root_names):
@@ -875,6 +893,7 @@ def _load_export_closure(ffi_obj, env_obj, exporter, root_names):
     queue = []
     seen = name_dict()
     lit_flags = [False, False]  # [has_lit_nat, has_lit_str]
+    enqueuer = _DeclDepEnqueuer(queue, seen, lit_flags)
     for name in root_names:
         _enqueue_name(name, queue, seen)
     i = 0
@@ -887,7 +906,7 @@ def _load_export_closure(ffi_obj, env_obj, exporter, root_names):
             if decl is None:
                 continue
             exporter.register(decl)
-        _enqueue_decl_deps(decl, queue, seen, lit_flags)
+        enqueuer.enqueue(decl)
     extra_roots = []
     if lit_flags[0] and _NAT_NAME in exporter.decls:
         extra_roots.append(_NAT_NAME)
@@ -1075,17 +1094,11 @@ class _FFICollector(_FFICollectorBase):
             return self._finish_decl(existing)
         return self.handle(read_constant_info(ci_obj))
 
-    def _should_skip(self, decl):
-        return (
-            isinstance(self.runner, BaseRunner)
-            and self.runner.should_skip(decl)
-        )
-
     def handle(self, decl):
         name = decl.name
         if name in self.checked:
             return False
-        if self._should_skip(decl):
+        if self.runner.should_skip(decl):
             self.skipped[name] = True
             return self.runner.on_declaration(decl)
         declarations = self.env.declarations
@@ -1096,10 +1109,10 @@ class _FFICollector(_FFICollectorBase):
         return self._finish_decl(decl)
 
     def _finish_decl(self, decl):
-        if self._should_skip(decl):
+        if self.runner.should_skip(decl):
             self.skipped[decl.name] = True
             return self.runner.on_declaration(decl)
-        if decl.name in self.skipped and isinstance(self.runner, BaseRunner):
+        if decl.name in self.skipped:
             # Avoid double-counting `n_seen` when a previously-skipped local
             # decl is later checked as a transitive dependency.
             self.runner.uncount_skipped()

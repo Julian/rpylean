@@ -137,8 +137,71 @@ class Declaration(_Item):
         return self.name.const(levels=levels)
 
 
+class DeclKindVisitor(object):
+    """Double-dispatch visitor over `DeclarationKind` subclasses (void/stateful for RPython)."""
+
+    _attrs_ = []
+
+    def visit_definition(self, kind):
+        raise NotImplementedError
+
+    def visit_theorem(self, kind):
+        raise NotImplementedError
+
+    def visit_opaque(self, kind):
+        raise NotImplementedError
+
+    def visit_axiom(self, kind):
+        raise NotImplementedError
+
+    def visit_quotient(self, kind):
+        raise NotImplementedError
+
+    def visit_inductive(self, kind):
+        raise NotImplementedError
+
+    def visit_constructor(self, kind):
+        raise NotImplementedError
+
+    def visit_recursor(self, kind):
+        raise NotImplementedError
+
+
+class DeclKindWalker(DeclKindVisitor):
+    """`DeclKindVisitor` with no-op defaults for sparse kind dispatch."""
+
+    _attrs_ = []
+
+    def visit_definition(self, kind):
+        pass
+
+    def visit_theorem(self, kind):
+        pass
+
+    def visit_opaque(self, kind):
+        pass
+
+    def visit_axiom(self, kind):
+        pass
+
+    def visit_quotient(self, kind):
+        pass
+
+    def visit_inductive(self, kind):
+        pass
+
+    def visit_constructor(self, kind):
+        pass
+
+    def visit_recursor(self, kind):
+        pass
+
+
 class DeclarationKind(_Item):
     _attrs_ = []
+
+    def accept(self, visitor):
+        raise NotImplementedError
 
     def group_key(self, name, safety):
         """
@@ -152,6 +215,15 @@ class DeclarationKind(_Item):
     # This is the def value for a Definition, and `None` for things like Inductive
     def get_delta_reduce_target(self):
         return None
+
+    def get_value(self):
+        """The value expression of this declaration kind (`Definition`,
+        `Theorem`, or `Opaque`), or ``None`` if absent/dropped."""
+        return None
+
+    def is_opaque_type_head(self):
+        """Whether a constant of this kind can never WHNF-unfold into a `ForAll`."""
+        return False
 
     def drop_checked_value(self):
         """
@@ -211,7 +283,13 @@ class Definition(DeclarationKind):
             return self.all[0]
         return None
 
+    def accept(self, visitor):
+        visitor.visit_definition(self)
+
     def get_delta_reduce_target(self):
+        return self.value
+
+    def get_value(self):
         return self.value
 
     def allows_warm_cache(self):
@@ -233,6 +311,15 @@ class Opaque(DeclarationKind):
     def __init__(self, value):
         self.value = value
 
+    def accept(self, visitor):
+        visitor.visit_opaque(self)
+
+    def get_value(self):
+        return self.value
+
+    def is_opaque_type_head(self):
+        return True
+
     def drop_checked_value(self):
         self.value = None
 
@@ -253,6 +340,12 @@ class Theorem(DeclarationKind):
     def __init__(self, value):
         self.value = value
 
+    def accept(self, visitor):
+        visitor.visit_theorem(self)
+
+    def get_value(self):
+        return self.value
+
     def drop_checked_value(self):
         # The proof term is dead now: a theorem is never a delta-reduce
         # target, so no later declaration's check can reach it. Drop the
@@ -267,6 +360,12 @@ class Theorem(DeclarationKind):
 
 class Axiom(DeclarationKind):
     _attrs_ = []
+
+    def accept(self, visitor):
+        visitor.visit_axiom(self)
+
+    def is_opaque_type_head(self):
+        return True
 
 
 class Quotient(DeclarationKind):
@@ -289,6 +388,12 @@ class Quotient(DeclarationKind):
         # match Lean's `QuotKind` ctor tags so the FFI walker can pass the
         # raw byte through.
         self.kind = kind
+
+    def accept(self, visitor):
+        visitor.visit_quotient(self)
+
+    def is_opaque_type_head(self):
+        return self.kind == Quotient.KIND_TYPE
 
     def kind_str(self):
         if self.kind == Quotient.KIND_TYPE:
@@ -388,6 +493,12 @@ class Inductive(DeclarationKind):
             and not self.is_recursive
         )
 
+    def accept(self, visitor):
+        visitor.visit_inductive(self)
+
+    def is_opaque_type_head(self):
+        return True
+
     def field_name(self, index):
         if len(self.constructors) != 1:
             return None
@@ -406,6 +517,12 @@ class Constructor(DeclarationKind):
         #: source-order ctor list. From `ConstructorVal.cidx`.
         self.cidx = cidx
 
+    def accept(self, visitor):
+        visitor.visit_constructor(self)
+
+    def is_opaque_type_head(self):
+        return True
+
     def is_constructor(self):
         return True
 
@@ -415,6 +532,9 @@ class Recursor(DeclarationKind):
         'k', 'num_params', 'num_indices', 'num_motives', 'num_minors',
         '_rules_by_ctor', 'all', 'rules',
     ]
+
+    def accept(self, visitor):
+        visitor.visit_recursor(self)
 
     def group_key(self, name, safety):
         return self.all[0] if self.all else None

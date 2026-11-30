@@ -13,7 +13,7 @@ from rpylean._display._tokens import (
     PLAIN,
     PUNCT,
 )
-from rpylean.objects import Name, Opaque, SAFETY_UNSAFE, Theorem
+from rpylean.objects import Name, SAFETY_UNSAFE
 
 
 class ExportError(Exception):
@@ -203,6 +203,8 @@ class KernelError(Exception):
     """
 
     _attrs_ = []
+    allow_cold_recheck = True
+    flush_caches_on_error = False
 
     def __str__(self):
         """
@@ -359,13 +361,7 @@ class InvalidProjection(KernelError):
                 return Diagnostic(tokens, span_holder[0], message)
             # Exact subexpression not found (e.g. nested lambdas);
             # fall back to marking the whole declaration value.
-            kind = declaration.kind
-            value = kind.get_delta_reduce_target()
-            if value is None:
-                if isinstance(kind, Theorem):
-                    value = kind.value
-                elif isinstance(kind, Opaque):
-                    value = kind.value
+            value = declaration.kind.get_value()
             if value is not None:
                 span_holder = [NO_SPAN]
                 tokens = decl_tokens(
@@ -868,6 +864,7 @@ class WallTimeExceeded(CheckError):
     """
 
     _attrs_ = ['elapsed', 'max_wall_time']
+    allow_cold_recheck = False
 
     def __init__(self, name, elapsed, max_wall_time):
         self.name = name
@@ -894,6 +891,8 @@ class MemoryExceeded(CheckError):
     """
 
     _attrs_ = ['used', 'max_memory']
+    allow_cold_recheck = False
+    flush_caches_on_error = True
 
     def __init__(self, name, used, max_memory):
         self.name = name

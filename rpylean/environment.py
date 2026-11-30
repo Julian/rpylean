@@ -26,8 +26,6 @@ from rpylean.exceptions import (
     InvalidDeclaration,
     InvalidInductive,
     KernelError,
-    MemoryExceeded,
-    WallTimeExceeded,
 )
 from rpylean.exporter import Exporter
 from rpylean.kernel import acquire
@@ -479,13 +477,11 @@ class Environment(object):
             checker.release(failed)
             if self.tracer.recording:
                 self.tracer.reset_decl()
-        if (error is not None and recheck
-                and not isinstance(error, WallTimeExceeded)
-                and not isinstance(error, MemoryExceeded)):
+        if error is not None and recheck and error.allow_cold_recheck:
             # Re-check on a clean cold checker so error diagnostics keep exact
             # binder names and original Expr highlight spans.
             return self._run_type_check_one(decl, measure, False)
-        if isinstance(error, MemoryExceeded):
+        if error is not None and error.flush_caches_on_error:
             # The decl blew the memory cap: clear persistent caches and
             # collect now so the next decl starts from a shrunken heap
             # instead of riding the high-water mark into swap.

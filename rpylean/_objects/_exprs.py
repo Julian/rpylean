@@ -370,6 +370,88 @@ class Binder(_Item):
 
 
 
+class ExprVisitor(object):
+    """Double-dispatch visitor over `Expr` subclasses (void/stateful for RPython).
+
+    `visit_forall` and `visit_lambda` default to `visit_fun` so visitors
+    that handle `FunBase` uniformly only need to override `visit_fun`.
+    """
+
+    _attrs_ = []
+
+    def visit_bvar(self, expr):
+        raise NotImplementedError
+
+    def visit_fvar(self, expr):
+        raise NotImplementedError
+
+    def visit_sort(self, expr):
+        raise NotImplementedError
+
+    def visit_const(self, expr):
+        raise NotImplementedError
+
+    def visit_app(self, expr):
+        raise NotImplementedError
+
+    def visit_fun(self, expr):
+        raise NotImplementedError
+
+    def visit_forall(self, expr):
+        self.visit_fun(expr)
+
+    def visit_lambda(self, expr):
+        self.visit_fun(expr)
+
+    def visit_let(self, expr):
+        raise NotImplementedError
+
+    def visit_proj(self, expr):
+        raise NotImplementedError
+
+    def visit_lit_nat(self, expr):
+        raise NotImplementedError
+
+    def visit_lit_str(self, expr):
+        raise NotImplementedError
+
+
+class ExprWalker(ExprVisitor):
+    """`ExprVisitor` with no-op defaults for sparse AST traversals."""
+
+    _attrs_ = []
+
+    def visit_bvar(self, expr):
+        pass
+
+    def visit_fvar(self, expr):
+        pass
+
+    def visit_sort(self, expr):
+        pass
+
+    def visit_const(self, expr):
+        pass
+
+    def visit_app(self, expr):
+        pass
+
+    def visit_fun(self, expr):
+        pass
+
+    def visit_let(self, expr):
+        pass
+
+    def visit_proj(self, expr):
+        pass
+
+    def visit_lit_nat(self, expr):
+        pass
+
+    def visit_lit_str(self, expr):
+        pass
+
+
 class Expr(_Item):
     # Five per-node immutable scalars are packed into one `_packed` word:
     #
@@ -491,6 +573,15 @@ class Expr(_Item):
             expr = expr.body
         return None
 
+    def accept(self, visitor):
+        raise NotImplementedError
+
+    def as_forall(self):
+        return None
+
+    def as_lambda(self):
+        return None
+
 
 class BVar(Expr):
     _attrs_ = ['id']
@@ -525,6 +616,9 @@ class BVar(Expr):
             return _mk_bvar(self.id + count)
         return self
 
+    def accept(self, visitor):
+        visitor.visit_bvar(self)
+
 
 class FVar(Expr):
     """An FVar which refers to its binder by identity."""
@@ -557,6 +651,9 @@ class FVar(Expr):
     def syntactic_eq(self, other):
         assert isinstance(other, FVar)
         return self.id == other.id and syntactic_eq(self.binder, other.binder)
+
+    def accept(self, visitor):
+        visitor.visit_fvar(self)
 
 
 class LitStr(Expr):
@@ -605,6 +702,9 @@ class LitStr(Expr):
         assert isinstance(other, LitStr)
         return self.val == other.val
 
+    def accept(self, visitor):
+        visitor.visit_lit_str(self)
+
 
 class Sort(Expr):
     _attrs_ = ['level']
@@ -652,6 +752,9 @@ class Sort(Expr):
     def syntactic_eq(self, other):
         assert isinstance(other, Sort)
         return syntactic_eq(self.level, other.level)
+
+    def accept(self, visitor):
+        visitor.visit_sort(self)
 
 
 
@@ -758,6 +861,9 @@ class Const(Expr):
         if new_levels is None:
             return self
         return self.name.const(new_levels)
+
+    def accept(self, visitor):
+        visitor.visit_const(self)
 
 
 
@@ -910,6 +1016,9 @@ class LitNat(Expr):
         if self.val.eq(_BIG_ZERO):
             return NAT_ZERO
         return NAT_SUCC.app(_mk_litnat(self.val.sub(_BIG_ONE)))
+
+    def accept(self, visitor):
+        visitor.visit_lit_nat(self)
 
 
 
@@ -1085,6 +1194,9 @@ class Proj(Expr):
             and syntactic_eq(self.struct_expr, other.struct_expr)
         )
 
+    def accept(self, visitor):
+        visitor.visit_proj(self)
+
 
 # Used to abstract over ForAll and Lambda (which are often handled the same way)
 class FunBase(Expr):
@@ -1202,6 +1314,12 @@ class ForAll(FunBase):
 
     _hash_tag = 0xF0A1
 
+    def accept(self, visitor):
+        visitor.visit_forall(self)
+
+    def as_forall(self):
+        return self
+
     def _rebuild(self, new_type, new_body):
         b = self._binder
         if b is not None:
@@ -1213,6 +1331,12 @@ class Lambda(FunBase):
     _attrs_ = []
 
     _hash_tag = 0x1A3B
+
+    def accept(self, visitor):
+        visitor.visit_lambda(self)
+
+    def as_lambda(self):
+        return self
 
     def _rebuild(self, new_type, new_body):
         b = self._binder
@@ -1294,6 +1418,9 @@ class Let(Expr):
             type=new_type, value=new_value, body=new_body,
         )
 
+    def accept(self, visitor):
+        visitor.visit_let(self)
+
 
 class App(Expr):
     _attrs_ = ['fn', 'arg']
@@ -1358,6 +1485,9 @@ class App(Expr):
         if new_fn is self.fn and new_arg is self.arg:
             return self
         return new_fn.app(new_arg)
+
+    def accept(self, visitor):
+        visitor.visit_app(self)
 
 
 _CHAR_CONST = Name.simple("Char").const()

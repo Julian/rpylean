@@ -1086,6 +1086,24 @@ class TestWaveB2PrettyFixes(object):
         assert sh2[0] != NO_SPAN
         assert FORMAT_PLAIN(toks2[sh2[0][0]:sh2[0][1]]) == "(x : Nat)"
 
+        # Cross-type marking: Expr inside binder_tokens and Binder inside expr/decl_tokens.
+        sh3 = [NO_SPAN]
+        toks3 = binder_tokens(b, mark=NAT, span_holder=sh3)
+        assert sh3[0] != NO_SPAN
+        assert FORMAT_PLAIN(toks3[sh3[0][0]:sh3[0][1]]) == "Nat"
+
+        fa = forall(b)(f.app(b0))
+        sh4 = [NO_SPAN]
+        toks4 = expr_tokens(fa, mark=b, span_holder=sh4)
+        assert sh4[0] != NO_SPAN
+        assert FORMAT_PLAIN(toks4[sh4[0][0]:sh4[0][1]]) == "(x : Nat)"
+
+        d = a.axiom(type=fa)
+        sh5 = [NO_SPAN]
+        toks5 = decl_tokens(d, mark=b, span_holder=sh5)
+        assert sh5[0] != NO_SPAN
+        assert FORMAT_PLAIN(toks5[sh5[0][0]:sh5[0][1]]) == "(x : Nat)"
+
     def test_default_constants_on_token_helpers(self):
         decl = a.axiom(type=NAT)
         assert FORMAT_PLAIN(decl_tokens(decl)) == "axiom a : Nat"
