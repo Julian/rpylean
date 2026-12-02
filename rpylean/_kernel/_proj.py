@@ -663,6 +663,32 @@ class _ProjMixin(object):
             return packed
         return 0
 
+    @dont_inline
+    def _grow_proj_fidxs(self):
+        fidxs = self._proj_fidxs
+        fidxs = fidxs + ([0] * len(fidxs))
+        self._proj_fidxs = fidxs
+        return fidxs
+
+    @dont_inline
+    def _proj_unapp_pick(self, cur, pm, pb):
+        arena = self.arena
+        pmark = arena._spine_top
+        arena.unapp_push(cur)
+        parg = 0
+        if arena._spine_top - pmark == pm:
+            parg = arena.spine_arg(pmark + pb)
+        arena.unapp_pop(pmark)
+        return parg
+
+    @dont_inline
+    def _expand_litstr_whnf(self, cur):
+        arena = self.arena
+        e = arena.leaf(cur)
+        if isinstance(e, LitStr):
+            return self.whnf(arena.import_expr(e.build_str_expr()))
+        return 0
+
     def _try_proj_fused(self, raw, fidx0):
         """Evaluate a projection (or chain of nested projections / projection
         wrappers) lazily, deferring intermediate `KIND_PROJ` materialization so
@@ -673,8 +699,7 @@ class _ProjMixin(object):
         ptop = pbase
         fidxs = self._proj_fidxs
         if ptop == len(fidxs):
-            fidxs = fidxs + ([0] * len(fidxs))
-            self._proj_fidxs = fidxs
+            fidxs = self._grow_proj_fidxs()
         fidxs[ptop] = fidx0
         ptop += 1
         self._proj_fidx_top = ptop
@@ -699,8 +724,7 @@ class _ProjMixin(object):
                         continue
                     fidxs = self._proj_fidxs
                     if ptop == len(fidxs):
-                        fidxs = fidxs + ([0] * len(fidxs))
-                        self._proj_fidxs = fidxs
+                        fidxs = self._grow_proj_fidxs()
                     fidxs[ptop] = arena.proj_index(cur)
                     ptop += 1
                     self._proj_fidx_top = ptop
@@ -776,17 +800,12 @@ class _ProjMixin(object):
                                 elif pm == 1 and fn == ch:
                                     parg = arena.field_b(cur)
                                 else:
-                                    pmark = arena._spine_top
-                                    arena.unapp_push(cur)
-                                    if arena._spine_top - pmark == pm:
-                                        parg = arena.spine_arg(pmark + pb)
-                                    arena.unapp_pop(pmark)
+                                    parg = self._proj_unapp_pick(cur, pm, pb)
                                 if parg != 0:
                                     if tag == 2:
                                         fidxs = self._proj_fidxs
                                         if ptop == len(fidxs):
-                                            fidxs = fidxs + ([0] * len(fidxs))
-                                            self._proj_fidxs = fidxs
+                                            fidxs = self._grow_proj_fidxs()
                                         fidxs[ptop] = arena.proj_index_from_packed(packed & 0xFFFFFF)
                                         ptop += 1
                                         self._proj_fidx_top = ptop
@@ -819,10 +838,10 @@ class _ProjMixin(object):
                         if unfolded != 0:
                             cur = unfolded
                             continue
-                    e = arena.leaf(cur)
-                    if isinstance(e, LitStr):
+                    lit_whnf = self._expand_litstr_whnf(cur)
+                    if lit_whnf != 0:
                         expanded_str = True
-                        cur = self.whnf(arena.import_expr(e.build_str_expr()))
+                        cur = lit_whnf
                         continue
                 if ptop == pbase + 1 and not expanded_str:
                     if is_leaf(raw):

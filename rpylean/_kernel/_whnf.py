@@ -174,6 +174,74 @@ class _WhnfMixin(object):
             res = arena.instantiate_multi_buf(body, mark + n - k, k, 0)
         return arena.apply_buf_rev(res, mark, n - 1 - k)
 
+    @dont_inline
+    def _whnf_app_leaf_reduce(self, h, head, flags):
+        arena = self.arena
+        if (flags & _LF_RECURSOR) != 0:
+            j = leaf_index(head)
+            const = arena.leaves[j]
+            assert isinstance(const, Const)
+            decl = arena.leaf_decl[j]
+            assert decl is not None
+            dkind = decl.kind
+            assert isinstance(dkind, Recursor)
+            mark = arena._spine_top
+            arena.unapp_push(h)
+            try:
+                return self._try_iota_spine(
+                    h, head, const, decl, dkind, mark, arena._spine_top - mark,
+                )
+            finally:
+                arena.unapp_pop(mark)
+        mark = arena._spine_top
+        arena.unapp_push(h)
+        try:
+            return self._try_quot_lift_spine(mark, arena._spine_top - mark)
+        finally:
+            arena.unapp_pop(mark)
+
+    @dont_inline
+    def _whnf_app_nonleaf_head(self, h, head, hk, cheap_proj):
+        arena = self.arena
+        if hk == KIND_LAMBDA:
+            mark = arena._spine_top
+            arena.unapp_push(h)
+            try:
+                return self._beta_spine_buf(head, mark, arena._spine_top - mark)
+            finally:
+                arena.unapp_pop(mark)
+        if (hk == KIND_PROJ
+                and not cheap_proj
+                and not self.tracer.recording):
+            p_raw = arena.field_a(head)
+            p_hd = p_raw if is_leaf(p_raw) else arena.head(p_raw)
+            if (self._leaf_flags(p_hd) & _LF_DELTA) != 0:
+                mark = arena._spine_top
+                arena.unapp_push(h)
+                try:
+                    fast = self._try_proj_app_rule(
+                        p_raw, arena.proj_index(head),
+                        mark, arena._spine_top - mark,
+                    )
+                    if fast != 0:
+                        return fast
+                finally:
+                    arena.unapp_pop(mark)
+        head_w = self.whnf_core(head, cheap_proj, False)
+        if head_w == head:
+            return 0
+        mark = arena._spine_top
+        arena.unapp_push(h)
+        try:
+            n = arena._spine_top - mark
+            if (arena.kind(head_w) == KIND_LAMBDA
+                    and not (self.tracer.recording
+                             and self.tracer.writes)):
+                return self._beta_spine_buf(head_w, mark, n)
+            return arena.apply_buf_rev(head_w, mark, n - 1)
+        finally:
+            arena.unapp_pop(mark)
+
     def _whnf_core_step(self, h, cheap_proj):
         """One whnf_core step of ``h``, or 0 when there is none."""
         if is_leaf(h):
@@ -208,68 +276,10 @@ class _WhnfMixin(object):
                 flags = self._leaf_flags(head)
                 if (flags & (_LF_RECURSOR | _LF_QUOT_LIFT)) == 0:
                     return 0
-                if (flags & _LF_RECURSOR) != 0:
-                    j = leaf_index(head)
-                    const = arena.leaves[j]
-                    assert isinstance(const, Const)
-                    decl = arena.leaf_decl[j]
-                    assert decl is not None
-                    dkind = decl.kind
-                    assert isinstance(dkind, Recursor)
-                    mark = arena._spine_top
-                    arena.unapp_push(h)
-                    try:
-                        return self._try_iota_spine(
-                            h, head, const, decl, dkind, mark, arena._spine_top - mark,
-                        )
-                    finally:
-                        arena.unapp_pop(mark)
-                mark = arena._spine_top
-                arena.unapp_push(h)
-                try:
-                    return self._try_quot_lift_spine(mark, arena._spine_top - mark)
-                finally:
-                    arena.unapp_pop(mark)
+                return self._whnf_app_leaf_reduce(h, head, flags)
             hk = _s32(recs[rec_index(head) << 2]) & _KIND_MASK
-            if hk == KIND_LAMBDA:
-                mark = arena._spine_top
-                arena.unapp_push(h)
-                try:
-                    return self._beta_spine_buf(head, mark, arena._spine_top - mark)
-                finally:
-                    arena.unapp_pop(mark)
-            if hk == KIND_PROJ or hk == KIND_LET:
-                if (hk == KIND_PROJ
-                        and not cheap_proj
-                        and not self.tracer.recording):
-                    p_raw = arena.field_a(head)
-                    p_hd = p_raw if is_leaf(p_raw) else arena.head(p_raw)
-                    if (self._leaf_flags(p_hd) & _LF_DELTA) != 0:
-                        mark = arena._spine_top
-                        arena.unapp_push(h)
-                        try:
-                            fast = self._try_proj_app_rule(
-                                p_raw, arena.proj_index(head),
-                                mark, arena._spine_top - mark,
-                            )
-                            if fast != 0:
-                                return fast
-                        finally:
-                            arena.unapp_pop(mark)
-                head_w = self.whnf_core(head, cheap_proj, False)
-                if head_w == head:
-                    return 0
-                mark = arena._spine_top
-                arena.unapp_push(h)
-                try:
-                    n = arena._spine_top - mark
-                    if (arena.kind(head_w) == KIND_LAMBDA
-                            and not (self.tracer.recording
-                                     and self.tracer.writes)):
-                        return self._beta_spine_buf(head_w, mark, n)
-                    return arena.apply_buf_rev(head_w, mark, n - 1)
-                finally:
-                    arena.unapp_pop(mark)
+            if hk == KIND_LAMBDA or hk == KIND_PROJ or hk == KIND_LET:
+                return self._whnf_app_nonleaf_head(h, head, hk, cheap_proj)
             return 0
         if kind == KIND_LET:
             pair = _s32(recs[base + F_B])

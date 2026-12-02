@@ -101,6 +101,7 @@ from rpylean._objects._exprs import (  # noqa: F401
     _CLOSED_GROUND_MASK,
     _DepthMemo,
     _LOOSE_MASK,
+    _LP_BIT,
     _NAT_REC_NAME,
     _NAT_SUCC_NAME,
     _QUOT_LIFT_NAME,
