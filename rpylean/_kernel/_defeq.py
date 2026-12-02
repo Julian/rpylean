@@ -554,12 +554,11 @@ class _DefEqMixin(object):
                     return True
         return False
 
-    def _is_closed_ite(self, h, flags):
+    @dont_inline
+    def _is_closed_ite(self, h):
         """Whether ``h`` is a fully-applied `ite`/`dite` whose `Decidable`
         instance argument is closed (no free variables), so unfolding it
         can take a branch without reducing an open condition."""
-        if (flags & _LF_ITE) == 0:
-            return False
         arena = self.arena
         if arena.kind(h) != KIND_APP:
             return False
@@ -575,6 +574,7 @@ class _DefEqMixin(object):
         finally:
             arena.unapp_pop(mark)
 
+    @dont_inline
     def _bool_arg0_reducible(self, fn):
         """Whether the first argument of a 2-arg boolean op ``(op a) b``
         is a concrete Bool constructor or a reducible boolean combinator."""
@@ -703,8 +703,8 @@ class _DefEqMixin(object):
                     # regular definition so taking a branch (e.g.
                     # `if true = true then big else other = big`) resolves without
                     # evaluating the taken branch.
-                    ite1 = self._is_closed_ite(h1, f1)
-                    ite2 = self._is_closed_ite(h2, f2)
+                    ite1 = (f1 & _LF_ITE) != 0 and self._is_closed_ite(h1)
+                    ite2 = (f2 & _LF_ITE) != 0 and self._is_closed_ite(h2)
                     if ite1 and not ite2:
                         new1 = self.try_unfold_head(h1)
                     elif ite2 and not ite1:

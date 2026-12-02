@@ -1005,20 +1005,10 @@ class _InferMixin(object):
                     domain = arena.import_const_subst_buf(
                         e, decl, dom_ast, mark + i + 1, dom_n,
                     )
-            elif plen == 0 or dom_ast.loose_bvar_range() == 0:
-                arg_type = self.infer(arg, True)
-                if arena.ast_inst_eq_buf(dom_ast, params, clevels, mark + i + 1, 0, arg_type):
-                    cur = cur.body
-                    if cur.loose_bvar_range() == 0:
-                        plen = 0
-                    else:
-                        plen += 1
-                    i -= 1
-                    continue
-                domain = arena.import_const_expr(e, decl, dom_ast)
             else:
+                dom_n = 0 if (plen == 0 or dom_ast.loose_bvar_range() == 0) else plen
                 arg_type = self.infer(arg, True)
-                if arena.ast_inst_eq_buf(dom_ast, params, clevels, mark + i + 1, plen, arg_type):
+                if arena.ast_inst_eq_buf(dom_ast, params, clevels, mark + i + 1, dom_n, arg_type):
                     cur = cur.body
                     if cur.loose_bvar_range() == 0:
                         plen = 0
@@ -1026,9 +1016,12 @@ class _InferMixin(object):
                         plen += 1
                     i -= 1
                     continue
-                domain = arena.import_const_subst_buf(
-                    e, decl, dom_ast, mark + i + 1, plen,
-                )
+                if dom_n == 0:
+                    domain = arena.import_const_expr(e, decl, dom_ast)
+                else:
+                    domain = arena.import_const_subst_buf(
+                        e, decl, dom_ast, mark + i + 1, dom_n,
+                    )
             tracing = tracer.recording
             if tracing:
                 tracer.begin_argcheck()

@@ -1440,6 +1440,7 @@ class ExprArena(object):
 
     # ---- spines ----------------------------------------------------------
 
+    @always_inline
     def head(self, h):
         """The head of the application spine ``h``."""
         recs = self.recs
