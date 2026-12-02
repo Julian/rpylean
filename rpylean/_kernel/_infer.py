@@ -213,10 +213,6 @@ class _InferMixin(object):
 
     @dont_inline
     def _infer_miss(self, h, ri, mbase, check):
-        tick = (self._stack_tick + 1) & 31
-        self._stack_tick = tick
-        if tick == 0:
-            self._check_stack_slow("infer")
         arena = self.arena
         kind = _s32(arena.recs[ri << 2]) & _KIND_MASK
         prev_np = self._saw_nonperm
@@ -312,10 +308,6 @@ class _InferMixin(object):
             t = memo.get(h, chain << 1, 0)
             if t != 0:
                 return t
-        tick = (self._stack_tick + 1) & 31
-        self._stack_tick = tick
-        if tick == 0:
-            self._check_stack_slow("infer")
         kind = arena.kind(h)
         if kind == KIND_APP:
             t = self._infer_open_app(h, ctx, chain, check)
@@ -723,6 +715,23 @@ class _InferMixin(object):
         finally:
             arena.unapp_pop(mark)
 
+    @dont_inline
+    def _infer_app_rem_whnf(self, head, mark, n, i, plen, fn_type):
+        arena = self.arena
+        if plen > 0:
+            if plen == 1:
+                fn_type = arena.instantiate(
+                    fn_type, arena.spine_arg(mark + i + 1), 0,
+                )
+            else:
+                fn_type = arena.instantiate_multi_buf(
+                    fn_type, mark + i + 1, plen, 0,
+                )
+        fn_type = self.whnf(fn_type)
+        if arena.kind(fn_type) != KIND_FORALL:
+            self._not_a_function_buf(head, mark, n, i, fn_type)
+        return fn_type
+
     def _infer_app_rem_buf(self, head, mark, n, start_i, plen, fn_type):
         """Check arguments ``start_i .. 0`` of ``head`` (sitting at
         `_spine_buf[mark:mark+n]`) against the imported type handle ``fn_type``
@@ -735,19 +744,10 @@ class _InferMixin(object):
         while i >= 0:
             arg = arena.spine_arg(mark + i)
             if arena.kind(fn_type) != KIND_FORALL:
-                if plen > 0:
-                    if plen == 1:
-                        fn_type = arena.instantiate(
-                            fn_type, arena.spine_arg(mark + i + 1), 0,
-                        )
-                    else:
-                        fn_type = arena.instantiate_multi_buf(
-                            fn_type, mark + i + 1, plen, 0,
-                        )
-                    plen = 0
-                fn_type = self.whnf(fn_type)
-                if arena.kind(fn_type) != KIND_FORALL:
-                    self._not_a_function_buf(head, mark, n, i, fn_type)
+                fn_type = self._infer_app_rem_whnf(
+                    head, mark, n, i, plen, fn_type,
+                )
+                plen = 0
             domain = arena.field_a(fn_type)
             if plen == 0 or arena.loose_bvar_range(domain) == 0:
                 arg_type = self.infer_expected(arg, domain)

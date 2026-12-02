@@ -98,6 +98,7 @@ from rpylean._objects._exprs import (  # noqa: F401
     _BINDER_INSTANCE,
     _BINDER_STRICT_IMPLICIT,
     _CANON_BIT,
+    _CLOSED_GROUND_MASK,
     _DepthMemo,
     _LOOSE_MASK,
     _NAT_REC_NAME,

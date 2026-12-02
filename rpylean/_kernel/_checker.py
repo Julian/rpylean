@@ -6,7 +6,6 @@ lifecycle, reference/limit enforcement, and `Expr`/`ExprId` boundaries.
 from time import clock
 
 from rpython.rlib.objectmodel import dont_inline, import_from_mixin
-from rpython.rlib.rstack import stack_almost_full
 
 from rpylean._env._analyses import (
     _PROP_MASK_DONE,
@@ -18,7 +17,6 @@ from rpylean._env._lookup import find_decl
 from rpylean._rlib import rgcstats
 from rpylean._scalar._vm import eval_closed_scalar
 from rpylean.exceptions import (
-    DeepRecursion,
     IncorrectLevelCount,
     LooseBoundVariable,
     MemoryExceeded,
@@ -142,7 +140,7 @@ class KernelChecker(object):
         '_open_memo', '_decl_start_recs',
         '_eqv_count', '_neq', '_failed',
         '_ld_h1', '_ld_h2', '_proj_rem', '_rem_plen',
-        '_stack_tick', '_nat_binop_depth', '_freed',
+        '_nat_binop_depth', '_freed',
         'check_gen', '_last_env', '_is_clean', 'recheck_on_error',
         '_warm_max_index', '_warm_levels', '_warm_safe_cohort',
         '_can_perm', '_saw_nonperm',
@@ -195,7 +193,6 @@ class KernelChecker(object):
         self._ld_h2 = 0
         self._proj_rem = 0
         self._rem_plen = 0
-        self._stack_tick = 0
         self._nat_binop_depth = 0
         self._freed = False
         #: Generation tag for `check=True` memos so warm cross-declaration
@@ -248,11 +245,6 @@ class KernelChecker(object):
             return
         self._released = True
         release(self, failed, self._keep_warm and not failed)
-
-    @dont_inline
-    def _check_stack_slow(self, label):
-        if stack_almost_full():
-            raise DeepRecursion(label)
 
     # ---- per-declaration limits and reference rules ----------------------
 

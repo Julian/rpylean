@@ -87,9 +87,11 @@ class _SubstMixin(object):
             if depth == 0:
                 r = self._inst_d0(h, sub, gen << 8)
             else:
-                r = self._inst_oneshot(
-                    h, sub, depth, gen, self.loose_bvar_range(sub) == 0,
-                )
+                sc = self.loose_bvar_range(sub) == 0
+                if sc and depth < 256:
+                    r = self._inst_closed(h, sub, (gen << 8) | depth)
+                else:
+                    r = self._inst_oneshot(h, sub, depth, gen, sc)
         finally:
             self._subst_top = 0
             if self._call_memo.size > 0:
@@ -527,7 +529,7 @@ class _SubstMixin(object):
 
 
 def _install_inst_family(arena_cls):
-    """Import-time factory installing the 8 instantiation walkers across
+    """Import-time factory installing the 9 instantiation walkers across
     `source in ('single', 'buf', 'rev')` and `mode in ('d0', 'closed', 'oneshot')`
     plus outlined `_non_app` helpers onto `ExprArena`."""
     def _make_walker(source, mode):
@@ -555,6 +557,8 @@ def _install_inst_family(arena_cls):
             bid = lo - 1
             if is_single:
                 if bid == depth:
+                    if is_closed:
+                        return sub
                     return sub if all_closed else self.shift(sub, depth, 0)
                 return self.bvar(bid - 1)
             rel = bid - depth
@@ -576,6 +580,8 @@ def _install_inst_family(arena_cls):
             if is_single:
                 if is_d0:
                     return self._inst_d0(x, sub, tag)
+                if is_closed:
+                    return self._inst_closed(x, sub, tag)
                 return self._inst_oneshot(x, sub, depth, gen, all_closed)
             if is_buf:
                 if is_d0:
@@ -593,10 +599,15 @@ def _install_inst_family(arena_cls):
         def _rec_body_d1(self, body, sub, buf, start, substs, n, tag, depth, gen, all_closed):
             if is_single:
                 if is_d0:
-                    return self._inst_oneshot(
-                        body, sub, 1, tag >> 8, self.loose_bvar_range(sub) == 0,
-                    )
-                return self._inst_oneshot(body, sub, depth + 1, gen, all_closed)
+                    if self.loose_bvar_range(sub) == 0:
+                        return self._inst_closed(body, sub, tag | 1)
+                    return self._inst_oneshot(body, sub, 1, tag >> 8, False)
+                d1 = depth + 1
+                if is_closed:
+                    if d1 < 256:
+                        return self._inst_closed(body, sub, tag + 1)
+                    return self._inst_oneshot(body, sub, d1, tag >> 8, True)
+                return self._inst_oneshot(body, sub, d1, gen, all_closed)
             if is_d0:
                 ac = self._inst_all_closed
                 if ac < 0:
@@ -681,7 +692,10 @@ def _install_inst_family(arena_cls):
                         bid = blo - 1
                         if is_single:
                             if bid == d1:
-                                nb = sub if all_closed else self.shift(sub, d1, 0)
+                                if is_closed:
+                                    nb = sub
+                                else:
+                                    nb = sub if all_closed else self.shift(sub, d1, 0)
                             else:
                                 nb = self.bvar(bid - 1)
                         else:
@@ -736,11 +750,12 @@ def _install_inst_family(arena_cls):
                     kind = _s32(recs[base]) & _KIND_MASK
                     a = _s32(recs[base + F_A])
                     b = _s32(recs[base + F_B])
+                    d = 0 if is_d0 else (tag & 0xFF)
                     r = _non_app_body(
                         self, h, ri, kind, a, b, sub, None, 0, None, 1,
-                        tag, 0, 0, True,
+                        tag, d, 0, True,
                     )
-                    _store_slot(self, ri, h, tag, 0, 0, r)
+                    _store_slot(self, ri, h, tag, d, 0, r)
                     return r
             elif is_buf:
                 @dont_inline
@@ -988,7 +1003,12 @@ def _install_inst_family(arena_cls):
                 def fn(self, h, sub, tag):
                     return _body(self, h, sub, None, 0, None, 1, tag, 0, 0, True)
                 fn.__name__ = "_inst_d0"
+            elif is_closed:
+                def fn(self, h, sub, tag):
+                    return _body(self, h, sub, None, 0, None, 1, tag, 0, 0, True)
+                fn.__name__ = "_inst_closed"
             else:
+                @dont_inline
                 def fn(self, h, sub, depth, gen, sub_closed):
                     return _body(self, h, sub, None, 0, None, 1, 0, depth, gen, sub_closed)
                 fn.__name__ = "_inst_oneshot"
@@ -1025,7 +1045,7 @@ def _install_inst_family(arena_cls):
         return fn, non_app_helper
 
     for source, modes in (
-        ('single', ('d0', 'oneshot')),
+        ('single', ('d0', 'closed', 'oneshot')),
         ('buf', ('d0', 'closed', 'oneshot')),
         ('rev', ('d0', 'closed', 'oneshot')),
     ):

@@ -1194,10 +1194,6 @@ def _install_def_eq_slow(checker_cls):
                         tracer.eqv_hit()
                         return self._traced_result(True)
                     return True
-            tick = (self._stack_tick + 1) & 31
-            self._stack_tick = tick
-            if tick == 0:
-                self._check_stack_slow("def_eq")
             result = self._def_eq_uncached(h1, h2)
             if result:
                 self._union(h1, h2)

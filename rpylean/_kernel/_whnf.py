@@ -113,10 +113,6 @@ class _WhnfMixin(object):
 
     @dont_inline
     def _whnf_core_miss(self, h, cheap_proj, traced, slot):
-        tick = (self._stack_tick + 1) & 31
-        self._stack_tick = tick
-        if tick == 0:
-            self._check_stack_slow("whnf_core")
         arena = self.arena
         has_limits = self.has_limits
         tracer = self.tracer

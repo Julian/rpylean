@@ -77,10 +77,6 @@ class _InferPatMixin(object):
 
     @dont_inline
     def _infer_let_miss_expected(self, h, ri, mbase, expected):
-        tick = (self._stack_tick + 1) & 31
-        self._stack_tick = tick
-        if tick == 0:
-            self._check_stack_slow("infer")
         arena = self.arena
         prev_np = self._saw_nonperm
         self._saw_nonperm = False
@@ -107,10 +103,6 @@ class _InferPatMixin(object):
         """Check `KIND_LAMBDA` ``h`` against matching `KIND_FORALL`
         ``expected`` jointly, skipping `bind_fvars` and Pi re-wrapping when
         the body's inferred type matches the opened codomain."""
-        tick = (self._stack_tick + 1) & 31
-        self._stack_tick = tick
-        if tick == 0:
-            self._check_stack_slow("infer")
         arena = self.arena
         prev_np = self._saw_nonperm
         self._saw_nonperm = False
@@ -189,10 +181,6 @@ class _InferPatMixin(object):
 
     @dont_inline
     def _infer_app_miss_expected(self, h, ri, mbase, expected):
-        tick = (self._stack_tick + 1) & 31
-        self._stack_tick = tick
-        if tick == 0:
-            self._check_stack_slow("infer")
         prev_np = self._saw_nonperm
         self._saw_nonperm = False
         t = self._infer_app(h, True, expected)
@@ -223,10 +211,6 @@ class _InferPatMixin(object):
             if t != 0:
                 return t
             return self._infer_miss(h, ri, mbase, False)
-        tick = (self._stack_tick + 1) & 31
-        self._stack_tick = tick
-        if tick == 0:
-            self._check_stack_slow("infer")
         prev_np = self._saw_nonperm
         self._saw_nonperm = False
         t = self._infer_app(h, True, exp_pat, exp_start, exp_n)
@@ -258,10 +242,6 @@ class _InferPatMixin(object):
         if (arena.nrecs - self._decl_start_recs >= _OPEN_RECORDS
                 and arena.is_heavy(h)):
             return self._infer_miss(h, ri, mbase, True)
-        tick = (self._stack_tick + 1) & 31
-        self._stack_tick = tick
-        if tick == 0:
-            self._check_stack_slow("infer")
         prev_np = self._saw_nonperm
         self._saw_nonperm = False
         type_h = arena.field_a(h)
@@ -327,10 +307,6 @@ def _install_infer_lambda_expected(checker_cls):
                         arena.field_a(exp_pat), exp_start, exp_n,
                         arena.field_a(h)):
                     return self._infer_miss(h, ri, mbase, True)
-            tick = (self._stack_tick + 1) & 31
-            self._stack_tick = tick
-            if tick == 0:
-                self._check_stack_slow("infer")
             prev_np = self._saw_nonperm
             self._saw_nonperm = False
             vc = arena.field_b(h)
