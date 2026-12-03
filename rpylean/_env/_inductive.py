@@ -16,7 +16,7 @@ constructors. Members found this way get the recursors `T.rec_1`,
 `T.rec_2`, … in order of discovery.
 """
 
-from rpython.rlib.objectmodel import r_dict
+from rpython.rlib.objectmodel import r_dict, specialize
 
 from rpylean._env._lookup import _decl_visible, find_decl, get_decl
 from rpylean.exceptions import (
@@ -132,6 +132,7 @@ def _local_for(binder, declarations, current):
     return binder.fvar()
 
 
+@specialize.call_location()
 def _names_eq(xs, ys):
     if len(xs) != len(ys):
         return False
@@ -280,6 +281,7 @@ def _drop(args, n):
     return args[n:]
 
 
+@specialize.call_location()
 def _levels_eq(levels, others):
     if len(levels) != len(others):
         return False
@@ -477,9 +479,15 @@ class RecursorSpec(object):
         kind = ind_decl.kind
         assert isinstance(kind, Inductive)
         if self.elim_name is not None:
-            levels = [self.elim_name] + ind_decl.levels
+            n = len(ind_decl.levels)
+            levels = [Name.ANONYMOUS] * (n + 1)
+            levels[0] = self.elim_name
+            i = 0
+            while i < n:
+                levels[i + 1] = ind_decl.levels[i]
+                i += 1
         else:
-            levels = list(ind_decl.levels)
+            levels = ind_decl.levels
         return self.name.recursor(
             type=self.type,
             rules=list(self.rules),
@@ -518,7 +526,13 @@ class _Block(object):
         self.num_params = kind.num_params
         self.unsafe = first.is_unsafe()
         self.level_names = first.levels
-        self.levels = [each.as_level_param() for each in first.levels]
+        n_lvls = len(first.levels)
+        lvls = [LEVEL_ZERO] * n_lvls
+        i = 0
+        while i < n_lvls:
+            lvls[i] = first.levels[i].as_level_param()
+            i += 1
+        self.levels = lvls
         self.params = []
         self.members = []
         self.num_declared = 0
@@ -1297,7 +1311,13 @@ class _Block(object):
         if self.elim_name is None:
             rec_levels = self.levels
         else:
-            rec_levels = [self.elim_level] + self.levels
+            n_rl = len(self.levels)
+            rec_levels = [LEVEL_ZERO] * (n_rl + 1)
+            rec_levels[0] = self.elim_level
+            i = 0
+            while i < n_rl:
+                rec_levels[i + 1] = self.levels[i]
+                i += 1
 
         specs = []
         minor_index = 0

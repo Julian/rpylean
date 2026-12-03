@@ -87,6 +87,8 @@ from rpylean.objects import (
     _BINDER_IMPLICIT,
     _BINDER_INSTANCE,
     _BINDER_STRICT_IMPLICIT,
+    _freeze_level_names,
+    _freeze_levels,
     _mk_bvar,
     _mk_forall_flat,
     _mk_lambda_flat,
@@ -317,7 +319,7 @@ def _read_expr_uncached(o):
         return read_level(_lean.ctor_get(o, 0)).sort()
     if tag == 4:  # const(name, us : List Level)
         name = read_name(_lean.ctor_get(o, 0))
-        levels = _read_level_list(_lean.ctor_get(o, 1))
+        levels = _freeze_levels(_read_level_list(_lean.ctor_get(o, 1)))
         return name.const(levels=levels)
     if tag == 5:  # app(fn, arg)
         return read_expr(_lean.ctor_get(o, 0)).app(
@@ -374,7 +376,7 @@ def _read_hints(o):
 def _read_constant_val(cval):
     """Read a `ConstantVal`'s {name, levelParams, type} fields."""
     name = read_name(_lean.ctor_get(cval, 0))
-    levels = _read_name_list(_lean.ctor_get(cval, 1))
+    levels = _freeze_level_names(_read_name_list(_lean.ctor_get(cval, 1)))
     type_expr = read_expr(_lean.ctor_get(cval, 2))
     return name, levels, type_expr
 

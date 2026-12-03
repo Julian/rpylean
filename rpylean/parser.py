@@ -555,11 +555,15 @@ def _read_const(cursor, builder):
         else:
             raise MalformedLine("unexpected key %s in const" % key)
         if cursor.maybe('}'):
-            if level_idxs is None:
-                level_idxs = []
-            return _get_name(builder.names, nidx).const(
-                [_get_level(builder.levels, i) for i in level_idxs],
-            )
+            if level_idxs is None or len(level_idxs) == 0:
+                return _get_name(builder.names, nidx).const_empty()
+            n = len(level_idxs)
+            lvls = [objects.LEVEL_ZERO] * n
+            i = 0
+            while i < n:
+                lvls[i] = _get_level(builder.levels, level_idxs[i])
+                i += 1
+            return _get_name(builder.names, nidx).const(lvls)
         cursor.expect(',')
 
 
@@ -721,9 +725,7 @@ def _parse_simple_decl(cursor, builder, decl_kind):
         if cursor.maybe('}'):
             cursor.expect('}')
             names = builder.names
-            level_names = (
-                [_get_name(names, i) for i in levels] if levels is not None else []
-            )
+            level_names = _names_from_idxs(names, levels)
             name = _get_name(names, name_idx)
             type_expr = builder.ref_expr(type_eidx)
             if decl_kind == "axiom":
@@ -1034,7 +1036,7 @@ def _register_inductive_block(
         name = _get_name(names, type_data.nidx)
         ctor_names = [_get_name(names, i) for i in type_data.ctor_nidxs]
         inductive = name.inductive(
-            levels=[_get_name(names, i) for i in type_data.levels],
+            levels=_names_from_idxs(names, type_data.levels),
             type=builder.ref_expr(type_data.type_idx),
             all=first_all if ntypes == 1 else list(first_all),
             constructors=ctors_by_ind[name],
@@ -1050,10 +1052,23 @@ def _register_inductive_block(
         builder.register_declaration(inductive, group=block)
 
 
+def _names_from_idxs(names, idxs):
+    """Convert a list of name indices into a fixed-size `list[Name]`."""
+    if idxs is None or len(idxs) == 0:
+        return objects._EMPTY_LEVEL_NAMES
+    n = len(idxs)
+    out = [objects.Name.ANONYMOUS] * n
+    i = 0
+    while i < n:
+        out[i] = _get_name(names, idxs[i])
+        i += 1
+    return out
+
+
 def _register_constructor(builder, ctor, block):
     names = builder.names
     decl = _get_name(names, ctor.nidx).constructor(
-        levels=[_get_name(names, i) for i in ctor.levels],
+        levels=_names_from_idxs(names, ctor.levels),
         type=builder.ref_expr(ctor.type_idx),
         num_params=ctor.num_params,
         num_fields=ctor.num_fields,
@@ -1068,7 +1083,7 @@ def _register_constructor(builder, ctor, block):
 def _register_recursor(builder, rec, block=NO_GROUP):
     names = builder.names
     decl = _get_name(names, rec.nidx).recursor(
-        levels=[_get_name(names, i) for i in rec.levels],
+        levels=_names_from_idxs(names, rec.levels),
         type=builder.ref_expr(rec.type_idx),
         all=[_get_name(names, i) for i in rec.ind_name_idxs],
         rules=[

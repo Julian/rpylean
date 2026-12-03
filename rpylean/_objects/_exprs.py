@@ -3,6 +3,7 @@ Lean kernel `Expr` & `Binder` AST hierarchy, native `Nat` operations,
 AST sharing/caching helpers, and `Telescope` / `arrow` builders.
 """
 
+from rpython.rlib.debug import make_sure_not_resized
 from rpython.rlib.jit import unroll_safe
 from rpython.rlib.objectmodel import (
     always_inline, compute_hash, instantiate, newlist_hint,
@@ -31,6 +32,21 @@ from rpylean._rlib.rutf8 import decode_codepoints
 
 
 _EMPTY_LEVELS = []         # shared empty list[Level] for monomorphic Const
+
+
+def _freeze_levels(levels):
+    """Copy a resizable `list[Level]` into a fixed-size RPython `GcArray`
+    so `Const.levels` avoids `listStruct` indirection and extra GC headers."""
+    n = len(levels)
+    if n == 0:
+        return _EMPTY_LEVELS
+    out = [LEVEL_ZERO] * n
+    i = 0
+    while i < n:
+        out[i] = levels[i]
+        i += 1
+    make_sure_not_resized(out)
+    return out
 _CONST_CACHE_SIZE = 1 << 16
 _CONST_CACHE_MASK = _CONST_CACHE_SIZE - 1
 _CONST_CACHE = [None] * _CONST_CACHE_SIZE
@@ -785,6 +801,7 @@ class Const(Expr):
     _immutable_fields_ = ['name', 'levels']
 
     def __init__(self, name, levels):
+        make_sure_not_resized(levels)
         self.name = name
         lp = 0
         canon = _CANON_BIT
@@ -858,7 +875,12 @@ class Const(Expr):
             new_level = levels[i].subst_levels(substs)
             if new_level is not levels[i]:
                 if new_levels is None:
-                    new_levels = list(levels)
+                    n = len(levels)
+                    new_levels = [LEVEL_ZERO] * n
+                    j = 0
+                    while j < n:
+                        new_levels[j] = levels[j]
+                        j += 1
                 new_levels[i] = new_level
         if new_levels is None:
             return self
@@ -1529,7 +1551,11 @@ def _canonical_const(const):
         nl = level.normalize()
         if nl is not level:
             if normalized is None:
-                normalized = list(levels)
+                normalized = [LEVEL_ZERO] * n
+                j = 0
+                while j < n:
+                    normalized[j] = levels[j]
+                    j += 1
             normalized[i] = nl
         i += 1
     return const if normalized is None else const.name.const(normalized)

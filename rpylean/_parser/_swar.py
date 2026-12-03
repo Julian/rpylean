@@ -544,12 +544,10 @@ def _skip_uint_array(line, q, end):
         q += 1
 
 
-@always_inline
-def _read_level_names(line, q, end, builder):
-    """Read ``]`` or ``N(,N)*]`` of name indices into a list of Names."""
-    if q < end and _load_u8(line, q) == 93:
-        return objects._EMPTY_LEVEL_NAMES, q + 1
-    levels = []
+@dont_inline
+def _read_level_names_many(line, q, end, builder, n0, n1):
+    """Read 3+ level-parameter name indices into a fixed-size list of Names."""
+    levels = [n0, n1]
     while True:
         lidx, q = _read_uint(line, q, end)
         if lidx < 0 or q >= end:
@@ -557,10 +555,41 @@ def _read_level_names(line, q, end, builder):
         levels.append(_get_name(builder.names, lidx))
         ch = _load_u8(line, q)
         if ch == 93:
-            return levels, q + 1
+            return objects._freeze_level_names(levels), q + 1
         if ch != 44:
             return None, q
         q += 1
+
+
+@always_inline
+def _read_level_names(line, q, end, builder):
+    """Read ``]`` or ``N(,N)*]`` of name indices into a fixed-size list of Names."""
+    if q < end and _load_u8(line, q) == 93:
+        return objects._EMPTY_LEVEL_NAMES, q + 1
+    l0, q = _read_uint(line, q, end)
+    if l0 < 0 or q >= end:
+        return None, q
+    ch = _load_u8(line, q)
+    if ch == 93:
+        return [_get_name(builder.names, l0)], q + 1
+    if ch != 44:
+        return None, q
+    l1, q = _read_uint(line, q + 1, end)
+    if l1 < 0 or q >= end:
+        return None, q
+    ch = _load_u8(line, q)
+    if ch == 93:
+        return [
+            _get_name(builder.names, l0),
+            _get_name(builder.names, l1),
+        ], q + 1
+    if ch != 44:
+        return None, q
+    return _read_level_names_many(
+        line, q + 1, end, builder,
+        _get_name(builder.names, l0),
+        _get_name(builder.names, l1),
+    )
 
 
 @always_inline
@@ -886,7 +915,7 @@ def _make_compact_rare(prescan):
                             )
                         else:
                             assert levels is not None
-                            const = name.const(levels)
+                            const = name.const(objects._freeze_levels(levels))
                         target.register_expr(eidx, const)
                         return np << 1
             return -1

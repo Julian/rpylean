@@ -3,6 +3,7 @@
 table, parallel SoA memo arrays, and `Expr <-> ExprId` boundary mixins.
 """
 
+from rpython.rlib.debug import make_sure_not_resized
 from rpython.rlib.objectmodel import (
     always_inline,
     dont_inline,
@@ -13,6 +14,7 @@ from rpython.rlib.rarithmetic import intmask, r_uint
 from rpython.rtyper.lltypesystem import lltype
 
 from rpylean.objects import (
+    LEVEL_ZERO,
     Name,
     PROP,
     BVar,
@@ -134,6 +136,7 @@ class ExprArena(object):
         'infos', 'ninfos', 'names', 'nnames', '_name_ids', '_proj_overflow',
         '_bvar_arr', '_bvar_max', '_bvar_leaves', '_fvar_uid', '_content_head',
         '_arena_gen', '_import_spine', '_import_spine_len',
+        '_fvar_buf', '_fvar_buf_cap', '_fvar_nf',
         '_fvar_gens', '_fvar_gens_len', '_fvar_base_gen', '_fvar_multi',
         '_cs_gens', '_cs_gens_len', '_cs_base_gen', '_cs_multi',
         '_cs_params', '_cs_clevels', '_cs_has_lp', '_cs_lgen',
@@ -191,8 +194,13 @@ class ExprArena(object):
         self._content_head = U32Map(1 << 11, keep_cap=1 << 15)
         #: Unique generation tag stamping `Expr._cache` for this arena epoch.
         self._arena_gen = _next_cache_gen()
-        self._import_spine = [None] * 64
+        spine = [None] * 64
+        make_sure_not_resized(spine)
+        self._import_spine = spine
         self._import_spine_len = 0
+        self._fvar_buf_cap = 64
+        self._fvar_buf = _alloc_u32_uninit(self._fvar_buf_cap)
+        self._fvar_nf = 0
         self._fvar_gens = [0] * 64
         self._fvar_gens_len = 0
         self._fvar_base_gen = 0
@@ -212,18 +220,34 @@ class ExprArena(object):
         #: Direct-mapped per-epoch level-substitution generation caches so
         #: polymorphic DAG subterms shared across declarations at the same
         #: concrete universe levels reuse `Expr._cache` hits.
-        self._lgen1_p = [None] * _LGEN_SIZE
-        self._lgen1_l = [None] * _LGEN_SIZE
+        lgen1_p = [None] * _LGEN_SIZE
+        lgen1_l = [None] * _LGEN_SIZE
+        make_sure_not_resized(lgen1_p)
+        make_sure_not_resized(lgen1_l)
+        self._lgen1_p = lgen1_p
+        self._lgen1_l = lgen1_l
         self._lgen1_g = _alloc_words(_LGEN_SIZE)
         self._lgen1_dirty = False
-        self._lgen2_p0 = [None] * _LGEN_SIZE
-        self._lgen2_p1 = [None] * _LGEN_SIZE
-        self._lgen2_l0 = [None] * _LGEN_SIZE
-        self._lgen2_l1 = [None] * _LGEN_SIZE
+        lgen2_p0 = [None] * _LGEN_SIZE
+        lgen2_p1 = [None] * _LGEN_SIZE
+        lgen2_l0 = [None] * _LGEN_SIZE
+        lgen2_l1 = [None] * _LGEN_SIZE
+        make_sure_not_resized(lgen2_p0)
+        make_sure_not_resized(lgen2_p1)
+        make_sure_not_resized(lgen2_l0)
+        make_sure_not_resized(lgen2_l1)
+        self._lgen2_p0 = lgen2_p0
+        self._lgen2_p1 = lgen2_p1
+        self._lgen2_l0 = lgen2_l0
+        self._lgen2_l1 = lgen2_l1
         self._lgen2_g = _alloc_words(_LGEN_SIZE)
         self._lgen2_dirty = False
-        self._lgenN_p = [None] * _LGEN_SIZE
-        self._lgenN_l = [None] * _LGEN_SIZE
+        lgenN_p = [None] * _LGEN_SIZE
+        lgenN_l = [None] * _LGEN_SIZE
+        make_sure_not_resized(lgenN_p)
+        make_sure_not_resized(lgenN_l)
+        self._lgenN_p = lgenN_p
+        self._lgenN_l = lgenN_l
         self._lgenN_g = _alloc_words(_LGEN_SIZE)
         self._lgenN_dirty = False
         self.record_nodes = True
@@ -238,13 +262,21 @@ class ExprArena(object):
         self.napps = 0
         self.nother = 0
         self.nleaves = 0
-        self.leaves = [PROP] * self.leaf_cap
-        self.leaf_decl = [None] * self.leaf_cap
+        leaves = [PROP] * self.leaf_cap
+        leaf_decl = [None] * self.leaf_cap
+        make_sure_not_resized(leaves)
+        make_sure_not_resized(leaf_decl)
+        self.leaves = leaves
+        self.leaf_decl = leaf_decl
         #: Binder infos (`Binder`s, for the name and style) and
         #: `Name`s (for projections and lets), by `F_INFO` index.
-        self.infos = [None] * 1024
+        infos = [None] * 1024
+        make_sure_not_resized(infos)
+        self.infos = infos
         self.ninfos = 0
-        self.names = [Name.ANONYMOUS] * 64
+        names = [Name.ANONYMOUS] * 64
+        make_sure_not_resized(names)
+        self.names = names
         # Slot 0 is reserved for `Name.ANONYMOUS` so warm-mode `KIND_LET`
         # records can store `info=0` without consuming fast `_PROJ_OVF_NAME` IDs.
         self.nnames = 1
@@ -380,8 +412,12 @@ class ExprArena(object):
     def _shrink_leaves(self, cap):
         self._free_leaves()
         self._alloc_leaves(cap)
-        self.leaves = [PROP] * cap
-        self.leaf_decl = [None] * cap
+        leaves = [PROP] * cap
+        leaf_decl = [None] * cap
+        make_sure_not_resized(leaves)
+        make_sure_not_resized(leaf_decl)
+        self.leaves = leaves
+        self.leaf_decl = leaf_decl
         self.nleaves = 0
 
     def _forget(self):
@@ -398,7 +434,9 @@ class ExprArena(object):
         infos = self.infos
         ninfos = self.ninfos
         if len(infos) > 16384 and ninfos * 8 < len(infos):
-            self.infos = [None] * 2048
+            new_infos = [None] * 2048
+            make_sure_not_resized(new_infos)
+            self.infos = new_infos
         else:
             i = 0
             while i < ninfos:
@@ -409,7 +447,9 @@ class ExprArena(object):
         if nnames > 1:
             names = self.names
             if len(names) > 4096 and nnames * 8 < len(names):
-                self.names = [Name.ANONYMOUS] * 256
+                new_names = [Name.ANONYMOUS] * 256
+                make_sure_not_resized(new_names)
+                self.names = new_names
             else:
                 i = 1
                 while i < nnames:
@@ -589,6 +629,9 @@ class ExprArena(object):
         if self._subst_stack:
             _free_u32(self._subst_stack)
             self._subst_stack = lltype.nullptr(_U32_ARRAY)
+        if self._fvar_buf:
+            _free_u32(self._fvar_buf)
+            self._fvar_buf = lltype.nullptr(_U32_ARRAY)
         self._free_leaves()
         _free_words(self._bvar_arr)
         _free_words(self._lgen1_g)
@@ -1202,10 +1245,21 @@ class ExprArena(object):
             i = (i + 1) & tmask
 
     @dont_inline
+    def _grow_fvar_buf(self, need):
+        old_cap = self._fvar_buf_cap
+        cap = old_cap * 2
+        while cap < need:
+            cap *= 2
+        self._fvar_buf = _grow_u32_uninit(self._fvar_buf, old_cap, cap)
+        self._fvar_buf_cap = cap
+        return self._fvar_buf
+
+    @dont_inline
     def _grow_infos(self):
         old = self.infos
         n = len(old)
         new = [None] * (n * 2)
+        make_sure_not_resized(new)
         i = 0
         while i < n:
             new[i] = old[i]
@@ -1226,6 +1280,7 @@ class ExprArena(object):
         old = self.names
         n = len(old)
         new = [Name.ANONYMOUS] * (n * 2)
+        make_sure_not_resized(new)
         i = 0
         while i < n:
             new[i] = old[i]
@@ -1266,6 +1321,8 @@ class ExprArena(object):
         old_decl = self.leaf_decl
         new_leaves = [PROP] * cap
         new_decl = [None] * cap
+        make_sure_not_resized(new_leaves)
+        make_sure_not_resized(new_decl)
         k = 0
         while k < j:
             new_leaves[k] = old_leaves[k]
@@ -1391,7 +1448,7 @@ class ExprArena(object):
         variables by index, free variables by identity, everything else
         by content.
         """
-        if e.__class__ is BVar:
+        if isinstance(e, BVar):
             return self._bvar_leaf_fast(e)
         gen = self._arena_gen
         c = e._cache
@@ -1429,7 +1486,11 @@ class ExprArena(object):
             nl = _subst_level_fast(lvl, params, clevels)
             if nl is not lvl:
                 if new_lvls is None:
-                    new_lvls = list(lvls)
+                    new_lvls = [LEVEL_ZERO] * nlvls
+                    k = 0
+                    while k < nlvls:
+                        new_lvls[k] = lvls[k]
+                        k += 1
                 new_lvls[i] = nl
             i += 1
         leaf_e = e.name.const(new_lvls) if new_lvls is not None else e
@@ -1588,8 +1649,7 @@ def _install_const_leaf_probes(arena_cls):
             while cur != 0:
                 j = leaf_index(cur)
                 le = self.leaves[j]
-                if le.__class__ is Const:
-                    assert isinstance(le, Const)
+                if isinstance(le, Const):
                     if le.name is name:
                         el = le.levels
                         if (len(el) == k and el[0] is nl0

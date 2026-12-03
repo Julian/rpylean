@@ -4,10 +4,12 @@ Lean kernel `Declaration` & `DeclarationKind` classes (`Inductive`,
 `Axiom`, `Quotient`) and `Name` declaration builders.
 """
 
+from rpython.rlib.debug import make_sure_not_resized
 from rpython.rlib.jit import unroll_safe
 from rpython.rlib.objectmodel import not_rpython
 
 from rpylean._objects._exprs import Const, ForAll
+from rpylean._objects._levels import LEVEL_ZERO
 from rpylean._objects._names import (
     Name,
     SAFETY_PARTIAL,
@@ -21,6 +23,21 @@ from rpylean._objects._names import (
 
 
 _EMPTY_LEVEL_NAMES = []    # shared empty list[Name] for monomorphic Declaration
+
+
+def _freeze_level_names(levels):
+    """Copy a resizable `list[Name]` into a fixed-size RPython `GcArray`
+    so `Declaration.levels` avoids `listStruct` indirection."""
+    n = len(levels)
+    if n == 0:
+        return _EMPTY_LEVEL_NAMES
+    out = [Name.ANONYMOUS] * n
+    i = 0
+    while i < n:
+        out[i] = levels[i]
+        i += 1
+    make_sure_not_resized(out)
+    return out
 
 
 class RecRule(_Item):
@@ -50,6 +67,7 @@ class Declaration(_Item):
     _immutable_fields_ = ['name', 'type', 'kind', 'levels', 'safety']
 
     def __init__(self, name, type, kind, levels, safety=SAFETY_SAFE):
+        make_sure_not_resized(levels)
         self.name = name
         self.type = type
         self.kind = kind
@@ -127,13 +145,20 @@ class Declaration(_Item):
         parameter, so substituting the declaration's value through this const
         leaves the value unchanged (the identity reference to this decl).
         """
-        levels = []
-        for param in self.levels:
+        dlvls = self.levels
+        n = len(dlvls)
+        if n == 0:
+            return self.name.const_empty()
+        levels = [LEVEL_ZERO] * n
+        i = 0
+        while i < n:
+            param = dlvls[i]
             # Narrow the type for RPython's annotator: other classes (e.g.
             # Sort) also expose a ``.level`` member, and without this the
             # loop variable would unify to a wider type than Name.
             assert isinstance(param, Name)
-            levels.append(param.as_level_param())
+            levels[i] = param.as_level_param()
+            i += 1
         return self.name.const(levels=levels)
 
 

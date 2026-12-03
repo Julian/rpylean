@@ -906,8 +906,7 @@ class _InferMixin(object):
                         expected, (exp_start << 32) | exp_n):
                     return 0
             return arena.import_const_expr(e, decl, body_ast)
-        if body_ast.__class__ is BVar:
-            assert isinstance(body_ast, BVar)
+        if isinstance(body_ast, BVar):
             return arg if body_ast.id == 0 else arena.bvar(body_ast.id - 1)
         sm = arena._spine_top
         arena.spine_push(arg)
@@ -971,8 +970,7 @@ class _InferMixin(object):
                 )
             arg = arena.spine_arg(mark + i)
             dom_ast = cur.type
-            if plen > 0 and dom_ast.__class__ is BVar:
-                assert isinstance(dom_ast, BVar)
+            if plen > 0 and isinstance(dom_ast, BVar):
                 bid = dom_ast.id
                 if bid < plen:
                     domain = arena.spine_arg(mark + i + 1 + bid)
@@ -1032,8 +1030,7 @@ class _InferMixin(object):
             else:
                 plen += 1
             i -= 1
-        if plen > 0 and cur.__class__ is BVar:
-            assert isinstance(cur, BVar)
+        if plen > 0 and isinstance(cur, BVar):
             bid = cur.id
             return arena.spine_arg(mark + bid) if bid < plen else arena.bvar(bid - plen)
         if expected != 0:

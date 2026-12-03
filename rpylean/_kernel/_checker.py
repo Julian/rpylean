@@ -5,6 +5,7 @@ lifecycle, reference/limit enforcement, and `Expr`/`ExprId` boundaries.
 
 from time import clock
 
+from rpython.rlib.debug import make_sure_not_resized
 from rpython.rlib.objectmodel import dont_inline, import_from_mixin
 
 from rpylean._env._analyses import (
@@ -175,7 +176,9 @@ class KernelChecker(object):
         #: (const leaf index, depth, fidx chain) -> imported raw field handle
         self._proj_field_cache = IntMap(1 << 8, keep_cap=1 << 12)
         #: Re-entrant stack of pending projection field indices for `try_proj`.
-        self._proj_fidxs = [0] * 32
+        fidxs = [0] * 32
+        make_sure_not_resized(fidxs)
+        self._proj_fidxs = fidxs
         self._proj_fidx_top = 0
         self._proj_popped = 0
         #: (binder record, domain) -> the free-variable leaf opening it
@@ -661,28 +664,27 @@ class KernelChecker(object):
         diagnostics (top-level NotASort / NotAProp / TypeMismatch)."""
         arena = self.arena
         levels = []
-        fvars = []
+        fvars = arena._fvar_buf
+        nf = 0
         tcur = type
         vcur = value
         try:
             while isinstance(tcur, ForAll) and isinstance(vcur, Lambda):
                 t_dom_ast = tcur.type
                 v_dom_ast = vcur.type
-                nf = len(fvars)
                 if t_dom_ast is v_dom_ast:
                     if nf == 0 or t_dom_ast.loose_bvar_range() == 0:
                         dom = arena.import_expr(t_dom_ast)
-                    elif t_dom_ast.__class__ is BVar:
-                        assert isinstance(t_dom_ast, BVar)
+                    elif isinstance(t_dom_ast, BVar):
                         bid = t_dom_ast.id
                         dom = (
-                            fvars[nf - 1 - bid]
+                            _s32(fvars[nf - 1 - bid])
                             if bid < nf
                             else arena.bvar(bid - nf)
                         )
                     else:
-                        dom = arena.import_expr_fvars(
-                            t_dom_ast, fvars, nf, _next_cache_gen(),
+                        dom = arena.import_expr_fvars_buf(
+                            t_dom_ast, nf, _next_cache_gen(),
                         )
                         if arena._fvar_base_gen != 0:
                             arena.clear_fvar_gens()
@@ -692,8 +694,8 @@ class KernelChecker(object):
                         vdom = arena.import_expr(v_dom_ast)
                     else:
                         fg = _next_cache_gen()
-                        dom = arena.import_expr_fvars(t_dom_ast, fvars, nf, fg)
-                        vdom = arena.import_expr_fvars(v_dom_ast, fvars, nf, fg)
+                        dom = arena.import_expr_fvars_buf(t_dom_ast, nf, fg)
+                        vdom = arena.import_expr_fvars_buf(v_dom_ast, nf, fg)
                         if arena._fvar_base_gen != 0:
                             arena.clear_fvar_gens()
                     if vdom != dom:
@@ -703,21 +705,22 @@ class KernelChecker(object):
                 vnxt = vcur.body
                 if (tnxt.loose_bvar_range() == 0
                         and vnxt.loose_bvar_range() == 0):
-                    if nf > 0:
-                        fvars = []
+                    nf = 0
                 else:
-                    fvars.append(self._top_fvar(nf, vcur, dom))
+                    if nf >= arena._fvar_buf_cap:
+                        fvars = arena._grow_fvar_buf(nf + 1)
+                    fvars[nf] = _u32(self._top_fvar(nf, vcur, dom))
+                    nf += 1
                 tcur = tnxt
                 vcur = vnxt
             if len(levels) == 0:
                 return False
-            nf = len(fvars)
             fgen = 0
             if nf > 0 and (
                     tcur.loose_bvar_range() > 0 or vcur.loose_bvar_range() > 0):
                 fgen = _next_cache_gen()
             if nf > 0 and tcur.loose_bvar_range() > 0:
-                tcur_h = arena.import_expr_fvars(tcur, fvars, nf, fgen)
+                tcur_h = arena.import_expr_fvars_buf(tcur, nf, fgen)
                 if arena._cow_mode:
                     if arena._fvar_base_gen != 0 or arena._fvar_gens_len > 0:
                         arena.clear_fvar_gens()
@@ -736,7 +739,7 @@ class KernelChecker(object):
             if prop and not level.eq(LEVEL_ZERO):
                 return False
             if nf > 0 and vcur.loose_bvar_range() > 0:
-                vcur_h = arena.import_expr_fvars(vcur, fvars, nf, fgen)
+                vcur_h = arena.import_expr_fvars_buf(vcur, nf, fgen)
             else:
                 vcur_h = arena.import_expr(vcur)
         finally:

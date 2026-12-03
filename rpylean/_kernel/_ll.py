@@ -3,6 +3,7 @@ Low-level handle layout, unmanaged C array primitives, level helpers,
 COW caches, and open-addressed hash tables for `rpylean._kernel`.
 """
 
+from rpython.rlib.debug import make_sure_not_resized
 from rpython.rlib.objectmodel import (
     always_inline,
     dont_inline,
@@ -262,9 +263,7 @@ def _level_subst_eq(lvl, params, clevels, target_lvl):
     """Whether substituting ``params -> clevels`` in ``lvl`` produces a level
     semantically equal to ``target_lvl``, avoiding `LevelSucc` allocation on
     common `Type u` / `Sort (u + 1)` comparisons."""
-    while lvl.__class__ is LevelSucc and target_lvl.__class__ is LevelSucc:
-        assert isinstance(lvl, LevelSucc)
-        assert isinstance(target_lvl, LevelSucc)
+    while isinstance(lvl, LevelSucc) and isinstance(target_lvl, LevelSucc):
         lvl = lvl.parent
         target_lvl = target_lvl.parent
     sub = _subst_level_fast(lvl, params, clevels)
@@ -343,7 +342,9 @@ def _make_cow_cache_class(name, cap, set_mask, dirty_cap, shift):
         _attrs_ = ['keys', 'vals', 'dirty', 'dirty_n', 'ovf']
 
         def __init__(self):
-            self.keys = [None] * cap
+            keys = [None] * cap
+            make_sure_not_resized(keys)
+            self.keys = keys
             self.vals = _alloc_words(cap)
             self.dirty = _alloc_u32_uninit(dirty_cap)
             self.dirty_n = 0
@@ -439,6 +440,7 @@ def _make_cow_cache_class(name, cap, set_mask, dirty_cap, shift):
             vals = self.vals
             hh = e.hash() ^ intmask(gen * 1000003)
             base = ((hh ^ (hh >> shift)) << 2) & set_mask
+            assert base >= 0
             v0 = vals[base]
             g0 = (v0 >> 32) & _COW_GEN_MASK
             if g0 < floor:
@@ -493,6 +495,7 @@ def _make_cow_cache_class(name, cap, set_mask, dirty_cap, shift):
             vals = self.vals
             hh = e.hash() ^ intmask(gen * 1000003)
             base = ((hh ^ (hh >> shift)) << 2) & set_mask
+            assert base >= 0
             v0 = vals[base]
             g0 = (v0 >> 32) & _COW_GEN_MASK
             if g0 < floor:

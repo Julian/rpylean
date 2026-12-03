@@ -110,6 +110,7 @@ from rpylean._objects._exprs import (  # noqa: F401
     _arrow,
     _canonical_const,
     _canonical_sort,
+    _freeze_levels,
     _mk_binders,
     _mk_bvar,
     _mk_const,
@@ -148,6 +149,7 @@ from rpylean._objects._decls import (  # noqa: F401
     Recursor,
     Theorem,
     _EMPTY_LEVEL_NAMES,
+    _freeze_level_names,
 )
 
 __all__ = [
