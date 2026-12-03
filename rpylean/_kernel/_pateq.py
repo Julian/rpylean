@@ -48,7 +48,9 @@ class _PatEqMixin(object):
         would produce the exact handle ``target``, without allocating records
         or probing consing tables. Bounded by a step budget so heavily shared
         DAGs fall back cleanly to memoized instantiation."""
-        return self._inst_eq_d0(pat, self._spine_buf, start, n, target, 512) >= 0
+        return self._inst_eq_d0(
+            pat, rffi.ptradd(self._spine_buf, start), n, target, 512,
+        ) >= 0
 
     @dont_inline
     def ast_inst_eq_buf(self, pat, params, clevels, start, n, target):
@@ -58,13 +60,14 @@ class _PatEqMixin(object):
         without importing ``pat`` or allocating any `ExprArena` records."""
         self._pe_params = params
         self._pe_clevels = clevels
+        sub_buf = rffi.ptradd(self._spine_buf, start)
         if self._cow_mode:
             res = self._ast_inst_eq_d0_cow(
-                pat, self._spine_buf, start, n, target, 512,
+                pat, sub_buf, n, target, 512,
             ) >= 0
         else:
             res = self._ast_inst_eq_d0(
-                pat, self._spine_buf, start, n, target, 512,
+                pat, sub_buf, n, target, 512,
             ) >= 0
         self._pe_params = None
         self._pe_clevels = None
@@ -158,13 +161,14 @@ def _install_ast_inst_eq(arena_cls, cow):
 
     @always_inline
     def _ast_eq_dispatch(self, pat, buf, start, n, target, depth, budget):
+        sub_buf = rffi.ptradd(buf, start)
         if depth == 0:
-            return _ast_inst_eq_d0(self, pat, buf, start, n, target, budget)
+            return _ast_inst_eq_d0(self, pat, sub_buf, n, target, budget)
         return _ast_inst_eq_depth(
-            self, pat, buf, start, n, target, depth, budget,
+            self, pat, sub_buf, n, target, depth, budget,
         )
 
-    def _ast_inst_eq_d0(self, pat, buf, start, n, target, budget):
+    def _ast_inst_eq_d0(self, pat, buf, n, target, budget):
         recs = self.recs
         leaf_meta = self.leaf_meta
         arena_gen = self._arena_gen
@@ -178,8 +182,7 @@ def _install_ast_inst_eq(arena_cls, cow):
                     ch = self._cached_id_cow(pat)
                     if ch != 0:
                         return budget if ch == target else -1
-            cls = pat.__class__
-            if cls is App:
+            if isinstance(pat, App):
                 if is_leaf(target):
                     return -1
                 tbase = rec_index(target) << 2
@@ -190,14 +193,12 @@ def _install_ast_inst_eq(arena_cls, cow):
                     if budget <= 0:
                         return -1
                     budget -= 1
-                    assert isinstance(cur, App)
                     pa = cur.arg
                     tb = _s32(recs[tbase + F_B])
-                    if pa.__class__ is BVar:
-                        assert isinstance(pa, BVar)
+                    if isinstance(pa, BVar):
                         bid = pa.id
                         if bid < n:
-                            if _s32(buf[start + bid]) != tb:
+                            if _s32(buf[bid]) != tb:
                                 return -1
                         elif not (is_leaf(tb)
                                   and _s32(leaf_meta[leaf_index(tb)]) == ((bid - n + 1) << 1)):
@@ -210,7 +211,7 @@ def _install_ast_inst_eq(arena_cls, cow):
                                     return -1
                             else:
                                 budget = _ast_inst_eq_d0(
-                                    self, pa, buf, start, n, tb, budget,
+                                    self, pa, buf, n, tb, budget,
                                 )
                                 if budget < 0:
                                     return -1
@@ -221,19 +222,19 @@ def _install_ast_inst_eq(arena_cls, cow):
                                     return -1
                             else:
                                 budget = _ast_inst_eq_d0(
-                                    self, pa, buf, start, n, tb, budget,
+                                    self, pa, buf, n, tb, budget,
                                 )
                                 if budget < 0:
                                     return -1
                     else:
                         budget = _ast_inst_eq_d0(
-                            self, pa, buf, start, n, tb, budget,
+                            self, pa, buf, n, tb, budget,
                         )
                         if budget < 0:
                             return -1
                     pf = cur.fn
                     ta = _s32(recs[tbase + F_A])
-                    if pf.__class__ is App:
+                    if isinstance(pf, App):
                         if (pf._packed & _CLOSED_GROUND_MASK) == 0:
                             if not cow:
                                 fc = pf._cache
@@ -254,23 +255,22 @@ def _install_ast_inst_eq(arena_cls, cow):
                     target = ta
                     break
                 continue
-            if cls is Const:
+            if isinstance(pat, Const):
                 return _match_const_levels(self, pat, target, budget)
-            if cls is BVar:
-                assert isinstance(pat, BVar)
+            if isinstance(pat, BVar):
                 bid = pat.id
                 if bid < n:
-                    return budget if _s32(buf[start + bid]) == target else -1
+                    return budget if _s32(buf[bid]) == target else -1
                 if (is_leaf(target)
                         and _s32(leaf_meta[leaf_index(target)]) == ((bid - n + 1) << 1)):
                     return budget
                 return -1
             return _ast_inst_eq_d0_cold(
-                self, pat, buf, start, n, target, budget,
+                self, pat, buf, n, target, budget,
             )
 
     @dont_inline
-    def _ast_inst_eq_d0_cold(self, pat, buf, start, n, target, budget):
+    def _ast_inst_eq_d0_cold(self, pat, buf, n, target, budget):
         cls = pat.__class__
         recs = self.recs
         if cls is Sort:
@@ -306,13 +306,13 @@ def _install_ast_inst_eq(arena_cls, cow):
                 return -1
             assert isinstance(pat, ForAll) or isinstance(pat, Lambda)
             budget = _ast_inst_eq_d0(
-                self, pat.type, buf, start, n,
+                self, pat.type, buf, n,
                 _s32(recs[tbase + F_A]), budget,
             )
             if budget < 0:
                 return -1
             return _ast_inst_eq_depth(
-                self, pat.body, buf, start, n,
+                self, pat.body, buf, n,
                 _s32(recs[tbase + F_B]), 1, budget,
             )
         if cls is Proj:
@@ -328,7 +328,7 @@ def _install_ast_inst_eq(arena_cls, cow):
             if self.name_of(target) is not pat.struct_name:
                 return -1
             return _ast_inst_eq_d0(
-                self, pat.struct_expr, buf, start, n,
+                self, pat.struct_expr, buf, n,
                 _s32(recs[tbase + F_A]), budget,
             )
         if cls is Let:
@@ -340,20 +340,20 @@ def _install_ast_inst_eq(arena_cls, cow):
                 return -1
             assert isinstance(pat, Let)
             budget = _ast_inst_eq_d0(
-                self, pat.type, buf, start, n,
+                self, pat.type, buf, n,
                 _s32(recs[tbase + F_A]), budget,
             )
             if budget < 0:
                 return -1
             tpair = _s32(recs[tbase + F_B])
             budget = _ast_inst_eq_d0(
-                self, pat.value, buf, start, n,
+                self, pat.value, buf, n,
                 self.field_a(tpair), budget,
             )
             if budget < 0:
                 return -1
             return _ast_inst_eq_depth(
-                self, pat.body, buf, start, n,
+                self, pat.body, buf, n,
                 self.field_b(tpair), 1, budget,
             )
         if cls is LitNat or cls is LitStr:
@@ -366,7 +366,7 @@ def _install_ast_inst_eq(arena_cls, cow):
         return -1
 
     @dont_inline
-    def _ast_inst_eq_depth(self, pat, buf, start, n, target, depth, budget):
+    def _ast_inst_eq_depth(self, pat, buf, n, target, depth, budget):
         recs = self.recs
         leaf_meta = self.leaf_meta
         arena_gen = self._arena_gen
@@ -405,7 +405,7 @@ def _install_ast_inst_eq(arena_cls, cow):
                         else:
                             rel = bid - depth
                             if rel < n:
-                                sub = _s32(buf[start + rel])
+                                sub = _s32(buf[rel])
                                 if sub != tb or self.loose_bvar_range(sub) != 0:
                                     return -1
                             elif not (is_leaf(tb)
@@ -419,7 +419,7 @@ def _install_ast_inst_eq(arena_cls, cow):
                                     return -1
                             else:
                                 budget = _ast_inst_eq_depth(
-                                    self, pa, buf, start, n, tb, depth, budget,
+                                    self, pa, buf, n, tb, depth, budget,
                                 )
                                 if budget < 0:
                                     return -1
@@ -430,13 +430,13 @@ def _install_ast_inst_eq(arena_cls, cow):
                                     return -1
                             else:
                                 budget = _ast_inst_eq_depth(
-                                    self, pa, buf, start, n, tb, depth, budget,
+                                    self, pa, buf, n, tb, depth, budget,
                                 )
                                 if budget < 0:
                                     return -1
                     else:
                         budget = _ast_inst_eq_depth(
-                            self, pa, buf, start, n, tb, depth, budget,
+                            self, pa, buf, n, tb, depth, budget,
                         )
                         if budget < 0:
                             return -1
@@ -475,7 +475,7 @@ def _install_ast_inst_eq(arena_cls, cow):
                     return -1
                 rel = bid - depth
                 if rel < n:
-                    sub = _s32(buf[start + rel])
+                    sub = _s32(buf[rel])
                     if sub == target and self.loose_bvar_range(sub) == 0:
                         return budget
                     return -1
@@ -516,7 +516,7 @@ def _install_ast_inst_eq(arena_cls, cow):
                     return -1
                 assert isinstance(pat, ForAll) or isinstance(pat, Lambda)
                 budget = _ast_inst_eq_depth(
-                    self, pat.type, buf, start, n,
+                    self, pat.type, buf, n,
                     _s32(recs[tbase + F_A]), depth, budget,
                 )
                 if budget < 0:
@@ -526,11 +526,11 @@ def _install_ast_inst_eq(arena_cls, cow):
                 depth += 1
                 continue
             return _ast_inst_eq_cold(
-                self, pat, buf, start, n, target, depth, budget,
+                self, pat, buf, n, target, depth, budget,
             )
 
     @dont_inline
-    def _ast_inst_eq_cold(self, pat, buf, start, n, target, depth, budget):
+    def _ast_inst_eq_cold(self, pat, buf, n, target, depth, budget):
         cls = pat.__class__
         recs = self.recs
         if cls is Proj:
@@ -546,7 +546,7 @@ def _install_ast_inst_eq(arena_cls, cow):
             if self.name_of(target) is not pat.struct_name:
                 return -1
             return _ast_inst_eq_depth(
-                self, pat.struct_expr, buf, start, n,
+                self, pat.struct_expr, buf, n,
                 _s32(recs[tbase + F_A]), depth, budget,
             )
         if cls is Let:
@@ -558,20 +558,20 @@ def _install_ast_inst_eq(arena_cls, cow):
                 return -1
             assert isinstance(pat, Let)
             budget = _ast_inst_eq_depth(
-                self, pat.type, buf, start, n,
+                self, pat.type, buf, n,
                 _s32(recs[tbase + F_A]), depth, budget,
             )
             if budget < 0:
                 return -1
             tpair = _s32(recs[tbase + F_B])
             budget = _ast_inst_eq_depth(
-                self, pat.value, buf, start, n,
+                self, pat.value, buf, n,
                 self.field_a(tpair), depth, budget,
             )
             if budget < 0:
                 return -1
             return _ast_inst_eq_depth(
-                self, pat.body, buf, start, n,
+                self, pat.body, buf, n,
                 self.field_b(tpair), depth + 1, budget,
             )
         if cls is LitNat or cls is LitStr:
@@ -637,15 +637,17 @@ def _install_ast_inst_eq(arena_cls, cow):
                     c = pat._cache
                     if (c >> 32) == arena_gen:
                         v1 = c & _TABLE_SLOT_MASK
+                        sub2_buf = rffi.ptradd(buf, s2)
                         if depth == 0:
-                            return self._inst_eq_d0(h2, buf, s2, n2, v1, budget)
-                        return self._inst_eq_depth(h2, buf, s2, n2, v1, depth, budget)
+                            return self._inst_eq_d0(h2, sub2_buf, n2, v1, budget)
+                        return self._inst_eq_depth(h2, sub2_buf, n2, v1, depth, budget)
                 else:
                     v1 = self._cached_id_cow(pat)
                     if v1 != 0:
+                        sub2_buf = rffi.ptradd(buf, s2)
                         if depth == 0:
-                            return self._inst_eq_d0(h2, buf, s2, n2, v1, budget)
-                        return self._inst_eq_depth(h2, buf, s2, n2, v1, depth, budget)
+                            return self._inst_eq_d0(h2, sub2_buf, n2, v1, budget)
+                        return self._inst_eq_depth(h2, sub2_buf, n2, v1, depth, budget)
             cls = pat.__class__
             if cls is App:
                 if (hdr2 & _KIND_MASK) != KIND_APP:
@@ -716,10 +718,11 @@ def _install_ast_inst_eq(arena_cls, cow):
                 rel1 = bid1 - depth
                 if rel1 < n1:
                     sub1 = _s32(buf[s1 + rel1])
+                    sub2_buf = rffi.ptradd(buf, s2)
                     if depth == 0:
-                        return self._inst_eq_d0(h2, buf, s2, n2, sub1, budget)
+                        return self._inst_eq_d0(h2, sub2_buf, n2, sub1, budget)
                     if self.loose_bvar_range(sub1) == 0:
-                        return self._inst_eq_depth(h2, buf, s2, n2, sub1, depth, budget)
+                        return self._inst_eq_depth(h2, sub2_buf, n2, sub1, depth, budget)
                 return -1
             if cls is ForAll or cls is Lambda:
                 want = KIND_FORALL if cls is ForAll else KIND_LAMBDA
@@ -766,20 +769,20 @@ def _install_inst_eq_family(arena_cls):
     `_inst_eq_inst_{d0,depth}` onto `ExprArena`."""
     def _make_inst_eq(d0):
         @always_inline
-        def _rec(self, p, buf, start, n, t, depth, budget):
+        def _rec(self, p, buf, n, t, depth, budget):
             if d0:
-                return self._inst_eq_d0(p, buf, start, n, t, budget)
-            return self._inst_eq_depth(p, buf, start, n, t, depth, budget)
+                return self._inst_eq_d0(p, buf, n, t, budget)
+            return self._inst_eq_depth(p, buf, n, t, depth, budget)
 
         @always_inline
-        def _leaf_match(self, leaf_meta, p, buf, start, n, t, depth):
+        def _leaf_match(self, leaf_meta, p, buf, n, t, depth):
             if d0:
                 pm = _s32(leaf_meta[leaf_index(p)])
                 if pm <= 1:
                     return p == t
                 bid = (pm >> 1) - 1
                 if bid < n:
-                    return _s32(buf[start + bid]) == t
+                    return _s32(buf[bid]) == t
                 return (
                     is_leaf(t)
                     and _s32(leaf_meta[leaf_index(t)]) == ((bid - n + 1) << 1)
@@ -790,7 +793,7 @@ def _install_inst_eq_family(arena_cls):
             bid = lo - 1
             rel = bid - depth
             if rel < n:
-                sub = _s32(buf[start + rel])
+                sub = _s32(buf[rel])
                 return sub == t and self.loose_bvar_range(sub) == 0
             return (
                 is_leaf(t)
@@ -804,12 +807,12 @@ def _install_inst_eq_family(arena_cls):
             return (hdr >> 4) <= depth
 
         @always_inline
-        def _body(self, pat, buf, start, n, target, depth, budget):
+        def _body(self, pat, buf, n, target, depth, budget):
             recs = self.recs
             leaf_meta = self.leaf_meta
             while True:
                 if is_leaf(pat):
-                    return budget if _leaf_match(self, leaf_meta, pat, buf, start, n, target, depth) else -1
+                    return budget if _leaf_match(self, leaf_meta, pat, buf, n, target, depth) else -1
                 pbase = rec_index(pat) << 2
                 phdr = _s32(recs[pbase])
                 if _is_closed_hdr(phdr, depth):
@@ -829,20 +832,20 @@ def _install_inst_eq_family(arena_cls):
                         pb = _s32(recs[pbase + F_B])
                         tb = _s32(recs[tbase + F_B])
                         if is_leaf(pb):
-                            if not _leaf_match(self, leaf_meta, pb, buf, start, n, tb, depth):
+                            if not _leaf_match(self, leaf_meta, pb, buf, n, tb, depth):
                                 return -1
                         else:
                             if _is_closed_hdr(_s32(recs[rec_index(pb) << 2]), depth):
                                 if pb != tb:
                                     return -1
                             else:
-                                budget = _rec(self, pb, buf, start, n, tb, depth, budget)
+                                budget = _rec(self, pb, buf, n, tb, depth, budget)
                                 if budget < 0:
                                     return -1
                         pa = _s32(recs[pbase + F_A])
                         ta = _s32(recs[tbase + F_A])
                         if is_leaf(pa):
-                            return budget if _leaf_match(self, leaf_meta, pa, buf, start, n, ta, depth) else -1
+                            return budget if _leaf_match(self, leaf_meta, pa, buf, n, ta, depth) else -1
                         pbase = rec_index(pa) << 2
                         pahdr = _s32(recs[pbase])
                         if _is_closed_hdr(pahdr, depth):
@@ -864,7 +867,7 @@ def _install_inst_eq_family(arena_cls):
                 ndepth = 1 if d0 else depth + 1
                 if pkind == KIND_LAMBDA or pkind == KIND_FORALL:
                     budget = _rec(
-                        self, _s32(recs[pbase + F_A]), buf, start, n,
+                        self, _s32(recs[pbase + F_A]), buf, n,
                         _s32(recs[tbase + F_A]), depth, budget,
                     )
                     if budget < 0:
@@ -874,7 +877,7 @@ def _install_inst_eq_family(arena_cls):
                     if self.loose_bvar_range(pb) <= ndepth:
                         return budget if pb == tb else -1
                     if d0:
-                        return self._inst_eq_depth(pb, buf, start, n, tb, ndepth, budget)
+                        return self._inst_eq_depth(pb, buf, n, tb, ndepth, budget)
                     pat = pb
                     target = tb
                     depth = ndepth
@@ -887,7 +890,7 @@ def _install_inst_eq_family(arena_cls):
                     continue
                 assert pkind == KIND_LET
                 budget = _rec(
-                    self, _s32(recs[pbase + F_A]), buf, start, n,
+                    self, _s32(recs[pbase + F_A]), buf, n,
                     _s32(recs[tbase + F_A]), depth, budget,
                 )
                 if budget < 0:
@@ -895,7 +898,7 @@ def _install_inst_eq_family(arena_cls):
                 ppair = _s32(recs[pbase + F_B])
                 tpair = _s32(recs[tbase + F_B])
                 budget = _rec(
-                    self, self.field_a(ppair), buf, start, n,
+                    self, self.field_a(ppair), buf, n,
                     self.field_a(tpair), depth, budget,
                 )
                 if budget < 0:
@@ -905,19 +908,19 @@ def _install_inst_eq_family(arena_cls):
                 if self.loose_bvar_range(pbody) <= ndepth:
                     return budget if pbody == tbody else -1
                 if d0:
-                    return self._inst_eq_depth(pbody, buf, start, n, tbody, ndepth, budget)
+                    return self._inst_eq_depth(pbody, buf, n, tbody, ndepth, budget)
                 pat = pbody
                 target = tbody
                 depth = ndepth
                 continue
 
         if d0:
-            def _inst_eq_d0(self, pat, buf, start, n, target, budget):
-                return _body(self, pat, buf, start, n, target, 0, budget)
+            def _inst_eq_d0(self, pat, buf, n, target, budget):
+                return _body(self, pat, buf, n, target, 0, budget)
             return _inst_eq_d0
 
-        def _inst_eq_depth(self, pat, buf, start, n, target, depth, budget):
-            return _body(self, pat, buf, start, n, target, depth, budget)
+        def _inst_eq_depth(self, pat, buf, n, target, depth, budget):
+            return _body(self, pat, buf, n, target, depth, budget)
         return _inst_eq_depth
 
     def _make_inst_eq_inst(d0):
@@ -929,9 +932,10 @@ def _install_inst_eq_family(arena_cls):
 
         @always_inline
         def _rec_one(self, p, buf, s, n, t, depth, budget):
+            sub_buf = rffi.ptradd(buf, s)
             if d0:
-                return self._inst_eq_d0(p, buf, s, n, t, budget)
-            return self._inst_eq_depth(p, buf, s, n, t, depth, budget)
+                return self._inst_eq_d0(p, sub_buf, n, t, budget)
+            return self._inst_eq_depth(p, sub_buf, n, t, depth, budget)
 
         @always_inline
         def _is_closed_hdr(hdr, depth):
@@ -1025,7 +1029,9 @@ def _install_inst_eq_family(arena_cls):
                             return -1
                         bid2 = (pm2 >> 1) - 1
                         if bid2 < n2:
-                            return self._inst_eq_d0(p1, buf, s1, n1, _s32(buf[s2 + bid2]), budget)
+                            return self._inst_eq_d0(
+                                p1, rffi.ptradd(buf, s1), n1, _s32(buf[s2 + bid2]), budget,
+                            )
                         return -1
                     lo2 = _s32(leaf_meta[leaf_index(p2)]) >> 1
                     if lo2 <= depth:
@@ -1036,7 +1042,9 @@ def _install_inst_eq_family(arena_cls):
                         sub2 = _s32(buf[s2 + rel2])
                         if self.loose_bvar_range(sub2) != 0:
                             return -1
-                        return self._inst_eq_depth(p1, buf, s1, n1, sub2, depth, budget)
+                        return self._inst_eq_depth(
+                            p1, rffi.ptradd(buf, s1), n1, sub2, depth, budget,
+                        )
                     return -1
                 b2 = rec_index(p2) << 2
                 h2 = _s32(recs[b2])

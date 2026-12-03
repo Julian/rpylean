@@ -9,6 +9,7 @@ from rpython.rlib.objectmodel import (
     we_are_translated,
 )
 from rpython.rlib.rstack import stack_almost_full
+from rpython.rtyper.lltypesystem import rffi
 
 from rpylean.exceptions import IncorrectLevelCount, DeepRecursion
 from rpylean.objects import (
@@ -853,6 +854,10 @@ def _install_import_family(arena_cls, cow):
             c = ch._cache
             if (c >> 32) == sgen:
                 return c & _TABLE_SLOT_MASK
+        if not we_are_translated() and isinstance(ch, App):
+            if save_top >= 0:
+                self._import_spine_len = save_top
+            return _import_rec(self, ch, sgen)
         return _import_closed_miss(self, ch, sgen, save_top)
 
     @always_inline
@@ -905,10 +910,10 @@ def _install_import_family(arena_cls, cow):
         return self._bvar_shifted_oob(e.id, nf)
 
     @always_inline
-    def _import_bvar_cs(self, e, buf, cs_base, cs_m, depth):
+    def _import_bvar_cs(self, e, cs_buf, cs_m, depth):
         rel = e.id - depth
         if rel < cs_m:
-            sub = _s32(buf[cs_base + rel])
+            sub = _s32(cs_buf[rel])
             if depth == 0:
                 return sub
             return self._cs_bvar_shift(sub, depth)
@@ -924,7 +929,7 @@ def _install_import_family(arena_cls, cow):
         if cls is Lambda or cls is ForAll:
             assert isinstance(e, Lambda) or isinstance(e, ForAll)
             type_h = _import_closed_child_self(self, e.type, gen, -1)
-            body_h = _import_closed_child_self(self, e.body, gen, -1)
+            body_h = _import_rec(self, e.body, gen)
             if cls is Lambda:
                 h = self.lam(e, type_h, body_h)
             else:
@@ -1301,7 +1306,8 @@ def _install_import_family(arena_cls, cow):
     def _import_cs_non_app(self, e, depth, dgen, lgen):
         if isinstance(e, BVar):
             return _import_bvar_cs(
-                self, e, self._spine_buf, self._cs_base, self._cs_m, depth,
+                self, e, rffi.ptradd(self._spine_buf, self._cs_base),
+                self._cs_m, depth,
             )
         cls = e.__class__
         sgen = self._arena_gen
@@ -1381,8 +1387,7 @@ def _install_import_family(arena_cls, cow):
             return h
         if not isinstance(e, App):
             return _import_cs_non_app(self, e, depth, dgen, lgen)
-        buf = self._spine_buf
-        cs_base = self._cs_base
+        cs_buf = rffi.ptradd(self._spine_buf, self._cs_base)
         cs_m = self._cs_m
         fn = e.fn
         if fn.loose_bvar_range() <= depth:
@@ -1419,7 +1424,7 @@ def _install_import_family(arena_cls, cow):
                         cur = cur.fn
                         continue
                     if isinstance(cur, BVar):
-                        head = _import_bvar_cs(self, cur, buf, cs_base, cs_m, depth)
+                        head = _import_bvar_cs(self, cur, cs_buf, cs_m, depth)
                     else:
                         head = _cs_get_full(self, cur, depth, dgen, cow_t, tfloor)
                         if head == 0:
@@ -1435,7 +1440,7 @@ def _install_import_family(arena_cls, cow):
                     if arg.loose_bvar_range() <= depth:
                         arg_h = _import_cs_closed(self, arg, sgen, lgen, top)
                     elif isinstance(arg, BVar):
-                        arg_h = _import_bvar_cs(self, arg, buf, cs_base, cs_m, depth)
+                        arg_h = _import_bvar_cs(self, arg, cs_buf, cs_m, depth)
                     else:
                         arg_h = _cs_get_fast(self, arg, dgen, cow_t, tfloor)
                         if arg_h == 0:
@@ -1446,7 +1451,7 @@ def _install_import_family(arena_cls, cow):
                 self._import_spine_len = mark
                 return head
         elif isinstance(fn, BVar):
-            fn_h = _import_bvar_cs(self, fn, buf, cs_base, cs_m, depth)
+            fn_h = _import_bvar_cs(self, fn, cs_buf, cs_m, depth)
         else:
             fn_h = _cs_get_full(self, fn, depth, dgen, cow_t, tfloor)
             if fn_h == 0:
@@ -1455,7 +1460,7 @@ def _install_import_family(arena_cls, cow):
         if arg.loose_bvar_range() <= depth:
             arg_h = _import_cs_closed(self, arg, sgen, lgen, -1)
         elif isinstance(arg, BVar):
-            arg_h = _import_bvar_cs(self, arg, buf, cs_base, cs_m, depth)
+            arg_h = _import_bvar_cs(self, arg, cs_buf, cs_m, depth)
         else:
             arg_h = _cs_get_fast(self, arg, dgen, cow_t, tfloor)
             if arg_h == 0:

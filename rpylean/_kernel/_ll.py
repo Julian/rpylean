@@ -285,6 +285,8 @@ _LF_NAT_ZERO = 1024
 _LF_CASES = 2048
 _LF_QUOT_MK = 4096
 _LF_FVAR_OPEN = 8192
+_LF_CTOR_BODY_KNOWN = 16384
+_LF_CTOR_BODY = 32768
 _LF_HINT_SHIFT = 16
 _LF_HINT_OVF = 65535
 #: Tag bits (60..61) of `ExprArena.leaf_delta_body[j]` for fast unfolds that

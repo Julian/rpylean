@@ -5,6 +5,7 @@ for `ExprArena`.
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
 from rpython.rlib.rarithmetic import r_uint
+from rpython.rtyper.lltypesystem import rffi
 
 from rpylean._kernel._ll import (
     F_A,
@@ -45,10 +46,10 @@ class _SubstMixin(object):
         return gen
 
     @always_inline
-    def _buf_all_closed(self, buf, start, n):
+    def _buf_all_closed(self, sub_buf, n):
         i = 0
         while i < n:
-            if self.loose_bvar_range(_s32(buf[start + i])) != 0:
+            if self.loose_bvar_range(_s32(sub_buf[i])) != 0:
                 return False
             i += 1
         return True
@@ -151,16 +152,17 @@ class _SubstMixin(object):
             return self.bvar(id - count)
         gen = self._next_call_epoch()
         self._inst_all_closed = -1
+        sub_buf = rffi.ptradd(buf, start)
         try:
             if depth == 0:
-                return self._inst_multi_buf_d0(h, buf, start, count, gen << 8)
-            ac = self._buf_all_closed(buf, start, count)
+                return self._inst_multi_buf_d0(h, sub_buf, count, gen << 8)
+            ac = self._buf_all_closed(sub_buf, count)
             if ac and depth < 256:
                 return self._inst_multi_buf_closed(
-                    h, buf, start, count, (gen << 8) | depth,
+                    h, sub_buf, count, (gen << 8) | depth,
                 )
             return self._inst_multi_buf_oneshot(
-                h, start, count, depth, gen, ac,
+                h, sub_buf, count, depth, gen, ac,
             )
         finally:
             self._subst_top = 0
@@ -540,7 +542,7 @@ def _install_inst_family(arena_cls):
         is_oneshot = (mode == 'oneshot')
 
         @always_inline
-        def _leaf_subst(self, x, sub, buf, start, substs, n, depth, all_closed):
+        def _leaf_subst(self, x, sub, buf, substs, n, depth, all_closed):
             if is_d0:
                 m = _s32(self.leaf_meta[leaf_index(x)])
                 if m <= 1:
@@ -549,7 +551,7 @@ def _install_inst_family(arena_cls):
                 if is_single:
                     return sub if bid == 0 else self.bvar(bid - 1)
                 if is_buf:
-                    return _s32(buf[start + bid]) if bid < n else self.bvar(bid - n)
+                    return _s32(buf[bid]) if bid < n else self.bvar(bid - n)
                 return substs[n - 1 - bid] if bid < n else self.bvar(bid - n)
             lo = _s32(self.leaf_meta[leaf_index(x)]) >> 1
             if lo <= depth:
@@ -563,7 +565,7 @@ def _install_inst_family(arena_cls):
                 return self.bvar(bid - 1)
             rel = bid - depth
             if rel < n:
-                s = _s32(buf[start + rel]) if is_buf else substs[n - 1 - rel]
+                s = _s32(buf[rel]) if is_buf else substs[n - 1 - rel]
                 if is_closed:
                     return s
                 return s if all_closed else self.shift(s, depth, 0)
@@ -576,7 +578,7 @@ def _install_inst_family(arena_cls):
             return (hdr >> 4) <= depth
 
         @always_inline
-        def _rec(self, x, sub, buf, start, substs, n, tag, depth, gen, all_closed):
+        def _rec(self, x, sub, buf, substs, n, tag, depth, gen, all_closed):
             if is_single:
                 if is_d0:
                     return self._inst_d0(x, sub, tag)
@@ -585,10 +587,10 @@ def _install_inst_family(arena_cls):
                 return self._inst_oneshot(x, sub, depth, gen, all_closed)
             if is_buf:
                 if is_d0:
-                    return self._inst_multi_buf_d0(x, buf, start, n, tag)
+                    return self._inst_multi_buf_d0(x, buf, n, tag)
                 if is_closed:
-                    return self._inst_multi_buf_closed(x, buf, start, n, tag)
-                return self._inst_multi_buf_oneshot(x, start, n, depth, gen, all_closed)
+                    return self._inst_multi_buf_closed(x, buf, n, tag)
+                return self._inst_multi_buf_oneshot(x, buf, n, depth, gen, all_closed)
             if is_d0:
                 return self._inst_multi_rev_d0(x, substs, n, tag)
             if is_closed:
@@ -596,7 +598,7 @@ def _install_inst_family(arena_cls):
             return self._inst_multi_rev_oneshot(x, substs, n, depth, gen, all_closed)
 
         @always_inline
-        def _rec_body_d1(self, body, sub, buf, start, substs, n, tag, depth, gen, all_closed):
+        def _rec_body_d1(self, body, sub, buf, substs, n, tag, depth, gen, all_closed):
             if is_single:
                 if is_d0:
                     if self.loose_bvar_range(sub) == 0:
@@ -612,28 +614,28 @@ def _install_inst_family(arena_cls):
                 ac = self._inst_all_closed
                 if ac < 0:
                     if is_buf:
-                        ac = 1 if self._buf_all_closed(buf, start, n) else 0
+                        ac = 1 if self._buf_all_closed(buf, n) else 0
                     else:
                         ac = 1 if self._list_all_closed(substs, n) else 0
                     self._inst_all_closed = ac
                 if ac != 0:
                     if is_buf:
-                        return self._inst_multi_buf_closed(body, buf, start, n, tag | 1)
+                        return self._inst_multi_buf_closed(body, buf, n, tag | 1)
                     return self._inst_multi_rev_closed(body, substs, n, tag | 1)
                 if is_buf:
-                    return self._inst_multi_buf_oneshot(body, start, n, 1, tag >> 8, False)
+                    return self._inst_multi_buf_oneshot(body, buf, n, 1, tag >> 8, False)
                 return self._inst_multi_rev_oneshot(body, substs, n, 1, tag >> 8, False)
             d1 = depth + 1
             if is_closed:
                 if d1 < 256:
                     if is_buf:
-                        return self._inst_multi_buf_closed(body, buf, start, n, tag + 1)
+                        return self._inst_multi_buf_closed(body, buf, n, tag + 1)
                     return self._inst_multi_rev_closed(body, substs, n, tag + 1)
                 if is_buf:
-                    return self._inst_multi_buf_oneshot(body, start, n, d1, tag >> 8, True)
+                    return self._inst_multi_buf_oneshot(body, buf, n, d1, tag >> 8, True)
                 return self._inst_multi_rev_oneshot(body, substs, n, d1, tag >> 8, True)
             if is_buf:
-                return self._inst_multi_buf_oneshot(body, start, n, d1, gen, all_closed)
+                return self._inst_multi_buf_oneshot(body, buf, n, d1, gen, all_closed)
             return self._inst_multi_rev_oneshot(body, substs, n, d1, gen, all_closed)
 
         @always_inline
@@ -657,10 +659,10 @@ def _install_inst_family(arena_cls):
                     self._call_memo.set((h << 16) | depth, r)
 
         @always_inline
-        def _non_app_body(self, h, ri, kind, a, b, sub, buf, start, substs, n, tag, depth, gen, all_closed):
+        def _non_app_body(self, h, ri, kind, a, b, sub, buf, substs, n, tag, depth, gen, all_closed):
             if kind == KIND_LAMBDA or kind == KIND_FORALL:
                 if is_leaf(a):
-                    na = _leaf_subst(self, a, sub, buf, start, substs, n, depth, all_closed)
+                    na = _leaf_subst(self, a, sub, buf, substs, n, depth, all_closed)
                 else:
                     ari = rec_index(a)
                     if _is_closed_hdr(_s32(self.recs[ari << 2]), depth):
@@ -671,19 +673,19 @@ def _install_inst_family(arena_cls):
                             if (aentry >> 32) == tag:
                                 na = aentry & _TABLE_SLOT_MASK
                             else:
-                                na = _rec(self, a, sub, buf, start, substs, n, tag, depth, gen, all_closed)
+                                na = _rec(self, a, sub, buf, substs, n, tag, depth, gen, all_closed)
                         else:
                             aentry = self.call_slot[ari] if tag != 0 else 0
                             if tag != 0 and (aentry >> 32) == tag:
                                 na = aentry & _TABLE_SLOT_MASK
                             else:
-                                na = _rec(self, a, sub, buf, start, substs, n, tag, depth, gen, all_closed)
+                                na = _rec(self, a, sub, buf, substs, n, tag, depth, gen, all_closed)
                 d1 = 1 if is_d0 else depth + 1
                 if is_single and is_d0:
                     if self.loose_bvar_range(b) <= 1:
                         nb = b
                     else:
-                        nb = _rec_body_d1(self, b, sub, buf, start, substs, n, tag, depth, gen, all_closed)
+                        nb = _rec_body_d1(self, b, sub, buf, substs, n, tag, depth, gen, all_closed)
                 elif is_leaf(b):
                     blo = _s32(self.leaf_meta[leaf_index(b)]) >> 1
                     if blo <= d1:
@@ -701,7 +703,7 @@ def _install_inst_family(arena_cls):
                         else:
                             brel = bid - d1
                             if brel < n:
-                                bsub = _s32(buf[start + brel]) if is_buf else substs[n - 1 - brel]
+                                bsub = _s32(buf[brel]) if is_buf else substs[n - 1 - brel]
                                 if is_closed:
                                     nb = bsub
                                 elif is_d0:
@@ -713,26 +715,26 @@ def _install_inst_family(arena_cls):
                 elif (_s32(self.recs[rec_index(b) << 2]) >> 4) <= d1:
                     nb = b
                 else:
-                    nb = _rec_body_d1(self, b, sub, buf, start, substs, n, tag, depth, gen, all_closed)
+                    nb = _rec_body_d1(self, b, sub, buf, substs, n, tag, depth, gen, all_closed)
                 if na == a and nb == b:
                     return h
                 return self.cons(kind, na, nb, _s32(self.recs[(ri << 2) + F_INFO]))
             if kind == KIND_PROJ:
-                na = _rec(self, a, sub, buf, start, substs, n, tag, depth, gen, all_closed)
+                na = _rec(self, a, sub, buf, substs, n, tag, depth, gen, all_closed)
                 if na == a:
                     return h
                 return self.cons(KIND_PROJ, na, b, _s32(self.recs[(ri << 2) + F_INFO]))
             assert kind == KIND_LET
             value = self.field_a(b)
             body = self.field_b(b)
-            na = _rec(self, a, sub, buf, start, substs, n, tag, depth, gen, all_closed)
-            nv = _rec(self, value, sub, buf, start, substs, n, tag, depth, gen, all_closed)
+            na = _rec(self, a, sub, buf, substs, n, tag, depth, gen, all_closed)
+            nv = _rec(self, value, sub, buf, substs, n, tag, depth, gen, all_closed)
             d1 = 1 if is_d0 else depth + 1
             if not is_oneshot and self.loose_bvar_range(body) <= d1:
                 nbody = body
             else:
                 nbody = _rec_body_d1(
-                    self, body, sub, buf, start, substs, n, tag, depth, gen, all_closed,
+                    self, body, sub, buf, substs, n, tag, depth, gen, all_closed,
                 )
             if na == a and nv == value and nbody == body:
                 return h
@@ -752,14 +754,14 @@ def _install_inst_family(arena_cls):
                     b = _s32(recs[base + F_B])
                     d = 0 if is_d0 else (tag & 0xFF)
                     r = _non_app_body(
-                        self, h, ri, kind, a, b, sub, None, 0, None, 1,
+                        self, h, ri, kind, a, b, sub, None, None, 1,
                         tag, d, 0, True,
                     )
                     _store_slot(self, ri, h, tag, d, 0, r)
                     return r
             elif is_buf:
                 @dont_inline
-                def _non_app_fn(self, h, start, n, tag):
+                def _non_app_fn(self, h, buf, n, tag):
                     ri = rec_index(h)
                     recs = self.recs
                     base = ri << 2
@@ -768,7 +770,7 @@ def _install_inst_family(arena_cls):
                     b = _s32(recs[base + F_B])
                     d = 0 if is_d0 else (tag & 0xFF)
                     r = _non_app_body(
-                        self, h, ri, kind, a, b, 0, self._spine_buf, start, None, n,
+                        self, h, ri, kind, a, b, 0, buf, None, n,
                         tag, d, 0, True,
                     )
                     _store_slot(self, ri, h, tag, d, 0, r)
@@ -784,7 +786,7 @@ def _install_inst_family(arena_cls):
                     b = _s32(recs[base + F_B])
                     d = 0 if is_d0 else (tag & 0xFF)
                     r = _non_app_body(
-                        self, h, ri, kind, a, b, 0, None, 0, substs, n,
+                        self, h, ri, kind, a, b, 0, None, substs, n,
                         tag, d, 0, True,
                     )
                     _store_slot(self, ri, h, tag, d, 0, r)
@@ -792,11 +794,11 @@ def _install_inst_family(arena_cls):
             non_app_helper = _non_app_fn
 
         @always_inline
-        def _body(self, h, sub, buf, start, substs, n, tag, depth, gen, all_closed):
+        def _body(self, h, sub, buf, substs, n, tag, depth, gen, all_closed):
             if is_closed:
                 depth = tag & 0xFF
             if is_leaf(h):
-                return _leaf_subst(self, h, sub, buf, start, substs, n, depth, all_closed)
+                return _leaf_subst(self, h, sub, buf, substs, n, depth, all_closed)
             ri = rec_index(h)
             recs = self.recs
             base = ri << 2
@@ -837,13 +839,13 @@ def _install_inst_family(arena_cls):
                 if is_single:
                     return non_app_helper(self, h, sub, tag)
                 if is_buf:
-                    return non_app_helper(self, h, start, n, tag)
+                    return non_app_helper(self, h, buf, n, tag)
                 return non_app_helper(self, h, substs, n, tag)
             a = _s32(recs[base + F_A])
             b = _s32(recs[base + F_B])
             if not is_oneshot or kind == KIND_APP:
                 if is_leaf(a):
-                    na = _leaf_subst(self, a, sub, buf, start, substs, n, depth, all_closed)
+                    na = _leaf_subst(self, a, sub, buf, substs, n, depth, all_closed)
                 else:
                     ari = rec_index(a)
                     ahdr = _s32(recs[ari << 2])
@@ -855,20 +857,20 @@ def _install_inst_family(arena_cls):
                             if (aentry >> 32) == tag:
                                 na = aentry & _TABLE_SLOT_MASK
                             else:
-                                na = _rec(self, a, sub, buf, start, substs, n, tag, depth, gen, all_closed)
+                                na = _rec(self, a, sub, buf, substs, n, tag, depth, gen, all_closed)
                         else:
                             aentry = call_slot[ari] if tag != 0 else 0
                             if tag != 0 and (aentry >> 32) == tag:
                                 na = aentry & _TABLE_SLOT_MASK
                             else:
-                                na = _rec(self, a, sub, buf, start, substs, n, tag, depth, gen, all_closed)
+                                na = _rec(self, a, sub, buf, substs, n, tag, depth, gen, all_closed)
                     else:
                         smark = self._subst_top
                         stop = smark
                         cur = a
                         while True:
                             if is_leaf(cur):
-                                na = _leaf_subst(self, cur, sub, buf, start, substs, n, depth, all_closed)
+                                na = _leaf_subst(self, cur, sub, buf, substs, n, depth, all_closed)
                                 break
                             cri = rec_index(cur)
                             chdr = _s32(recs[cri << 2])
@@ -908,7 +910,7 @@ def _install_inst_family(arena_cls):
                                         break
                             if (chdr & _KIND_MASK) != KIND_APP:
                                 self._subst_top = stop
-                                na = _rec(self, cur, sub, buf, start, substs, n, tag, depth, gen, all_closed)
+                                na = _rec(self, cur, sub, buf, substs, n, tag, depth, gen, all_closed)
                                 break
                             if stop == self._subst_cap:
                                 self._grow_subst_stack(stop)
@@ -929,7 +931,7 @@ def _install_inst_family(arena_cls):
                                 recs = self.recs
                                 old_b = _s32(recs[(nri << 2) + F_B])
                             if is_leaf(old_b):
-                                nb2 = _leaf_subst(self, old_b, sub, buf, start, substs, n, depth, all_closed)
+                                nb2 = _leaf_subst(self, old_b, sub, buf, substs, n, depth, all_closed)
                             else:
                                 bri2 = rec_index(old_b)
                                 if _is_closed_hdr(_s32(recs[bri2 << 2]), depth):
@@ -941,14 +943,14 @@ def _install_inst_family(arena_cls):
                                             nb2 = bentry2 & _TABLE_SLOT_MASK
                                         else:
                                             self._subst_top = stop
-                                            nb2 = _rec(self, old_b, sub, buf, start, substs, n, tag, depth, gen, all_closed)
+                                            nb2 = _rec(self, old_b, sub, buf, substs, n, tag, depth, gen, all_closed)
                                     else:
                                         bentry2 = self.call_slot[bri2] if tag != 0 else 0
                                         if tag != 0 and (bentry2 >> 32) == tag:
                                             nb2 = bentry2 & _TABLE_SLOT_MASK
                                         else:
                                             self._subst_top = stop
-                                            nb2 = _rec(self, old_b, sub, buf, start, substs, n, tag, depth, gen, all_closed)
+                                            nb2 = _rec(self, old_b, sub, buf, substs, n, tag, depth, gen, all_closed)
                             if is_oneshot:
                                 na = node if (na == old_a and nb2 == old_b) else self.cons_app(na, nb2)
                                 if tag != 0:
@@ -971,7 +973,7 @@ def _install_inst_family(arena_cls):
                                     self._call_memo.set((rec_id(nri) << 16) | depth, na)
                         self._subst_top = smark
                 if is_leaf(b):
-                    nb = _leaf_subst(self, b, sub, buf, start, substs, n, depth, all_closed)
+                    nb = _leaf_subst(self, b, sub, buf, substs, n, depth, all_closed)
                 else:
                     bri = rec_index(b)
                     if _is_closed_hdr(_s32(self.recs[bri << 2]), depth):
@@ -982,17 +984,17 @@ def _install_inst_family(arena_cls):
                             if (bentry >> 32) == tag:
                                 nb = bentry & _TABLE_SLOT_MASK
                             else:
-                                nb = _rec(self, b, sub, buf, start, substs, n, tag, depth, gen, all_closed)
+                                nb = _rec(self, b, sub, buf, substs, n, tag, depth, gen, all_closed)
                         else:
                             bentry = self.call_slot[bri] if tag != 0 else 0
                             if tag != 0 and (bentry >> 32) == tag:
                                 nb = bentry & _TABLE_SLOT_MASK
                             else:
-                                nb = _rec(self, b, sub, buf, start, substs, n, tag, depth, gen, all_closed)
+                                nb = _rec(self, b, sub, buf, substs, n, tag, depth, gen, all_closed)
                 r = (h if (na == a and nb == b) else self.cons_app(na, nb)) if is_oneshot else self.cons_app(na, nb)
             else:
                 r = _non_app_body(
-                    self, h, ri, kind, a, b, sub, buf, start, substs, n,
+                    self, h, ri, kind, a, b, sub, buf, substs, n,
                     tag, depth, gen, all_closed,
                 )
             _store_slot(self, ri, h, tag, depth, gen, r)
@@ -1001,44 +1003,44 @@ def _install_inst_family(arena_cls):
         if is_single:
             if is_d0:
                 def fn(self, h, sub, tag):
-                    return _body(self, h, sub, None, 0, None, 1, tag, 0, 0, True)
+                    return _body(self, h, sub, None, None, 1, tag, 0, 0, True)
                 fn.__name__ = "_inst_d0"
             elif is_closed:
                 def fn(self, h, sub, tag):
-                    return _body(self, h, sub, None, 0, None, 1, tag, 0, 0, True)
+                    return _body(self, h, sub, None, None, 1, tag, 0, 0, True)
                 fn.__name__ = "_inst_closed"
             else:
                 @dont_inline
                 def fn(self, h, sub, depth, gen, sub_closed):
-                    return _body(self, h, sub, None, 0, None, 1, 0, depth, gen, sub_closed)
+                    return _body(self, h, sub, None, None, 1, 0, depth, gen, sub_closed)
                 fn.__name__ = "_inst_oneshot"
         elif is_buf:
             if is_d0:
-                def fn(self, h, buf, start, n, tag):
-                    return _body(self, h, 0, buf, start, None, n, tag, 0, 0, True)
+                def fn(self, h, buf, n, tag):
+                    return _body(self, h, 0, buf, None, n, tag, 0, 0, True)
                 fn.__name__ = "_inst_multi_buf_d0"
             elif is_closed:
-                def fn(self, h, buf, start, n, tag):
-                    return _body(self, h, 0, buf, start, None, n, tag, 0, 0, True)
+                def fn(self, h, buf, n, tag):
+                    return _body(self, h, 0, buf, None, n, tag, 0, 0, True)
                 fn.__name__ = "_inst_multi_buf_closed"
             else:
                 @dont_inline
-                def fn(self, h, start, n, depth, gen, all_closed):
-                    return _body(self, h, 0, self._spine_buf, start, None, n, 0, depth, gen, all_closed)
+                def fn(self, h, buf, n, depth, gen, all_closed):
+                    return _body(self, h, 0, buf, None, n, 0, depth, gen, all_closed)
                 fn.__name__ = "_inst_multi_buf_oneshot"
         else:
             if is_d0:
                 def fn(self, h, substs, n, tag):
-                    return _body(self, h, 0, None, 0, substs, n, tag, 0, 0, True)
+                    return _body(self, h, 0, None, substs, n, tag, 0, 0, True)
                 fn.__name__ = "_inst_multi_rev_d0"
             elif is_closed:
                 def fn(self, h, substs, n, tag):
-                    return _body(self, h, 0, None, 0, substs, n, tag, 0, 0, True)
+                    return _body(self, h, 0, None, substs, n, tag, 0, 0, True)
                 fn.__name__ = "_inst_multi_rev_closed"
             else:
                 @dont_inline
                 def fn(self, h, substs, n, depth, gen, all_closed):
-                    return _body(self, h, 0, None, 0, substs, n, 0, depth, gen, all_closed)
+                    return _body(self, h, 0, None, substs, n, 0, depth, gen, all_closed)
                 fn.__name__ = "_inst_multi_rev_oneshot"
         if non_app_helper is not None:
             non_app_helper.__name__ = fn.__name__ + "_non_app"

@@ -30,6 +30,8 @@ from rpylean._kernel._ll import (
     M_WHNF,
     _LF_BOOL_ARG0,
     _LF_CTOR,
+    _LF_CTOR_BODY,
+    _LF_CTOR_BODY_KNOWN,
     _LF_DELTA,
     _LF_HINT_OVF,
     _LF_HINT_SHIFT,
@@ -258,25 +260,64 @@ class _DefEqMixin(object):
             return self.def_eq(n1, n2)
         return self._def_eq_core(h1, h2)
 
-    def _is_ctor_body_leaf(self, head):
+    @dont_inline
+    def _is_ctor_body_leaf(self, head, flags):
         """Whether ``head`` (already known `_LF_DELTA`) is a `Definition`
         with a `_CtorBody` (so unfolding it in full inside `_proj_lazy_eq`
         would materialize unused sibling/proof fields instead of letting
-        `try_proj` extract only the projected field lazily)."""
+        `try_proj` extract only the projected field lazily). Caches the
+        answer in `leaf_head_kind` bits 14..15 so subsequent checks are a
+        single bit test."""
         j = leaf_index(head)
         e = self.arena.leaves[j]
-        if not isinstance(e, Const):
-            return False
-        decl = self._leaf_decl(head, e)
-        if decl is None:
-            return False
-        kind = decl.kind
-        if not isinstance(kind, Definition):
-            return False
-        cb = kind._ctor_body
-        if cb is None:
-            cb = init_ctor_body(kind, self.declarations)
-        return cb.m >= 0
+        is_cb = False
+        if isinstance(e, Const):
+            decl = self._leaf_decl(head, e)
+            if decl is not None:
+                kind = decl.kind
+                if isinstance(kind, Definition):
+                    cb = kind._ctor_body
+                    if cb is None:
+                        cb = init_ctor_body(kind, self.declarations)
+                    is_cb = cb.m >= 0
+        self.arena.leaf_head_kind[j] = _u32(
+            flags | _LF_CTOR_BODY_KNOWN | (_LF_CTOR_BODY if is_cb else 0),
+        )
+        return is_cb
+
+    @dont_inline
+    def _proj_lazy_eq_same_const(self, h1, h2, head1, depth):
+        arena = self.arena
+        m1 = arena._spine_top
+        arena.unapp_push(h1)
+        try:
+            n1 = arena._spine_top - m1
+            m2 = arena._spine_top
+            arena.unapp_push(h2)
+            n2 = arena._spine_top - m2
+            if n1 != n2:
+                return False
+            pmask = -1
+            j = n1 - 1
+            k = 0
+            while j >= 0:
+                a1 = arena.spine_arg(m1 + j)
+                a2 = arena.spine_arg(m2 + j)
+                if a1 != a2:
+                    if pmask == -1:
+                        pmask = self._prop_mask_for(head1)
+                    if k < 62 and (pmask & (1 << k)) != 0:
+                        j -= 1
+                        k += 1
+                        continue
+                    if not self._proj_lazy_eq(a1, a2, depth - 1):
+                        return False
+                j -= 1
+                k += 1
+            self._union(h1, h2)
+            return True
+        finally:
+            arena.unapp_pop(m1)
 
     def _proj_lazy_eq(self, h1, h2, depth):
         """Bounded cheap definitional equality check for two projected
@@ -294,48 +335,26 @@ class _DefEqMixin(object):
             head1 = arena.head(h1)
             head2 = arena.head(h2)
             if depth > 0 and self._same_const(head1, head2):
-                m1 = arena._spine_top
-                arena.unapp_push(h1)
-                try:
-                    n1 = arena._spine_top - m1
-                    m2 = arena._spine_top
-                    arena.unapp_push(h2)
-                    n2 = arena._spine_top - m2
-                    if n1 == n2:
-                        all_eq = True
-                        pmask = -1
-                        j = n1 - 1
-                        k = 0
-                        while j >= 0:
-                            a1 = arena.spine_arg(m1 + j)
-                            a2 = arena.spine_arg(m2 + j)
-                            if a1 != a2:
-                                if pmask == -1:
-                                    pmask = self._prop_mask_for(head1)
-                                if k < 62 and (pmask & (1 << k)) != 0:
-                                    j -= 1
-                                    k += 1
-                                    continue
-                                if not self._proj_lazy_eq(a1, a2, depth - 1):
-                                    all_eq = False
-                                    break
-                            j -= 1
-                            k += 1
-                        if all_eq:
-                            self._union(h1, h2)
-                            return True
-                finally:
-                    arena.unapp_pop(m1)
+                if self._proj_lazy_eq_same_const(h1, h2, head1, depth):
+                    return True
             if self._proj_rem <= 0:
                 return False
             f1 = self._leaf_flags(head1)
             f2 = self._leaf_flags(head2)
             d1 = (f1 & _LF_DELTA) != 0
             d2 = (f2 & _LF_DELTA) != 0
-            if d1 and self._is_ctor_body_leaf(head1):
-                d1 = False
-            if d2 and self._is_ctor_body_leaf(head2):
-                d2 = False
+            if d1:
+                if (f1 & _LF_CTOR_BODY_KNOWN) != 0:
+                    if (f1 & _LF_CTOR_BODY) != 0:
+                        d1 = False
+                elif self._is_ctor_body_leaf(head1, f1):
+                    d1 = False
+            if d2:
+                if (f2 & _LF_CTOR_BODY_KNOWN) != 0:
+                    if (f2 & _LF_CTOR_BODY) != 0:
+                        d2 = False
+                elif self._is_ctor_body_leaf(head2, f2):
+                    d2 = False
             if not d1 and not d2:
                 return False
             self._proj_rem -= 1

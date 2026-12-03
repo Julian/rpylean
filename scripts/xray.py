@@ -538,13 +538,13 @@ if orig_ie is not None:
 
 orig_iwl = getattr(ExprArena, "_import_with_levels", None)
 if orig_iwl is not None:
-    def wrap_iwl(self, e, params, clevels, lgen, rdepth):
+    def wrap_iwl(self, e, params, clevels, lgen):
         if e.has_level_param():
             g = e._cache >> 32
             if g == lgen: caches["iwl_lgen_hit"] += 1
             elif g == 0: caches["iwl_lgen_zero"] += 1
             else: caches["iwl_lgen_evict"] += 1
-        return orig_iwl(self, e, params, clevels, lgen, rdepth)
+        return orig_iwl(self, e, params, clevels, lgen)
     ExprArena._import_with_levels = wrap_iwl
 
 orig_tf = getattr(KernelChecker, "_top_fvar", None)
