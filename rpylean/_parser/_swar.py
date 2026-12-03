@@ -1206,82 +1206,75 @@ def _parse_non_app_rc(line, pos, end, target, stop_on_decl):
         if w0 == _W8_APP_0:
             return pos << 1
         w6 = w0 & _MASK48
+        is_binder = 0
+        eidx = -1
+        q = -1
         if w6 == _W6_IE:
             eidx, q = _read_uint_swar(line, pos + 6, end)
             if (eidx >= 0 and q + 22 <= end
                     and _load_u64(line, q) == _W8_LAM_0
                     and _load_u64(line, q + 8) == _W8_LAM_1
                     and _load_u64(line, q + 14) == _W8_LAM_2):
-                bcode, q = _match_binfo_at(line, q + 22, end)
-                if bcode >= 0:
-                    body_eidx, name_idx, type_eidx, q = _match_binder_fields_swar(
-                        line, q, end,
-                    )
-                    if q >= 0:
-                        np = _match_close2_eol(line, q, end)
-                        if np >= 0:
-                            bname = _get_name(names, name_idx)
-                            type_expr = _ref_expr_rc(
-                                exprs, exprs_len, rc_data, type_eidx,
-                            )
-                            body_expr = _ref_expr_rc(
-                                exprs, exprs_len, rc_data, body_eidx,
-                            )
-                            if r_uint(eidx) < r_uint(exprs_len):
-                                assert eidx >= 0
-                                c = rffi.cast(lltype.Signed, rc_data[eidx])
-                                if c != 0:
-                                    exprs[eidx] = objects._mk_lambda_flat(
-                                        bname, bcode, type_expr, body_expr,
-                                        0 if c == 1 else objects._SHARED_BIT,
-                                    )
-                            else:
-                                _reg_lam_slow(
-                                    target, eidx, bname, bcode,
-                                    type_expr, body_expr,
-                                )
-                                exprs = target.exprs
-                                exprs_len = len(exprs)
-                            pos = np
-                            continue
+                q += 22
+                is_binder = 1
         elif w0 == _W8_FORALL_0:
             if (pos + 26 <= end
                     and _load_u64(line, pos + 8) == _W8_FORALL_1
                     and _load_u64(line, pos + 16) == _W8_FORALL_2
                     and _load_u16(line, pos + 24) == _W2_COL_Q):
-                bcode, q = _match_binfo_at(line, pos + 26, end)
-                if bcode >= 0:
-                    body_eidx, name_idx, type_eidx, q = _match_binder_fields_swar(
-                        line, q, end,
-                    )
-                    if q >= 0:
+                q = pos + 26
+                is_binder = 2
+            else:
+                return ~pos
+        if is_binder != 0:
+            bcode, q = _match_binfo_at(line, q, end)
+            if bcode >= 0:
+                body_eidx, name_idx, type_eidx, q = _match_binder_fields_swar(
+                    line, q, end,
+                )
+                if q >= 0:
+                    if is_binder == 1:
+                        np = _match_close2_eol(line, q, end)
+                    else:
                         eidx, np = _match_close_ie_eol_swar(line, q, end)
-                        if np >= 0:
-                            bname = _get_name(names, name_idx)
-                            type_expr = _ref_expr_rc(
-                                exprs, exprs_len, rc_data, type_eidx,
-                            )
-                            body_expr = _ref_expr_rc(
-                                exprs, exprs_len, rc_data, body_eidx,
-                            )
-                            if r_uint(eidx) < r_uint(exprs_len):
-                                assert eidx >= 0
-                                c = rffi.cast(lltype.Signed, rc_data[eidx])
-                                if c != 0:
-                                    exprs[eidx] = objects._mk_forall_flat(
-                                        bname, bcode, type_expr, body_expr,
-                                        0 if c == 1 else objects._SHARED_BIT,
+                    if np >= 0:
+                        bname = _get_name(names, name_idx)
+                        type_expr = _ref_expr_rc(
+                            exprs, exprs_len, rc_data, type_eidx,
+                        )
+                        body_expr = _ref_expr_rc(
+                            exprs, exprs_len, rc_data, body_eidx,
+                        )
+                        if r_uint(eidx) < r_uint(exprs_len):
+                            assert eidx >= 0
+                            c = rffi.cast(lltype.Signed, rc_data[eidx])
+                            if c != 0:
+                                sbit = 0 if c == 1 else objects._SHARED_BIT
+                                if is_binder == 1:
+                                    exprs[eidx] = objects._mk_lambda_flat(
+                                        bname, bcode, type_expr, body_expr, sbit,
                                     )
+                                else:
+                                    exprs[eidx] = objects._mk_forall_flat(
+                                        bname, bcode, type_expr, body_expr, sbit,
+                                    )
+                        else:
+                            if is_binder == 1:
+                                _reg_lam_slow(
+                                    target, eidx, bname, bcode,
+                                    type_expr, body_expr,
+                                )
                             else:
                                 _reg_forall_slow(
                                     target, eidx, bname, bcode,
                                     type_expr, body_expr,
                                 )
-                                exprs = target.exprs
-                                exprs_len = len(exprs)
-                            pos = np
-                            continue
-            return ~pos
+                            exprs = target.exprs
+                            exprs_len = len(exprs)
+                        pos = np
+                        continue
+            if is_binder == 2:
+                return ~pos
         rr = _try_parse_compact_rare(line, pos, end, target)
         if rr >= 0:
             pos = rr >> 1
@@ -1309,50 +1302,51 @@ def _prescan_non_app_raw(line, pos, end, target):
             target.length = rc_len
             return pos
         w6 = w0 & _MASK48
+        is_binder = 0
+        eidx = -1
+        q = -1
         if w6 == _W6_IE:
             eidx, q = _read_uint_swar(line, pos + 6, end)
             if (eidx >= 0 and q + 22 <= end
                     and _load_u64(line, q) == _W8_LAM_0
                     and _load_u64(line, q + 8) == _W8_LAM_1
                     and _load_u64(line, q + 14) == _W8_LAM_2):
-                bcode, q = _match_binfo_at(line, q + 22, end)
-                if bcode >= 0:
-                    body_eidx, name_idx, type_eidx, q = (
-                        _match_binder_fields_prescan_swar(line, q, end)
-                    )
-                    if q >= 0:
-                        np = _match_close2_eol(line, q, end)
-                        if np >= 0:
-                            rc_data, rc_len, rc_cap = _prescan_record2(
-                                target, rc_data, rc_len, rc_cap,
-                                eidx, type_eidx, body_eidx,
-                            )
-                            pos = np
-                            continue
+                q += 22
+                is_binder = 1
         elif w0 == _W8_FORALL_0:
             if (pos + 26 <= end
                     and _load_u64(line, pos + 8) == _W8_FORALL_1
                     and _load_u64(line, pos + 16) == _W8_FORALL_2
                     and _load_u16(line, pos + 24) == _W2_COL_Q):
-                bcode, q = _match_binfo_at(line, pos + 26, end)
-                if bcode >= 0:
-                    body_eidx, name_idx, type_eidx, q = (
-                        _match_binder_fields_prescan_swar(line, q, end)
-                    )
-                    if q >= 0:
-                        eidx, np = _match_close_ie_eol_swar(line, q, end)
-                        if np >= 0:
-                            rc_data, rc_len, rc_cap = _prescan_record2(
-                                target, rc_data, rc_len, rc_cap,
-                                eidx, type_eidx, body_eidx,
-                            )
-                            pos = np
-                            continue
-            target.length = rc_len
-            return ~pos
+                q = pos + 26
+                is_binder = 2
+            else:
+                target.length = rc_len
+                return ~pos
         elif w6 == _W6_IN or w6 == _W6_IL:
             pos = _find_nl(line, pos + 6, end)
             continue
+        if is_binder != 0:
+            bcode, q = _match_binfo_at(line, q, end)
+            if bcode >= 0:
+                body_eidx, name_idx, type_eidx, q = (
+                    _match_binder_fields_prescan_swar(line, q, end)
+                )
+                if q >= 0:
+                    if is_binder == 1:
+                        np = _match_close2_eol(line, q, end)
+                    else:
+                        eidx, np = _match_close_ie_eol_swar(line, q, end)
+                    if np >= 0:
+                        rc_data, rc_len, rc_cap = _prescan_record2(
+                            target, rc_data, rc_len, rc_cap,
+                            eidx, type_eidx, body_eidx,
+                        )
+                        pos = np
+                        continue
+            if is_binder == 2:
+                target.length = rc_len
+                return ~pos
         target.length = rc_len
         np = _try_prescan_compact_rare(line, pos, end, target)
         rc_data = target.data

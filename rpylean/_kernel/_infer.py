@@ -557,6 +557,14 @@ class _InferMixin(object):
         return sort.level
 
     @dont_inline
+    def _def_eq_argcheck_traced(self, domain, arg_type, head, arg_idx):
+        tracer = self.tracer
+        tracer.begin_argcheck()
+        ok = self.def_eq(domain, arg_type)
+        tracer.end_argcheck(self._head_label(head), arg_idx)
+        return ok
+
+    @dont_inline
     def _raise_type_mismatch(self, term, expected, inferred):
         raise TypeMismatch(
             self.declarations, self.export_expr(term), self.export_expr(expected),
@@ -591,7 +599,6 @@ class _InferMixin(object):
 
     def _infer_app(self, h, check, expected=0, exp_start=0, exp_n=0):
         arena = self.arena
-        tracer = self.tracer
         fn = arena.field_a(h)
         if arena.kind(fn) != KIND_APP:
             arg = arena.field_b(h)
@@ -626,12 +633,10 @@ class _InferMixin(object):
             if check:
                 domain = arena.field_a(fn_type)
                 arg_type = self.infer_expected(arg, domain)
-                tracing = tracer.recording
-                if tracing:
-                    tracer.begin_argcheck()
-                ok = self.def_eq(domain, arg_type)
-                if tracing:
-                    tracer.end_argcheck(self._head_label(fn), 0)
+                if self.tracer.recording:
+                    ok = self._def_eq_argcheck_traced(domain, arg_type, fn, 0)
+                else:
+                    ok = self.def_eq(domain, arg_type)
                 if not ok:
                     self._raise_type_mismatch(arg, domain, arg_type)
             body = arena.field_b(fn_type)
@@ -739,7 +744,6 @@ class _InferMixin(object):
         ``self._rem_plen`` and returns the un-instantiated codomain ``fn_type``
         (keeping arguments at 7 registers with zero stack-arg spills)."""
         arena = self.arena
-        tracer = self.tracer
         i = start_i
         while i >= 0:
             arg = arena.spine_arg(mark + i)
@@ -803,12 +807,10 @@ class _InferMixin(object):
                     domain = arena.instantiate_multi_buf(
                         domain, mark + i + 1, plen, 0,
                     )
-            tracing = tracer.recording
-            if tracing:
-                tracer.begin_argcheck()
-            ok = self.def_eq(domain, arg_type)
-            if tracing:
-                tracer.end_argcheck(self._head_label(head), n - 1 - i)
+            if self.tracer.recording:
+                ok = self._def_eq_argcheck_traced(domain, arg_type, head, n - 1 - i)
+            else:
+                ok = self.def_eq(domain, arg_type)
             if not ok:
                 self._raise_type_mismatch(arg, domain, arg_type)
             fn_type = arena.field_b(fn_type)
@@ -853,7 +855,6 @@ class _InferMixin(object):
         when ``fn`` is an unimported `Const` leaf (``leaf_infer[j] == 0``),
         avoiding importing unused binder domains and `KIND_FORALL` records."""
         arena = self.arena
-        tracer = self.tracer
         j = leaf_index(fn)
         decl = self._leaf_decl(fn, e)
         if decl is None:
@@ -888,12 +889,10 @@ class _InferMixin(object):
             else:
                 domain = arena.import_const_expr(e, decl, dom_ast)
         if not matched:
-            tracing = tracer.recording
-            if tracing:
-                tracer.begin_argcheck()
-            ok = self.def_eq(domain, arg_type)
-            if tracing:
-                tracer.end_argcheck(self._head_label(fn), 0)
+            if self.tracer.recording:
+                ok = self._def_eq_argcheck_traced(domain, arg_type, fn, 0)
+            else:
+                ok = self.def_eq(domain, arg_type)
             if not ok:
                 self._raise_type_mismatch(arg, domain, arg_type)
         body_ast = dt.body
@@ -934,7 +933,6 @@ class _InferMixin(object):
         `ast_inst_eq_buf` so matched domains and `KIND_FORALL` records are never
         imported into `ExprArena`."""
         arena = self.arena
-        tracer = self.tracer
         j = leaf_index(head)
         decl = self._leaf_decl(head, e)
         if decl is None:
@@ -1022,12 +1020,10 @@ class _InferMixin(object):
                     domain = arena.import_const_subst_buf(
                         e, decl, dom_ast, mark + i + 1, dom_n,
                     )
-            tracing = tracer.recording
-            if tracing:
-                tracer.begin_argcheck()
-            ok = self.def_eq(domain, arg_type)
-            if tracing:
-                tracer.end_argcheck(self._head_label(head), n - 1 - i)
+            if self.tracer.recording:
+                ok = self._def_eq_argcheck_traced(domain, arg_type, head, n - 1 - i)
+            else:
+                ok = self.def_eq(domain, arg_type)
             if not ok:
                 self._raise_type_mismatch(arg, domain, arg_type)
             cur = cur.body

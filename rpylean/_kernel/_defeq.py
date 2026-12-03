@@ -29,6 +29,7 @@ from rpylean._kernel._ll import (
     KIND_PROJ,
     M_WHNF,
     _LF_BOOL_ARG0,
+    _LF_CLASSIFIED,
     _LF_CTOR,
     _LF_CTOR_BODY,
     _LF_CTOR_BODY_KNOWN,
@@ -37,6 +38,7 @@ from rpylean._kernel._ll import (
     _LF_HINT_SHIFT,
     _LF_ITE,
     _LF_NAT_BINOP,
+    _LF_NAT_SUCC,
     _LF_SHORT_BOOL,
     _grow_u32,
     _s32,
@@ -642,6 +644,122 @@ class _DefEqMixin(object):
         self._cache_failure(h1, h2)
         return False
 
+    @dont_inline
+    def _try_lazy_delta_peel_nat(self, h1, h2):
+        """Peel matching `LitNat` / `Nat.succ` layers inside `_try_lazy_delta`.
+        Returns 1 if equal (`_LD_TRUE`), 2 if peeled (updating `_ld_h1`/`_ld_h2`),
+        or 0 if unchanged."""
+        arena = self.arena
+        has_limits = self.has_limits
+        peeled = False
+        while True:
+            lit1 = arena.litnat_leaf(h1)
+            lit2 = arena.litnat_leaf(h2)
+            if lit1 is not None and lit2 is not None:
+                if lit1.val.eq(lit2.val):
+                    return 1
+                break
+            pred1 = self._nat_succ_pred(h1)
+            if pred1 == 0:
+                break
+            pred2 = self._nat_succ_pred(h2)
+            if pred2 == 0:
+                break
+            if has_limits:
+                self.tick_wall_time()
+            h1 = pred1
+            h2 = pred2
+            peeled = True
+        if not peeled:
+            return 0
+        h1 = self.whnf_core(h1, True)
+        h2 = self.whnf_core(h2, True)
+        if h1 == h2:
+            return 1
+        self._ld_h1 = h1
+        self._ld_h2 = h2
+        return 2
+
+    @dont_inline
+    def _try_lazy_delta_same_const(self, h1, h2, head1, f1):
+        """Compare arguments of two applications sharing the same non-abbrev
+        delta head inside `_try_lazy_delta`, returning True when equal."""
+        arena = self.arena
+        # Short-circuit `Bool.and`/`Bool.or` when the first argument
+        # is already a concrete Bool or boolean combinator, instead of
+        # comparing potentially expensive discarded second arguments.
+        if ((f1 & _LF_SHORT_BOOL) != 0
+                and arena.kind(h1) == KIND_APP
+                and arena.kind(h2) == KIND_APP):
+            fn1 = arena.field_a(h1)
+            fn2 = arena.field_a(h2)
+            if (arena.kind(fn1) == KIND_APP
+                    and arena.kind(fn2) == KIND_APP
+                    and (self._bool_arg0_reducible(fn1)
+                         or self._bool_arg0_reducible(fn2))):
+                return False
+        if ((f1 & _LF_NAT_BINOP) != 0
+                and not self.tracer.recording
+                and not arena.has_fvar(h1)
+                and not arena.has_fvar(h2)):
+            return self._same_nat_binop_eq(h1, h2)
+        m1 = arena._spine_top
+        arena.unapp_push(h1)
+        try:
+            n1 = arena._spine_top - m1
+            m2 = arena._spine_top
+            arena.unapp_push(h2)
+            n2 = arena._spine_top - m2
+            if n1 != n2 or self._failed_before(h1, h2):
+                return False
+            pmask = -1
+            j = n1 - 1
+            k = 0
+            while j >= 0:
+                a1 = arena.spine_arg(m1 + j)
+                a2 = arena.spine_arg(m2 + j)
+                if a1 != a2:
+                    if pmask == -1:
+                        pmask = self._prop_mask_for(head1)
+                    if k < 62 and (pmask & (1 << k)) != 0:
+                        j -= 1
+                        k += 1
+                        continue
+                    if not self.def_eq(a1, a2):
+                        self._cache_failure(h1, h2)
+                        return False
+                elif self.def_eq_hooked:
+                    if not self.def_eq(a1, a2):
+                        self._cache_failure(h1, h2)
+                        return False
+                j -= 1
+                k += 1
+            return True
+        finally:
+            arena.unapp_pop(m1)
+
+    @dont_inline
+    def _try_lazy_delta_step_both(self, new1, new2):
+        c1 = self.whnf_core(new1, True)
+        c2 = self.whnf_core(new2, True)
+        if c1 == c2 or self._def_eq_proj_lazy(c1, c2):
+            return True
+        h1 = self.whnf_core(c1)
+        h2 = self.whnf_core(c2)
+        self._ld_h1 = h1
+        self._ld_h2 = h2
+        return False
+
+    @dont_inline
+    def _try_lazy_delta_step_proj(self, new_h, other_h, is_rhs):
+        c = self.whnf_core(new_h, True)
+        if is_rhs:
+            if self._def_eq_proj_lazy(other_h, c):
+                return 0
+        elif self._def_eq_proj_lazy(c, other_h):
+            return 0
+        return self.whnf_core(c)
+
     def _try_lazy_delta(self, h1, h2):
         arena = self.arena
         has_limits = self.has_limits
@@ -650,47 +768,36 @@ class _DefEqMixin(object):
                 self.tick_wall_time()
             if h1 == h2:
                 return _LD_TRUE
-            peeled = False
-            while True:
-                lit1 = arena.litnat_leaf(h1)
-                lit2 = arena.litnat_leaf(h2)
-                if lit1 is not None and lit2 is not None:
-                    if lit1.val.eq(lit2.val):
-                        return _LD_TRUE
-                    break
-                pred1 = self._nat_succ_pred(h1)
-                if pred1 == 0:
-                    break
-                pred2 = self._nat_succ_pred(h2)
-                if pred2 == 0:
-                    break
-                if has_limits:
-                    self.tick_wall_time()
-                h1 = pred1
-                h2 = pred2
-                peeled = True
-            if peeled:
-                h1 = self.whnf_core(h1, True)
-                h2 = self.whnf_core(h2, True)
-                if h1 == h2:
-                    return _LD_TRUE
-
-            if not arena.has_fvar(h1) and not arena.has_fvar(h2):
-                if arena.kind(h1) == KIND_APP:
-                    reduced = self.try_reduce_nat_cheap(h1)
-                    if reduced != 0:
-                        h1 = reduced
-                        continue
-                if arena.kind(h2) == KIND_APP:
-                    reduced = self.try_reduce_nat_cheap(h2)
-                    if reduced != 0:
-                        h2 = reduced
-                        continue
-
             head1 = arena.head(h1)
             head2 = arena.head(h2)
             f1 = self._leaf_flags(head1)
             f2 = self._leaf_flags(head2)
+            if (((f1 & _LF_NAT_SUCC) != 0 or (is_leaf(h1) and f1 == _LF_CLASSIFIED))
+                    and ((f2 & _LF_NAT_SUCC) != 0 or (is_leaf(h2) and f2 == _LF_CLASSIFIED))):
+                pr = self._try_lazy_delta_peel_nat(h1, h2)
+                if pr == 1:
+                    return _LD_TRUE
+                if pr == 2:
+                    h1 = self._ld_h1
+                    h2 = self._ld_h2
+                    head1 = arena.head(h1)
+                    head2 = arena.head(h2)
+                    f1 = self._leaf_flags(head1)
+                    f2 = self._leaf_flags(head2)
+
+            if ((f1 | f2) & _LF_NAT_BINOP) != 0:
+                if not arena.has_fvar(h1) and not arena.has_fvar(h2):
+                    if (f1 & _LF_NAT_BINOP) != 0 and arena.kind(h1) == KIND_APP:
+                        reduced = self.try_reduce_nat_cheap(h1)
+                        if reduced != 0:
+                            h1 = reduced
+                            continue
+                    if (f2 & _LF_NAT_BINOP) != 0 and arena.kind(h2) == KIND_APP:
+                        reduced = self.try_reduce_nat_cheap(h2)
+                        if reduced != 0:
+                            h2 = reduced
+                            continue
+
             d1 = (f1 & _LF_DELTA) != 0
             d2 = (f2 & _LF_DELTA) != 0
             if not d1 and not d2:
@@ -730,65 +837,8 @@ class _DefEqMixin(object):
                         new2 = self.try_unfold_head(h2)
                     if new1 == 0 and new2 == 0:
                         if hint1 != HINT_ABBREV and self._same_const(head1, head2):
-                            # Short-circuit `Bool.and`/`Bool.or` when the first argument
-                            # is already a concrete Bool or boolean combinator, instead of
-                            # comparing potentially expensive discarded second arguments.
-                            skip_same_head = False
-                            if ((f1 & _LF_SHORT_BOOL) != 0
-                                    and arena.kind(h1) == KIND_APP
-                                    and arena.kind(h2) == KIND_APP):
-                                fn1 = arena.field_a(h1)
-                                fn2 = arena.field_a(h2)
-                                if (arena.kind(fn1) == KIND_APP
-                                        and arena.kind(fn2) == KIND_APP
-                                        and (self._bool_arg0_reducible(fn1)
-                                             or self._bool_arg0_reducible(fn2))):
-                                    skip_same_head = True
-                            if ((f1 & _LF_NAT_BINOP) != 0
-                                    and not self.tracer.recording
-                                    and not arena.has_fvar(h1)
-                                    and not arena.has_fvar(h2)):
-                                if self._same_nat_binop_eq(h1, h2):
-                                    return _LD_TRUE
-                                skip_same_head = True
-                            if not skip_same_head:
-                                m1 = arena._spine_top
-                                arena.unapp_push(h1)
-                                try:
-                                    n1 = arena._spine_top - m1
-                                    m2 = arena._spine_top
-                                    arena.unapp_push(h2)
-                                    n2 = arena._spine_top - m2
-                                    if n1 == n2:
-                                        if not self._failed_before(h1, h2):
-                                            all_eq = True
-                                            pmask = -1
-                                            j = n1 - 1
-                                            k = 0
-                                            while j >= 0:
-                                                a1 = arena.spine_arg(m1 + j)
-                                                a2 = arena.spine_arg(m2 + j)
-                                                if a1 != a2:
-                                                    if pmask == -1:
-                                                        pmask = self._prop_mask_for(head1)
-                                                    if k < 62 and (pmask & (1 << k)) != 0:
-                                                        j -= 1
-                                                        k += 1
-                                                        continue
-                                                    if not self.def_eq(a1, a2):
-                                                        all_eq = False
-                                                        break
-                                                elif self.def_eq_hooked:
-                                                    if not self.def_eq(a1, a2):
-                                                        all_eq = False
-                                                        break
-                                                j -= 1
-                                                k += 1
-                                            if all_eq:
-                                                return _LD_TRUE
-                                            self._cache_failure(h1, h2)
-                                finally:
-                                    arena.unapp_pop(m1)
+                            if self._try_lazy_delta_same_const(h1, h2, head1, f1):
+                                return _LD_TRUE
 
                         # Unfold a regular non-Nat-binop definition before forcing native
                         # Nat reduction on the other side's potentially expensive args
@@ -818,26 +868,22 @@ class _DefEqMixin(object):
                     self._ld_h2 = h2
                     return _LD_UNDEF
             if new1 != 0 and new2 != 0:
-                c1 = self.whnf_core(new1, True)
-                c2 = self.whnf_core(new2, True)
-                if c1 == c2 or self._def_eq_proj_lazy(c1, c2):
+                if self._try_lazy_delta_step_both(new1, new2):
                     return _LD_TRUE
-                h1 = self.whnf_core(c1)
-                h2 = self.whnf_core(c2)
+                h1 = self._ld_h1
+                h2 = self._ld_h2
             elif new1 != 0:
                 if check_proj and arena.kind(head2) == KIND_PROJ:
-                    c1 = self.whnf_core(new1, True)
-                    if self._def_eq_proj_lazy(c1, h2):
+                    h1 = self._try_lazy_delta_step_proj(new1, h2, False)
+                    if h1 == 0:
                         return _LD_TRUE
-                    h1 = self.whnf_core(c1)
                 else:
                     h1 = self.whnf_core(new1)
             else:
                 if check_proj and arena.kind(head1) == KIND_PROJ:
-                    c2 = self.whnf_core(new2, True)
-                    if self._def_eq_proj_lazy(h1, c2):
+                    h2 = self._try_lazy_delta_step_proj(new2, h1, True)
+                    if h2 == 0:
                         return _LD_TRUE
-                    h2 = self.whnf_core(c2)
                 else:
                     h2 = self.whnf_core(new2)
         self._ld_h1 = h1
