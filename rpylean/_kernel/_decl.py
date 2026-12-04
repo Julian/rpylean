@@ -31,6 +31,7 @@ from rpylean.objects import (
     _QUOT_LIFT_NAME,
     _QUOT_MK_NAME,
     _arrow,
+    _trim_fun_binder_cache,
     forall_fvars,
     name_eq,
 )
@@ -224,6 +225,7 @@ def _check_quotient(quot, type, checker):
 
 def check_declaration(decl, checker):
     """Type-check ``decl`` using ``checker``; returns a `CheckError` or ``None``."""
+    _trim_fun_binder_cache()
     if decl.type.loose_bvar_range() > 0:
         raise LooseBoundVariable(decl.type.loose_bvar_range() - 1)
     wk = decl.kind

@@ -224,6 +224,10 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
             try:
                 parser.validate_export_metadata(file)
                 builder.consume(file, hook=runner)
+                if refcount is not None:
+                    builder.clear_refcount()
+                    refcount.free()
+                    refcount = None
                 runner.finish()
             except ExportError as err:
                 if runner.finish():

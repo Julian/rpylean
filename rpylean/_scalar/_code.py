@@ -1401,8 +1401,7 @@ class CodeCache(object):
             if e in memo:
                 continue
             if st == 0:
-                cls = e.__class__
-                if cls is App:
+                if isinstance(e, App):
                     # Flatten the entire spine iteratively.
                     cur = e
                     rev_args = []
@@ -1418,15 +1417,13 @@ class CodeCache(object):
                         if a not in memo:
                             stack_expr.append(a)
                             stack_state.append(0)
-                elif cls is Lambda:
-                    assert isinstance(e, Lambda)
+                elif isinstance(e, Lambda):
                     stack_expr.append(e)
                     stack_state.append(1)
                     if e.body not in memo:
                         stack_expr.append(e.body)
                         stack_state.append(0)
-                elif cls is Let:
-                    assert isinstance(e, Let)
+                elif isinstance(e, Let):
                     stack_expr.append(e)
                     stack_state.append(1)
                     if e.value not in memo:
@@ -1435,8 +1432,7 @@ class CodeCache(object):
                     if e.body not in memo:
                         stack_expr.append(e.body)
                         stack_state.append(0)
-                elif cls is Proj:
-                    assert isinstance(e, Proj)
+                elif isinstance(e, Proj):
                     stack_expr.append(e)
                     stack_state.append(1)
                     if e.struct_expr not in memo:
@@ -1445,8 +1441,7 @@ class CodeCache(object):
                 else:
                     memo[e] = self._compile_leaf(e, level_subst)
             else:
-                cls = e.__class__
-                if cls is App:
+                if isinstance(e, App):
                     cur = e
                     rev_args = []
                     while isinstance(cur, App):
@@ -1477,17 +1472,14 @@ class CodeCache(object):
                         memo[e] = _wrap_closed(
                             node, e.loose_bvar_range() == 0 and not e.has_fvar(),
                         )
-                elif cls is Lambda:
-                    assert isinstance(e, Lambda)
+                elif isinstance(e, Lambda):
                     memo[e] = _mk_lam(memo[e.body])
-                elif cls is Let:
-                    assert isinstance(e, Let)
+                elif isinstance(e, Let):
                     node = CLet(memo[e.value], memo[e.body])
                     memo[e] = _wrap_closed(
                         node, e.loose_bvar_range() == 0 and not e.has_fvar(),
                     )
-                elif cls is Proj:
-                    assert isinstance(e, Proj)
+                elif isinstance(e, Proj):
                     if e.field_index < 0:
                         raise _EvalBail()
                     sid = self._intern_id(self._induct_ids, e.struct_name)

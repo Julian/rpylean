@@ -5,6 +5,7 @@ Declaration lookup, demand-loading resolver, and visibility helpers.
 from rpython.rlib.jit import dont_look_inside, elidable
 
 from rpylean.exceptions import UnknownDeclaration
+from rpylean.objects import StrName
 
 
 def get_decl(declarations, name):
@@ -12,18 +13,23 @@ def get_decl(declarations, name):
     Look up a declaration by name.
 
     This is a hot path during type checking — called for every constant.
-    The name-side inline cache (`Name._decl_dict` / `_decl_cached`)
-    answers repeat lookups with two field reads instead of a dict probe.
+    The `StrName`-side inline cache (`_decl_dict` / `_decl_cached`) answers
+    repeat lookups with two field reads instead of a dict probe.
     """
-    if name._decl_dict is declarations:
-        return name._decl_cached
+    if isinstance(name, StrName):
+        if name._decl_dict is declarations:
+            return name._decl_cached
+        try:
+            decl = _get_decl(declarations, name)
+        except KeyError:
+            decl = _demand_decl(declarations, name)
+        name._decl_dict = declarations
+        name._decl_cached = decl
+        return decl
     try:
-        decl = _get_decl(declarations, name)
+        return _get_decl(declarations, name)
     except KeyError:
-        decl = _demand_decl(declarations, name)
-    name._decl_dict = declarations
-    name._decl_cached = decl
-    return decl
+        return _demand_decl(declarations, name)
 
 
 @elidable

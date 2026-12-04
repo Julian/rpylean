@@ -329,7 +329,7 @@ def _shifted_syntactic_eq(e1, shift, e2, depth):
             if not syntactic_eq(a, b):
                 return False
             continue
-        if a.__class__ is not b.__class__:
+        if a.__class__ is not b.__class__ and not a._same_kind_cross(b):
             return False
         if isinstance(a, BVar):
             assert isinstance(b, BVar)

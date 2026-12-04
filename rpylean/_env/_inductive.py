@@ -319,7 +319,7 @@ def _alpha_eq_memo(a, b, memo):
         if a is b:
             ok = True
             break
-        if a.__class__ is not b.__class__:
+        if a.__class__ is not b.__class__ and not a._same_kind_cross(b):
             return False
         if gen > 0:
             c = a._cache

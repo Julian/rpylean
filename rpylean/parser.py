@@ -132,8 +132,9 @@ class EnvironmentBuilder(object):
         self._refcount = RefCountTable(4096)
 
     def clear_refcount(self):
-        """Detach any attached `RefCountTable` (caller frees the table)."""
+        """Detach any attached `RefCountTable` and drop the temporary expr pool."""
         self._refcount = None
+        self.exprs = []
 
     def set_refcount(self, counts):
         """Attach pre-scanned reference counts and pre-size the expr/name pools."""

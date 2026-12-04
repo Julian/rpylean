@@ -18,12 +18,14 @@ from rpylean._objects._levels import (
 )
 from rpylean._objects._names import (
     Name,
+    StrName,
     _COW_FLAG,
     _Item,
     _attach_methods,
     _mix1,
     _next_cache_gen,
     _next_uid,
+    name_dict,
     name_eq,
     syntactic_eq,
 )
@@ -50,6 +52,7 @@ def _freeze_levels(levels):
 _CONST_CACHE_SIZE = 1 << 16
 _CONST_CACHE_MASK = _CONST_CACHE_SIZE - 1
 _CONST_CACHE = [None] * _CONST_CACHE_SIZE
+_NON_STR_EMPTY_CONST = name_dict()
 _INTERN_SORT = {}        # int -> list[Sort]
 
 
@@ -201,11 +204,11 @@ def _mk_app(fn, arg):
 
 
 def _mk_lambda(binder, body):
-    return Lambda(binder, body)
+    return _BoundLambda(binder, body)
 
 
 def _mk_forall(binder, body):
-    return ForAll(binder, body)
+    return _BoundForAll(binder, body)
 
 
 _LP_BIT = 1 << 62
@@ -227,14 +230,14 @@ _NON_STYLE_UPPER_MASK = _LOOSE_SHIFTED_MASK | (1 << 32) | _LP_BIT
 @always_inline
 def _mk_lambda_flat(name, style, btype, body, shared_bit=_SHARED_BIT):
     e = instantiate(Lambda)
-    e._init_flat(name, btype, body, style, None, shared_bit)
+    e._init_flat(name, btype, body, style, shared_bit)
     return e
 
 
 @always_inline
 def _mk_forall_flat(name, style, btype, body, shared_bit=_SHARED_BIT):
     e = instantiate(ForAll)
-    e._init_flat(name, btype, body, style, None, shared_bit)
+    e._init_flat(name, btype, body, style, shared_bit)
     return e
 
 
@@ -925,10 +928,16 @@ class _NameExprMethods(object):
 
     def const_empty(self):
         """Construct the cached universe-monomorphic constant for this name."""
-        c = self._empty_const
+        if isinstance(self, StrName):
+            c = self._empty_const
+            if c is None:
+                c = Const(name=self, levels=_EMPTY_LEVELS)
+                self._empty_const = c
+            return c
+        c = _NON_STR_EMPTY_CONST.get(self, None)
         if c is None:
             c = Const(name=self, levels=_EMPTY_LEVELS)
-            self._empty_const = c
+            _NON_STR_EMPTY_CONST[self] = c
         return c
 
     @unroll_safe
@@ -1224,7 +1233,7 @@ class Proj(Expr):
 
 # Used to abstract over ForAll and Lambda (which are often handled the same way)
 class FunBase(Expr):
-    _attrs_ = ['name', 'type', 'body', '_binder']
+    _attrs_ = ['name', 'type', 'body']
     _immutable_fields_ = ['name', 'type', 'body']
 
     # Subclasses set this to a distinct tag so structurally-equal
@@ -1237,16 +1246,15 @@ class FunBase(Expr):
             assert body is not None
             assert isinstance(binder, Binder)
         self._init_flat(
-            binder.name, binder.type, body, binder._pos_style & 3, binder,
+            binder.name, binder.type, body, binder._pos_style & 3,
         )
 
     @always_inline
-    def _init_flat(self, name, btype, body, style, binder, shared_bit=_SHARED_BIT):
+    def _init_flat(self, name, btype, body, style, shared_bit=_SHARED_BIT):
         self._cache = 0
         self.name = name
         self.type = btype
         self.body = body
-        self._binder = binder
         tp = btype._packed
         bp = body._packed
         body_range = ((bp >> 33) & _LOOSE_MASK) - 1
@@ -1277,22 +1285,11 @@ class FunBase(Expr):
         return self.binder_style() == _BINDER_INSTANCE
 
     def get_binder(self):
-        b = self._binder
+        b = _FUN_BINDER_CACHE.get(self, None)
         if b is None:
             b = Binder(self.name, self.type, style=self.binder_style())
-            self._binder = b
+            _FUN_BINDER_CACHE[self] = b
         return b
-
-    @not_rpython
-    def __eq__(self, other):
-        if self.__class__ is not other.__class__:
-            return NotImplemented
-        return (
-            self.binder_style() == other.binder_style()
-            and self.name == other.name
-            and self.type == other.type
-            and self.body == other.body
-        )
 
     def _rebuild(self, new_type, new_body):
         raise NotImplementedError
@@ -1338,6 +1335,20 @@ class ForAll(FunBase):
 
     _hash_tag = 0xF0A1
 
+    @not_rpython
+    def __eq__(self, other):
+        if not isinstance(other, ForAll):
+            return NotImplemented
+        return (
+            self.binder_style() == other.binder_style()
+            and self.name == other.name
+            and self.type == other.type
+            and self.body == other.body
+        )
+
+    def _same_kind_cross(self, other):
+        return isinstance(other, ForAll)
+
     def accept(self, visitor):
         visitor.visit_forall(self)
 
@@ -1345,16 +1356,47 @@ class ForAll(FunBase):
         return self
 
     def _rebuild(self, new_type, new_body):
-        b = self._binder
-        if b is not None:
-            new_b = b if new_type is self.type else b.with_type(new_type)
-            return _mk_forall(new_b, new_body)
         return _mk_forall_flat(self.name, self.binder_style(), new_type, new_body)
+
+
+class _BoundForAll(ForAll):
+    """`ForAll` constructed with an explicit `Binder` whose object identity
+    must survive `get_binder()` (for pretty-printer error marks and tests)."""
+
+    _attrs_ = ['_binder']
+    _immutable_fields_ = ['_binder']
+
+    def __init__(self, binder, body):
+        ForAll.__init__(self, binder, body)
+        self._binder = binder
+
+    def get_binder(self):
+        return self._binder
+
+    def _rebuild(self, new_type, new_body):
+        b = self._binder
+        new_b = b if new_type is self.type else b.with_type(new_type)
+        return _BoundForAll(new_b, new_body)
+
 
 class Lambda(FunBase):
     _attrs_ = []
 
     _hash_tag = 0x1A3B
+
+    @not_rpython
+    def __eq__(self, other):
+        if not isinstance(other, Lambda):
+            return NotImplemented
+        return (
+            self.binder_style() == other.binder_style()
+            and self.name == other.name
+            and self.type == other.type
+            and self.body == other.body
+        )
+
+    def _same_kind_cross(self, other):
+        return isinstance(other, Lambda)
 
     def accept(self, visitor):
         visitor.visit_lambda(self)
@@ -1363,11 +1405,27 @@ class Lambda(FunBase):
         return self
 
     def _rebuild(self, new_type, new_body):
-        b = self._binder
-        if b is not None:
-            new_b = b if new_type is self.type else b.with_type(new_type)
-            return _mk_lambda(new_b, new_body)
         return _mk_lambda_flat(self.name, self.binder_style(), new_type, new_body)
+
+
+class _BoundLambda(Lambda):
+    """`Lambda` constructed with an explicit `Binder` whose object identity
+    must survive `get_binder()` (for pretty-printer error marks and tests)."""
+
+    _attrs_ = ['_binder']
+    _immutable_fields_ = ['_binder']
+
+    def __init__(self, binder, body):
+        Lambda.__init__(self, binder, body)
+        self._binder = binder
+
+    def get_binder(self):
+        return self._binder
+
+    def _rebuild(self, new_type, new_body):
+        b = self._binder
+        new_b = b if new_type is self.type else b.with_type(new_type)
+        return _BoundLambda(new_b, new_body)
 
 class Let(Expr):
     _attrs_ = ['name', 'type', 'value', 'body']
@@ -1533,6 +1591,28 @@ def _expr_id_hash(e):
 def expr_id_dict():
     """A fresh empty identity-keyed `r_dict` for `Expr` DAG memos."""
     return r_dict(_expr_is, _expr_id_hash)
+
+
+def _fun_is(a, b):
+    return a is b
+
+
+def _fun_id_hash(e):
+    return e.hash()
+
+
+#: Side-table caching materialized `Binder`s for plain 48-byte `ForAll`/`Lambda`
+#: nodes (used only on cold inductive/recursor/error/trace paths) so repeated
+#: `get_binder()` calls return the same `Binder` identity without adding a field
+#: to every `FunBase` instance. Uses `_fun_is`/`_fun_id_hash` so it never
+#: writes GC identity-hash flags onto COW-shared parent pages.
+_FUN_BINDER_CACHE = r_dict(_fun_is, _fun_id_hash)
+
+
+def _trim_fun_binder_cache():
+    """Bound `_FUN_BINDER_CACHE` memory between top-level declaration checks."""
+    if len(_FUN_BINDER_CACHE) > 4096:
+        _FUN_BINDER_CACHE.clear()
 
 
 def _canonical_const(const):

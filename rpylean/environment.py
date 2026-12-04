@@ -33,6 +33,7 @@ from rpylean.objects import (
     Constructor,
     Inductive,
     Name,
+    StrName,
     _COW_FLAG,
     name_dict,
 )
@@ -226,9 +227,12 @@ class Environment(object):
         """
         env_decls = self.declarations
         dname = decl.name
-        cached_dict = dname._decl_dict
-        if cached_dict is not None:
-            if cached_dict is env_decls or dname in env_decls:
+        if isinstance(dname, StrName):
+            cached_dict = dname._decl_dict
+            if cached_dict is not None:
+                if cached_dict is env_decls or dname in env_decls:
+                    raise AlreadyDeclared(dname, env_decls)
+            elif dname in env_decls:
                 raise AlreadyDeclared(dname, env_decls)
         elif dname in env_decls:
             raise AlreadyDeclared(dname, env_decls)
@@ -236,8 +240,9 @@ class Environment(object):
         if ordered:
             self._place(decl, group)
         env_decls[dname] = decl
-        dname._decl_dict = env_decls
-        dname._decl_cached = decl
+        if isinstance(dname, StrName):
+            dname._decl_dict = env_decls
+            dname._decl_cached = decl
 
     def _place(self, decl, group):
         index = len(self.declarations)

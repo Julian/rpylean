@@ -3,6 +3,7 @@ Core Lean `Name` representation, global hash-consed name tables, base
 `_Item` class, safety/cache-generation/COW flags, and `syntactic_eq`.
 """
 
+from rpython.rlib.debug import make_sure_not_resized
 from rpython.rlib.jit import elidable
 from rpython.rlib.objectmodel import (
     always_inline, compute_hash, dont_inline, not_rpython, specialize,
@@ -111,6 +112,9 @@ class _Item(object):
         """Whether this item is a leaf (constant, level parameter) with the given name."""
         return False
 
+    def _same_kind_cross(self, other):
+        return False
+
 
 @always_inline
 def name_eq(name, other):
@@ -160,6 +164,9 @@ def name_dict():
 # Kept tiny so the JIT inlines them.
 
 _HASH_MASK = 0x7FFFFFFF
+_NAME_INTERNAL_BIT = 1 << 31
+_NAME_PRIVATE_BIT = 1 << 32
+_NAME_FLAG_MASK = _NAME_INTERNAL_BIT | _NAME_PRIVATE_BIT
 
 
 # The `* 1000003 ^` mixing step is CPython's tuple-hash primitive,
@@ -198,7 +205,7 @@ def syntactic_eq(expr1, expr2):
     """
     if expr1 is expr2:
         return True
-    if expr1.__class__ is not expr2.__class__:
+    if expr1.__class__ is not expr2.__class__ and not expr1._same_kind_cross(expr2):
         return False
     return expr1.syntactic_eq(expr2)
 
@@ -222,7 +229,9 @@ class _OpenNameTable(object):
     _attrs_ = ['indexes', 'mask']
 
     def __init__(self, initial_cap):
-        self.indexes = [0] * initial_cap
+        indexes = [0] * initial_cap
+        make_sure_not_resized(indexes)
+        self.indexes = indexes
         self.mask = initial_cap - 1
 
     @dont_inline
@@ -231,6 +240,7 @@ class _OpenNameTable(object):
         new_cap = (self.mask + 1) * 2
         new_mask = new_cap - 1
         ni = [0] * new_cap
+        make_sure_not_resized(ni)
         for v in old:
             if v != 0:
                 h = v >> 32
@@ -293,7 +303,7 @@ def _next_uid():
 
 def _mk_str_name(parent, suffix):
     assert isinstance(parent, Name)
-    h = ((parent._hash * 1000003) ^ compute_hash(suffix)) & 0x7FFFFFFF
+    h = (((parent._packed & _HASH_MASK) * 1000003) ^ compute_hash(suffix)) & _HASH_MASK
     table = _STR_NAME_TABLE
     indexes = table.indexes
     entries = table.entries
@@ -319,7 +329,7 @@ def _mk_num_name_int(parent, idx):
     assert isinstance(parent, Name)
     assert idx >= 0
     ih = ((idx * 1000003) ^ (idx >> 16)) ^ 0x5A5A5A5A
-    h = ((parent._hash * 1000003) ^ ih) & 0x7FFFFFFF
+    h = (((parent._packed & _HASH_MASK) * 1000003) ^ ih) & _HASH_MASK
     table = _NUM_NAME_TABLE
     indexes = table.indexes
     entries = table.entries
@@ -350,7 +360,7 @@ def _mk_num_name(parent, idx):
     if iv >= 0:
         return _mk_num_name_int(parent, iv)
     ih = idx.hash() ^ 0x5A5A5A5A
-    h = ((parent._hash * 1000003) ^ ih) & 0x7FFFFFFF
+    h = (((parent._packed & _HASH_MASK) * 1000003) ^ ih) & _HASH_MASK
     table = _NUM_NAME_TABLE
     indexes = table.indexes
     entries = table.entries
@@ -391,25 +401,16 @@ class Name(_Item):
     construct it directly).
     """
 
-    _attrs_ = [
-        '_empty_const', 'parent', '_hash',
-        'is_internal', 'is_private',
-        '_decl_dict', '_decl_cached',
-    ]
-    _immutable_fields_ = ['parent', '_hash', 'is_internal', 'is_private']
+    _attrs_ = ['parent', '_packed']
+    _immutable_fields_ = ['parent', '_packed']
 
-    def __init__(self):
-        # Lazy cache for `const()` with no universe levels.
-        self._empty_const = None
-        # Inline cache for `get_decl`: the declarations dict this name
-        # was last resolved in, and the declaration it resolved to.
-        # Names are interned, so this turns the hot Name-keyed dict
-        # probe into two field reads. Sound for
-        # the same reason `_get_decl` may be `@elidable`: a registered
-        # binding is never replaced (`AlreadyDeclared`), and the dict
-        # identity check keeps distinct environments apart.
-        self._decl_dict = None
-        self._decl_cached = None
+    @property
+    def is_internal(self):
+        return (self._packed & _NAME_INTERNAL_BIT) != 0
+
+    @property
+    def is_private(self):
+        return (self._packed & _NAME_PRIVATE_BIT) != 0
 
     @staticmethod
     def simple(part):
@@ -468,7 +469,7 @@ class Name(_Item):
 
     @elidable
     def hash(self):
-        return self._hash
+        return self._packed & _HASH_MASK
 
     @not_rpython
     def __hash__(self):
@@ -568,11 +569,8 @@ class _AnonymousName(Name):
     _attrs_ = []
 
     def __init__(self):
-        Name.__init__(self)
         self.parent = self
-        self._hash = 0x345678
-        self.is_internal = False
-        self.is_private = False
+        self._packed = 0x345678
 
     def is_anonymous(self):
         return True
@@ -589,19 +587,23 @@ class _AnonymousName(Name):
 class StrName(Name):
     """Lean's ``Name.str p s``: a string-suffixed name nested in ``p``."""
 
-    _attrs_ = ['suffix']
+    _attrs_ = ['suffix', '_empty_const', '_decl_dict', '_decl_cached']
     _immutable_fields_ = ['suffix']
 
     def __init__(self, parent, suffix, h):
-        Name.__init__(self)
         self.parent = parent
         self.suffix = suffix
-        self._hash = h
-        self.is_internal = (
-            parent.is_internal
-            or (len(suffix) > 0 and suffix[0] == "_")
-        )
-        self.is_private = parent.is_private or suffix == "_private"
+        flags = parent._packed & _NAME_FLAG_MASK
+        if len(suffix) > 0 and suffix[0] == "_":
+            flags |= _NAME_INTERNAL_BIT
+            if suffix == "_private":
+                flags |= _NAME_PRIVATE_BIT
+        self._packed = h | flags
+        # Lazy cache for `const()` with no universe levels, plus inline cache
+        # for `get_decl` (kept on `StrName` only so `NumName` stays 32B/1-ptr).
+        self._empty_const = None
+        self._decl_dict = None
+        self._decl_cached = None
 
     def has_macro_scopes(self):
         # Lean: `.str _ s => s == "_hyg"`
@@ -633,14 +635,11 @@ class NumName(Name):
     _immutable_fields_ = ['_small_idx']
 
     def __init__(self, parent, small_idx, h):
-        Name.__init__(self)
         self.parent = parent
         self._small_idx = small_idx
-        self._hash = h
         # Lean's `isInternal` / private-name checks: num parts don't
         # trigger themselves but they don't block parent propagation.
-        self.is_internal = parent.is_internal
-        self.is_private = parent.is_private
+        self._packed = h | (parent._packed & _NAME_FLAG_MASK)
 
     def has_macro_scopes(self):
         # Lean: `.num n _ => hasMacroScopes n`

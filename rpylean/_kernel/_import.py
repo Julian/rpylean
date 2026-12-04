@@ -27,6 +27,8 @@ from rpylean.objects import (
     Sort,
     _LP_BIT,
     _SHARED_BIT,
+    _mk_forall,
+    _mk_lambda,
     _next_cache_gen,
     expr_id_dict,
     syntactic_eq,
@@ -550,9 +552,9 @@ class _ImportMixin(object):
             )
             body = self.export_expr(self.field_b(h))
             if kind == KIND_LAMBDA:
-                e = Lambda(binder, body)
+                e = _mk_lambda(binder, body)
             else:
-                e = ForAll(binder, body)
+                e = _mk_forall(binder, body)
         elif kind == KIND_PROJ:
             e = Proj(
                 self.name_of(h), self.proj_index(h),
