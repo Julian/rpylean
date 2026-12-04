@@ -34,6 +34,22 @@ from rpylean._rlib.rutf8 import decode_codepoints
 
 
 _EMPTY_LEVELS = []         # shared empty list[Level] for monomorphic Const
+_LEVEL_PAIR_SIZE = 1 << 12
+_LEVEL_PAIR_MASK = _LEVEL_PAIR_SIZE - 1
+_LEVEL_PAIR_CACHE = [None] * _LEVEL_PAIR_SIZE
+
+
+def _level_pair(l0, l1):
+    """Return a shared fixed-size 2-element `list[Level]` for `(l0, l1)`."""
+    h = (l0.hash() * 1000003) ^ l1.hash()
+    slot = (h ^ (h >> 12)) & _LEVEL_PAIR_MASK
+    pair = _LEVEL_PAIR_CACHE[slot]
+    if pair is not None and pair[0] is l0 and pair[1] is l1:
+        return pair
+    pair = [l0, l1]
+    make_sure_not_resized(pair)
+    _LEVEL_PAIR_CACHE[slot] = pair
+    return pair
 
 
 def _freeze_levels(levels):
@@ -42,6 +58,10 @@ def _freeze_levels(levels):
     n = len(levels)
     if n == 0:
         return _EMPTY_LEVELS
+    if n == 1:
+        return levels[0]._singleton_list
+    if n == 2:
+        return _level_pair(levels[0], levels[1])
     out = [LEVEL_ZERO] * n
     i = 0
     while i < n:
@@ -135,6 +155,11 @@ def _mk_sort(level):
 
 def _mk_const(name, levels):
     assert isinstance(name, Name)
+    n = len(levels)
+    if n == 1:
+        return _mk_const1(name, levels[0])
+    if n == 2:
+        return _mk_const2(name, levels[0], levels[1])
     h = name.hash()
     for lvl in levels:
         assert isinstance(lvl, Level)
@@ -143,9 +168,9 @@ def _mk_const(name, levels):
     existing = _CONST_CACHE[slot]
     if existing is not None and existing.name is name:
         el = existing.levels
-        if len(el) == len(levels):
+        if len(el) == n:
             match = True
-            for i in range(len(levels)):
+            for i in range(n):
                 if el[i] is not levels[i]:
                     match = False
                     break
@@ -164,9 +189,15 @@ def _mk_const1(name, l0):
     existing = _CONST_CACHE[slot]
     if existing is not None and existing.name is name:
         el = existing.levels
-        if len(el) == 1 and el[0] is l0:
+        if el is l0._singleton_list or (len(el) == 1 and el[0] is l0):
             return existing
-    e = Const(name=name, levels=[l0])
+    e = instantiate(Const)
+    e.name = name
+    e.levels = l0._singleton_list
+    lp = _LP_BIT if l0.has_param else 0
+    canon = _CANON_BIT if l0._normal is l0 else 0
+    e._packed = (((h * 1000003) ^ 0xC057) & 0xFFFFFFFF) | lp | canon
+    e._cache = 0
     _CONST_CACHE[slot] = e
     return e
 
@@ -182,7 +213,13 @@ def _mk_const2(name, l0, l1):
         el = existing.levels
         if len(el) == 2 and el[0] is l0 and el[1] is l1:
             return existing
-    e = Const(name=name, levels=[l0, l1])
+    e = instantiate(Const)
+    e.name = name
+    e.levels = _level_pair(l0, l1)
+    lp = _LP_BIT if (l0.has_param or l1.has_param) else 0
+    canon = _CANON_BIT if (l0._normal is l0 and l1._normal is l1) else 0
+    e._packed = (((h * 1000003) ^ 0xC057) & 0xFFFFFFFF) | lp | canon
+    e._cache = 0
     _CONST_CACHE[slot] = e
     return e
 
@@ -871,14 +908,28 @@ class Const(Expr):
     @unroll_safe
     def subst_levels(self, substs):
         levels = self.levels
-        if not levels:
+        n = len(levels)
+        if n == 0:
             return self
+        if n == 1:
+            l0 = levels[0]
+            nl0 = l0.subst_levels(substs)
+            if nl0 is l0:
+                return self
+            return _mk_const1(self.name, nl0)
+        if n == 2:
+            l0 = levels[0]
+            l1 = levels[1]
+            nl0 = l0.subst_levels(substs)
+            nl1 = l1.subst_levels(substs)
+            if nl0 is l0 and nl1 is l1:
+                return self
+            return _mk_const2(self.name, nl0, nl1)
         new_levels = None
-        for i in range(len(levels)):
+        for i in range(n):
             new_level = levels[i].subst_levels(substs)
             if new_level is not levels[i]:
                 if new_levels is None:
-                    n = len(levels)
                     new_levels = [LEVEL_ZERO] * n
                     j = 0
                     while j < n:

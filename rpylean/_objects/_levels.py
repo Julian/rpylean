@@ -3,6 +3,7 @@ Lean universe `Level` hierarchy, normalization, inequality (`leq`),
 and global level interning tables.
 """
 
+from rpython.rlib.debug import make_sure_not_resized
 from rpython.rlib.jit import elidable
 from rpython.rlib.objectmodel import dont_inline
 from rpython.rtyper.lltypesystem import rffi
@@ -134,9 +135,11 @@ def _leq(fn):
 class Level(_Item):
     _attrs_ = [
         '_hash', '_normal', '_sort_cache', '_succ_cache', '_param_name',
-        'has_param', '_subst_tag',
+        '_singleton_list', 'has_param', '_subst_tag',
     ]
-    _immutable_fields_ = ['_hash', '_param_name', 'has_param', '_subst_tag']
+    _immutable_fields_ = [
+        '_hash', '_param_name', '_singleton_list', 'has_param', '_subst_tag',
+    ]
 
     #: The normal form, once computed (levels are immutable and
     #: interned, so it never changes).
@@ -149,6 +152,11 @@ class Level(_Item):
     _param_name = None
     #: Whether `LevelSucc(self)` is already in normal form when `self` is.
     _normal_under_succ = True
+
+    def _init_singleton(self):
+        lst = [self]
+        make_sure_not_resized(lst)
+        self._singleton_list = lst
 
     def check_params(self, allowed):
         """Return the first `LevelParam` name not in ``allowed``, or None."""
@@ -327,6 +335,7 @@ class LevelZero(Level):
         self.has_param = False
         self._subst_tag = _LVL_CLOSED
         self._normal = self
+        self._init_singleton()
 
     def __repr__(self):
         return "<Level 0>"
@@ -384,6 +393,7 @@ class LevelSucc(Level):
         self._hash = ((parent.hash() * 1000003) ^ 0x53C7) & 0xFFFFFFFF
         if parent._normal is parent and parent._normal_under_succ:
             self._normal = self
+        self._init_singleton()
 
     def check_params(self, allowed):
         if not self.has_param:
@@ -466,6 +476,7 @@ class LevelMax(Level):
         self._subst_tag = _LVL_COMPLEX if hp else _LVL_CLOSED
         h = (lhs.hash() * 1000003) ^ rhs.hash()
         self._hash = ((h * 1000003) ^ 0x6D4A) & 0xFFFFFFFF
+        self._init_singleton()
 
     def check_params(self, allowed):
         if not self.has_param:
@@ -607,6 +618,7 @@ class LevelIMax(Level):
         self._subst_tag = _LVL_COMPLEX if hp else _LVL_CLOSED
         h = (lhs.hash() * 1000003) ^ rhs.hash()
         self._hash = ((h * 1000003) ^ 0x694D) & 0xFFFFFFFF
+        self._init_singleton()
 
     def check_params(self, allowed):
         if not self.has_param:
@@ -704,6 +716,7 @@ class LevelParam(Level):
         self._subst_tag = _LVL_PARAM
         self._hash = ((name.hash() * 1000003) ^ 0x5041) & 0xFFFFFFFF
         self._normal = self
+        self._init_singleton()
 
     def check_params(self, allowed):
         for each in allowed:

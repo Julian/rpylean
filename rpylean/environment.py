@@ -161,7 +161,7 @@ class Environment(object):
     _attrs_ = [
         'declarations', 'tracer',
         'max_wall_time', 'max_memory',
-        'cow_mode',
+        'cow_mode', '_prepopulated',
         '_scalar_vm', '_groups',
         '_inductive_cache_first', '_inductive_cache_specs',
     ]
@@ -180,7 +180,12 @@ class Environment(object):
     ]
 
     def __init__(self, declarations=None, tracer=None):
-        self.declarations = name_dict() if declarations is None else declarations
+        if declarations is None:
+            self.declarations = name_dict()
+            self._prepopulated = False
+        else:
+            self.declarations = declarations
+            self._prepopulated = len(declarations) > 0
         self.tracer = _DEFAULT_TRACER if tracer is None else tracer
         self.max_wall_time = 0.0
         self.max_memory = 0
@@ -213,8 +218,16 @@ class Environment(object):
         Lean's ``environment.check_name``: nothing may already be
         declared under ``name``.
         """
-        if name in self.declarations:
-            raise AlreadyDeclared(name, self.declarations)
+        env_decls = self.declarations
+        if isinstance(name, StrName):
+            cached_dict = name._decl_dict
+            if cached_dict is not None:
+                if cached_dict is env_decls or name in env_decls:
+                    raise AlreadyDeclared(name, env_decls)
+            elif self._prepopulated and name in env_decls:
+                raise AlreadyDeclared(name, env_decls)
+        elif name in env_decls:
+            raise AlreadyDeclared(name, env_decls)
 
     def register_declaration(self, decl, group=-1, ordered=True):
         """
@@ -233,7 +246,7 @@ class Environment(object):
             if cached_dict is not None:
                 if cached_dict is env_decls or dname in env_decls:
                     raise AlreadyDeclared(dname, env_decls)
-            elif dname in env_decls:
+            elif self._prepopulated and dname in env_decls:
                 raise AlreadyDeclared(dname, env_decls)
         elif dname in env_decls:
             raise AlreadyDeclared(dname, env_decls)

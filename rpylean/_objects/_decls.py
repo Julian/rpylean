@@ -8,7 +8,7 @@ from rpython.rlib.debug import make_sure_not_resized
 from rpython.rlib.jit import unroll_safe
 from rpython.rlib.objectmodel import always_inline, not_rpython
 
-from rpylean._objects._exprs import Const, ForAll
+from rpylean._objects._exprs import Const, ForAll, _mk_const1, _mk_const2
 from rpylean._objects._levels import LEVEL_ZERO
 from rpylean._objects._names import (
     Name,
@@ -23,6 +23,34 @@ from rpylean._objects._names import (
 
 
 _EMPTY_LEVEL_NAMES = []    # shared empty list[Name] for monomorphic Declaration
+_LEVEL_NAME1_CACHE = name_dict()
+_LEVEL_NAME2_SIZE = 1 << 8
+_LEVEL_NAME2_MASK = _LEVEL_NAME2_SIZE - 1
+_LEVEL_NAME2_CACHE = [None] * _LEVEL_NAME2_SIZE
+
+
+def _level_name1(n0):
+    """Return a shared fixed-size 1-element `list[Name]` for `(n0,)`."""
+    lst = _LEVEL_NAME1_CACHE.get(n0, None)
+    if lst is not None:
+        return lst
+    lst = [n0]
+    make_sure_not_resized(lst)
+    _LEVEL_NAME1_CACHE[n0] = lst
+    return lst
+
+
+def _level_name2(n0, n1):
+    """Return a shared fixed-size 2-element `list[Name]` for `(n0, n1)`."""
+    h = (n0.hash() * 1000003) ^ n1.hash()
+    slot = (h ^ (h >> 8)) & _LEVEL_NAME2_MASK
+    pair = _LEVEL_NAME2_CACHE[slot]
+    if pair is not None and pair[0] is n0 and pair[1] is n1:
+        return pair
+    pair = [n0, n1]
+    make_sure_not_resized(pair)
+    _LEVEL_NAME2_CACHE[slot] = pair
+    return pair
 
 
 def _freeze_level_names(levels):
@@ -31,6 +59,10 @@ def _freeze_level_names(levels):
     n = len(levels)
     if n == 0:
         return _EMPTY_LEVEL_NAMES
+    if n == 1:
+        return _level_name1(levels[0])
+    if n == 2:
+        return _level_name2(levels[0], levels[1])
     out = [Name.ANONYMOUS] * n
     i = 0
     while i < n:
@@ -190,6 +222,18 @@ class Declaration(_Item):
         n = len(dlvls)
         if n == 0:
             return self.name.const_empty()
+        if n == 1:
+            p0 = dlvls[0]
+            assert isinstance(p0, Name)
+            return _mk_const1(self.name, p0.as_level_param())
+        if n == 2:
+            p0 = dlvls[0]
+            p1 = dlvls[1]
+            assert isinstance(p0, Name)
+            assert isinstance(p1, Name)
+            return _mk_const2(
+                self.name, p0.as_level_param(), p1.as_level_param(),
+            )
         levels = [LEVEL_ZERO] * n
         i = 0
         while i < n:

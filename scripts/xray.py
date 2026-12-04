@@ -459,7 +459,8 @@ if orig_il is not None:
 def shape_of_def(d, declarations):
     if d is None or not isinstance(d.kind, Definition):
         return "other"
-    cb = d.kind._ctor_body
+    dc = d.kind._cache
+    cb = dc.ctor_body if dc is not None else None
     if cb is None:
         cb = init_ctor_body(d.kind, declarations)
     if cb.m >= 0:

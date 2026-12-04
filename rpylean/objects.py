@@ -153,6 +153,8 @@ from rpylean._objects._decls import (  # noqa: F401
     Theorem,
     _EMPTY_LEVEL_NAMES,
     _freeze_level_names,
+    _level_name1,
+    _level_name2,
 )
 
 __all__ = [

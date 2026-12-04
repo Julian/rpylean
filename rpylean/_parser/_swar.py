@@ -571,7 +571,7 @@ def _read_level_names(line, q, end, builder):
         return None, q
     ch = _load_u8(line, q)
     if ch == 93:
-        return [_get_name(builder.names, l0)], q + 1
+        return objects._level_name1(_get_name(builder.names, l0)), q + 1
     if ch != 44:
         return None, q
     l1, q = _read_uint(line, q + 1, end)
@@ -579,10 +579,10 @@ def _read_level_names(line, q, end, builder):
         return None, q
     ch = _load_u8(line, q)
     if ch == 93:
-        return [
+        return objects._level_name2(
             _get_name(builder.names, l0),
             _get_name(builder.names, l1),
-        ], q + 1
+        ), q + 1
     if ch != 44:
         return None, q
     return _read_level_names_many(
