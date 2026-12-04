@@ -579,17 +579,20 @@ def simple_proj(kind):
     """Cached encoding for simple argument-picker (`λ... => BVar(b)`) or
     projection-wrapper (`λ... => Proj(S, fidx, BVar(b))`) definitions.
     Returns ``-1`` otherwise."""
-    v = kind._simple_proj
-    if v != -2:
-        return v
+    c = kind._cache
+    if c is not None:
+        v = c.simple_proj
+        if v != -2:
+            return v
     return _init_simple_proj(kind)
 
 
 @dont_inline
 def _init_simple_proj(kind):
+    c = kind._ensure_cache()
     target = kind.get_delta_reduce_target()
     if target is None:
-        kind._simple_proj = -1
+        c.simple_proj = -1
         return -1
     m = 0
     cur = target
@@ -601,7 +604,7 @@ def _init_simple_proj(kind):
             bid = cur.id
             if 0 <= bid < m:
                 v = (m << 10) | bid
-                kind._simple_proj = v
+                c.simple_proj = v
                 return v
         elif isinstance(cur, Proj):
             inner = cur.struct_expr
@@ -610,10 +613,10 @@ def _init_simple_proj(kind):
                 bid = inner.id
                 if 0 <= bid < m:
                     v = (1 << 30) | (fidx << 20) | (m << 10) | bid
-                    kind._simple_proj = v
-                    kind._simple_proj_name = cur.struct_name
+                    c.simple_proj = v
+                    c.simple_proj_name = cur.struct_name
                     return v
-    kind._simple_proj = -1
+    c.simple_proj = -1
     return -1
 
 
@@ -657,10 +660,12 @@ def _match_proj_wrapper(decl):
         return -1, -1, None, -1
     sp = simple_proj(kind)
     if sp >= 0 and (sp & (1 << 30)) != 0:
+        c = kind._cache
+        assert c is not None
         return (
             (sp >> 10) & 0x3FF,
             sp & 0x3FF,
-            kind._simple_proj_name,
+            c.simple_proj_name,
             (sp >> 20) & 0x3FF,
         )
     return -1, -1, None, -1
@@ -720,7 +725,8 @@ def _peel_proj_chain(expr, declarations, allow_eta_short, max_depth):
                 h_kind = h_decl.kind
                 if not isinstance(h_kind, Definition):
                     break
-                h_cb = h_kind._ctor_body
+                h_c = h_kind._cache
+                h_cb = h_c.ctor_body if h_c is not None else None
                 if h_cb is None:
                     h_cb = init_ctor_body(h_kind, declarations)
                 if (h_cb.m < 0
@@ -862,7 +868,9 @@ class _CtorBody(object):
         assert inner_decl is not None
         inner_kind = inner_decl.kind
         assert isinstance(inner_kind, Definition)
-        inner_cb = inner_kind._ctor_body
+        inner_c = inner_kind._cache
+        assert inner_c is not None
+        inner_cb = inner_c.ctor_body
         assert inner_cb is not None
         return inner_cb
 
@@ -1064,7 +1072,8 @@ class _CtorBody(object):
                     if n_app == sm:
                         expr = _app_nth_from_right(expr, sb)
                         continue
-                cb2 = c2_kind._ctor_body
+                c2_c = c2_kind._cache
+                cb2 = c2_c.ctor_body if c2_c is not None else None
                 if cb2 is None:
                     cb2 = init_ctor_body(c2_kind, decls)
                 m2 = cb2.m
@@ -1385,9 +1394,10 @@ def init_ctor_body(kind, declarations, max_depth=6):
     """Inspect `kind.value` once and cache a `_CtorBody` when it peels via
     leading lambdas (and up to 8 leading lets) to a constructor application
     or to a saturated application of another `_CtorBody` definition."""
+    cache = kind._ensure_cache()
     target = kind.get_delta_reduce_target()
     if target is None:
-        kind._ctor_body = _NO_CTOR_BODY
+        cache.ctor_body = _NO_CTOR_BODY
         return _NO_CTOR_BODY
     cur = target
     m = 0
@@ -1399,12 +1409,12 @@ def init_ctor_body(kind, declarations, max_depth=6):
         if let_vals is None:
             let_vals = []
         elif len(let_vals) >= 8:
-            kind._ctor_body = _NO_CTOR_BODY
+            cache.ctor_body = _NO_CTOR_BODY
             return _NO_CTOR_BODY
         let_vals.append(cur.value)
         cur = cur.body
     if not isinstance(cur, App):
-        kind._ctor_body = _NO_CTOR_BODY
+        cache.ctor_body = _NO_CTOR_BODY
         return _NO_CTOR_BODY
     rev_args = []
     node = cur
@@ -1412,11 +1422,11 @@ def init_ctor_body(kind, declarations, max_depth=6):
         rev_args.append(node.arg)
         node = node.fn
     if not isinstance(node, Const):
-        kind._ctor_body = _NO_CTOR_BODY
+        cache.ctor_body = _NO_CTOR_BODY
         return _NO_CTOR_BODY
     target_decl = find_decl(declarations, node.name)
     if target_decl is None or len(node.levels) != len(target_decl.levels):
-        kind._ctor_body = _NO_CTOR_BODY
+        cache.ctor_body = _NO_CTOR_BODY
         return _NO_CTOR_BODY
     target_kind = target_decl.kind
     if isinstance(target_kind, Constructor):
@@ -1427,17 +1437,18 @@ def init_ctor_body(kind, declarations, max_depth=6):
             else None
         )
         cb = _CtorBody(m, target_kind.num_params, let_vals, args, uses_lets)
-        kind._ctor_body = cb
+        cache.ctor_body = cb
         return cb
     if isinstance(target_kind, Definition):
         if max_depth <= 0:
-            # Depth budget exhausted: leave `kind._ctor_body` unset so a direct
+            # Depth budget exhausted: leave `ctor_body` unset so a direct
             # query at full depth can still analyse it.
             return _NO_CTOR_BODY
         # Install negative sentinel before recursing so self/mutual cycles
         # terminate immediately.
-        kind._ctor_body = _NO_CTOR_BODY
-        inner_cb = target_kind._ctor_body
+        cache.ctor_body = _NO_CTOR_BODY
+        tc = target_kind._cache
+        inner_cb = tc.ctor_body if tc is not None else None
         if inner_cb is None:
             inner_cb = init_ctor_body(target_kind, declarations, max_depth - 1)
         if inner_cb.m >= 0 and len(rev_args) == inner_cb.m:
@@ -1448,12 +1459,13 @@ def init_ctor_body(kind, declarations, max_depth=6):
                 else None
             )
             cb = _CtorBody(m, 0, let_vals, args, uses_lets, node, target_decl)
-            kind._ctor_body = cb
+            cache.ctor_body = cb
             return cb
-        if target_kind._ctor_body is None and max_depth < 6:
-            kind._ctor_body = None
+        tc2 = target_kind._cache
+        if (tc2 is None or tc2.ctor_body is None) and max_depth < 6:
+            cache.ctor_body = None
         return _NO_CTOR_BODY
-    kind._ctor_body = _NO_CTOR_BODY
+    cache.ctor_body = _NO_CTOR_BODY
     return _NO_CTOR_BODY
 
 
@@ -1487,9 +1499,10 @@ def init_cases_body(kind, declarations, max_depth=2):
     definition) whose major premise is a lambda `BVar` and at least one
     constructor minor premise maps cleanly to a lambda `BVar` without using
     induction hypotheses."""
+    cache = kind._ensure_cache()
     target = kind.get_delta_reduce_target()
     if target is None:
-        kind._cases_body = _NO_CASES_BODY
+        cache.cases_body = _NO_CASES_BODY
         return _NO_CASES_BODY
     cur = target
     m = 0
@@ -1497,7 +1510,7 @@ def init_cases_body(kind, declarations, max_depth=2):
         cur = cur.body
         m += 1
     if m < 2 or not isinstance(cur, App):
-        kind._cases_body = _NO_CASES_BODY
+        cache.cases_body = _NO_CASES_BODY
         return _NO_CASES_BODY
     rev_args = []
     node = cur
@@ -1505,11 +1518,11 @@ def init_cases_body(kind, declarations, max_depth=2):
         rev_args.append(node.arg)
         node = node.fn
     if not isinstance(node, Const):
-        kind._cases_body = _NO_CASES_BODY
+        cache.cases_body = _NO_CASES_BODY
         return _NO_CASES_BODY
     target_decl = find_decl(declarations, node.name)
     if target_decl is None or len(node.levels) != len(target_decl.levels):
-        kind._cases_body = _NO_CASES_BODY
+        cache.cases_body = _NO_CASES_BODY
         return _NO_CASES_BODY
     target_kind = target_decl.kind
     n_app = len(rev_args)
@@ -1521,15 +1534,15 @@ def init_cases_body(kind, declarations, max_depth=2):
             + target_kind.num_indices
         )
         if n_app != skip + 1 or target_kind.num_minors <= 0:
-            kind._cases_body = _NO_CASES_BODY
+            cache.cases_body = _NO_CASES_BODY
             return _NO_CASES_BODY
         major_arg = rev_args[0]
         if not isinstance(major_arg, BVar):
-            kind._cases_body = _NO_CASES_BODY
+            cache.cases_body = _NO_CASES_BODY
             return _NO_CASES_BODY
         major_bvar = major_arg.id
         if major_bvar < 0 or major_bvar >= m:
-            kind._cases_body = _NO_CASES_BODY
+            cache.cases_body = _NO_CASES_BODY
             return _NO_CASES_BODY
         minor_bvars = [-1] * target_kind.num_minors
         any_ok = False
@@ -1584,15 +1597,16 @@ def init_cases_body(kind, declarations, max_depth=2):
                 any_ok = True
         if any_ok:
             cb = _CasesBody(m, major_bvar, target_decl, minor_bvars)
-            kind._cases_body = cb
+            cache.cases_body = cb
             return cb
-        kind._cases_body = _NO_CASES_BODY
+        cache.cases_body = _NO_CASES_BODY
         return _NO_CASES_BODY
     if isinstance(target_kind, Definition):
         if max_depth <= 0:
             return _NO_CASES_BODY
-        kind._cases_body = _NO_CASES_BODY
-        inner = target_kind._cases_body
+        cache.cases_body = _NO_CASES_BODY
+        tc = target_kind._cache
+        inner = tc.cases_body if tc is not None else None
         if inner is None:
             inner = init_cases_body(target_kind, declarations, max_depth - 1)
         if inner.m >= 0 and n_app == inner.m:
@@ -1618,12 +1632,13 @@ def init_cases_body(kind, declarations, max_depth=2):
                         r += 1
                     if any_ok:
                         cb = _CasesBody(m, outer_major, inner.rec_decl, out_minors)
-                        kind._cases_body = cb
+                        cache.cases_body = cb
                         return cb
-        if target_kind._cases_body is None and max_depth < 2:
-            kind._cases_body = None
+        tc2 = target_kind._cache
+        if (tc2 is None or tc2.cases_body is None) and max_depth < 2:
+            cache.cases_body = None
         return _NO_CASES_BODY
-    kind._cases_body = _NO_CASES_BODY
+    cache.cases_body = _NO_CASES_BODY
     return _NO_CASES_BODY
 
 

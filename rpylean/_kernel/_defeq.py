@@ -278,7 +278,8 @@ class _DefEqMixin(object):
             if decl is not None:
                 kind = decl.kind
                 if isinstance(kind, Definition):
-                    cb = kind._ctor_body
+                    dc = kind._cache
+                    cb = dc.ctor_body if dc is not None else None
                     if cb is None:
                         cb = init_ctor_body(kind, self.declarations)
                     is_cb = cb.m >= 0

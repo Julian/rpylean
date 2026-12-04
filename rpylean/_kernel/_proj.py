@@ -263,7 +263,8 @@ class _ProjMixin(object):
             kind = decl.kind
             if not isinstance(kind, Definition):
                 break
-            cb = kind._ctor_body
+            dc = kind._cache
+            cb = dc.ctor_body if dc is not None else None
             if cb is None:
                 cb = init_ctor_body(kind, self.declarations)
             cm = cb.m
@@ -388,7 +389,9 @@ class _ProjMixin(object):
         assert inner_decl is not None
         inner_kind = inner_decl.kind
         assert isinstance(inner_kind, Definition)
-        inner_cb = inner_kind._ctor_body
+        inner_c = inner_kind._cache
+        assert inner_c is not None
+        inner_cb = inner_c.ctor_body
         assert inner_cb is not None
         inner_m = inner_cb.m
         ckey = pack_proj_chain_key(fidxs, pbase, ptop)
@@ -548,7 +551,8 @@ class _ProjMixin(object):
         kind = decl.kind
         if not isinstance(kind, Definition):
             return 0
-        cb = kind._ctor_body
+        dc = kind._cache
+        cb = dc.ctor_body if dc is not None else None
         if cb is None:
             cb = init_ctor_body(kind, self.declarations)
         m = cb.m
@@ -647,7 +651,9 @@ class _ProjMixin(object):
             return packed
         if pm >= 256:
             return 0
-        sname = wk._simple_proj_name
+        dc = wk._cache
+        assert dc is not None
+        sname = dc.simple_proj_name
         assert sname is not None
         fidx = (sp >> 20) & 0x3FF
         name_id = arena._name_index(sname)

@@ -494,7 +494,9 @@ class _WhnfMixin(object):
                 return 0
         dkind = decl.kind
         assert isinstance(dkind, Definition)
-        cases = dkind._cases_body
+        dc = dkind._cache
+        assert dc is not None
+        cases = dc.cases_body
         assert cases is not None and cases.m >= 0
         rec_decl = cases.rec_decl
         assert rec_decl is not None
@@ -662,7 +664,8 @@ class _WhnfMixin(object):
                     and (_s32(arena.leaf_head_kind[j]) & _LF_CASES) == 0):
                 dkind = decl.kind
                 assert isinstance(dkind, Definition)
-                cases = dkind._cases_body
+                dc = dkind._cache
+                cases = dc.cases_body if dc is not None else None
                 if cases is None:
                     cases = init_cases_body(dkind, self.declarations)
                 if cases.m >= 0:

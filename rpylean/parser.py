@@ -136,6 +136,15 @@ class EnvironmentBuilder(object):
         self._refcount = None
         self.exprs = []
 
+    def release_pools(self):
+        """Drop all temporary parse-time index tables (`exprs`, `names`,
+        `levels`, `declarations`) and detach any attached `RefCountTable`."""
+        self._refcount = None
+        self.exprs = []
+        self.names = []
+        self.levels = []
+        self.declarations = []
+
     def set_refcount(self, counts):
         """Attach pre-scanned reference counts and pre-size the expr/name pools."""
         self._refcount = counts

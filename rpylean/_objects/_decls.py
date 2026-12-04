@@ -6,7 +6,7 @@ Lean kernel `Declaration` & `DeclarationKind` classes (`Inductive`,
 
 from rpython.rlib.debug import make_sure_not_resized
 from rpython.rlib.jit import unroll_safe
-from rpython.rlib.objectmodel import not_rpython
+from rpython.rlib.objectmodel import always_inline, not_rpython
 
 from rpylean._objects._exprs import Const, ForAll
 from rpylean._objects._levels import LEVEL_ZERO
@@ -59,12 +59,20 @@ class RecRule(_Item):
         self._rec_fields = None
 
 
+_DECL_SAFETY_MASK = 3
+_DECL_INDEX_SHIFT = 2
+_DECL_INDEX_MASK = 0x3FFFFFFF
+_DECL_GROUP_SHIFT = 32
+_DECL_GROUP_MASK = 0x3FFFFFFF
+_DECL_INDEX_CLEAR = ~(_DECL_INDEX_MASK << _DECL_INDEX_SHIFT)
+_DECL_GROUP_CLEAR = ~(_DECL_GROUP_MASK << _DECL_GROUP_SHIFT)
+
+
 class Declaration(_Item):
     _attrs_ = [
-        'name', 'type', 'kind', 'levels', 'safety', 'index', 'group',
-        '_prop_mask',
+        'name', 'type', 'kind', 'levels', '_meta', '_prop_mask',
     ]
-    _immutable_fields_ = ['name', 'type', 'kind', 'levels', 'safety']
+    _immutable_fields_ = ['name', 'type', 'kind?', 'levels']
 
     def __init__(self, name, type, kind, levels, safety=SAFETY_SAFE):
         make_sure_not_resized(levels)
@@ -74,23 +82,56 @@ class Declaration(_Item):
         for each in levels:
             assert isinstance(each, Name), "%s is not a level name" % (each,)
         self.levels = levels
-        #: One of the `SAFETY_*` constants: `DefinitionVal.safety` for a
-        #: definition, `isUnsafe` (unsafe or safe) for every other kind.
-        self.safety = safety
-        #: Position in declaration order, or -1 when the order is unknown.
-        #: A declaration may use only constants declared before it, so
-        #: nothing can rest on itself or on something not yet checked.
-        self.index = -1
-        #: Members of one inductive block, or of one unsafe or partial
-        #: mutual block, share a group and may use each other regardless
-        #: of `index`. -1 when the declaration belongs to no block.
-        self.group = -1
+        #: Packed metadata word (saves 16B per `Declaration` and keeps
+        #: visibility/safety checks to a single load):
+        #:   bits  0..1 : `safety` (`SAFETY_*`)
+        #:   bits  2..31: `index + 1` (0 == -1 unknown; max ~1B decls)
+        #:   bits 32..61: `group + 1` (0 == -1 ungrouped; max ~1B groups)
+        self._meta = safety & _DECL_SAFETY_MASK
         #: Cached prop-argument bitmask across arena resets:
         #:   0   = uncomputed
         #:   >0  = permanent level-independent `_PROP_MASK_DONE | mask`
         #:   -1  = requires dynamic computation
         #:   <=-2 = level-dependent static plan at `_PROP_MASK_PLANS[(-m) - 2]`
         self._prop_mask = 0
+
+    @property
+    def safety(self):
+        """One of the `SAFETY_*` constants."""
+        return self._meta & _DECL_SAFETY_MASK
+
+    @property
+    def index(self):
+        """Position in declaration order, or -1 when unknown."""
+        return ((self._meta >> _DECL_INDEX_SHIFT) & _DECL_INDEX_MASK) - 1
+
+    @property
+    def group(self):
+        """Mutual/inductive block id, or -1 when belonging to no block."""
+        return ((self._meta >> _DECL_GROUP_SHIFT) & _DECL_GROUP_MASK) - 1
+
+    @always_inline
+    def set_index(self, idx):
+        self._meta = (
+            (self._meta & _DECL_INDEX_CLEAR)
+            | (((idx + 1) & _DECL_INDEX_MASK) << _DECL_INDEX_SHIFT)
+        )
+
+    @always_inline
+    def set_group(self, grp):
+        self._meta = (
+            (self._meta & _DECL_GROUP_CLEAR)
+            | (((grp + 1) & _DECL_GROUP_MASK) << _DECL_GROUP_SHIFT)
+        )
+
+    def drop_checked_value(self):
+        """Release a checked theorem/opaque proof term and replace `kind`
+        with a shared singleton so per-theorem wrappers are collected."""
+        k = self.kind
+        if isinstance(k, Theorem):
+            self.kind = _CHECKED_THEOREM
+        elif isinstance(k, Opaque):
+            self.kind = _CHECKED_OPAQUE
 
     @not_rpython
     def __eq__(self, other):
@@ -280,32 +321,66 @@ HINT_OPAQUE = -2
 HINT_ABBREV = -1
 
 
-class Definition(DeclarationKind):
-    _attrs_ = [
-        'value', 'hint', 'all', '_ctor_body', '_cases_body',
-        '_simple_proj', '_simple_proj_name',
-    ]
-    _immutable_fields_ = ['value', 'hint', 'all']
+class _DefCache(object):
+    """Lazily-allocated kernel analysis cache for an unfolded/projected `Definition`.
 
-    def __init__(self, value, hint, all=None):
+    Keeping these 4 slots off `Definition` itself shrinks regular definitions
+    from 64B (5 GC pointers) to 32B (2 GC pointers), since >90% of definitions
+    are never delta-unfolded or analyzed for projection/cases shortcuts.
+    """
+
+    _attrs_ = ['ctor_body', 'cases_body', 'simple_proj', 'simple_proj_name']
+
+    def __init__(self):
+        self.ctor_body = None
+        self.cases_body = None
+        self.simple_proj = -2
+        self.simple_proj_name = None
+
+
+class Definition(DeclarationKind):
+    _attrs_ = ['value', 'hint', '_cache']
+    _immutable_fields_ = ['value', 'hint']
+
+    def __init__(self, value, hint):
         self.value = value
         self.hint = hint
-        #: The members of this definition's mutual block (`DefinitionVal.
-        #: all`), or ``None`` when it stands alone.
-        self.all = all
-        self._ctor_body = None
-        self._cases_body = None
-        self._simple_proj = -2
-        self._simple_proj_name = None
+        self._cache = None
+
+    def _get_all(self):
+        return None
+
+    @property
+    def all(self):
+        return self._get_all()
+
+    @always_inline
+    def _ensure_cache(self):
+        c = self._cache
+        if c is None:
+            c = _DefCache()
+            self._cache = c
+        return c
+
+    @not_rpython
+    def __eq__(self, other):
+        if not isinstance(other, Definition):
+            return NotImplemented
+        return (
+            self.value == other.value
+            and self.hint == other.hint
+            and self.all == other.all
+        )
 
     def group_key(self, name, safety):
         # An unsafe definition enters the environment before its value is
         # checked, so it may use itself and its mutual block; a partial
         # one may use only a mutual block it shares.
+        all_names = self._get_all()
         if safety == SAFETY_UNSAFE:
-            return name if self.all is None else self.all[0]
-        if safety == SAFETY_PARTIAL and self.all is not None:
-            return self.all[0]
+            return name if all_names is None else all_names[0]
+        if safety == SAFETY_PARTIAL and all_names is not None:
+            return all_names[0]
         return None
 
     def accept(self, visitor):
@@ -319,6 +394,20 @@ class Definition(DeclarationKind):
 
     def allows_warm_cache(self):
         return True
+
+
+class _MutualDefinition(Definition):
+    """`Definition` belonging to a mutual block (`DefinitionVal.all` non-empty)."""
+
+    _attrs_ = ['_all']
+    _immutable_fields_ = ['_all']
+
+    def __init__(self, value, hint, all):
+        Definition.__init__(self, value, hint)
+        self._all = all
+
+    def _get_all(self):
+        return self._all
 
 
 class Opaque(DeclarationKind):
@@ -638,6 +727,17 @@ class Recursor(DeclarationKind):
         return self._rules_by_ctor.get(ctor_name, None)
 
 
+_CHECKED_THEOREM = Theorem(None)
+_CHECKED_OPAQUE = Opaque(None)
+_AXIOM = Axiom()
+_QUOTIENTS = [
+    Quotient(Quotient.KIND_TYPE),
+    Quotient(Quotient.KIND_CTOR),
+    Quotient(Quotient.KIND_LIFT),
+    Quotient(Quotient.KIND_IND),
+]
+
+
 class _NameDeclMethods(object):
     def declaration(self, type, kind, levels=None, safety=SAFETY_SAFE):
         """
@@ -749,7 +849,10 @@ class _NameDeclMethods(object):
         ``all`` lists the members of the definition's mutual block when
         it has one (`DefinitionVal.all`).
         """
-        definition = Definition(value=value, hint=hint, all=all)
+        if all is None:
+            definition = Definition(value=value, hint=hint)
+        else:
+            definition = _MutualDefinition(value=value, hint=hint, all=all)
         return self.declaration(type=type, kind=definition, levels=levels,
                                 safety=safety)
 
@@ -765,7 +868,7 @@ class _NameDeclMethods(object):
         """
         Make an axiom with this name.
         """
-        return self.declaration(type=type, kind=Axiom(), levels=levels,
+        return self.declaration(type=type, kind=_AXIOM, levels=levels,
                                 safety=_safety_of(is_unsafe))
 
     def quotient(self, type, kind, levels=None):
@@ -774,8 +877,8 @@ class _NameDeclMethods(object):
         ``kind`` is one of the ``Quotient.KIND_*`` constants
         (type/ctor/lift/ind).
         """
-        return self.declaration(type=type, kind=Quotient(kind=kind),
-                                levels=levels)
+        q = _QUOTIENTS[kind] if 0 <= kind < 4 else Quotient(kind=kind)
+        return self.declaration(type=type, kind=q, levels=levels)
 
     def theorem(self, type, value, levels=None):
         """

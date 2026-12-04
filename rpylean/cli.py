@@ -224,8 +224,8 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
             try:
                 parser.validate_export_metadata(file)
                 builder.consume(file, hook=runner)
+                builder.release_pools()
                 if refcount is not None:
-                    builder.clear_refcount()
                     refcount.free()
                     refcount = None
                 runner.finish()
@@ -246,8 +246,8 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
                 raise
         finally:
             runner.abort()
+            builder.release_pools()
             if refcount is not None:
-                builder.clear_refcount()
                 refcount.free()
                 refcount = None
             run.summarize(runner, tracer, bytes_at_start)

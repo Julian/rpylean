@@ -94,17 +94,18 @@ def _link_inductive_groups(env, declarations):
     for each in declarations:
         kind = each.kind
         if isinstance(kind, Inductive):
-            groups[each.name] = each.group
+            g = each.group
+            groups[each.name] = g
             for member in kind.constructors:
-                member.group = each.group
+                member.set_group(g)
             for member in kind.recursors:
-                member.group = each.group
+                member.set_group(g)
     for each in declarations:
         kind = each.kind
         if isinstance(kind, Constructor):
             group = groups.get(kind.induct, -1)
             if group >= 0:
-                each.group = group
+                each.set_group(group)
 
 
 class CheckResult(object):
@@ -246,7 +247,7 @@ class Environment(object):
 
     def _place(self, decl, group):
         index = len(self.declarations)
-        decl.index = index
+        decl.set_index(index)
         if group == NO_GROUP:
             return
         key = decl.group_key()
@@ -263,7 +264,7 @@ class Environment(object):
                 self._groups = name_dict()
             if key not in self._groups:
                 self._groups[key] = group
-        decl.group = group
+        decl.set_group(group)
 
     @staticmethod
     def having(declarations, tracer=None):

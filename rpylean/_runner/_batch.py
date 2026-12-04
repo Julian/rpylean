@@ -247,7 +247,7 @@ class StreamingRunner(BaseRunner):
             if 0 < self.abort_at <= self.failures:
                 return True
         else:
-            decl.kind.drop_checked_value()
+            decl.drop_checked_value()
         return False
 
     def _break_for(self, decl):
@@ -494,7 +494,7 @@ class ParallelRunner(BaseRunner):
                 and worker_errors is None and res.total_checked == n):
             self.n_checked += n
             for decl in batch:
-                decl.kind.drop_checked_value()
+                decl.drop_checked_value()
         else:
             checked_in_batch = 0
             wrote_stdout = False
@@ -515,9 +515,9 @@ class ParallelRunner(BaseRunner):
                             aborted = True
                             break
                     elif worker_errors is None and res.total_checked == n:
-                        batch[i].kind.drop_checked_value()
+                        batch[i].drop_checked_value()
                 elif worker_errors is None and res.total_checked == n:
-                    batch[i].kind.drop_checked_value()
+                    batch[i].drop_checked_value()
             if wrote_stdout and flush_stdout:
                 self.stdoutw.flush()
             if worker_errors is None and res.total_checked == n:
