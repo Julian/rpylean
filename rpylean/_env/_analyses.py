@@ -1287,16 +1287,8 @@ class _CtorBody(object):
         inner_mask = inner_cb.field_mask_chain(fidxs, pbase, ptop, decls)
         if inner_mask < 0:
             return _NO_PEEL
-        if inner_m <= 62:
-            if inner_mask == ((1 << inner_m) - 1):
-                return _NO_PEEL
-            used_cnt = 0
-            tmp_m = inner_mask
-            while tmp_m != 0:
-                tmp_m &= tmp_m - 1
-                used_cnt += 1
-            if used_cnt > 8 and used_cnt * 2 > inner_m:
-                return _NO_PEEL
+        if inner_m <= 62 and inner_mask == ((1 << inner_m) - 1):
+            return _NO_PEEL
         return _PeelResult(None, 0, 0, -1, -1, inner_mask)
 
     def _compute_let_masks(self):

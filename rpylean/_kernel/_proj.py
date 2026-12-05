@@ -431,16 +431,8 @@ class _ProjMixin(object):
             inner_mask = inner_cb.field_mask_chain(fidxs, pbase, ptop, decls)
             if inner_mask < 0:
                 return 0
-            if inner_m <= 62:
-                if inner_mask == ((1 << inner_m) - 1):
-                    return 0
-                used_cnt = 0
-                tmp_m = inner_mask
-                while tmp_m != 0:
-                    tmp_m &= tmp_m - 1
-                    used_cnt += 1
-                if used_cnt > 8 and used_cnt * 2 > inner_m:
-                    return 0
+            if inner_m <= 62 and inner_mask == ((1 << inner_m) - 1):
+                return 0
         dkey = ((j + 1) << 28) | 1023
         inner_head = self._proj_field_cache.get(dkey, 0)
         if inner_head == 0:
