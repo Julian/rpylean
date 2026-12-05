@@ -5,7 +5,9 @@ index validation helpers shared by the SWAR and general lean4export parsers.
 
 import sys
 
-from rpython.rlib.objectmodel import always_inline, dont_inline, specialize
+from rpython.rlib.objectmodel import (
+    always_inline, dont_inline, instantiate, specialize,
+)
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
@@ -50,6 +52,10 @@ def _get_level(levels, idx):
     return levels[idx]
 
 
+class _PrescanOverflow(Exception):
+    """Raised when a fixed-capacity shared prescan table exceeds its cap."""
+
+
 class RefCountTable(object):
     """
     Unmanaged saturating 8-bit expression reference-count table (1 byte/slot,
@@ -59,7 +65,7 @@ class RefCountTable(object):
     after streaming completes.
     """
 
-    _attrs_ = ['data', 'length', 'cap', '_freed']
+    _attrs_ = ['data', 'length', 'cap', '_freed', '_fixed']
 
     def __init__(self, initial_cap=4096):
         cap = initial_cap if initial_cap >= 64 else 64
@@ -67,9 +73,27 @@ class RefCountTable(object):
         self.length = 0
         self.cap = cap
         self._freed = False
+        self._fixed = False
+
+    @staticmethod
+    def from_fixed_buffer(data, cap):
+        """Wrap an externally-owned raw ``UCHAR`` buffer of capacity ``cap``.
+
+        Calling ``free()`` is a no-op (caller owns the backing buffer), and
+        exceeding ``cap`` raises ``_PrescanOverflow`` instead of reallocating.
+        """
+        t = instantiate(RefCountTable)
+        t.data = data
+        t.length = 0
+        t.cap = cap
+        t._freed = True
+        t._fixed = True
+        return t
 
     @dont_inline
     def _grow(self, min_cap):
+        if self._fixed:
+            raise _PrescanOverflow()
         if min_cap < 0 or min_cap > _MAX_CAP:
             raise MalformedLine("expr index out of range")
         cap = self.cap

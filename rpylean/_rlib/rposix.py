@@ -37,6 +37,75 @@ _c_flush_stdio = rffi.llexternal(
     compilation_info=_stdio_eci, _nowrapper=True,
 )
 
+HAVE_MMAP_SHARED = sys.platform != "win32"
+
+if HAVE_MMAP_SHARED:
+    _mmap_pread_eci = ExternalCompilationInfo(
+        includes=["stdint.h"],
+        post_include_bits=[
+            "RPY_EXTERN intptr_t rlib_pread(int fd, void *buf, intptr_t count, intptr_t offset);",
+            "RPY_EXTERN void *rlib_mmap_shared_anon(intptr_t size);",
+            "RPY_EXTERN int rlib_munmap(void *ptr, intptr_t size);",
+        ],
+        separate_module_sources=["""
+#include <errno.h>
+#include <stdint.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#ifndef MAP_ANON
+#define MAP_ANON MAP_ANONYMOUS
+#endif
+
+RPY_EXTERN intptr_t rlib_pread(int fd, void *buf, intptr_t count, intptr_t offset) {
+    ssize_t n;
+    do {
+        n = pread(fd, buf, (size_t)count, (off_t)offset);
+    } while (n < 0 && errno == EINTR);
+    return (intptr_t)n;
+}
+
+RPY_EXTERN void *rlib_mmap_shared_anon(intptr_t size) {
+    void *p;
+    if (size <= 0) {
+        return NULL;
+    }
+    p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE,
+             MAP_SHARED | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) {
+        return NULL;
+    }
+    return p;
+}
+
+RPY_EXTERN int rlib_munmap(void *ptr, intptr_t size) {
+    if (!ptr || size <= 0) {
+        return 0;
+    }
+    return munmap(ptr, (size_t)size);
+}
+"""],
+    )
+    _c_pread = rffi.llexternal(
+        "rlib_pread",
+        [rffi.INT, rffi.VOIDP, lltype.Signed, lltype.Signed],
+        lltype.Signed,
+        compilation_info=_mmap_pread_eci,
+        save_err=rffi.RFFI_SAVE_ERRNO,
+    )
+    _c_mmap_shared_anon = rffi.llexternal(
+        "rlib_mmap_shared_anon",
+        [lltype.Signed],
+        rffi.VOIDP,
+        compilation_info=_mmap_pread_eci,
+    )
+    _c_munmap = rffi.llexternal(
+        "rlib_munmap",
+        [rffi.VOIDP, lltype.Signed],
+        rffi.INT,
+        compilation_info=_mmap_pread_eci,
+    )
+
 
 def cpu_count():
     """Return the number of online CPUs, or 1 if detection is unavailable."""
@@ -216,6 +285,42 @@ def raw_read(fd, dst, count):
         except OSError as err:
             if err.errno != errno.EINTR:
                 raise
+
+
+@specialize.argtype(1)
+def raw_pread(fd, dst, count, offset):
+    """Read up to ``count`` bytes from ``fd`` at ``offset`` into raw pointer
+    ``dst`` without modifying the open file offset, retrying on ``EINTR``."""
+    assert count >= 0 and offset >= 0
+    if not HAVE_MMAP_SHARED:
+        raise OSError(errno.ENOSYS, "pread unavailable")
+    return _rposix.handle_posix_error(
+        'pread',
+        _c_pread(
+            rffi.cast(rffi.INT, fd),
+            rffi.cast(rffi.VOIDP, dst),
+            count,
+            offset,
+        ),
+    )
+
+
+def mmap_shared_anon(size):
+    """Map ``size`` zero-filled bytes with ``MAP_SHARED | MAP_ANON``, or
+    return a null ``VOIDP`` on failure / unsupported platforms."""
+    if not HAVE_MMAP_SHARED or size <= 0:
+        return lltype.nullptr(rffi.VOIDP.TO)
+    return _c_mmap_shared_anon(size)
+
+
+@specialize.argtype(0)
+def munmap_raw(ptr, size):
+    """Unmap a region previously returned by ``mmap_shared_anon``."""
+    if not HAVE_MMAP_SHARED or size <= 0:
+        return
+    vptr = rffi.cast(rffi.VOIDP, ptr)
+    if vptr:
+        _c_munmap(vptr, size)
 
 
 def waitpid(pid, options=0):

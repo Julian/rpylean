@@ -66,6 +66,53 @@ def ctz64(x):
     return n
 
 
+_sat_add_eci = ExternalCompilationInfo(
+    includes=["stdint.h"],
+    post_include_bits=[
+        "RPY_EXTERN void rlib_sat_add_u8(unsigned char *dst, const unsigned char *src, intptr_t n);",
+    ],
+    separate_module_sources=["""
+#include <stdint.h>
+
+RPY_EXTERN void rlib_sat_add_u8(unsigned char *dst, const unsigned char *src, intptr_t n) {
+    intptr_t i;
+    for (i = 0; i < n; i++) {
+        unsigned int s = (unsigned int)dst[i] + (unsigned int)src[i];
+        dst[i] = (unsigned char)(s > 255u ? 255u : s);
+    }
+}
+"""],
+)
+
+_c_sat_add_u8 = rffi.llexternal(
+    "rlib_sat_add_u8",
+    [rffi.UCHARP, rffi.UCHARP, lltype.Signed],
+    lltype.Void,
+    compilation_info=_sat_add_eci,
+    _nowrapper=True,
+    releasegil=False,
+)
+
+
+def sat_add_u8(dst, src, count):
+    """Saturating byte-wise add: ``dst[i] = min(255, dst[i] + src[i])`` for
+    ``0 <= i < count``."""
+    if count <= 0:
+        return
+    if we_are_translated():
+        _c_sat_add_u8(
+            rffi.cast(rffi.UCHARP, dst),
+            rffi.cast(rffi.UCHARP, src),
+            count,
+        )
+        return
+    i = 0
+    while i < count:
+        s = rffi.cast(lltype.Signed, dst[i]) + rffi.cast(lltype.Signed, src[i])
+        dst[i] = rffi.cast(rffi.UCHAR, 255 if s > 255 else s)
+        i += 1
+
+
 def make_raw_array_ops(arr_type, elem_type, zero_val, suffix, with_uninit=False):
     """Build typed ``(alloc, [alloc_uninit,] free, zero, grow [, grow_uninit])``
     helpers for unmanaged ``flavor='raw'`` arrays of ``arr_type``."""

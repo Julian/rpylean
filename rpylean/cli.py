@@ -209,7 +209,10 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
         # `/dev/fd/N`) keep the single-pass path without reopening `path`.
         if path != "-":
             try:
-                refcount = parser.try_prescan_refcounts(file)
+                prescan_jobs = 1 if (run.trace or run.stats) else run.jobs
+                refcount = parser.try_prescan_refcounts(
+                    file, jobs=prescan_jobs,
+                )
             except OSError as err:
                 raise UsageError(
                     "Could not read `%s`: %s" % (path, os.strerror(err.errno))

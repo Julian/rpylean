@@ -853,3 +853,89 @@ def test_swar_rc_and_prescan_fast_app_and_tail_edge_cases():
     b_plain = parse(chunk)
     assert b_rc.declarations[0].type == b_plain.declarations[0].type
     assert b_rc.declarations[0].kind.value == b_plain.declarations[0].kind.value
+
+
+def test_parallel_prescan_matches_serial_and_handles_edge_cases(tmpdir):
+    """Parallel prescan must match serial prescan bit-for-bit, including
+    saturating (>255) counts, CRLF lines, no trailing newline, sparse-index
+    overflow fallback, and malformed lines."""
+    from rpython.rlib import streamio
+
+    lines = [
+        '{"meta":{"format":{"version":"%s"}}}\n' % parser.EXPORT_VERSION,
+        '{"in":1,"str":{"pre":0,"str":"f"}}\n',
+        '{"in":2,"str":{"pre":0,"str":"x"}}\n',
+        '{"const":{"name":1,"us":[]},"ie":0}\n',
+        '{"const":{"name":2,"us":[]},"ie":1}\n',
+    ]
+    # 300 apps all referencing ie=0 (saturates at 255 across slices!) + chain
+    prev = 1
+    eidx = 2
+    for i in range(300):
+        eol = "\r\n" if (i % 7 == 0) else "\n"
+        lines.append('{"app":{"arg":%d,"fn":0},"ie":%d}%s' % (prev, eidx, eol))
+        prev = eidx
+        eidx += 1
+    # Final line without trailing newline
+    lines.append('{"thm":{"levelParams":[],"name":1,"type":%d,"value":%d}}' % (prev, prev))
+
+    normal_path = str(tmpdir.join("normal.ndjson"))
+    with open(normal_path, "wb") as fp:
+        fp.write("".join(lines))
+
+    f1 = streamio.open_file_as_stream(normal_path, "r", 0)
+    f2 = streamio.open_file_as_stream(normal_path, "r", 0)
+    try:
+        rc_serial = parser.try_prescan_refcounts(f1, jobs=1)
+        rc_parallel = parser.try_prescan_refcounts(
+            f2, jobs=4, min_parallel_bytes=0,
+        )
+        assert rc_serial is not None and rc_parallel is not None
+        assert rc_parallel == rc_serial
+        assert rc_parallel.get(0) == 255
+        # Stream rewound to 0
+        assert f2.tell() == 0
+        rc_serial.free()
+        rc_parallel.free()
+    finally:
+        f1.close()
+        f2.close()
+
+    # Sparse high expression index overflowing size_hint -> seamless serial fallback
+    sparse_path = str(tmpdir.join("sparse.ndjson"))
+    with open(sparse_path, "wb") as fp:
+        fp.write('{"meta":{"format":{"version":"%s"}}}\n' % parser.EXPORT_VERSION)
+        fp.write('{"in":1,"str":{"pre":0,"str":"f"}}\n')
+        fp.write('{"const":{"name":1,"us":[]},"ie":10000}\n')
+        fp.write('{"app":{"arg":10000,"fn":10000},"ie":10001}\n')
+        fp.write('{"thm":{"levelParams":[],"name":1,"type":10001,"value":10001}}\n')
+    f1 = streamio.open_file_as_stream(sparse_path, "r", 0)
+    f2 = streamio.open_file_as_stream(sparse_path, "r", 0)
+    try:
+        rc_serial = parser.try_prescan_refcounts(f1, jobs=1)
+        rc_parallel = parser.try_prescan_refcounts(
+            f2, jobs=4, min_parallel_bytes=0,
+        )
+        assert rc_serial is not None and rc_parallel is not None
+        assert rc_parallel == rc_serial
+        assert rc_parallel.length == 10002
+        assert rc_parallel.get(10000) == 2
+        assert rc_parallel.get(10001) == 2
+        rc_serial.free()
+        rc_parallel.free()
+    finally:
+        f1.close()
+        f2.close()
+
+    # Malformed line in a later slice -> returns None and rewinds to 0
+    bad_path = str(tmpdir.join("bad.ndjson"))
+    with open(bad_path, "wb") as fp:
+        fp.write("".join(lines[:150]))
+        fp.write('{"not_valid_json"\n')
+        fp.write("".join(lines[150:]))
+    fb = streamio.open_file_as_stream(bad_path, "r", 0)
+    try:
+        assert parser.try_prescan_refcounts(fb, jobs=4, min_parallel_bytes=0) is None
+        assert fb.tell() == 0
+    finally:
+        fb.close()
