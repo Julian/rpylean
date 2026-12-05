@@ -343,6 +343,20 @@ def _swar_parse_8(a):
     return intmask((v & r_uint(0xFFFF)) * r_uint(10000) + (v >> 32))
 
 
+@dont_inline
+def _read_uint_swar_u64_9_10(line, p, a, d8):
+    """Outlined 9..10-digit tail (`>= 10^8`) for `_read_uint_swar_u64`
+    (returns bare packed `(val << 1) | is_10_digit`, or `-1` on >=11 digits)."""
+    val = _swar_parse_8(a) * 10 + d8
+    d9 = _load_u8(line, p) - 48
+    if r_uint(d9) > r_uint(9):
+        return val << 1
+    val = val * 10 + d9
+    if r_uint(_load_u8(line, p + 1) - 48) <= r_uint(9):
+        return -1
+    return (val << 1) | 1
+
+
 @always_inline
 def _read_uint_swar_u64(line, p):
     """Unchecked 1..10-digit SWAR uint parser for callers guaranteeing
@@ -355,22 +369,30 @@ def _read_uint_swar_u64(line, p):
             return -1, p
         k = _first_msb_byte_idx(non_digit)
         a = a << ((8 - k) << 3)
-        p += k
-    else:
-        p += 8
-    val = _swar_parse_8(a)
-    if non_digit == r_uint(0):
-        d = _load_u8(line, p) - 48
-        if r_uint(d) <= r_uint(9):
-            val = val * 10 + d
-            p += 1
-            d2 = _load_u8(line, p) - 48
-            if r_uint(d2) <= r_uint(9):
-                val = val * 10 + d2
-                p += 1
-                if r_uint(_load_u8(line, p) - 48) <= r_uint(9):
-                    return -1, p
-    return val, p
+        return _swar_parse_8(a), p + k
+    d8 = _load_u8(line, p + 8) - 48
+    if r_uint(d8) > r_uint(9):
+        return _swar_parse_8(a), p + 8
+    r = _read_uint_swar_u64_9_10(line, p + 9, a, d8)
+    if r < 0:
+        return -1, p
+    return r >> 1, p + 9 + (r & 1)
+
+
+@dont_inline
+def _read_uint_swar_9_10(line, p, end, a, d8):
+    """Outlined 9..10-digit tail (`>= 10^8`) for `_read_uint_swar`."""
+    val = _swar_parse_8(a) * 10 + d8
+    if p >= end:
+        return val << 1
+    d9 = _load_u8(line, p) - 48
+    if r_uint(d9) > r_uint(9):
+        return val << 1
+    val = val * 10 + d9
+    p += 1
+    if p < end and r_uint(_load_u8(line, p) - 48) <= r_uint(9):
+        return -1
+    return (val << 1) | 1
 
 
 @always_inline
@@ -387,24 +409,27 @@ def _read_uint_swar(line, p, end):
                 return -1, p
             k = _first_msb_byte_idx(non_digit)
             a = a << ((8 - k) << 3)
-            p += k
-        else:
-            p += 8
-        val = _swar_parse_8(a)
-        if non_digit == r_uint(0) and p < end:
-            d = _load_u8(line, p) - 48
-            if r_uint(d) <= r_uint(9):
-                val = val * 10 + d
-                p += 1
-                if p < end:
-                    d2 = _load_u8(line, p) - 48
-                    if r_uint(d2) <= r_uint(9):
-                        val = val * 10 + d2
-                        p += 1
-                        if p < end and r_uint(_load_u8(line, p) - 48) <= r_uint(9):
-                            return -1, p
-        return val, p
+            return _swar_parse_8(a), p + k
+        p8 = p + 8
+        if p8 == end:
+            return _swar_parse_8(a), p8
+        d8 = _load_u8(line, p8) - 48
+        if r_uint(d8) > r_uint(9):
+            return _swar_parse_8(a), p8
+        r = _read_uint_swar_9_10(line, p8 + 1, end, a, d8)
+        if r < 0:
+            return -1, p
+        return r >> 1, p8 + 1 + (r & 1)
     return -1, p
+
+
+@dont_inline
+def _skip_uint_swar_9_10(line, p, end):
+    if p < end and r_uint(_load_u8(line, p) - 48) <= r_uint(9):
+        p += 1
+        if p < end and r_uint(_load_u8(line, p) - 48) <= r_uint(9):
+            return -1
+    return p
 
 
 @always_inline
@@ -419,14 +444,10 @@ def _skip_uint_swar(line, p, end):
             if (non_digit & r_uint(0xF0)) != r_uint(0):
                 return -1
             return p + _first_msb_byte_idx(non_digit)
-        p += 8
-        if p < end and r_uint(_load_u8(line, p) - 48) <= r_uint(9):
-            p += 1
-            if p < end and r_uint(_load_u8(line, p) - 48) <= r_uint(9):
-                p += 1
-                if p < end and r_uint(_load_u8(line, p) - 48) <= r_uint(9):
-                    return -1
-        return p
+        p8 = p + 8
+        if p8 == end or r_uint(_load_u8(line, p8) - 48) > r_uint(9):
+            return p8
+        return _skip_uint_swar_9_10(line, p8 + 1, end)
     return -1
 
 
