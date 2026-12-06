@@ -104,6 +104,7 @@ RPY_EXTERN int rlib_munmap(void *ptr, intptr_t size) {
         [rffi.VOIDP, lltype.Signed],
         rffi.INT,
         compilation_info=_mmap_pread_eci,
+        releasegil=False,
     )
 
 

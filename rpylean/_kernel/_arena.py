@@ -7,6 +7,7 @@ from rpython.rlib.debug import make_sure_not_resized
 from rpython.rlib.objectmodel import (
     always_inline,
     dont_inline,
+    try_inline,
     import_from_mixin,
     newlist_hint,
 )
@@ -823,17 +824,10 @@ class ExprArena(object):
             i = (i + 1) & amask
 
     @dont_inline
-    def _cons_app_miss_grow(self, fn, arg, pair, i):
-        self._grow_records()
-        return self._cons_app_miss(fn, arg, pair, i)
-
-    @dont_inline
     def _cons_app_miss(self, fn, arg, pair, i):
         idx = self.nrecs
-        if idx + 1 >= _APP_PACK_LIMIT:
+        if idx == self.cap or idx + 1 >= _APP_PACK_LIMIT:
             return self._cons_app_wide(fn, arg)
-        if idx == self.cap:
-            return self._cons_app_miss_grow(fn, arg, pair, i)
         recs = self.recs
         if is_leaf(fn):
             ma = _s32(self.leaf_meta[leaf_index(fn)])
@@ -910,6 +904,11 @@ class ExprArena(object):
 
     @dont_inline
     def _cons_app_wide(self, fn, arg):
+        if (self.nrecs == self.cap
+                and self.nrecs + 1 < _APP_PACK_LIMIT
+                and (fn | arg) < self._app_limit):
+            self._grow_records()
+            return self.cons_app(fn, arg)
         if self._app_limit != 0:
             self._promote_apps_to_wide()
         key = (fn << 32) | arg
@@ -1569,6 +1568,7 @@ class ExprArena(object):
         self._spine_top = top
         return h
 
+    @try_inline
     def unapp_push(self, h):
         """Push the application spine of ``h`` onto `_spine_buf` outermost-first
         and return the head handle. Caller captures ``mark = arena._spine_top``

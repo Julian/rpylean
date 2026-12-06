@@ -32,7 +32,7 @@ reconstructs standard `Expr` AST nodes on demand (for diagnostics, analyses,
 and legacy AST paths).
 """
 
-from rpython.rlib.objectmodel import always_inline, dont_inline
+from rpython.rlib.objectmodel import always_inline, dont_inline, instantiate
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
@@ -50,6 +50,7 @@ from rpylean._objects._exprs import (
 )
 from rpylean._objects._levels import LEVEL_ZERO
 from rpylean._objects._names import Name
+from rpylean._rlib import rposix
 from rpylean._rlib.rraw import make_raw_array_ops
 
 
@@ -91,6 +92,11 @@ def _s32(x):
 )
 
 
+class OutOfOrderDAG(Exception):
+    """Raised when parallel `FlatDAG` propagation encounters a forward or
+    missing child reference (triggering clean serial fallback)."""
+
+
 class FlatDAG(object):
     """Compact raw-memory expression DAG indexed directly by export `ie` IDs."""
 
@@ -99,7 +105,7 @@ class FlatDAG(object):
         'let_pairs', 'let_len', 'let_cap',
         'proj_pairs', 'proj_len', 'proj_cap',
         'level_ids', 'level_ids_len', 'level_ids_cap',
-        '_mat_cache', '_freed',
+        '_mat_cache', '_freed', '_mmap_bytes', 'prop_hi', 'preparsed',
     ]
 
     def __init__(self, initial_cap, names, levels):
@@ -120,13 +126,45 @@ class FlatDAG(object):
         self.level_ids_len = 0
         self._mat_cache = {}
         self._freed = False
+        self._mmap_bytes = 0
+        self.prop_hi = 0
+        self.preparsed = False
+
+    @staticmethod
+    def from_mmap_nodes(nodes_ptr, cap, mmap_bytes, names, levels):
+        """Wrap a `MAP_SHARED` `u32` `nodes` array populated by parallel workers."""
+        dag = instantiate(FlatDAG)
+        dag.nodes = nodes_ptr
+        dag.cap = cap
+        dag.names = names
+        dag.levels = levels
+        dag.lits = []
+        dag.let_cap = 256
+        dag.let_pairs = _alloc_u32_uninit(dag.let_cap << 1)
+        dag.let_len = 0
+        dag.proj_cap = 256
+        dag.proj_pairs = _alloc_u32_uninit(dag.proj_cap << 1)
+        dag.proj_len = 0
+        dag.level_ids_cap = 1024
+        dag.level_ids = _alloc_u32_uninit(dag.level_ids_cap)
+        dag.level_ids_len = 0
+        dag._mat_cache = {}
+        dag._freed = False
+        dag._mmap_bytes = mmap_bytes
+        dag.prop_hi = 0
+        dag.preparsed = True
+        return dag
 
     def free(self):
         if self._freed:
             return
         self._freed = True
         if self.nodes:
-            _free_u32(self.nodes)
+            if self._mmap_bytes > 0:
+                rposix.munmap_raw(rffi.cast(rffi.VOIDP, self.nodes), self._mmap_bytes)
+                self._mmap_bytes = 0
+            else:
+                _free_u32(self.nodes)
             self.nodes = lltype.nullptr(_U32_ARRAY)
         if self.let_pairs:
             _free_u32(self.let_pairs)
@@ -155,8 +193,103 @@ class FlatDAG(object):
                 new_cap += new_cap >> 1
             else:
                 new_cap <<= 1
-        self.nodes = _grow_u32(self.nodes, old_cap * 3, new_cap * 3)
+        if self._mmap_bytes > 0:
+            new_nodes = _alloc_u32(new_cap * 3)
+            rffi.c_memcpy(
+                rffi.cast(rffi.VOIDP, new_nodes),
+                rffi.cast(rffi.CONST_VOIDP, self.nodes),
+                old_cap * 3 * rffi.sizeof(rffi.UINT),
+            )
+            rposix.munmap_raw(rffi.cast(rffi.VOIDP, self.nodes), self._mmap_bytes)
+            self._mmap_bytes = 0
+            self.nodes = new_nodes
+        else:
+            self.nodes = _grow_u32(self.nodes, old_cap * 3, new_cap * 3)
         self.cap = new_cap
+
+    @dont_inline
+    def propagate_up_to(self, limit, rc_data, rc_len):
+        """Finalize `lbr`, `DAG_LP_BIT`, and `DAG_SHARED_BIT` for all
+        pre-parsed nodes in `[self.prop_hi .. limit]`."""
+        i = self.prop_hi
+        if i > limit:
+            return
+        if limit >= self.cap:
+            raise OutOfOrderDAG()
+        nodes = self.nodes
+        names_len = r_uint(len(self.names))
+        levels = self.levels
+        levels_len = r_uint(len(levels))
+        while i <= limit:
+            base = i * 3
+            w0 = _s32(nodes[base])
+            tag = w0 & DAG_TAG_MASK
+            if tag == DAG_DEAD:
+                i += 1
+                continue
+            sbit = (
+                DAG_SHARED_BIT
+                if (i < rc_len and rffi.cast(lltype.Signed, rc_data[i]) != 1)
+                else 0
+            )
+            if tag == DAG_APP:
+                a = _s32(nodes[base + 1])
+                b = _s32(nodes[base + 2])
+                if r_uint(a) >= r_uint(i) or r_uint(b) >= r_uint(i):
+                    raise OutOfOrderDAG()
+                ha = _s32(nodes[a * 3])
+                hb = _s32(nodes[b * 3])
+                if (ha & DAG_TAG_MASK) == DAG_DEAD or (hb & DAG_TAG_MASK) == DAG_DEAD:
+                    raise OutOfOrderDAG()
+                lbr_a = ha >> DAG_LBR_SHIFT
+                lbr_b = hb >> DAG_LBR_SHIFT
+                lbr = lbr_a if lbr_a >= lbr_b else lbr_b
+                lp = (ha | hb) & DAG_LP_BIT
+                nodes[base] = _u32(DAG_APP | lp | sbit | (lbr << DAG_LBR_SHIFT))
+            elif tag == DAG_LAM or tag == DAG_FORALL:
+                a = _s32(nodes[base + 1])
+                b = _s32(nodes[base + 2])
+                if r_uint(a) >= r_uint(i) or r_uint(b) >= r_uint(i):
+                    raise OutOfOrderDAG()
+                ha = _s32(nodes[a * 3])
+                hb = _s32(nodes[b * 3])
+                if (ha & DAG_TAG_MASK) == DAG_DEAD or (hb & DAG_TAG_MASK) == DAG_DEAD:
+                    raise OutOfOrderDAG()
+                lbr_a = ha >> DAG_LBR_SHIFT
+                lbr_b = (hb >> DAG_LBR_SHIFT) - 1
+                lbr = lbr_a if lbr_a >= lbr_b else lbr_b
+                lp = (ha | hb) & DAG_LP_BIT
+                nodes[base] = _u32((w0 & 0xCF) | lp | sbit | (lbr << DAG_LBR_SHIFT))
+            elif tag == DAG_CONST:
+                sub = (w0 >> DAG_SUB_SHIFT) & DAG_SUB_MASK
+                if sub == 0:
+                    if r_uint(_s32(nodes[base + 1])) >= names_len:
+                        raise OutOfOrderDAG()
+                    nodes[base] = _u32(DAG_CONST | sbit)
+                elif sub == 1:
+                    if r_uint(_s32(nodes[base + 1])) >= names_len:
+                        raise OutOfOrderDAG()
+                    l0 = _s32(nodes[base + 2])
+                    if r_uint(l0) >= levels_len:
+                        raise OutOfOrderDAG()
+                    lp = DAG_LP_BIT if levels[l0].has_param else 0
+                    nodes[base] = _u32(DAG_CONST | (1 << DAG_SUB_SHIFT) | lp | sbit)
+                # sub == 3 (const2+): already finalized by parent
+            elif tag == DAG_BVAR:
+                bid = _s32(nodes[base + 1])
+                lbr = bid + 1
+                if lbr > DAG_LBR_MAX:
+                    lbr = DAG_LBR_MAX
+                nodes[base] = _u32(DAG_BVAR | sbit | (lbr << DAG_LBR_SHIFT))
+            elif tag == DAG_SORT:
+                lidx = _s32(nodes[base + 1])
+                if r_uint(lidx) >= levels_len:
+                    raise OutOfOrderDAG()
+                lp = DAG_LP_BIT if levels[lidx].has_param else 0
+                nodes[base] = _u32(DAG_SORT | lp | sbit)
+            # DAG_LET, DAG_PROJ, DAG_LIT: already finalized by parent
+            i += 1
+        self.prop_hi = i
 
     @dont_inline
     def _grow_let_pairs(self):

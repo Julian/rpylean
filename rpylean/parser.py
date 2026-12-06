@@ -24,11 +24,13 @@ from rpython.rlib.rbigint import rbigint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean import objects
+from rpylean._objects._dag import _U32_ARRAY
 from rpylean._parser._prescan import (
     _prescan_line,
     _prescan_line_general,
 )
 from rpylean._parser._refcount import (
+    ParallelDagTarget,
     RefCountTable,
     _MAX_CAP,
     _PrescanOverflow,
@@ -43,9 +45,11 @@ from rpylean._parser._swar import (
     _STREAM_BUF_CAP,
     _find_nl,
     _parse_chunk_fast,
+    _parse_chunk_fast_dag_raw,
     _parse_chunk_fast_raw,
     _prescan_chunk_fast,
     _prescan_chunk_fast_raw,
+    _prescan_dag_chunk_fast_raw,
     _read_uint,
     _rfind_nl,
     _skip_uint,
@@ -186,6 +190,13 @@ class EnvironmentBuilder(object):
         """Validate ``eidx`` in `self.dag` and return it."""
         dag = self.dag
         assert dag is not None
+        if dag.preparsed and eidx >= dag.prop_hi:
+            counts = self._refcount
+            assert counts is not None
+            try:
+                dag.propagate_up_to(eidx, counts.data, counts.length)
+            except objects.OutOfOrderDAG:
+                raise _bad_index("expr", eidx)
         if not dag.has_node(eidx):
             raise _bad_index("expr", eidx)
         return eidx
@@ -212,6 +223,13 @@ class EnvironmentBuilder(object):
         """
         dag = self.dag
         if dag is not None:
+            if dag.preparsed and eidx >= dag.prop_hi:
+                counts = self._refcount
+                assert counts is not None
+                try:
+                    dag.propagate_up_to(eidx, counts.data, counts.length)
+                except objects.OutOfOrderDAG:
+                    raise _bad_index("expr", eidx)
             if not dag.has_node(eidx):
                 raise _bad_index("expr", eidx)
             return dag.materialize(eidx)
@@ -269,6 +287,54 @@ class EnvironmentBuilder(object):
         Returns self.
         """
         _consume_stream(stream, self, hook)
+        return self
+
+    def consume_preparsed_dag(self, preparse, hook=None):
+        """Consume a `ParallelDagPreparse` whose expression nodes are already
+        populated in a `MAP_SHARED` `FlatDAG.nodes` array, parsing only the
+        per-slice remainder buffers (`in`, `il`, `let`, `proj`, `const2+`,
+        `lit`, and declarations) in exact file order."""
+        counts = preparse.refcount
+        self._refcount = counts
+        n = counts.length
+        if len(self.names) == 1 and n > 16384:
+            nhint = n >> 4
+            names = newlist_hint(nhint if nhint >= 1024 else 1024)
+            names.append(objects.Name.ANONYMOUS)
+            self.names = names
+        dag = preparse.take_dag(self.names, self.levels)
+        self.dag = dag
+        self.env.dag = dag
+        cursor = Cursor("")
+        n = 0
+        stop_on_decl = hook is not None
+        nslices = len(preparse.rem_bufs)
+        for w in range(nslices):
+            buf = preparse.rem_bufs[w]
+            blen = preparse.rem_lens[w]
+            pos = 0
+            while pos < blen:
+                res = _parse_chunk_fast_dag_raw(
+                    buf, pos, blen, self, stop_on_decl,
+                )
+                if res >= 0:
+                    pos = res
+                else:
+                    pos = ~res
+                    assert pos >= 0
+                    nl_next = _find_nl(buf, pos, blen)
+                    end = nl_next - 1
+                    if end > pos and _load_u8(buf, end - 1) == 13:
+                        end -= 1
+                    line = _slice_buf(buf, pos, end)
+                    cursor.reset(line, 0, len(line))
+                    parse_cursor_general(cursor, self)
+                    pos = nl_next
+                if hook is not None:
+                    n, aborted = _drain_hook(self, hook, n)
+                    if aborted:
+                        return self
+            preparse.release_rem(w)
         return self
 
     # Skipped `in`/`ie`/`il` indices are padded with a same-typed placeholder
@@ -2111,7 +2177,7 @@ def _prescan_parallel(fd, body_start, total_end, size_hint, jobs):
                 except OSError:
                     pass
         for ptr in child_bufs:
-            rposix.munmap_raw(ptr, cap)
+            rposix.munmap_raw(rffi.cast(rffi.VOIDP, ptr), cap)
         if counts is not None:
             counts.free()
 
@@ -2187,3 +2253,387 @@ def try_prescan_refcounts(
             counts.free()
         raise
     return counts
+
+
+_U32_PTR = lltype.Ptr(_U32_ARRAY)
+
+
+class ParallelDagPreparse(object):
+    """Result of parallel `.ndjson` pre-parsing into a `MAP_SHARED`
+    `FlatDAG.nodes` array plus per-slice remainder byte buffers."""
+
+    _attrs_ = [
+        'refcount', 'nodes_ptr', 'nodes_cap', 'nodes_mmap_bytes',
+        'rem_bufs', 'rem_lens', 'rem_caps',
+    ]
+
+    def __init__(
+        self, refcount, nodes_ptr, nodes_cap, nodes_mmap_bytes,
+        rem_bufs, rem_lens, rem_caps,
+    ):
+        self.refcount = refcount
+        self.nodes_ptr = nodes_ptr
+        self.nodes_cap = nodes_cap
+        self.nodes_mmap_bytes = nodes_mmap_bytes
+        self.rem_bufs = rem_bufs
+        self.rem_lens = rem_lens
+        self.rem_caps = rem_caps
+
+    def take_dag(self, names, levels):
+        dag = objects.FlatDAG.from_mmap_nodes(
+            self.nodes_ptr, self.nodes_cap, self.nodes_mmap_bytes,
+            names, levels,
+        )
+        self.nodes_ptr = lltype.nullptr(_U32_ARRAY)
+        self.nodes_mmap_bytes = 0
+        return dag
+
+    def release_rem(self, idx):
+        ptr = self.rem_bufs[idx]
+        cap = self.rem_caps[idx]
+        if ptr:
+            rposix.munmap_raw(rffi.cast(rffi.VOIDP, ptr), cap)
+            self.rem_bufs[idx] = lltype.nullptr(rffi.CCHARP.TO)
+            self.rem_caps[idx] = 0
+            self.rem_lens[idx] = 0
+
+    def free(self):
+        for i in range(len(self.rem_bufs)):
+            self.release_rem(i)
+        if self.nodes_ptr and self.nodes_mmap_bytes > 0:
+            rposix.munmap_raw(
+                rffi.cast(rffi.VOIDP, self.nodes_ptr), self.nodes_mmap_bytes,
+            )
+            self.nodes_ptr = lltype.nullptr(_U32_ARRAY)
+            self.nodes_mmap_bytes = 0
+        if self.refcount is not None:
+            self.refcount.free()
+            self.refcount = None
+
+
+def _prescan_dag_fd_range(fd, start_off, end_off, target, cursor):
+    """Parallel worker scan of `[start_off, end_off)` in ``fd``: writes
+    `App`/`lam`/`forallE`/`bvar`/`sort`/`const0`/`const1` directly into
+    `target.nodes`, tallies refcounts into `target`, and copies all other
+    lines verbatim into `target.rem_buf`."""
+    if start_off >= end_off:
+        return
+    cap = _STREAM_BUF_CAP
+    buf = lltype.malloc(rffi.CCHARP.TO, cap, flavor='raw')
+    off = start_off
+    rem = 0
+    try:
+        while True:
+            want = end_off - off
+            if want > cap - rem:
+                want = cap - rem
+            if want > 0:
+                got = rposix.raw_pread(fd, rffi.ptradd(buf, rem), want, off)
+                off += got
+            else:
+                got = 0
+            if got == 0:
+                if rem > 0:
+                    end = rem
+                    if _load_u8(buf, end - 1) == 13:
+                        end -= 1
+                    res = _prescan_dag_chunk_fast_raw(buf, 0, end, target)
+                    if res < 0:
+                        tail = _slice_buf(buf, 0, end)
+                        cursor.reset(tail, 0, end)
+                        _prescan_line_general(cursor, target)
+                        target.append_rem_nl_raw(buf, 0, end)
+                return
+            clen = rem + got
+            last_nl = _rfind_nl(buf, rem, clen)
+            if last_nl < 0:
+                if clen == cap:
+                    if cap >= _MAX_CAP:
+                        raise MalformedLine("line buffer overflow")
+                    buf = _grow_raw_buf(buf, clen, cap * 2)
+                    cap *= 2
+                rem = clen
+                continue
+            limit = last_nl + 1
+            pos = 0
+            while pos <= last_nl:
+                res = _prescan_dag_chunk_fast_raw(buf, pos, limit, target)
+                if res >= 0:
+                    pos = res
+                else:
+                    pos = ~res
+                    assert pos >= 0
+                    nl_next = _find_nl(buf, pos, limit)
+                    nl = nl_next - 1
+                    end = nl
+                    if end > pos and _load_u8(buf, end - 1) == 13:
+                        end -= 1
+                    line = _slice_buf(buf, pos, end)
+                    cursor.reset(line, 0, len(line))
+                    _prescan_line_general(cursor, target)
+                    target.append_rem_raw(buf, pos, nl_next)
+                    pos = nl_next
+            rem = clen - pos
+            if rem > 0:
+                _move_raw_buf(buf, 0, pos, rem)
+    finally:
+        lltype.free(buf, flavor='raw')
+
+
+def _prescan_dag_parallel(fd, body_start, total_end, size_hint, dag_cap, jobs):
+    """Fused parallel refcount prescan + `MAP_SHARED` `FlatDAG.nodes`
+    population over seekable ``fd``. Returns `ParallelDagPreparse` or `None`
+    on fallback."""
+    nworkers = jobs if jobs < _MAX_PRESCAN_WORKERS else _MAX_PRESCAN_WORKERS
+    if nworkers <= 1 or body_start >= total_end:
+        return None
+    starts, ends = _find_line_splits(fd, body_start, total_end, nworkers)
+    nslices = len(starts)
+    if nslices <= 1:
+        return None
+    nchildren = nslices - 1
+    cap = size_hint if size_hint >= 64 else 64
+    nodes_mmap_bytes = dag_cap * 3 * rffi.sizeof(rffi.UINT)
+    nodes_raw = rposix.mmap_shared_anon(nodes_mmap_bytes)
+    if not nodes_raw:
+        return None
+    nodes_ptr = rffi.cast(_U32_PTR, nodes_raw)
+
+    child_rc_bufs = []
+    rem_bufs = []
+    rem_caps = []
+    rem_lens = [0] * nslices
+    pids = []
+    res_rfds = []
+    counts = None
+    ok_result = None
+    try:
+        for _ in range(nchildren):
+            raw_ptr = rposix.mmap_shared_anon(cap)
+            if not raw_ptr:
+                return None
+            child_rc_bufs.append(rffi.cast(_RC_U8_PTR, raw_ptr))
+        for w in range(nslices):
+            slen = ends[w] - starts[w]
+            rcap = (slen >> 1) + 65536
+            if rcap < 65536:
+                rcap = 65536
+            rptr = rposix.mmap_shared_anon(rcap)
+            if not rptr:
+                return None
+            rem_bufs.append(rffi.cast(rffi.CCHARP, rptr))
+            rem_caps.append(rcap)
+
+        forked = 0
+        for w in range(nchildren):
+            try:
+                res_r, res_w = os.pipe()
+            except OSError:
+                break
+            try:
+                pid = os.fork()
+            except OSError:
+                rposix.close_quiet(res_r)
+                rposix.close_quiet(res_w)
+                break
+            if pid == 0:
+                status = _PRESCAN_STATUS_FALLBACK
+                rc_len = 0
+                r_len = 0
+                try:
+                    rposix.close_quiet(res_r)
+                    for rfd in res_rfds:
+                        rposix.close_quiet(rfd)
+                    local_target = ParallelDagTarget.create(
+                        child_rc_bufs[w], cap,
+                        nodes_ptr, dag_cap,
+                        rem_bufs[w], rem_caps[w],
+                    )
+                    cursor = Cursor("")
+                    _prescan_dag_fd_range(
+                        fd, starts[w], ends[w], local_target, cursor,
+                    )
+                    rc_len = local_target.length
+                    r_len = local_target.rem_len
+                    status = _PRESCAN_STATUS_OK
+                except ExportError:
+                    status = _PRESCAN_STATUS_EXPORT_ERR
+                except _PrescanOverflow:
+                    status = _PRESCAN_STATUS_FALLBACK
+                except Exception:
+                    status = _PRESCAN_STATUS_FALLBACK
+                finally:
+                    try:
+                        rposix.write_all(
+                            res_w,
+                            _pack_u32(status) + _pack_u64(rc_len) + _pack_u64(r_len),
+                        )
+                    except OSError:
+                        pass
+                    rposix.close_quiet(res_w)
+                    os._exit(0)
+            else:
+                rposix.close_quiet(res_w)
+                pids.append(pid)
+                res_rfds.append(res_r)
+                forked += 1
+
+        counts = RefCountTable(cap)
+        parent_status = _PRESCAN_STATUS_OK
+        cursor = Cursor("")
+        try:
+            sidx = forked
+            while sidx < nslices:
+                ptarget = ParallelDagTarget.create(
+                    counts.data, counts.cap,
+                    nodes_ptr, dag_cap,
+                    rem_bufs[sidx], rem_caps[sidx],
+                )
+                ptarget.length = counts.length
+                ptarget._fixed = False
+                _prescan_dag_fd_range(
+                    fd, starts[sidx], ends[sidx], ptarget, cursor,
+                )
+                counts.data = ptarget.data
+                counts.length = ptarget.length
+                counts.cap = ptarget.cap
+                rem_lens[sidx] = ptarget.rem_len
+                sidx += 1
+        except ExportError:
+            parent_status = _PRESCAN_STATUS_EXPORT_ERR
+        except _PrescanOverflow:
+            parent_status = _PRESCAN_STATUS_FALLBACK
+        except OSError:
+            parent_status = _PRESCAN_STATUS_FALLBACK
+
+        child_lens = []
+        any_export_err = parent_status == _PRESCAN_STATUS_EXPORT_ERR
+        any_fallback = parent_status == _PRESCAN_STATUS_FALLBACK
+        for i in range(len(pids)):
+            rfd = res_rfds[i]
+            res_rfds[i] = -1
+            data = None
+            try:
+                data = rposix.read_exact(rfd, 20)
+            except OSError:
+                any_fallback = True
+            finally:
+                rposix.close_quiet(rfd)
+            _, wstatus = rposix.waitpid(pids[i])
+            pids[i] = -1
+            if not (os.WIFEXITED(wstatus) and os.WEXITSTATUS(wstatus) == 0):
+                any_fallback = True
+                child_lens.append(0)
+                continue
+            if data is None:
+                any_fallback = True
+                child_lens.append(0)
+                continue
+            st = _unpack_u32(data, 0)
+            clen = _unpack_u64(data, 4)
+            rlen = _unpack_u64(data, 12)
+            if st == _PRESCAN_STATUS_EXPORT_ERR:
+                any_export_err = True
+                child_lens.append(0)
+            elif (st != _PRESCAN_STATUS_OK or clen < 0 or clen > cap
+                  or rlen < 0 or rlen > rem_caps[i]):
+                any_fallback = True
+                child_lens.append(0)
+            else:
+                child_lens.append(clen)
+                rem_lens[i] = rlen
+
+        if any_export_err:
+            raise MalformedLine("prescan error")
+        if any_fallback:
+            return None
+
+        max_len = counts.length
+        for clen in child_lens:
+            if clen > max_len:
+                max_len = clen
+        if max_len > counts.cap:
+            counts._grow(max_len)
+        counts.length = max_len
+        dst = counts.data
+        for i in range(len(child_lens)):
+            clen = child_lens[i]
+            if clen > 0:
+                _sat_add_u8(dst, child_rc_bufs[i], clen)
+
+        ok_result = ParallelDagPreparse(
+            counts, nodes_ptr, dag_cap, nodes_mmap_bytes,
+            rem_bufs, rem_lens, rem_caps,
+        )
+        counts = None
+        nodes_ptr = lltype.nullptr(_U32_ARRAY)
+        nodes_mmap_bytes = 0
+        rem_bufs = []
+        rem_caps = []
+        return ok_result
+    finally:
+        for i in range(len(res_rfds)):
+            if res_rfds[i] >= 0:
+                rposix.close_quiet(res_rfds[i])
+        for i in range(len(pids)):
+            if pids[i] > 0:
+                try:
+                    rposix.waitpid(pids[i])
+                except OSError:
+                    pass
+        for ptr in child_rc_bufs:
+            rposix.munmap_raw(rffi.cast(rffi.VOIDP, ptr), cap)
+        for i in range(len(rem_bufs)):
+            if rem_bufs[i]:
+                rposix.munmap_raw(rffi.cast(rffi.VOIDP, rem_bufs[i]), rem_caps[i])
+        if nodes_ptr and nodes_mmap_bytes > 0:
+            rposix.munmap_raw(rffi.cast(rffi.VOIDP, nodes_ptr), nodes_mmap_bytes)
+        if counts is not None:
+            counts.free()
+
+
+def try_prescan_dag(
+    stream, jobs=1, min_parallel_bytes=_MIN_PARALLEL_PRESCAN_BYTES,
+):
+    """Fused parallel refcount prescan + `MAP_SHARED` `FlatDAG.nodes` parse
+    when ``jobs > 1`` on a seekable POSIX `DiskFile`. Returns a
+    `ParallelDagPreparse` (with ``stream`` rewound) or `None` to fall back."""
+    if (jobs <= 1
+            or not _HAVE_FORK
+            or not rposix.HAVE_MMAP_SHARED
+            or not isinstance(stream, streamio.DiskFile)
+            or stream.signal_checker is not None):
+        return None
+    try:
+        start_pos = stream.tell()
+        stream.seek(0, 2)
+        total_end = stream.tell()
+        file_size = total_end - start_pos
+        stream.seek(start_pos, 0)
+    except OSError:
+        return None
+    if file_size < min_parallel_bytes:
+        return None
+    est = intmask(file_size // 50) + 1024
+    size_hint = est if est > 4096 else 4096
+    dag_cap = intmask(file_size // 28) + 4096
+    if dag_cap < size_hint:
+        dag_cap = size_hint
+    preparse = None
+    try:
+        validate_export_metadata(stream)
+        body_start = stream.tell()
+        preparse = _prescan_dag_parallel(
+            stream.fd, body_start, total_end, size_hint, dag_cap, jobs,
+        )
+    except ExportError:
+        if preparse is not None:
+            preparse.free()
+        preparse = None
+    try:
+        stream.seek(start_pos, 0)
+    except:
+        if preparse is not None:
+            preparse.free()
+        raise
+    return preparse

@@ -14,6 +14,7 @@ from rpylean import objects
 from rpylean._parser._refcount import (
     _MAX_DIV10,
     _MAX_MOD10,
+    _PrescanOverflow,
     _RC_SAT,
     _get_level,
     _get_name,
@@ -1331,6 +1332,227 @@ _CHUNK_RC = 0
 _CHUNK_PLAIN = 1
 _CHUNK_PRESCAN = 2
 _CHUNK_DAG = 3
+_CHUNK_PRESCAN_DAG = 4
+
+
+@always_inline
+def _pdag_write_node(nodes, nodes_cap, eidx, w0, w1, w2):
+    """Write a raw 3-word node into `MAP_SHARED` `FlatDAG.nodes` during
+    parallel pre-parsing (`lbr`, `lp_bit`, `shared` finalized later by parent)."""
+    if r_uint(eidx) >= r_uint(nodes_cap):
+        raise _PrescanOverflow()
+    base = eidx * 3
+    if rffi.cast(lltype.Signed, nodes[base]) != 0:
+        raise _PrescanOverflow()
+    nodes[base] = rffi.cast(rffi.UINT, w0)
+    nodes[base + 1] = rffi.cast(rffi.UINT, w1)
+    nodes[base + 2] = rffi.cast(rffi.UINT, w2)
+
+
+@dont_inline
+def _prescan_dag_non_app_raw(line, pos, end, target):
+    """Outlined non-`App` handler for `_prescan_dag_chunk_fast_raw`.
+    Writes `lam`, `forallE`, `bvar`, `sort`, and 0/1-level `const` directly
+    into `MAP_SHARED` `FlatDAG.nodes`; copies all other compact lines into
+    `target.rem_buf` for the parent."""
+    rc_data = target.data
+    rc_len = target.length
+    rc_cap = target.cap
+    dag_nodes = target.nodes
+    dag_cap = target.nodes_cap
+    while pos + 8 <= end:
+        w0 = _load_u64(line, pos)
+        if w0 == _W8_APP_0:
+            target.length = rc_len
+            return pos
+        w6 = w0 & _MASK48
+        if w6 == _W6_IN or w6 == _W6_IL:
+            np = _find_nl(line, pos + 6, end)
+            target.append_rem_raw(line, pos, np)
+            pos = np
+            continue
+        is_binder = 0
+        eidx = -1
+        q = -1
+        if w6 == _W6_IE:
+            eidx, q = _read_uint_swar(line, pos + 6, end)
+            if eidx >= 0 and q + 8 <= end:
+                dw = _load_u64(line, q)
+                if (dw == _W8_LAM_0 and q + 22 <= end
+                        and _load_u64(line, q + 8) == _W8_LAM_1
+                        and _load_u64(line, q + 14) == _W8_LAM_2):
+                    q += 22
+                    is_binder = 1
+                elif dw == _W8_SORT:
+                    # {"ie":E,"sort":L}
+                    lidx, sq = _read_uint(line, q + 8, end)
+                    if lidx >= 0 and sq < end and _load_u8(line, sq) == 125:
+                        np = _at_eol_pos(line, sq + 1, end)
+                        if np >= 0:
+                            target.length = rc_len
+                            target.ensure(eidx)
+                            rc_data = target.data
+                            rc_len = target.length
+                            rc_cap = target.cap
+                            _pdag_write_node(
+                                dag_nodes, dag_cap, eidx,
+                                objects.DAG_SORT, lidx, 0,
+                            )
+                            pos = np
+                            continue
+        elif w0 == _W8_FORALL_0:
+            if (pos + 26 <= end
+                    and _load_u64(line, pos + 8) == _W8_FORALL_1
+                    and _load_u64(line, pos + 16) == _W8_FORALL_2
+                    and _load_u16(line, pos + 24) == _W2_COL_Q):
+                q = pos + 26
+                is_binder = 2
+            else:
+                target.length = rc_len
+                return ~pos
+        elif w0 == _W8_BVAR_0:
+            bidx, bq = _read_uint(line, pos + 8, end)
+            if (0 <= bidx < objects._LOOSE_MASK and bq + 6 <= end
+                    and _load_u32(line, bq) == _W4_BVAR_IE0
+                    and _load_u16(line, bq + 4) == _W2_COLON):
+                beidx, bq = _read_uint(line, bq + 6, end)
+                if beidx >= 0 and bq < end and _load_u8(line, bq) == 125:
+                    np = _at_eol_pos(line, bq + 1, end)
+                    if np >= 0:
+                        target.length = rc_len
+                        target.ensure(beidx)
+                        rc_data = target.data
+                        rc_len = target.length
+                        rc_cap = target.cap
+                        _pdag_write_node(
+                            dag_nodes, dag_cap, beidx,
+                            objects.DAG_BVAR, bidx, 0,
+                        )
+                        pos = np
+                        continue
+        elif w0 == _W8_CONST_0:
+            if (pos + 17 <= end
+                    and _load_u64(line, pos + 8) == _W8_CONST_1
+                    and _load_u8(line, pos + 16) == 58):
+                nidx, cq = _read_uint(line, pos + 17, end)
+                if (cq >= 0 and nidx >= 0 and cq + 7 <= end
+                        and _load_u32(line, cq) == _W4_US_0
+                        and _load_u32(line, cq + 3) == _W4_US_1):
+                    cq += 7
+                    if cq < end and _load_u8(line, cq) == 93:
+                        ceidx, np = _match_close_ie_eol(line, cq + 1, end)
+                        if np >= 0:
+                            target.length = rc_len
+                            target.ensure(ceidx)
+                            rc_data = target.data
+                            rc_len = target.length
+                            rc_cap = target.cap
+                            _pdag_write_node(
+                                dag_nodes, dag_cap, ceidx,
+                                objects.DAG_CONST, nidx, 0,
+                            )
+                            pos = np
+                            continue
+                    else:
+                        l0, cq = _read_uint(line, cq, end)
+                        if l0 >= 0 and cq < end and _load_u8(line, cq) == 93:
+                            ceidx, np = _match_close_ie_eol(line, cq + 1, end)
+                            if np >= 0:
+                                target.length = rc_len
+                                target.ensure(ceidx)
+                                rc_data = target.data
+                                rc_len = target.length
+                                rc_cap = target.cap
+                                _pdag_write_node(
+                                    dag_nodes, dag_cap, ceidx,
+                                    objects.DAG_CONST | (1 << objects.DAG_SUB_SHIFT),
+                                    nidx, l0,
+                                )
+                                pos = np
+                                continue
+        if is_binder != 0:
+            bcode, q = _match_binfo_at(line, q, end)
+            if bcode >= 0:
+                body_eidx, name_idx, type_eidx, q = (
+                    _match_binder_fields_prescan_swar(line, q, end)
+                )
+                if q >= 0:
+                    if is_binder == 1:
+                        np = _match_close2_eol(line, q, end)
+                    else:
+                        eidx, np = _match_close_ie_eol_swar(line, q, end)
+                    if np >= 0:
+                        rc_data, rc_len, rc_cap = _prescan_record2(
+                            target, rc_data, rc_len, rc_cap,
+                            eidx, type_eidx, body_eidx,
+                        )
+                        tag = objects.DAG_LAM if is_binder == 1 else objects.DAG_FORALL
+                        _pdag_write_node(
+                            dag_nodes, dag_cap, eidx,
+                            tag | (bcode << objects.DAG_SUB_SHIFT),
+                            type_eidx, body_eidx,
+                        )
+                        pos = np
+                        continue
+            if is_binder == 2:
+                target.length = rc_len
+                return ~pos
+        target.length = rc_len
+        np = _try_prescan_compact_rare(line, pos, end, target)
+        rc_data = target.data
+        rc_len = target.length
+        rc_cap = target.cap
+        if np >= 0:
+            target.append_rem_raw(line, pos, np)
+            pos = np
+            continue
+        return ~pos
+    target.length = rc_len
+    return pos if pos >= end else ~pos
+
+
+@dont_inline
+def _prescan_dag_chunk_tail_raw(line, pos, end, target):
+    """Bounded tail/CRLF fallback for `_prescan_dag_chunk_fast_raw`."""
+    rc_data = target.data
+    rc_len = target.length
+    rc_cap = target.cap
+    dag_nodes = target.nodes
+    dag_cap = target.nodes_cap
+    while pos < end:
+        if pos + 8 > end:
+            break
+        w0 = _load_u64(line, pos)
+        if w0 == _W8_APP_0:
+            if pos + 14 <= end and _load_u64(line, pos + 6) == _W8_APP_1:
+                arg_eidx, q = _read_uint_swar(line, pos + 14, end)
+                if (arg_eidx >= 0 and q + 8 <= end
+                        and (_load_u64(line, q) & _MASK48) == _W6_FN):
+                    fn_eidx, q = _read_uint_swar(line, q + 6, end)
+                    if fn_eidx >= 0:
+                        eidx, np = _match_close_ie_eol_swar(line, q, end)
+                        if np >= 0:
+                            rc_data, rc_len, rc_cap = _prescan_record2(
+                                target, rc_data, rc_len, rc_cap,
+                                eidx, fn_eidx, arg_eidx,
+                            )
+                            _pdag_write_node(
+                                dag_nodes, dag_cap, eidx,
+                                objects.DAG_APP, fn_eidx, arg_eidx,
+                            )
+                            pos = np
+                            continue
+            break
+        target.length = rc_len
+        res = _prescan_dag_non_app_raw(line, pos, end, target)
+        if res < 0:
+            return res
+        pos = res
+        rc_data = target.data
+        rc_len = target.length
+        rc_cap = target.cap
+    target.length = rc_len
+    return pos if pos >= end else ~pos
 
 
 @always_inline
@@ -1797,6 +2019,7 @@ def _make_chunk_fast(mode):
     is_plain = mode == _CHUNK_PLAIN
     is_prescan = mode == _CHUNK_PRESCAN
     is_dag = mode == _CHUNK_DAG
+    is_prescan_dag = mode == _CHUNK_PRESCAN_DAG
 
     def _chunk_fast(line, pos, end, target, stop_on_decl=False):
         if not _USE_FAST_WORDS:
@@ -1825,11 +2048,14 @@ def _make_chunk_fast(mode):
             assert dag is not None
             dag_nodes = dag.nodes
             dag_cap = dag.cap
-        if is_prescan:
+        if is_prescan or is_prescan_dag:
             rc_data = target.data
             rc_len = target.length
             rc_cap = target.cap
-        if is_rc or is_prescan or is_dag:
+        if is_prescan_dag:
+            dag_nodes = target.nodes
+            dag_cap = target.nodes_cap
+        if is_rc or is_prescan or is_dag or is_prescan_dag:
             # Unchecked fast loop: any valid compact LF `App` line with <= 10-digit
             # indices accesses strictly < pos + 59 bytes (< pos + 64 <= end),
             # collapsing 9 bounds checks and 41 EOL instructions into 1+3.
@@ -1850,6 +2076,15 @@ def _make_chunk_fast(mode):
                                         rc_data, rc_len, rc_cap = _prescan_record2(
                                             target, rc_data, rc_len, rc_cap,
                                             eidx, fn_eidx, arg_eidx,
+                                        )
+                                    elif is_prescan_dag:
+                                        rc_data, rc_len, rc_cap = _prescan_record2(
+                                            target, rc_data, rc_len, rc_cap,
+                                            eidx, fn_eidx, arg_eidx,
+                                        )
+                                        _pdag_write_node(
+                                            dag_nodes, dag_cap, eidx,
+                                            objects.DAG_APP, fn_eidx, arg_eidx,
                                         )
                                     elif is_dag:
                                         _dag_record_app(
@@ -1896,6 +2131,15 @@ def _make_chunk_fast(mode):
                         return pos
                     dag_nodes = dag.nodes
                     dag_cap = dag.cap
+                elif is_prescan_dag:
+                    target.length = rc_len
+                    res = _prescan_dag_non_app_raw(line, pos, end, target)
+                    if res < 0:
+                        return res
+                    pos = res
+                    rc_data = target.data
+                    rc_len = target.length
+                    rc_cap = target.cap
                 else:
                     target.length = rc_len
                     res = _prescan_non_app_raw(line, pos, end, target)
@@ -1905,7 +2149,7 @@ def _make_chunk_fast(mode):
                     rc_data = target.data
                     rc_len = target.length
                     rc_cap = target.cap
-            if is_prescan:
+            if is_prescan or is_prescan_dag:
                 target.length = rc_len
             if pos >= end:
                 return pos
@@ -1913,6 +2157,8 @@ def _make_chunk_fast(mode):
                 return _parse_chunk_tail_rc(line, pos, end, target, stop_on_decl)
             if is_dag:
                 return _parse_chunk_tail_dag(line, pos, end, target, stop_on_decl)
+            if is_prescan_dag:
+                return _prescan_dag_chunk_tail_raw(line, pos, end, target)
             return _prescan_chunk_tail_raw(line, pos, end, target)
         while pos < end:
             if pos + 8 > end:
@@ -2006,6 +2252,8 @@ def _make_chunk_fast(mode):
         _chunk_fast.__name__ = "_parse_chunk_fast_dag_raw"
     elif is_plain:
         _chunk_fast.__name__ = "_parse_chunk_fast_raw"
+    elif is_prescan_dag:
+        _chunk_fast.__name__ = "_prescan_dag_chunk_fast_raw"
     else:
         _chunk_fast.__name__ = "_prescan_chunk_fast_raw"
     return _chunk_fast
@@ -2015,6 +2263,7 @@ _parse_chunk_fast_rc_raw = _make_chunk_fast(_CHUNK_RC)
 _parse_chunk_fast_dag_raw = _make_chunk_fast(_CHUNK_DAG)
 _parse_chunk_fast_raw = _make_chunk_fast(_CHUNK_PLAIN)
 _prescan_chunk_fast_raw = _make_chunk_fast(_CHUNK_PRESCAN)
+_prescan_dag_chunk_fast_raw = _make_chunk_fast(_CHUNK_PRESCAN_DAG)
 
 
 def _parse_chunk_fast(line, pos, end, target, stop_on_decl=False):

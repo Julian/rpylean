@@ -1051,6 +1051,7 @@ class _WhnfMixin(object):
                     return ev
         return self.whnf(arg)
 
+    @always_inline
     def _is_nat_zero(self, h):
         if not is_leaf(h):
             return False

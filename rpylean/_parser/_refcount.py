@@ -196,6 +196,59 @@ class RefCountTable(object):
         return not (self == other)
 
 
+class ParallelDagTarget(RefCountTable):
+    """Per-worker target for parallel `FlatDAG` pre-parsing: extends a
+    fixed-buffer `RefCountTable` with a shared `MAP_SHARED` `FlatDAG.nodes`
+    array and a per-worker `MAP_SHARED` remainder byte buffer for lines not
+    handled directly by the parallel workers."""
+
+    _attrs_ = ['nodes', 'nodes_cap', 'rem_buf', 'rem_len', 'rem_cap']
+
+    @staticmethod
+    def create(rc_data, rc_cap, nodes, nodes_cap, rem_buf, rem_cap):
+        t = instantiate(ParallelDagTarget)
+        t.data = rc_data
+        t.length = 0
+        t.cap = rc_cap
+        t._freed = True
+        t._fixed = True
+        t.nodes = nodes
+        t.nodes_cap = nodes_cap
+        t.rem_buf = rem_buf
+        t.rem_len = 0
+        t.rem_cap = rem_cap
+        return t
+
+    def append_rem_raw(self, buf, start, end):
+        n = end - start
+        if n <= 0:
+            return
+        cur = self.rem_len
+        if cur + n > self.rem_cap:
+            raise _PrescanOverflow()
+        rffi.c_memcpy(
+            rffi.cast(rffi.VOIDP, rffi.ptradd(self.rem_buf, cur)),
+            rffi.cast(rffi.CONST_VOIDP, rffi.ptradd(buf, start)),
+            n,
+        )
+        self.rem_len = cur + n
+
+    def append_rem_nl_raw(self, buf, start, end):
+        n = end - start
+        if n <= 0:
+            return
+        cur = self.rem_len
+        if cur + n + 1 > self.rem_cap:
+            raise _PrescanOverflow()
+        rffi.c_memcpy(
+            rffi.cast(rffi.VOIDP, rffi.ptradd(self.rem_buf, cur)),
+            rffi.cast(rffi.CONST_VOIDP, rffi.ptradd(buf, start)),
+            n,
+        )
+        self.rem_buf[cur + n] = '\n'
+        self.rem_len = cur + n + 1
+
+
 #: Write-only placeholder handed back by `EnvironmentBuilder.ref_expr` during
 #: the counting pre-pass (`start_scan`), where sub-expressions are built only
 #: to tally references and immediately discarded.

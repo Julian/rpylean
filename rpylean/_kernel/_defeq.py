@@ -3,7 +3,7 @@ Definitional equality, union-find, lazy delta/projection, eta, and unit
 equality mixin and factory for `KernelChecker`.
 """
 
-from rpython.rlib.objectmodel import always_inline, dont_inline
+from rpython.rlib.objectmodel import always_inline, dont_inline, try_inline
 
 from rpylean._env._analyses import init_ctor_body
 from rpylean._env._lookup import constructor_decls
@@ -103,6 +103,7 @@ class _DefEqMixin(object):
             return 0
         return ((h1 << 31) | h2) if h1 < h2 else ((h2 << 31) | h1)
 
+    @try_inline
     def def_eq(self, h1, h2):
         """Whether ``h1`` and ``h2`` are definitionally equal."""
         if h1 == h2 and not self.def_eq_hooked:

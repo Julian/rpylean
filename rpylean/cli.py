@@ -201,6 +201,7 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
     """
     file = _open_export(path, stdin)
     refcount = None
+    preparse = None
     try:
         # A reference-counting pre-pass over a seekable stream lets the real
         # pass free each expr-pool slot the moment its last parse-time
@@ -210,9 +211,12 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
         if path != "-":
             try:
                 prescan_jobs = 1 if (run.trace or run.stats) else run.jobs
-                refcount = parser.try_prescan_refcounts(
-                    file, jobs=prescan_jobs,
-                )
+                if prescan_jobs > 1 and run.print_mode is None:
+                    preparse = parser.try_prescan_dag(file, jobs=prescan_jobs)
+                if preparse is None:
+                    refcount = parser.try_prescan_refcounts(
+                        file, jobs=prescan_jobs,
+                    )
             except OSError as err:
                 raise UsageError(
                     "Could not read `%s`: %s" % (path, os.strerror(err.errno))
@@ -220,13 +224,20 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
 
         env, runner, tracer = run.start(abort_at)
         builder = EnvironmentBuilder(env=env)
-        if refcount is not None:
+        if preparse is None and refcount is not None:
             builder.set_refcount(refcount, use_dag=(run.print_mode is None))
         bytes_at_start = rgcstats.bytes_allocated()
         try:
             try:
                 parser.validate_export_metadata(file)
-                builder.consume(file, hook=runner)
+                if preparse is not None:
+                    if abort_at == 0 and run.max_memory == 0:
+                        runner.set_preparsed_batching()
+                    builder.consume_preparsed_dag(preparse, hook=runner)
+                    preparse.free()
+                    preparse = None
+                else:
+                    builder.consume(file, hook=runner)
                 builder.release_pools()
                 if refcount is not None:
                     refcount.free()
@@ -250,6 +261,9 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
         finally:
             runner.abort()
             builder.release_pools()
+            if preparse is not None:
+                preparse.free()
+                preparse = None
             if refcount is not None:
                 refcount.free()
                 refcount = None

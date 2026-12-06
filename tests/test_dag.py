@@ -230,3 +230,58 @@ class TestFlatDAG(object):
         finally:
             arena.free()
             dag.free()
+
+    def test_parallel_dag_preparse_and_consume(self, tmpdir):
+        from rpython.rlib import streamio
+        from rpylean.exceptions import TypeMismatch
+        from rpylean.parser import EnvironmentBuilder, try_prescan_dag
+
+        lines = [
+            '{"meta":{"format":{"version":"3.1.0"}}}',
+            '{"in":1,"str":{"pre":0,"str":"P"}}',
+            '{"in":2,"str":{"pre":0,"str":"x"}}',
+            '{"in":3,"str":{"pre":0,"str":"id_prop"}}',
+            '{"in":4,"str":{"pre":0,"str":"bad_thm"}}',
+            '{"in":5,"str":{"pre":0,"str":"f"}}',
+            '{"il":1,"succ":0}',
+            '{"ie":0,"sort":0}',
+            '{"bvar":0,"ie":1}',
+            '{"bvar":1,"ie":2}',
+            '{"forallE":{"binderInfo":"default","body":2,"name":2,"type":1},"ie":3}',
+            '{"ie":4,"lam":{"binderInfo":"default","body":1,"name":2,"type":1}}',
+            '{"forallE":{"binderInfo":"default","body":3,"name":1,"type":0},"ie":5}',
+            '{"ie":6,"lam":{"binderInfo":"default","body":4,"name":1,"type":0}}',
+            '{"const":{"name":3,"us":[]},"ie":7}',
+            '{"app":{"arg":0,"fn":7},"ie":8}',
+            '{"thm":{"all":[3],"levelParams":[],"name":3,"type":5,"value":6}}',
+            '{"thm":{"all":[4],"levelParams":[],"name":4,"type":5,"value":0}}',
+            "",
+        ]
+        p = tmpdir.join("parallel_dag.ndjson")
+        p.write("\n".join(lines))
+        f = streamio.open_file_as_stream(str(p), "r", 0)
+        preparse = None
+        builder = EnvironmentBuilder()
+        try:
+            preparse = try_prescan_dag(f, jobs=2, min_parallel_bytes=1)
+            assert preparse is not None
+            from rpylean import parser as _parser
+            _parser.validate_export_metadata(f)
+            builder.consume_preparsed_dag(preparse)
+            preparse.free()
+            preparse = None
+            env = builder.env
+            assert env.dag is not None
+            d_ok = env["id_prop"]
+            assert d_ok.kind.value is None
+            assert d_ok.kind.value_id == 6
+            assert env.type_check_one(d_ok, measure=False).error is None
+            d_bad = env["bad_thm"]
+            res_bad = env.type_check_one(d_bad, measure=False)
+            assert isinstance(res_bad.error, TypeMismatch)
+        finally:
+            if preparse is not None:
+                preparse.free()
+            if builder.env.dag is not None:
+                builder.env.dag.free()
+            f.close()

@@ -27,6 +27,12 @@ from rpylean.parser import DeclarationHook
 #: pipelined parsing, then grow to amortize fork and COW overhead.
 INITIAL_BATCH_SIZE = 8192
 DEFAULT_BATCH_SIZE = 98304
+#: Larger ramp-up batch sizes when ``ParallelDagPreparse`` already parsed the
+#: file in parallel: ``consume_preparsed_dag`` is ~5x faster than streaming
+#: parsing and proof terms live in ``FlatDAG``, so fewer, larger waves cut
+#: fork/reclaim overhead while still overlapping ``consume`` with checking.
+PREPARSE_INITIAL_BATCH_SIZE = 65536
+PREPARSE_MAX_BATCH_SIZE = 393216
 #: Minimum declarations in a batch before auto-parallel mode forks workers
 #: (avoids paying ``fork()`` startup overhead on tiny export files).
 MIN_FORK_DECLS = 256
@@ -208,6 +214,9 @@ class BaseRunner(DeclarationHook):
         """Undo a prior `n_seen` increment when a skipped decl is re-queued."""
         self.n_seen -= 1
 
+    def set_preparsed_batching(self):
+        """Use larger wave sizes when ``ParallelDagPreparse`` is active."""
+
 
 class StreamingRunner(BaseRunner):
     """Per-declaration filter + type-check, accumulating errors and failures."""
@@ -349,6 +358,12 @@ class ParallelRunner(BaseRunner):
         self._gc_paused = False
         self._gc_next_collect = GC_INITIAL_COLLECT_THRESHOLD
         self._prev_cow_state = -1
+
+    def set_preparsed_batching(self):
+        if self._batch_size < PREPARSE_INITIAL_BATCH_SIZE:
+            self._batch_size = PREPARSE_INITIAL_BATCH_SIZE
+        if self._max_batch_size < PREPARSE_MAX_BATCH_SIZE:
+            self._max_batch_size = PREPARSE_MAX_BATCH_SIZE
 
     def on_declaration(self, decl):
         self.n_seen += 1
