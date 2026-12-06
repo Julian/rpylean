@@ -113,7 +113,7 @@ class EnvironmentBuilder(object):
 
     _attrs_ = [
         'levels', 'exprs', 'names', 'declarations', 'env',
-        '_refcount', '_scanning', 'ordered', 'dag',
+        '_refcount', '_scanning', 'ordered', 'dag', 'flat_names',
     ]
 
     def __init__(self, levels=None, exprs=None, names=None, env=None):
@@ -138,6 +138,35 @@ class EnvironmentBuilder(object):
         self._refcount = None
         self._scanning = False
         self.dag = None
+        self.flat_names = None
+
+    def get_name(self, nidx):
+        if nidx == 0:
+            return objects.Name.ANONYMOUS
+        names = self.names
+        if 0 < nidx < len(names):
+            nm = names[nidx]
+            if nm is not objects.Name.ANONYMOUS:
+                return nm
+        fn = self.flat_names
+        if fn is not None:
+            try:
+                return fn.materialize(nidx, names)
+            except objects.OutOfOrderDAG:
+                raise _bad_index("name", nidx)
+        return _get_name(names, nidx)
+
+    def check_name_exists(self, nidx):
+        if nidx == 0:
+            return
+        if nidx < 0:
+            raise _bad_index("name", nidx)
+        fn = self.flat_names
+        if fn is not None and nidx < fn.cap and rffi.cast(lltype.Signed, fn.nodes[nidx * 3]) != 0:
+            return
+        if nidx < len(self.names):
+            return
+        raise _bad_index("name", nidx)
 
     def start_scan(self):
         """Configure this builder as the reference-counting pre-pass."""
@@ -158,6 +187,7 @@ class EnvironmentBuilder(object):
         self.levels = []
         self.declarations = []
         self.dag = None
+        self.flat_names = None
 
     def set_refcount(self, counts, use_dag=False):
         """Attach pre-scanned reference counts and pre-size the expr/name pools.
@@ -175,6 +205,9 @@ class EnvironmentBuilder(object):
             self.names = names
         if use_dag and len(self.exprs) == 0:
             dag = objects.FlatDAG(n if n > 0 else 16, self.names, self.levels)
+            fn = objects.FlatNames(n >> 3 if n > 512 else 64)
+            dag.flat_names = fn
+            self.flat_names = fn
             self.dag = dag
             self.env.dag = dag
             return
@@ -303,6 +336,9 @@ class EnvironmentBuilder(object):
             names.append(objects.Name.ANONYMOUS)
             self.names = names
         dag = preparse.take_dag(self.names, self.levels)
+        fn = preparse.take_flat_names()
+        dag.flat_names = fn
+        self.flat_names = fn
         self.dag = dag
         self.env.dag = dag
         cursor = Cursor("")
@@ -499,12 +535,12 @@ def _parse_name(cursor, builder):
     if second_key == "str":
         parent_nidx, part = _parse_name_str_inner(cursor)
         cursor.expect('}')
-        parent = _get_name(builder.names, parent_nidx)
+        parent = builder.get_name(parent_nidx)
         builder.register_name(nidx, parent.child(part))
     elif second_key == "num":
         parent_nidx, id_small, id_big = _parse_name_num_inner(cursor)
         cursor.expect('}')
-        parent = _get_name(builder.names, parent_nidx)
+        parent = builder.get_name(parent_nidx)
         if id_big is None:
             builder.register_name(nidx, parent.num_child_int(id_small))
         else:
@@ -578,7 +614,7 @@ def _parse_universe(cursor, builder):
         nidx = cursor.read_uint()
         cursor.expect('}')
         builder.register_level(
-            uidx, _get_name(builder.names, nidx).as_level_param(),
+            uidx, builder.get_name(nidx).as_level_param(),
         )
     else:
         raise MalformedLine("unknown universe discriminator: %s" % disc)
@@ -679,7 +715,7 @@ def _parse_expr_to_dag(cursor, builder, disc, eidx, disc_first):
             if cursor.maybe('}'):
                 break
             cursor.expect(',')
-        _get_name(builder.names, nidx)
+        builder.get_name(nidx)
         has_lp = False
         if level_idxs is not None:
             for li in level_idxs:
@@ -715,7 +751,7 @@ def _parse_expr_to_dag(cursor, builder, disc, eidx, disc_first):
                 break
             cursor.expect(',')
         bcode = _binder_style_code(binder_info)
-        _get_name(builder.names, name_idx)
+        builder.check_name_exists(name_idx)
         builder.ref_dag_id(type_eidx)
         builder.ref_dag_id(body_eidx)
         eidx = _finish_dag_eidx(cursor, eidx, disc_first)
@@ -747,7 +783,7 @@ def _parse_expr_to_dag(cursor, builder, disc, eidx, disc_first):
             if cursor.maybe('}'):
                 break
             cursor.expect(',')
-        _get_name(builder.names, name_idx)
+        builder.check_name_exists(name_idx)
         builder.ref_dag_id(type_eidx)
         builder.ref_dag_id(value_eidx)
         builder.ref_dag_id(body_eidx)
@@ -795,7 +831,7 @@ def _parse_expr_to_dag(cursor, builder, disc, eidx, disc_first):
             if cursor.maybe('}'):
                 break
             cursor.expect(',')
-        _get_name(builder.names, type_name_idx)
+        builder.get_name(type_name_idx)
         builder.ref_dag_id(struct_eidx)
         eidx = _finish_dag_eidx(cursor, eidx, disc_first)
         sbit = builder._dag_sbit(eidx)
@@ -897,14 +933,14 @@ def _read_const(cursor, builder):
             raise MalformedLine("unexpected key %s in const" % key)
         if cursor.maybe('}'):
             if level_idxs is None or len(level_idxs) == 0:
-                return _get_name(builder.names, nidx).const_empty()
+                return builder.get_name(nidx).const_empty()
             n = len(level_idxs)
             lvls = [objects.LEVEL_ZERO] * n
             i = 0
             while i < n:
                 lvls[i] = _get_level(builder.levels, level_idxs[i])
                 i += 1
-            return _get_name(builder.names, nidx).const(lvls)
+            return builder.get_name(nidx).const(lvls)
         cursor.expect(',')
 
 
@@ -930,7 +966,7 @@ def _read_binder_expr(cursor, builder, is_lam):
             bcode = _binder_style_code(binder_info)
             btype = builder.ref_expr(type_eidx)
             body = builder.ref_expr(body_eidx)
-            bname = _get_name(builder.names, name_idx)
+            bname = builder.get_name(name_idx)
             if is_lam:
                 return objects._mk_lambda_flat(bname, bcode, btype, body)
             return objects._mk_forall_flat(bname, bcode, btype, body)
@@ -970,7 +1006,7 @@ def _read_let(cursor, builder):
         else:
             raise MalformedLine("unexpected key %s in letE" % key)
         if cursor.maybe('}'):
-            return _get_name(builder.names, name_idx).let(
+            return builder.get_name(name_idx).let(
                 type=builder.ref_expr(type_eidx),
                 value=builder.ref_expr(value_eidx),
                 body=builder.ref_expr(body_eidx),
@@ -994,7 +1030,7 @@ def _read_proj(cursor, builder):
         else:
             raise MalformedLine("unexpected key %s in proj" % key)
         if cursor.maybe('}'):
-            return _get_name(builder.names, type_name_idx).proj(
+            return builder.get_name(type_name_idx).proj(
                 idx, builder.ref_expr(struct_eidx),
             )
         cursor.expect(',')
@@ -1066,8 +1102,8 @@ def _parse_simple_decl(cursor, builder, decl_kind):
         if cursor.maybe('}'):
             cursor.expect('}')
             names = builder.names
-            level_names = _names_from_idxs(names, levels)
-            name = _get_name(names, name_idx)
+            level_names = _names_from_idxs(builder, levels)
+            name = builder.get_name(name_idx)
             if decl_kind == "thm" and builder.dag is not None:
                 decl = name.theorem(
                     levels=level_names,
@@ -1092,7 +1128,7 @@ def _parse_simple_decl(cursor, builder, decl_kind):
             if builder.dag is not None and decl_kind == "def":
                 all_names = None
                 if all_idxs is not None and len(all_idxs) > 1:
-                    all_names = [_get_name(names, i) for i in all_idxs]
+                    all_names = [builder.get_name(i) for i in all_idxs]
                 decl = name.definition(
                     levels=level_names,
                     type=None,
@@ -1148,7 +1184,7 @@ def _parse_simple_decl(cursor, builder, decl_kind):
             else:
                 all_names = None
                 if all_idxs is not None and len(all_idxs) > 1:
-                    all_names = [_get_name(names, i) for i in all_idxs]
+                    all_names = [builder.get_name(i) for i in all_idxs]
                 decl = name.definition(
                     levels=level_names,
                     type=type_expr,
@@ -1310,11 +1346,11 @@ def _parse_inductive(cursor, builder):
     _register_inductive_block(builder, types, ctors, recs, block)
 
 
-def _name_idxs_match(names, idxs, expected):
+def _name_idxs_match(builder, idxs, expected):
     if len(idxs) != len(expected):
         return False
     for i in range(len(idxs)):
-        if not _get_name(names, idxs[i]).syntactic_eq(expected[i]):
+        if not builder.get_name(idxs[i]).syntactic_eq(expected[i]):
             return False
     return True
 
@@ -1328,19 +1364,19 @@ def _register_inductive_block(
         raise MalformedLine("inductive record has empty `types`")
     if ntypes == 1:
         t0 = types[0]
-        first_name = _get_name(names, t0.nidx)
+        first_name = builder.get_name(t0.nidx)
         if len(t0.name_idxs) != 1:
             raise MalformedLine(
                 "inductive record `types` does not match its `all` block"
             )
-        if not _get_name(names, t0.name_idxs[0]).syntactic_eq(first_name):
+        if not builder.get_name(t0.name_idxs[0]).syntactic_eq(first_name):
             raise MalformedLine(
                 "inductive %s is not in its record's `all` block"
                 % first_name.str()
             )
         first_all = [first_name]
     else:
-        first_all = [_get_name(names, i) for i in types[0].name_idxs]
+        first_all = [builder.get_name(i) for i in types[0].name_idxs]
         if len(first_all) != ntypes:
             raise MalformedLine(
                 "inductive record `types` does not match its `all` block"
@@ -1353,7 +1389,7 @@ def _register_inductive_block(
                 )
             block_names[n] = False
         for type_data in types:
-            tname = _get_name(names, type_data.nidx)
+            tname = builder.get_name(type_data.nidx)
             if tname not in block_names:
                 raise MalformedLine(
                     "inductive %s is not in its record's `all` block"
@@ -1364,7 +1400,7 @@ def _register_inductive_block(
                     "duplicate type %s in inductive `types`" % tname.str()
                 )
             block_names[tname] = True
-            if not _name_idxs_match(names, type_data.name_idxs, first_all):
+            if not _name_idxs_match(builder, type_data.name_idxs, first_all):
                 raise MalformedLine(
                     "inductive record mixes multiple mutual blocks"
                 )
@@ -1377,7 +1413,7 @@ def _register_inductive_block(
     # its "real" recursor under some other name.
     first_num_nested = 0
     for type_data in types:
-        name = _get_name(names, type_data.nidx)
+        name = builder.get_name(type_data.nidx)
         builder.check_name(name)
         builder.check_name(name.child("rec"))
         if name.syntactic_eq(first_all[0]):
@@ -1388,27 +1424,27 @@ def _register_inductive_block(
 
     for type_data in types:
         if type_data.is_reflexive:
-            name = _get_name(names, type_data.nidx)
+            name = builder.get_name(type_data.nidx)
             for rec in rec_records:
                 if rec.k:
-                    raise ReflexiveKError(name, _get_name(names, rec.nidx))
+                    raise ReflexiveKError(name, builder.get_name(rec.nidx))
 
     allowed_by_ind = objects.name_dict()
     ctors_by_ind = objects.name_dict()
     recs_by_ind = objects.name_dict()
     for type_data in types:
-        name = _get_name(names, type_data.nidx)
+        name = builder.get_name(type_data.nidx)
         allowed = objects.name_dict()
         for ci in type_data.ctor_nidxs:
-            allowed[_get_name(names, ci)] = True
+            allowed[builder.get_name(ci)] = True
         allowed_by_ind[name] = allowed
         ctors_by_ind[name] = []
         recs_by_ind[name] = []
 
     for ctor in ctor_records:
-        induct_name = _get_name(names, ctor.induct_nidx)
+        induct_name = builder.get_name(ctor.induct_nidx)
         allowed = allowed_by_ind.get(induct_name, None)
-        ctor_name = _get_name(names, ctor.nidx)
+        ctor_name = builder.get_name(ctor.nidx)
         in_block = allowed is not None and ctor_name in allowed
         decl = _register_constructor(
             builder, ctor, block if in_block else NO_GROUP,
@@ -1417,21 +1453,21 @@ def _register_inductive_block(
             ctors_by_ind[induct_name].append(decl)
 
     for rec in rec_records:
-        rec_in_block = _name_idxs_match(names, rec.ind_name_idxs, first_all)
+        rec_in_block = _name_idxs_match(builder, rec.ind_name_idxs, first_all)
         decl = _register_recursor(
             builder, rec, block if rec_in_block else NO_GROUP,
         )
         if rec_in_block:
             for ind_nidx in rec.ind_name_idxs:
-                bucket = recs_by_ind.get(_get_name(names, ind_nidx), None)
+                bucket = recs_by_ind.get(builder.get_name(ind_nidx), None)
                 if bucket is not None:
                     bucket.append(decl)
 
     for type_data in types:
-        name = _get_name(names, type_data.nidx)
-        ctor_names = [_get_name(names, i) for i in type_data.ctor_nidxs]
+        name = builder.get_name(type_data.nidx)
+        ctor_names = [builder.get_name(i) for i in type_data.ctor_nidxs]
         inductive = name.inductive(
-            levels=_names_from_idxs(names, type_data.levels),
+            levels=_names_from_idxs(builder, type_data.levels),
             type=builder.ref_expr(type_data.type_idx),
             all=first_all if ntypes == 1 else list(first_all),
             constructors=ctors_by_ind[name],
@@ -1447,7 +1483,7 @@ def _register_inductive_block(
         builder.register_declaration(inductive, group=block)
 
 
-def _names_from_idxs(names, idxs):
+def _names_from_idxs(builder, idxs):
     """Convert a list of name indices into a fixed-size `list[Name]`."""
     if idxs is None or len(idxs) == 0:
         return objects._EMPTY_LEVEL_NAMES
@@ -1455,35 +1491,33 @@ def _names_from_idxs(names, idxs):
     out = [objects.Name.ANONYMOUS] * n
     i = 0
     while i < n:
-        out[i] = _get_name(names, idxs[i])
+        out[i] = builder.get_name(idxs[i])
         i += 1
     return out
 
 
 def _register_constructor(builder, ctor, block):
-    names = builder.names
-    decl = _get_name(names, ctor.nidx).constructor(
-        levels=_names_from_idxs(names, ctor.levels),
+    decl = builder.get_name(ctor.nidx).constructor(
+        levels=_names_from_idxs(builder, ctor.levels),
         type=builder.ref_expr(ctor.type_idx),
         num_params=ctor.num_params,
         num_fields=ctor.num_fields,
         cidx=ctor.cidx,
         is_unsafe=ctor.is_unsafe,
-        induct=_get_name(names, ctor.induct_nidx),
+        induct=builder.get_name(ctor.induct_nidx),
     )
     builder.register_declaration(decl, group=block)
     return decl
 
 
 def _register_recursor(builder, rec, block=NO_GROUP):
-    names = builder.names
-    decl = _get_name(names, rec.nidx).recursor(
-        levels=_names_from_idxs(names, rec.levels),
+    decl = builder.get_name(rec.nidx).recursor(
+        levels=_names_from_idxs(builder, rec.levels),
         type=builder.ref_expr(rec.type_idx),
-        all=[_get_name(names, i) for i in rec.ind_name_idxs],
+        all=[builder.get_name(i) for i in rec.ind_name_idxs],
         rules=[
             objects.RecRule(
-                ctor_name=_get_name(names, r.ctor_nidx),
+                ctor_name=builder.get_name(r.ctor_nidx),
                 num_fields=r.num_fields,
                 rhs=builder.ref_expr(r.rhs_eidx),
             ) for r in rec.rules
@@ -2265,11 +2299,15 @@ class ParallelDagPreparse(object):
     _attrs_ = [
         'refcount', 'nodes_ptr', 'nodes_cap', 'nodes_mmap_bytes',
         'rem_bufs', 'rem_lens', 'rem_caps',
+        'name_nodes_ptr', 'names_cap', 'name_nodes_mmap_bytes',
+        'str_bufs', 'str_caps',
     ]
 
     def __init__(
         self, refcount, nodes_ptr, nodes_cap, nodes_mmap_bytes,
         rem_bufs, rem_lens, rem_caps,
+        name_nodes_ptr, names_cap, name_nodes_mmap_bytes,
+        str_bufs, str_caps,
     ):
         self.refcount = refcount
         self.nodes_ptr = nodes_ptr
@@ -2278,6 +2316,11 @@ class ParallelDagPreparse(object):
         self.rem_bufs = rem_bufs
         self.rem_lens = rem_lens
         self.rem_caps = rem_caps
+        self.name_nodes_ptr = name_nodes_ptr
+        self.names_cap = names_cap
+        self.name_nodes_mmap_bytes = name_nodes_mmap_bytes
+        self.str_bufs = str_bufs
+        self.str_caps = str_caps
 
     def take_dag(self, names, levels):
         dag = objects.FlatDAG.from_mmap_nodes(
@@ -2287,6 +2330,17 @@ class ParallelDagPreparse(object):
         self.nodes_ptr = lltype.nullptr(_U32_ARRAY)
         self.nodes_mmap_bytes = 0
         return dag
+
+    def take_flat_names(self):
+        fn = objects.FlatNames.from_mmap(
+            self.name_nodes_ptr, self.names_cap, self.name_nodes_mmap_bytes,
+            self.str_bufs, self.str_caps,
+        )
+        self.name_nodes_ptr = lltype.nullptr(_U32_ARRAY)
+        self.name_nodes_mmap_bytes = 0
+        self.str_bufs = []
+        self.str_caps = []
+        return fn
 
     def release_rem(self, idx):
         ptr = self.rem_bufs[idx]
@@ -2306,6 +2360,19 @@ class ParallelDagPreparse(object):
             )
             self.nodes_ptr = lltype.nullptr(_U32_ARRAY)
             self.nodes_mmap_bytes = 0
+        if self.name_nodes_ptr and self.name_nodes_mmap_bytes > 0:
+            rposix.munmap_raw(
+                rffi.cast(rffi.VOIDP, self.name_nodes_ptr),
+                self.name_nodes_mmap_bytes,
+            )
+            self.name_nodes_ptr = lltype.nullptr(_U32_ARRAY)
+            self.name_nodes_mmap_bytes = 0
+        for i in range(len(self.str_bufs)):
+            ptr = self.str_bufs[i]
+            if ptr:
+                rposix.munmap_raw(rffi.cast(rffi.VOIDP, ptr), self.str_caps[i])
+        self.str_bufs = []
+        self.str_caps = []
         if self.refcount is not None:
             self.refcount.free()
             self.refcount = None
@@ -2399,10 +2466,21 @@ def _prescan_dag_parallel(fd, body_start, total_end, size_hint, dag_cap, jobs):
         return None
     nodes_ptr = rffi.cast(_U32_PTR, nodes_raw)
 
+    total_bytes = total_end - body_start
+    names_cap = (total_bytes // 120) + 4096
+    name_nodes_mmap_bytes = names_cap * 3 * rffi.sizeof(rffi.UINT)
+    name_nodes_raw = rposix.mmap_shared_anon(name_nodes_mmap_bytes)
+    if not name_nodes_raw:
+        rposix.munmap_raw(rffi.cast(rffi.VOIDP, nodes_ptr), nodes_mmap_bytes)
+        return None
+    name_nodes_ptr = rffi.cast(_U32_PTR, name_nodes_raw)
+
     child_rc_bufs = []
     rem_bufs = []
     rem_caps = []
     rem_lens = [0] * nslices
+    str_bufs = []
+    str_caps = []
     pids = []
     res_rfds = []
     counts = None
@@ -2415,7 +2493,7 @@ def _prescan_dag_parallel(fd, body_start, total_end, size_hint, dag_cap, jobs):
             child_rc_bufs.append(rffi.cast(_RC_U8_PTR, raw_ptr))
         for w in range(nslices):
             slen = ends[w] - starts[w]
-            rcap = (slen >> 1) + 65536
+            rcap = (slen >> 2) + 65536
             if rcap < 65536:
                 rcap = 65536
             rptr = rposix.mmap_shared_anon(rcap)
@@ -2423,6 +2501,14 @@ def _prescan_dag_parallel(fd, body_start, total_end, size_hint, dag_cap, jobs):
                 return None
             rem_bufs.append(rffi.cast(rffi.CCHARP, rptr))
             rem_caps.append(rcap)
+            scap = (slen // 10) + 65536
+            if scap < 65536:
+                scap = 65536
+            sptr = rposix.mmap_shared_anon(scap)
+            if not sptr:
+                return None
+            str_bufs.append(rffi.cast(rffi.CCHARP, sptr))
+            str_caps.append(scap)
 
         forked = 0
         for w in range(nchildren):
@@ -2448,6 +2534,8 @@ def _prescan_dag_parallel(fd, body_start, total_end, size_hint, dag_cap, jobs):
                         child_rc_bufs[w], cap,
                         nodes_ptr, dag_cap,
                         rem_bufs[w], rem_caps[w],
+                        name_nodes_ptr, names_cap,
+                        str_bufs[w], str_caps[w], w,
                     )
                     cursor = Cursor("")
                     _prescan_dag_fd_range(
@@ -2488,6 +2576,8 @@ def _prescan_dag_parallel(fd, body_start, total_end, size_hint, dag_cap, jobs):
                     counts.data, counts.cap,
                     nodes_ptr, dag_cap,
                     rem_bufs[sidx], rem_caps[sidx],
+                    name_nodes_ptr, names_cap,
+                    str_bufs[sidx], str_caps[sidx], sidx,
                 )
                 ptarget.length = counts.length
                 ptarget._fixed = False
@@ -2564,12 +2654,18 @@ def _prescan_dag_parallel(fd, body_start, total_end, size_hint, dag_cap, jobs):
         ok_result = ParallelDagPreparse(
             counts, nodes_ptr, dag_cap, nodes_mmap_bytes,
             rem_bufs, rem_lens, rem_caps,
+            name_nodes_ptr, names_cap, name_nodes_mmap_bytes,
+            str_bufs, str_caps,
         )
         counts = None
         nodes_ptr = lltype.nullptr(_U32_ARRAY)
         nodes_mmap_bytes = 0
         rem_bufs = []
         rem_caps = []
+        name_nodes_ptr = lltype.nullptr(_U32_ARRAY)
+        name_nodes_mmap_bytes = 0
+        str_bufs = []
+        str_caps = []
         return ok_result
     finally:
         for i in range(len(res_rfds)):
@@ -2586,8 +2682,15 @@ def _prescan_dag_parallel(fd, body_start, total_end, size_hint, dag_cap, jobs):
         for i in range(len(rem_bufs)):
             if rem_bufs[i]:
                 rposix.munmap_raw(rffi.cast(rffi.VOIDP, rem_bufs[i]), rem_caps[i])
+        for i in range(len(str_bufs)):
+            if str_bufs[i]:
+                rposix.munmap_raw(rffi.cast(rffi.VOIDP, str_bufs[i]), str_caps[i])
         if nodes_ptr and nodes_mmap_bytes > 0:
             rposix.munmap_raw(rffi.cast(rffi.VOIDP, nodes_ptr), nodes_mmap_bytes)
+        if name_nodes_ptr and name_nodes_mmap_bytes > 0:
+            rposix.munmap_raw(
+                rffi.cast(rffi.VOIDP, name_nodes_ptr), name_nodes_mmap_bytes,
+            )
         if counts is not None:
             counts.free()
 

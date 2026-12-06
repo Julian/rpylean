@@ -154,6 +154,7 @@ from rpylean._objects._dag import (  # noqa: F401
     DAG_SUB_SHIFT,
     DAG_TAG_MASK,
     FlatDAG,
+    FlatNames,
     OutOfOrderDAG,
 )
 from rpylean._objects._decls import (  # noqa: F401

@@ -279,9 +279,42 @@ class TestFlatDAG(object):
             d_bad = env["bad_thm"]
             res_bad = env.type_check_one(d_bad, measure=False)
             assert isinstance(res_bad.error, TypeMismatch)
+            # Unused binder-only names ("P"=1, "x"=2, "f"=5) stayed lazy in
+            # FlatNames rather than being eagerly materialized into `names`.
+            assert builder.names[1] is Name.ANONYMOUS
+            assert builder.names[2] is Name.ANONYMOUS
+            assert builder.get_name(1) == Name.simple("P")
+            assert builder.get_name(5) == Name.simple("f")
         finally:
             if preparse is not None:
                 preparse.free()
             if builder.env.dag is not None:
                 builder.env.dag.free()
             f.close()
+
+    def test_flat_names_str_and_num_lazy(self):
+        from StringIO import StringIO
+        from rpylean.parser import EnvironmentBuilder, prescan_refcounts
+
+        ndjson = "\n".join([
+            '{"in":1,"str":{"pre":0,"str":"Foo"}}',
+            '{"in":2,"num":{"i":7,"pre":1}}',
+            '{"in":3,"str":{"pre":2,"str":"bar"}}',
+            '{"in":4,"str":{"pre":0,"str":"unused_binder"}}',
+            '{"ie":0,"sort":0}',
+            '{"thm":{"all":[3],"levelParams":[],"name":3,"type":0,"value":0}}',
+            "",
+        ])
+        rc = prescan_refcounts(StringIO(ndjson))
+        builder = EnvironmentBuilder()
+        builder.set_refcount(rc, use_dag=True)
+        try:
+            builder.consume(StringIO(ndjson))
+            assert builder.names[3] == Name.simple("Foo").num_child_int(7).child("bar")
+            # Unused name 4 was never materialized into `builder.names`.
+            assert len(builder.names) <= 4 or builder.names[4] is Name.ANONYMOUS
+            assert builder.get_name(4) == Name.simple("unused_binder")
+        finally:
+            if builder.env.dag is not None:
+                builder.env.dag.free()
+            rc.free()

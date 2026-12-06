@@ -202,10 +202,16 @@ class ParallelDagTarget(RefCountTable):
     array and a per-worker `MAP_SHARED` remainder byte buffer for lines not
     handled directly by the parallel workers."""
 
-    _attrs_ = ['nodes', 'nodes_cap', 'rem_buf', 'rem_len', 'rem_cap']
+    _attrs_ = [
+        'nodes', 'nodes_cap', 'rem_buf', 'rem_len', 'rem_cap',
+        'name_nodes', 'names_cap', 'str_buf', 'str_len', 'str_cap', 'slice_idx',
+    ]
 
     @staticmethod
-    def create(rc_data, rc_cap, nodes, nodes_cap, rem_buf, rem_cap):
+    def create(
+        rc_data, rc_cap, nodes, nodes_cap, rem_buf, rem_cap,
+        name_nodes, names_cap, str_buf, str_cap, slice_idx,
+    ):
         t = instantiate(ParallelDagTarget)
         t.data = rc_data
         t.length = 0
@@ -217,6 +223,12 @@ class ParallelDagTarget(RefCountTable):
         t.rem_buf = rem_buf
         t.rem_len = 0
         t.rem_cap = rem_cap
+        t.name_nodes = name_nodes
+        t.names_cap = names_cap
+        t.str_buf = str_buf
+        t.str_len = 0
+        t.str_cap = str_cap
+        t.slice_idx = slice_idx
         return t
 
     def append_rem_raw(self, buf, start, end):

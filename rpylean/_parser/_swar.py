@@ -574,7 +574,7 @@ def _read_level_names_many(line, q, end, builder, n0, n1):
         lidx, q = _read_uint(line, q, end)
         if lidx < 0 or q >= end:
             return None, q
-        levels.append(_get_name(builder.names, lidx))
+        levels.append(builder.get_name(lidx))
         ch = _load_u8(line, q)
         if ch == 93:
             return objects._freeze_level_names(levels), q + 1
@@ -593,7 +593,7 @@ def _read_level_names(line, q, end, builder):
         return None, q
     ch = _load_u8(line, q)
     if ch == 93:
-        return objects._level_name1(_get_name(builder.names, l0)), q + 1
+        return objects._level_name1(builder.get_name(l0)), q + 1
     if ch != 44:
         return None, q
     l1, q = _read_uint(line, q + 1, end)
@@ -602,15 +602,15 @@ def _read_level_names(line, q, end, builder):
     ch = _load_u8(line, q)
     if ch == 93:
         return objects._level_name2(
-            _get_name(builder.names, l0),
-            _get_name(builder.names, l1),
+            builder.get_name(l0),
+            builder.get_name(l1),
         ), q + 1
     if ch != 44:
         return None, q
     return _read_level_names_many(
         line, q + 1, end, builder,
-        _get_name(builder.names, l0),
-        _get_name(builder.names, l1),
+        builder.get_name(l0),
+        builder.get_name(l1),
     )
 
 
@@ -714,12 +714,16 @@ def _parse_compact_in(line, pos, end, builder):
                 np = _at_eol_pos(line, q + 3, end)
                 if np >= 0:
                     assert s >= 0 and q >= s
-                    builder.register_name(
-                        nidx,
-                        _get_name(builder.names, pre).child(
-                            _slice_buf(line, s, q),
-                        ),
-                    )
+                    fn = builder.flat_names
+                    if fn is not None and nidx > 0 and (q - s) < 0x10000000:
+                        fn.set_str(nidx, pre, line, s, q - s)
+                    else:
+                        builder.register_name(
+                            nidx,
+                            builder.get_name(pre).child(
+                                _slice_buf(line, s, q),
+                            ),
+                        )
                     return np << 1
     elif dw == _W8_IN_NUM_0 and _load_u32(line, q + 8) == _W4_IN_NUM_1:
         id_val, q = _read_uint(line, q + 12, end)
@@ -730,10 +734,14 @@ def _parse_compact_in(line, pos, end, builder):
             if pre >= 0 and q + 2 <= end and _load_u16(line, q) == _W2_CLOSE2:
                 np = _at_eol_pos(line, q + 2, end)
                 if np >= 0:
-                    builder.register_name(
-                        nidx,
-                        _get_name(builder.names, pre).num_child_int(id_val),
-                    )
+                    fn = builder.flat_names
+                    if fn is not None and nidx > 0:
+                        fn.set_num(nidx, pre, id_val)
+                    else:
+                        builder.register_name(
+                            nidx,
+                            builder.get_name(pre).num_child_int(id_val),
+                        )
                     return np << 1
     return -1
 
@@ -760,7 +768,7 @@ def _parse_compact_il(line, pos, end, builder):
             np = _at_eol_pos(line, q + 1, end)
             if np >= 0:
                 builder.register_level(
-                    uidx, _get_name(builder.names, nidx).as_level_param(),
+                    uidx, builder.get_name(nidx).as_level_param(),
                 )
                 return np << 1
     elif dw == _W8_MAX:
@@ -947,7 +955,7 @@ def _make_compact_rare(prescan):
                         if use_dag:
                             dag = target.dag
                             assert dag is not None
-                            _get_name(target.names, nidx)
+                            target.get_name(nidx)
                             sbit = target._dag_sbit(eidx)
                             if nlev == 0:
                                 if sbit >= 0:
@@ -977,7 +985,7 @@ def _make_compact_rare(prescan):
                                         eidx, nidx, level_idxs, has_lp, sbit,
                                     )
                             return np << 1
-                        name = _get_name(target.names, nidx)
+                        name = target.get_name(nidx)
                         if nlev == 0:
                             const = name.const_empty()
                         elif nlev == 1:
@@ -1019,7 +1027,7 @@ def _make_compact_rare(prescan):
                                 target.bump(value_eidx)
                                 return np
                             if target.dag is not None:
-                                decl = _get_name(target.names, name_idx).theorem(
+                                decl = target.get_name(name_idx).theorem(
                                     levels=levels,
                                     type=None,
                                     value=None,
@@ -1027,7 +1035,7 @@ def _make_compact_rare(prescan):
                                     type_id=target.ref_dag_id(type_eidx),
                                 )
                             else:
-                                decl = _get_name(target.names, name_idx).theorem(
+                                decl = target.get_name(name_idx).theorem(
                                     levels=levels,
                                     type=target.ref_expr(type_eidx),
                                     value=target.ref_expr(value_eidx),
@@ -1065,7 +1073,7 @@ def _make_compact_rare(prescan):
                                     target.bump(body_eidx)
                                     return np
                                 if target.dag is not None:
-                                    _get_name(target.names, name_idx)
+                                    target.check_name_exists(name_idx)
                                     target.ref_dag_id(type_eidx)
                                     target.ref_dag_id(value_eidx)
                                     target.ref_dag_id(body_eidx)
@@ -1079,7 +1087,7 @@ def _make_compact_rare(prescan):
                                     target.register_expr(
                                         eidx,
                                         objects.Let(
-                                            _get_name(target.names, name_idx),
+                                            target.get_name(name_idx),
                                             target.ref_expr(type_eidx),
                                             target.ref_expr(value_eidx),
                                             target.ref_expr(body_eidx),
@@ -1115,7 +1123,7 @@ def _make_compact_rare(prescan):
                                         target.bump(struct_eidx)
                                         return np
                                     if target.dag is not None:
-                                        _get_name(target.names, tname_idx)
+                                        target.get_name(tname_idx)
                                         target.ref_dag_id(struct_eidx)
                                         sbit = target._dag_sbit(eidx)
                                         if sbit >= 0:
@@ -1126,7 +1134,7 @@ def _make_compact_rare(prescan):
                                     else:
                                         target.register_expr(
                                             eidx,
-                                            _get_name(target.names, tname_idx).proj(
+                                            target.get_name(tname_idx).proj(
                                                 idx,
                                                 target.ref_expr(struct_eidx),
                                             ),
@@ -1163,13 +1171,13 @@ def _make_compact_rare(prescan):
                     if ch == 93:
                         q += 1
                     elif ch == 44:
-                        all_names = [_get_name(target.names, a0)]
+                        all_names = [target.get_name(a0)]
                         q += 1
                         while True:
                             ak, q = _read_uint(line, q, end)
                             if ak < 0 or q >= end:
                                 return -1
-                            all_names.append(_get_name(target.names, ak))
+                            all_names.append(target.get_name(ak))
                             ch = _load_u8(line, q)
                             if ch == 93:
                                 q += 1
@@ -1215,7 +1223,7 @@ def _make_compact_rare(prescan):
                 target.bump(value_eidx)
                 return np
             if target.dag is not None:
-                decl = _get_name(target.names, name_idx).definition(
+                decl = target.get_name(name_idx).definition(
                     levels=levels,
                     type=None,
                     value=None,
@@ -1226,7 +1234,7 @@ def _make_compact_rare(prescan):
                     type_id=target.ref_dag_id(type_eidx),
                 )
             else:
-                decl = _get_name(target.names, name_idx).definition(
+                decl = target.get_name(name_idx).definition(
                     levels=levels,
                     type=target.ref_expr(type_eidx),
                     value=target.ref_expr(value_eidx),
@@ -1276,7 +1284,7 @@ def _make_compact_rare(prescan):
                                         target.bump(value_eidx)
                                         return np
                                     if target.dag is not None:
-                                        decl = _get_name(target.names, name_idx).opaque(
+                                        decl = target.get_name(name_idx).opaque(
                                             levels=levels,
                                             type=None,
                                             value=None,
@@ -1285,7 +1293,7 @@ def _make_compact_rare(prescan):
                                             type_id=target.ref_dag_id(type_eidx),
                                         )
                                     else:
-                                        decl = _get_name(target.names, name_idx).opaque(
+                                        decl = target.get_name(name_idx).opaque(
                                             levels=levels,
                                             type=target.ref_expr(type_eidx),
                                             value=target.ref_expr(value_eidx),
@@ -1349,6 +1357,59 @@ def _pdag_write_node(nodes, nodes_cap, eidx, w0, w1, w2):
     nodes[base + 2] = rffi.cast(rffi.UINT, w2)
 
 
+@always_inline
+def _prescan_dag_in_raw(line, pos, end, target):
+    """Parse compact `{"in":...}` directly into `MAP_SHARED` `FlatNames`
+    during parallel DAG prescan. Returns next line offset or -1 on fallback."""
+    nidx, q = _read_uint(line, pos + 6, end)
+    if nidx <= 0 or nidx >= target.names_cap or q + 12 > end:
+        return -1
+    dw = _load_u64(line, q)
+    if (dw == _W8_IN_STR_0 and q + 14 <= end
+            and _load_u64(line, q + 6) == _W8_IN_STR_1):
+        pre, q = _read_uint(line, q + 14, end)
+        if pre >= 0 and q + 8 <= end and _load_u64(line, q) == _W8_IN_STR_2:
+            s = q + 8
+            q = _scan_plain_str(line, s, end)
+            if q >= 0 and q + 3 <= end and _load_u16(line, q + 1) == _W2_CLOSE2:
+                np = _at_eol_pos(line, q + 3, end)
+                if np >= 0:
+                    slen = q - s
+                    off = target.str_len
+                    if slen < 0x10000000 and off + slen <= target.str_cap:
+                        if slen > 0:
+                            rffi.c_memcpy(
+                                rffi.cast(rffi.VOIDP, rffi.ptradd(target.str_buf, off)),
+                                rffi.cast(rffi.CONST_VOIDP, rffi.ptradd(line, s)),
+                                rffi.cast(rffi.SIZE_T, slen),
+                            )
+                        target.str_len = off + slen
+                        base = nidx * 3
+                        nn = target.name_nodes
+                        nn[base] = rffi.cast(rffi.UINT, (pre + 1) << 1)
+                        nn[base + 1] = rffi.cast(
+                            rffi.UINT, (target.slice_idx << 28) | slen,
+                        )
+                        nn[base + 2] = rffi.cast(rffi.UINT, off)
+                        return np
+    elif dw == _W8_IN_NUM_0 and _load_u32(line, q + 8) == _W4_IN_NUM_1:
+        id_val, q = _read_uint(line, q + 12, end)
+        if (id_val >= 0 and q + 7 <= end
+                and _load_u32(line, q) == _W4_PRE_0
+                and _load_u32(line, q + 3) == _W4_PRE_1):
+            pre, q = _read_uint(line, q + 7, end)
+            if pre >= 0 and q + 2 <= end and _load_u16(line, q) == _W2_CLOSE2:
+                np = _at_eol_pos(line, q + 2, end)
+                if np >= 0:
+                    base = nidx * 3
+                    nn = target.name_nodes
+                    nn[base] = rffi.cast(rffi.UINT, ((pre + 1) << 1) | 1)
+                    nn[base + 1] = rffi.cast(rffi.UINT, (id_val >> 32) & 0xFFFFFFFF)
+                    nn[base + 2] = rffi.cast(rffi.UINT, id_val & 0xFFFFFFFF)
+                    return np
+    return -1
+
+
 @dont_inline
 def _prescan_dag_non_app_raw(line, pos, end, target):
     """Outlined non-`App` handler for `_prescan_dag_chunk_fast_raw`.
@@ -1366,7 +1427,16 @@ def _prescan_dag_non_app_raw(line, pos, end, target):
             target.length = rc_len
             return pos
         w6 = w0 & _MASK48
-        if w6 == _W6_IN or w6 == _W6_IL:
+        if w6 == _W6_IN:
+            np = _prescan_dag_in_raw(line, pos, end, target)
+            if np >= 0:
+                pos = np
+                continue
+            np = _find_nl(line, pos + 6, end)
+            target.append_rem_raw(line, pos, np)
+            pos = np
+            continue
+        if w6 == _W6_IL:
             np = _find_nl(line, pos + 6, end)
             target.append_rem_raw(line, pos, np)
             pos = np
@@ -1633,7 +1703,7 @@ def _parse_non_app_dag(line, pos, end, target, stop_on_decl):
                     else:
                         eidx, np = _match_close_ie_eol_swar(line, q, end)
                     if np >= 0:
-                        _get_name(names, name_idx)
+                        target.check_name_exists(name_idx)
                         if r_uint(type_eidx) >= r_uint(dag_cap):
                             _raise_bad_index("expr", type_eidx)
                         if r_uint(body_eidx) >= r_uint(dag_cap):
@@ -1795,7 +1865,7 @@ def _parse_non_app_rc(line, pos, end, target, stop_on_decl):
                     else:
                         eidx, np = _match_close_ie_eol_swar(line, q, end)
                     if np >= 0:
-                        bname = _get_name(names, name_idx)
+                        bname = target.get_name(name_idx)
                         type_expr = _ref_expr_rc(
                             exprs, exprs_len, rc_data, type_eidx,
                         )
@@ -2203,7 +2273,7 @@ def _make_chunk_fast(mode):
                                 target.register_expr(
                                     eidx,
                                     objects._mk_lambda_flat(
-                                        _get_name(target.names, name_idx),
+                                        target.get_name(name_idx),
                                         bcode,
                                         target.ref_expr(type_eidx),
                                         target.ref_expr(body_eidx),
@@ -2228,7 +2298,7 @@ def _make_chunk_fast(mode):
                                 target.register_expr(
                                     eidx,
                                     objects._mk_forall_flat(
-                                        _get_name(target.names, name_idx),
+                                        target.get_name(name_idx),
                                         bcode,
                                         target.ref_expr(type_eidx),
                                         target.ref_expr(body_eidx),
