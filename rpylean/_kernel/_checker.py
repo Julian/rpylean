@@ -42,6 +42,11 @@ from rpylean.objects import (
     BVar,
     Const,
     Constructor,
+    DAG_BVAR,
+    DAG_FORALL,
+    DAG_LAM,
+    DAG_LBR_SHIFT,
+    DAG_TAG_MASK,
     Definition,
     FVar,
     ForAll,
@@ -481,7 +486,7 @@ class KernelChecker(object):
                 return _PROP_MASK_DONE
             dm = decl._prop_mask
             if dm == 0:
-                dm = init_prop_mask(decl, self.declarations)
+                dm = init_prop_mask(decl, self.declarations, self.env.dag)
             if dm > 0:
                 arena.leaf_prop_mask[j] = dm
                 return dm
@@ -572,7 +577,7 @@ class KernelChecker(object):
                 elif dk.kind == Quotient.KIND_CTOR and name.syntactic_eq(_QUOT_MK_NAME):
                     flags |= _LF_QUOT_MK
             elif isinstance(dk, Definition):
-                if (dk.get_delta_reduce_target() is not None
+                if (dk.has_delta_reduce_target()
                         and len(const.levels) == len(decl.levels)):
                     flags |= _LF_DELTA
                     henc = dk.hint + 2
@@ -790,6 +795,142 @@ class KernelChecker(object):
         if not ok:
             return TypeMismatch(
                 self.declarations, value, type,
+                inferred_type=self.export_expr(val_ty),
+            )
+        return None
+
+    def _check_value_joint_dag(self, dag, type_id, value_id, prop):
+        """Fast path for `check_value_dag` when ``type_id`` is a `DAG_FORALL`
+        and ``value_id`` is a `DAG_LAM`: peel matching outer binders directly
+        from `FlatDAG`, importing shared domains (`t_dom_id == v_dom_id`) once."""
+        arena = self.arena
+        nodes = dag.nodes
+        levels = []
+        fvars = arena._fvar_buf
+        nf = 0
+        tcur_id = type_id
+        vcur_id = value_id
+        try:
+            while ((_s32(nodes[tcur_id * 3]) & DAG_TAG_MASK) == DAG_FORALL
+                    and (_s32(nodes[vcur_id * 3]) & DAG_TAG_MASK) == DAG_LAM):
+                t_dom_id = _s32(nodes[tcur_id * 3 + 1])
+                v_dom_id = _s32(nodes[vcur_id * 3 + 1])
+                if t_dom_id == v_dom_id:
+                    td_hdr = _s32(nodes[t_dom_id * 3])
+                    if nf == 0 or (td_hdr >> DAG_LBR_SHIFT) == 0:
+                        dom = arena.import_dag(dag, t_dom_id)
+                    elif (td_hdr & DAG_TAG_MASK) == DAG_BVAR:
+                        bid = _s32(nodes[t_dom_id * 3 + 1])
+                        dom = (
+                            _s32(fvars[nf - 1 - bid])
+                            if bid < nf
+                            else arena.bvar(bid - nf)
+                        )
+                    else:
+                        dom = arena.import_dag_fvars_buf(
+                            dag, t_dom_id, nf, _next_cache_gen(),
+                        )
+                        if arena._fvar_base_gen != 0:
+                            arena.clear_fvar_gens()
+                else:
+                    if nf == 0:
+                        dom = arena.import_dag(dag, t_dom_id)
+                        vdom = arena.import_dag(dag, v_dom_id)
+                    else:
+                        fg = _next_cache_gen()
+                        dom = arena.import_dag_fvars_buf(dag, t_dom_id, nf, fg)
+                        vdom = arena.import_dag_fvars_buf(dag, v_dom_id, nf, fg)
+                        if arena._fvar_base_gen != 0:
+                            arena.clear_fvar_gens()
+                    if vdom != dom:
+                        break
+                levels.append(self._ensure_sort(dom, True))
+                tnxt_id = _s32(nodes[tcur_id * 3 + 2])
+                vnxt_id = _s32(nodes[vcur_id * 3 + 2])
+                if ((_s32(nodes[tnxt_id * 3]) >> DAG_LBR_SHIFT) == 0
+                        and (_s32(nodes[vnxt_id * 3]) >> DAG_LBR_SHIFT) == 0):
+                    nf = 0
+                else:
+                    if nf >= arena._fvar_buf_cap:
+                        fvars = arena._grow_fvar_buf(nf + 1)
+                    fvars[nf] = _u32(self._top_fvar(nf, None, dom))
+                    nf += 1
+                tcur_id = tnxt_id
+                vcur_id = vnxt_id
+            if len(levels) == 0:
+                return False
+            fgen = 0
+            t_lbr = _s32(nodes[tcur_id * 3]) >> DAG_LBR_SHIFT
+            v_lbr = _s32(nodes[vcur_id * 3]) >> DAG_LBR_SHIFT
+            if nf > 0 and (t_lbr > 0 or v_lbr > 0):
+                fgen = _next_cache_gen()
+            if nf > 0 and t_lbr > 0:
+                tcur_h = arena.import_dag_fvars_buf(dag, tcur_id, nf, fgen)
+            else:
+                tcur_h = arena.import_dag(dag, tcur_id)
+            t_ty = self.infer(tcur_h, True)
+            t_sort = arena.sort_leaf(self.whnf(t_ty))
+            if t_sort is None:
+                return False
+            level = t_sort.level
+            i = len(levels) - 1
+            while i >= 0:
+                level = levels[i].imax(level)
+                i -= 1
+            if prop and not level.eq(LEVEL_ZERO):
+                return False
+            if nf > 0 and v_lbr > 0:
+                vcur_h = arena.import_dag_fvars_buf(dag, vcur_id, nf, fgen)
+            else:
+                vcur_h = arena.import_dag(dag, vcur_id)
+        finally:
+            if arena._fvar_base_gen != 0 or arena._fvar_gens_len > 0:
+                arena.clear_fvar_gens()
+        val_ty = self.infer_expected(vcur_h, tcur_h)
+        return self.def_eq(tcur_h, val_ty)
+
+    def check_value_dag(self, dag, type_id, value_id, prop):
+        """Check a theorem/opaque whose type and proof live in `FlatDAG`."""
+        arena = self.arena
+        if arena.record_nodes:
+            return self.check_value(
+                dag.materialize(type_id), dag.materialize(value_id), prop,
+            )
+        lbr = dag.loose_bvar_range(value_id)
+        if lbr > 0:
+            raise LooseBoundVariable(lbr - 1)
+        if (not self.def_eq_hooked
+                and dag.tag(type_id) == DAG_FORALL
+                and dag.tag(value_id) == DAG_LAM
+                and dag.loose_bvar_range(type_id) == 0
+                and arena.nrecs - self._decl_start_recs < _OPEN_RECORDS):
+            if self._check_value_joint_dag(dag, type_id, value_id, prop):
+                return None
+        ty = arena.import_dag(dag, type_id)
+        val = arena.import_dag(dag, value_id)
+        ty_ty = self.infer(ty, True)
+        ty_ty_whnf = self.whnf(ty_ty)
+        sort = arena.sort_leaf(ty_ty_whnf)
+        if sort is None:
+            return NotASort(
+                self.declarations, dag.materialize(type_id),
+                inferred_type=self.export_expr(ty_ty), name=None,
+            )
+        if prop and not sort.level.eq(LEVEL_ZERO):
+            return NotAProp(
+                self.declarations, dag.materialize(type_id),
+                inferred_sort=sort, name=None,
+            )
+        val_ty = self.infer_expected(val, ty)
+        if self.tracer.recording:
+            self.tracer.phase("infer value")
+        ok = self.def_eq(ty, val_ty)
+        if self.tracer.recording:
+            self.tracer.phase("def_eq type")
+        if not ok:
+            return TypeMismatch(
+                self.declarations, dag.materialize(value_id),
+                dag.materialize(type_id),
                 inferred_type=self.export_expr(val_ty),
             )
         return None

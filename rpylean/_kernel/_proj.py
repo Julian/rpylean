@@ -266,11 +266,11 @@ class _ProjMixin(object):
             dc = kind._cache
             cb = dc.ctor_body if dc is not None else None
             if cb is None:
-                cb = init_ctor_body(kind, self.declarations)
+                cb = init_ctor_body(kind, self.declarations, dag=self.env.dag)
             cm = cb.m
             if cm < 0 or cb.delegate_const is not None or cb.let_vals is not None:
                 break
-            rule = cb.proj_field_rule(cur_fidx, self.declarations)
+            rule = cb.proj_field_rule(cur_fidx, self.declarations, dag=self.env.dag)
             if rule is None or cur_extra < rule.req_extra:
                 break
             if rule.target_bvar >= 0:
@@ -331,7 +331,7 @@ class _ProjMixin(object):
         raw = cb.args[idx]
         let_vals = cb.let_vals
         if let_vals is None and ptop == pbase + 1:
-            rule = cb.proj_field_rule(fidx, self.declarations)
+            rule = cb.proj_field_rule(fidx, self.declarations, dag=self.env.dag)
             if rule is not None and rule.req_extra == 0 and rule.target_bvar >= 0:
                 self._proj_popped = 1
                 return self._emit_proj_chain(
@@ -346,6 +346,7 @@ class _ProjMixin(object):
         if ckey != 0:
             peel = cb.get_peel_result(
                 ckey, fidxs, ptop - (ckey & 7), ptop, self.declarations,
+                self.env.dag,
             )
             raw_field = peel.raw_field
             if raw_field is None:
@@ -360,10 +361,11 @@ class _ProjMixin(object):
             cur_nlets = 0 if let_vals is None else len(let_vals)
             raw_field, cur_nlets, extra = cb._peel_ast_expr(
                 raw, cur_nlets, fidxs, pbase, ptop - 1, self.declarations,
+                6, self.env.dag,
             )
             popped = 1 + extra
         if extra == 0 and let_vals is None:
-            rule = cb.proj_field_rule(fidx, self.declarations)
+            rule = cb.proj_field_rule(fidx, self.declarations, dag=self.env.dag)
             if rule is not None and rule.req_extra == 0 and rule.target_bvar >= 0:
                 self._proj_popped = 1
                 return self._emit_proj_chain(
@@ -397,7 +399,9 @@ class _ProjMixin(object):
         ckey = pack_proj_chain_key(fidxs, pbase, ptop)
         if ckey != 0:
             pbase_eff = ptop - (ckey & 7)
-            peel = cb.get_peel_result(ckey, fidxs, pbase_eff, ptop, decls)
+            peel = cb.get_peel_result(
+                ckey, fidxs, pbase_eff, ptop, decls, self.env.dag,
+            )
             raw_field = peel.raw_field
             if raw_field is not None:
                 popped = peel.popped
@@ -413,7 +417,9 @@ class _ProjMixin(object):
                 return 0
         else:
             pbase_eff = pbase
-            ibid, ipop = inner_cb.bvar_field_chain(fidxs, pbase, ptop, decls)
+            ibid, ipop = inner_cb.bvar_field_chain(
+                fidxs, pbase, ptop, decls, dag=self.env.dag,
+            )
             if ibid >= 0:
                 arg_idx = inner_m - 1 - ibid
                 raw = cb.args[arg_idx]
@@ -421,6 +427,7 @@ class _ProjMixin(object):
                 cur_nlets = 0 if let_vals is None else len(let_vals)
                 raw_field, cur_nlets, extra = cb._peel_ast_expr(
                     raw, cur_nlets, fidxs, pbase, ptop - ipop, decls,
+                    6, self.env.dag,
                 )
                 popped = ipop + extra
                 self._proj_popped = popped
@@ -428,7 +435,9 @@ class _ProjMixin(object):
                     j, const, decl, cb, raw_field, arg_base,
                     (arg_idx << 32) | (ptop << 8) | (cur_nlets & 0xFF),
                 )
-            inner_mask = inner_cb.field_mask_chain(fidxs, pbase, ptop, decls)
+            inner_mask = inner_cb.field_mask_chain(
+                fidxs, pbase, ptop, decls, 6, self.env.dag,
+            )
             if inner_mask < 0:
                 return 0
             if inner_m <= 62 and inner_mask == ((1 << inner_m) - 1):
@@ -546,7 +555,7 @@ class _ProjMixin(object):
         dc = kind._cache
         cb = dc.ctor_body if dc is not None else None
         if cb is None:
-            cb = init_ctor_body(kind, self.declarations)
+            cb = init_ctor_body(kind, self.declarations, dag=self.env.dag)
         m = cb.m
         if m < 0:
             return 0
@@ -632,7 +641,7 @@ class _ProjMixin(object):
         wk = decl.kind
         if not isinstance(wk, Definition):
             return 0
-        sp = simple_proj(wk)
+        sp = simple_proj(wk, self.env.dag)
         if sp < 0:
             return 0
         pm = (sp >> 10) & 0x3FF

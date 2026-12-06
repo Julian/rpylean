@@ -10,9 +10,21 @@ Static AST analyses used by `rpylean._kernel`:
 """
 
 from rpython.rlib.objectmodel import always_inline, dont_inline, r_dict
+from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean._env._lookup import find_decl
 from rpylean.objects import (
+    DAG_APP,
+    DAG_BVAR,
+    DAG_CONST,
+    DAG_FORALL,
+    DAG_LAM,
+    DAG_LET,
+    DAG_PROJ,
+    DAG_SORT,
+    DAG_SUB_MASK,
+    DAG_SUB_SHIFT,
+    DAG_TAG_MASK,
     App,
     BVar,
     Const,
@@ -32,6 +44,11 @@ from rpylean.objects import (
     _next_cache_gen,
     expr_has_bvar_lt,
 )
+
+
+@always_inline
+def _s32(x):
+    return rffi.cast(lltype.Signed, x)
 
 
 # ---- Recursor rule simple-minor analysis -----------------------------------
@@ -227,8 +244,19 @@ def _pm_level_sort_class(lvl):
     return _PM_SORT_LEVEL
 
 
-def _pm_decl_ret_sort(decl):
+def _pm_decl_ret_sort(decl, dag=None):
     cur = decl.type
+    if cur is None:
+        if decl.type_id >= 0 and dag is not None:
+            nodes = dag.nodes
+            cur_id = decl.type_id
+            m = 0
+            while (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_FORALL:
+                cur_id = _s32(nodes[cur_id * 3 + 2])
+                m += 1
+            if (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_SORT:
+                return m, dag.levels[_s32(nodes[cur_id * 3 + 1])]
+        return -1, None
     m = 0
     while isinstance(cur, ForAll):
         cur = cur.body
@@ -238,7 +266,7 @@ def _pm_decl_ret_sort(decl):
     return -1, None
 
 
-def _pm_unwrap_id_wrapper(e, declarations):
+def _pm_unwrap_id_wrapper(e, declarations, dag=None):
     """Unwrap transparent identity wrappers such as `outParam A`,
     `semiOutParam A`, `optParam A v`, and `autoParam A t`."""
     depth = 0
@@ -248,7 +276,7 @@ def _pm_unwrap_id_wrapper(e, declarations):
             hd = find_decl(declarations, fn.name)
             if hd is not None:
                 kind = hd.kind
-                if isinstance(kind, Definition) and simple_proj(kind) == (1 << 10):
+                if isinstance(kind, Definition) and simple_proj(kind, dag) == (1 << 10):
                     e = e.arg
                     depth += 1
                     continue
@@ -259,7 +287,7 @@ def _pm_unwrap_id_wrapper(e, declarations):
                 if hd is not None:
                     kind = hd.kind
                     if (isinstance(kind, Definition)
-                            and simple_proj(kind) == ((2 << 10) | 1)):
+                            and simple_proj(kind, dag) == ((2 << 10) | 1)):
                         e = fn.arg
                         depth += 1
                         continue
@@ -267,8 +295,40 @@ def _pm_unwrap_id_wrapper(e, declarations):
     return e
 
 
-def _pm_const_tail_safe(const_e, nargs, declarations, depth, allow_set_alias=False):
-    hd = find_decl(declarations, const_e.name)
+def _pm_unwrap_id_wrapper_dag(eidx, declarations, dag):
+    """FlatDAG counterpart of `_pm_unwrap_id_wrapper`."""
+    nodes = dag.nodes
+    names = dag.names
+    depth = 0
+    while (_s32(nodes[eidx * 3]) & DAG_TAG_MASK) == DAG_APP and depth < 4:
+        fn_id = _s32(nodes[eidx * 3 + 1])
+        fn_tag = _s32(nodes[fn_id * 3]) & DAG_TAG_MASK
+        if fn_tag == DAG_CONST:
+            hd = find_decl(declarations, names[_s32(nodes[fn_id * 3 + 1])])
+            if hd is not None:
+                kind = hd.kind
+                if isinstance(kind, Definition) and simple_proj(kind, dag) == (1 << 10):
+                    eidx = _s32(nodes[eidx * 3 + 2])
+                    depth += 1
+                    continue
+        elif fn_tag == DAG_APP:
+            fn2_id = _s32(nodes[fn_id * 3 + 1])
+            if (_s32(nodes[fn2_id * 3]) & DAG_TAG_MASK) == DAG_CONST:
+                hd = find_decl(declarations, names[_s32(nodes[fn2_id * 3 + 1])])
+                if hd is not None:
+                    kind = hd.kind
+                    if (isinstance(kind, Definition)
+                            and simple_proj(kind, dag) == ((2 << 10) | 1)):
+                        eidx = _s32(nodes[fn_id * 3 + 2])
+                        depth += 1
+                        continue
+        break
+    return eidx
+
+
+def _pm_const_tail_safe(const_name, nargs, declarations, depth,
+                        allow_set_alias=False, dag=None):
+    hd = find_decl(declarations, const_name)
     if hd is None:
         return False
     kind = hd.kind
@@ -277,6 +337,60 @@ def _pm_const_tail_safe(const_e, nargs, declarations, depth, allow_set_alias=Fal
     if depth <= 0 or not isinstance(kind, Definition):
         return False
     val = kind.value
+    if val is None and kind.value_id >= 0 and dag is not None:
+        nodes = dag.nodes
+        val_id = kind.value_id
+        m = 0
+        while (_s32(nodes[val_id * 3]) & DAG_TAG_MASK) == DAG_LAM:
+            val_id = _s32(nodes[val_id * 3 + 2])
+            m += 1
+        if nargs < m:
+            return False
+        vtag = _s32(nodes[val_id * 3]) & DAG_TAG_MASK
+        if vtag == DAG_SORT:
+            return nargs == m
+        vhead_id = val_id
+        vnargs = 0
+        while (_s32(nodes[vhead_id * 3]) & DAG_TAG_MASK) == DAG_APP:
+            vhead_id = _s32(nodes[vhead_id * 3 + 1])
+            vnargs += 1
+        if (_s32(nodes[vhead_id * 3]) & DAG_TAG_MASK) == DAG_CONST:
+            return _pm_const_tail_safe(
+                dag.names[_s32(nodes[vhead_id * 3 + 1])],
+                vnargs + (nargs - m), declarations, depth - 1, False, dag,
+            )
+        if (allow_set_alias and nargs == m and vtag == DAG_FORALL
+                and (_s32(nodes[_s32(nodes[val_id * 3 + 2]) * 3]) & DAG_TAG_MASK) == DAG_SORT):
+            vdom_id = _s32(nodes[val_id * 3 + 1])
+            if (_s32(nodes[vdom_id * 3]) & DAG_TAG_MASK) == DAG_BVAR:
+                pidx = m - 1 - _s32(nodes[vdom_id * 3 + 1])
+                if 0 <= pidx < m:
+                    if hd.type is None and hd.type_id >= 0:
+                        tid = hd.type_id
+                        ti = 0
+                        while ti < pidx and (_s32(nodes[tid * 3]) & DAG_TAG_MASK) == DAG_FORALL:
+                            tid = _s32(nodes[tid * 3 + 2])
+                            ti += 1
+                        if (_s32(nodes[tid * 3]) & DAG_TAG_MASK) == DAG_FORALL:
+                            pdom_id = _pm_unwrap_id_wrapper_dag(
+                                _s32(nodes[tid * 3 + 1]), declarations, dag,
+                            )
+                            if (_s32(nodes[pdom_id * 3]) & DAG_TAG_MASK) == DAG_SORT:
+                                if dag.levels[_s32(nodes[pdom_id * 3 + 1])].is_not_zero():
+                                    return True
+                    elif hd.type is not None:
+                        tcur = hd.type
+                        ti = 0
+                        while ti < pidx and isinstance(tcur, ForAll):
+                            tcur = tcur.body
+                            ti += 1
+                        if isinstance(tcur, ForAll):
+                            pdom = _pm_unwrap_id_wrapper(tcur.type, declarations, dag)
+                            if isinstance(pdom, Sort) and pdom.level.is_not_zero():
+                                return True
+        return False
+    if val is None:
+        return False
     m = 0
     while isinstance(val, Lambda):
         val = val.body
@@ -292,7 +406,7 @@ def _pm_const_tail_safe(const_e, nargs, declarations, depth, allow_set_alias=Fal
         vnargs += 1
     if isinstance(vhead, Const):
         return _pm_const_tail_safe(
-            vhead, vnargs + (nargs - m), declarations, depth - 1,
+            vhead.name, vnargs + (nargs - m), declarations, depth - 1, False, dag,
         )
     # Handle `Set`-like aliases (`def Set (α : Type u) := α → Prop`) whose
     # sole unfolded binder domain is guaranteed non-Prop and ends in a Sort.
@@ -303,18 +417,33 @@ def _pm_const_tail_safe(const_e, nargs, declarations, depth, allow_set_alias=Fal
             pidx = m - 1 - vdom.id
             if 0 <= pidx < m:
                 tcur = hd.type
+                if tcur is None and hd.type_id >= 0 and dag is not None:
+                    nodes = dag.nodes
+                    tid = hd.type_id
+                    ti = 0
+                    while ti < pidx and (_s32(nodes[tid * 3]) & DAG_TAG_MASK) == DAG_FORALL:
+                        tid = _s32(nodes[tid * 3 + 2])
+                        ti += 1
+                    if (_s32(nodes[tid * 3]) & DAG_TAG_MASK) == DAG_FORALL:
+                        pdom_id = _pm_unwrap_id_wrapper_dag(
+                            _s32(nodes[tid * 3 + 1]), declarations, dag,
+                        )
+                        if (_s32(nodes[pdom_id * 3]) & DAG_TAG_MASK) == DAG_SORT:
+                            if dag.levels[_s32(nodes[pdom_id * 3 + 1])].is_not_zero():
+                                return True
+                    return False
                 ti = 0
                 while ti < pidx and isinstance(tcur, ForAll):
                     tcur = tcur.body
                     ti += 1
                 if isinstance(tcur, ForAll):
-                    pdom = _pm_unwrap_id_wrapper(tcur.type, declarations)
+                    pdom = _pm_unwrap_id_wrapper(tcur.type, declarations, dag)
                     if isinstance(pdom, Sort) and pdom.level.is_not_zero():
                         return True
     return False
 
 
-def _pm_tail_has_no_prop_args(cur, declarations, depth):
+def _pm_tail_has_no_prop_args(cur, declarations, depth, dag=None):
     """Whether ``cur`` (the trailing return type after all syntactic
     `ForAll`s) cannot WHNF to a `ForAll` with any `Prop`-typed argument."""
     if isinstance(cur, Sort):
@@ -328,15 +457,188 @@ def _pm_tail_has_no_prop_args(cur, declarations, depth):
         return True
     if not isinstance(head, Const):
         return False
-    return _pm_const_tail_safe(head, nargs, declarations, depth, True)
+    return _pm_const_tail_safe(head.name, nargs, declarations, depth, True, dag)
+
+
+def _pm_tail_has_no_prop_args_dag(cur_id, declarations, depth, dag):
+    """FlatDAG counterpart of `_pm_tail_has_no_prop_args`."""
+    nodes = dag.nodes
+    if (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_SORT:
+        return True
+    head_id = cur_id
+    nargs = 0
+    while (_s32(nodes[head_id * 3]) & DAG_TAG_MASK) == DAG_APP:
+        head_id = _s32(nodes[head_id * 3 + 1])
+        nargs += 1
+    htag = _s32(nodes[head_id * 3]) & DAG_TAG_MASK
+    if htag == DAG_BVAR:
+        return True
+    if htag != DAG_CONST:
+        return False
+    return _pm_const_tail_safe(
+        dag.names[_s32(nodes[head_id * 3 + 1])],
+        nargs, declarations, depth, True, dag,
+    )
 
 
 @dont_inline
-def init_prop_mask(decl, declarations):
+def _init_prop_mask_dag(decl, declarations, dag):
+    """FlatDAG-native `init_prop_mask` with zero `Expr` materialization."""
+    nodes = dag.nodes
+    cur_id = decl.type_id
+    mask = 0
+    cond_bits = None
+    cond_pidxs = None
+    cond_lvls = None
+    binder_arity = _PM_BINDER_ARITY
+    binder_sort = _PM_BINDER_SORT
+    binder_lvl = _PM_BINDER_LVL
+    lvl_dirty = False
+    ok = True
+    k = 0
+    while (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_FORALL and k < 62:
+        dom_id = _pm_unwrap_id_wrapper_dag(
+            _s32(nodes[cur_id * 3 + 1]), declarations, dag,
+        )
+        inner_id = dom_id
+        p = 0
+        while (_s32(nodes[inner_id * 3]) & DAG_TAG_MASK) == DAG_FORALL:
+            inner_id = _pm_unwrap_id_wrapper_dag(
+                _s32(nodes[inner_id * 3 + 2]), declarations, dag,
+            )
+            p += 1
+        ihdr = _s32(nodes[inner_id * 3])
+        if (ihdr & DAG_TAG_MASK) == DAG_SORT:
+            ilvl = dag.levels[_s32(nodes[inner_id * 3 + 1])]
+            sc = _pm_level_sort_class(ilvl)
+            binder_arity[k] = p
+            binder_sort[k] = sc
+            if sc == _PM_SORT_LEVEL:
+                binder_lvl[k] = ilvl
+                lvl_dirty = True
+            cls = _PM_SORT_NON_PROP
+            lvl = None
+        else:
+            binder_arity[k] = -1
+            binder_sort[k] = _PM_SORT_UNKNOWN
+            head_id = inner_id
+            nargs = 0
+            while (_s32(nodes[head_id * 3]) & DAG_TAG_MASK) == DAG_APP:
+                head_id = _s32(nodes[head_id * 3 + 1])
+                nargs += 1
+            hhdr = _s32(nodes[head_id * 3])
+            htag = hhdr & DAG_TAG_MASK
+            if htag == DAG_BVAR:
+                bid = _s32(nodes[head_id * 3 + 1])
+                if bid >= p:
+                    j = k - 1 - (bid - p)
+                    if 0 <= j < k and binder_arity[j] == nargs:
+                        cls = binder_sort[j]
+                        lvl = binder_lvl[j]
+                    else:
+                        ok = False
+                        break
+                else:
+                    ok = False
+                    break
+            elif htag == DAG_CONST:
+                hname = dag.names[_s32(nodes[head_id * 3 + 1])]
+                hd = find_decl(declarations, hname)
+                if hd is None:
+                    ok = False
+                    break
+                m, rlvl = _pm_decl_ret_sort(hd, dag)
+                if m < 0 or nargs != m:
+                    ok = False
+                    break
+                assert rlvl is not None
+                cls = _pm_level_sort_class(rlvl)
+                lvl = None
+                if cls == _PM_SORT_LEVEL:
+                    sub = (hhdr >> DAG_SUB_SHIFT) & DAG_SUB_MASK
+                    if sub == 0:
+                        hlvls = []
+                    elif sub == 1:
+                        hlvls = [dag.levels[_s32(nodes[head_id * 3 + 2])]]
+                    else:
+                        start = _s32(nodes[head_id * 3 + 2])
+                        lids = dag.level_ids
+                        cnt = _s32(lids[start])
+                        hlvls = [
+                            dag.levels[_s32(lids[start + 1 + li])]
+                            for li in range(cnt)
+                        ]
+                    if len(hlvls) != len(hd.levels):
+                        ok = False
+                        break
+                    slvl = rlvl.subst_levels_lists(hd.levels, hlvls)
+                    cls = _pm_level_sort_class(slvl)
+                    if cls == _PM_SORT_LEVEL:
+                        lvl = slvl
+            else:
+                ok = False
+                break
+        if cls == _PM_SORT_UNKNOWN:
+            ok = False
+            break
+        if cls == _PM_SORT_PROP:
+            mask |= (1 << k)
+        elif cls == _PM_SORT_LEVEL:
+            assert lvl is not None
+            if cond_bits is None:
+                cond_bits = []
+                cond_pidxs = []
+                cond_lvls = []
+            pidx = -1
+            if isinstance(lvl, LevelParam):
+                dlevels = decl.levels
+                pi = 0
+                nl = len(dlevels)
+                while pi < nl:
+                    if dlevels[pi].syntactic_eq(lvl.name):
+                        pidx = pi
+                        break
+                    pi += 1
+            cond_bits.append(k)
+            cond_pidxs.append(pidx)
+            cond_lvls.append(LEVEL_ZERO if pidx >= 0 else lvl)
+        cur_id = _s32(nodes[cur_id * 3 + 2])
+        k += 1
+    if lvl_dirty:
+        ci = 0
+        while ci < k:
+            binder_lvl[ci] = None
+            ci += 1
+    if not ok:
+        decl._prop_mask = -1
+        return -1
+    if k < 62:
+        tail_id = _pm_unwrap_id_wrapper_dag(cur_id, declarations, dag)
+        if not _pm_tail_has_no_prop_args_dag(tail_id, declarations, 3, dag):
+            decl._prop_mask = -1
+            return -1
+    base = _PROP_MASK_DONE | mask
+    if cond_bits is None:
+        decl._prop_mask = base
+        return base
+    idx = _PROP_MASK_PLANS.add(
+        _PropMaskPlan(base, cond_bits, cond_pidxs, cond_lvls),
+    )
+    dm = -(idx + 2)
+    decl._prop_mask = dm
+    return dm
+
+
+@dont_inline
+def init_prop_mask(decl, declarations, dag=None):
     """Statically analyze `decl.type` once to cache which argument positions
     (0..61) live in `Prop`, avoiding `ExprArena` instantiation and type
     inference in `KernelChecker._compute_prop_mask`."""
     cur = decl.type
+    if cur is None:
+        if decl.type_id >= 0 and dag is not None:
+            return _init_prop_mask_dag(decl, declarations, dag)
+        return -1
     mask = 0
     cond_bits = None
     cond_pidxs = None
@@ -348,11 +650,11 @@ def init_prop_mask(decl, declarations):
     ok = True
     k = 0
     while isinstance(cur, ForAll) and k < 62:
-        dom = _pm_unwrap_id_wrapper(cur.type, declarations)
+        dom = _pm_unwrap_id_wrapper(cur.type, declarations, dag)
         inner = dom
         p = 0
         while isinstance(inner, ForAll):
-            inner = _pm_unwrap_id_wrapper(inner.body, declarations)
+            inner = _pm_unwrap_id_wrapper(inner.body, declarations, dag)
             p += 1
         if isinstance(inner, Sort):
             sc = _pm_level_sort_class(inner.level)
@@ -389,7 +691,7 @@ def init_prop_mask(decl, declarations):
                 if hd is None:
                     ok = False
                     break
-                m, rlvl = _pm_decl_ret_sort(hd)
+                m, rlvl = _pm_decl_ret_sort(hd, dag)
                 if m < 0 or nargs != m:
                     ok = False
                     break
@@ -442,8 +744,8 @@ def init_prop_mask(decl, declarations):
         decl._prop_mask = -1
         return -1
     if k < 62:
-        tail = _pm_unwrap_id_wrapper(cur, declarations)
-        if not _pm_tail_has_no_prop_args(tail, declarations, 3):
+        tail = _pm_unwrap_id_wrapper(cur, declarations, dag)
+        if not _pm_tail_has_no_prop_args(tail, declarations, 3, dag):
             decl._prop_mask = -1
             return -1
     base = _PROP_MASK_DONE | mask
@@ -575,7 +877,7 @@ def _expr_bvar_mask(e, limit, depth, seen):
 
 # ---- Simple projection / argument-picker encoding --------------------------
 
-def simple_proj(kind):
+def simple_proj(kind, dag=None):
     """Cached encoding for simple argument-picker (`λ... => BVar(b)`) or
     projection-wrapper (`λ... => Proj(S, fidx, BVar(b))`) definitions.
     Returns ``-1`` otherwise."""
@@ -584,13 +886,44 @@ def simple_proj(kind):
         v = c.simple_proj
         if v != -2:
             return v
-    return _init_simple_proj(kind)
+    return _init_simple_proj(kind, dag)
 
 
 @dont_inline
-def _init_simple_proj(kind):
+def _init_simple_proj(kind, dag=None):
     c = kind._ensure_cache()
-    target = kind.get_delta_reduce_target()
+    if kind.value is None and kind.value_id >= 0 and dag is not None:
+        nodes = dag.nodes
+        cur_id = kind.value_id
+        m = 0
+        while (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_LAM:
+            cur_id = _s32(nodes[cur_id * 3 + 2])
+            m += 1
+        if 0 < m < 1024:
+            cbase = cur_id * 3
+            tag = _s32(nodes[cbase]) & DAG_TAG_MASK
+            if tag == DAG_BVAR:
+                bid = _s32(nodes[cbase + 1])
+                if 0 <= bid < m:
+                    v = (m << 10) | bid
+                    c.simple_proj = v
+                    return v
+            elif tag == DAG_PROJ:
+                inner_id = _s32(nodes[cbase + 1])
+                pidx = _s32(nodes[cbase + 2])
+                ppairs = dag.proj_pairs
+                fidx = _s32(ppairs[(pidx << 1) + 1])
+                if ((_s32(nodes[inner_id * 3]) & DAG_TAG_MASK) == DAG_BVAR
+                        and 0 <= fidx < 1024):
+                    bid = _s32(nodes[inner_id * 3 + 1])
+                    if 0 <= bid < m:
+                        v = (1 << 30) | (fidx << 20) | (m << 10) | bid
+                        c.simple_proj = v
+                        c.simple_proj_name = dag.names[_s32(ppairs[pidx << 1])]
+                        return v
+        c.simple_proj = -1
+        return -1
+    target = kind.get_delta_reduce_target(dag)
     if target is None:
         c.simple_proj = -1
         return -1
@@ -651,14 +984,14 @@ class _ProjFieldRule(object):
 _NO_PROJ_RULE = _ProjFieldRule(-1, -1, -1, 0, [], [])
 
 
-def _match_proj_wrapper(decl):
+def _match_proj_wrapper(decl, dag=None):
     """If ``decl`` is a transparent `Definition` of the form
     `λ x_0 ... x_{m-1} => Proj(S, idx, BVar(b))` (with `0 <= b < m`),
     return `(m, b, S, idx)`; otherwise return `(-1, -1, None, -1)`."""
     kind = decl.kind
     if not isinstance(kind, Definition):
         return -1, -1, None, -1
-    sp = simple_proj(kind)
+    sp = simple_proj(kind, dag)
     if sp >= 0 and (sp & (1 << 30)) != 0:
         c = kind._cache
         assert c is not None
@@ -671,7 +1004,7 @@ def _match_proj_wrapper(decl):
     return -1, -1, None, -1
 
 
-def _peel_proj_chain(expr, declarations, allow_eta_short, max_depth):
+def _peel_proj_chain(expr, declarations, allow_eta_short, max_depth, dag=None):
     """Walk ``expr`` outside-in peeling `Proj` nodes and saturated (or
     `DFunLike.coe`-style) projection-wrapper applications.
 
@@ -700,7 +1033,7 @@ def _peel_proj_chain(expr, declarations, allow_eta_short, max_depth):
             g_decl = find_decl(declarations, node.name)
             if g_decl is None or len(node.levels) != len(g_decl.levels):
                 break
-            mg, bg, sname, fidx = _match_proj_wrapper(g_decl)
+            mg, bg, sname, fidx = _match_proj_wrapper(g_decl, dag)
             if mg < 0 or sname is None:
                 break
             na = len(rev_args)
@@ -728,13 +1061,13 @@ def _peel_proj_chain(expr, declarations, allow_eta_short, max_depth):
                 h_c = h_kind._cache
                 h_cb = h_c.ctor_body if h_c is not None else None
                 if h_cb is None:
-                    h_cb = init_ctor_body(h_kind, declarations)
+                    h_cb = init_ctor_body(h_kind, declarations, dag=dag)
                 if (h_cb.m < 0
                         or h_cb.delegate_const is not None
                         or h_cb.let_vals is not None
                         or in_na < h_cb.m):
                     break
-                sub = h_cb.proj_field_rule(fidx, declarations, max_depth - 1)
+                sub = h_cb.proj_field_rule(fidx, declarations, max_depth - 1, dag)
                 if (sub is None
                         or sub.req_extra != 1
                         or sub.target_extra != 0
@@ -874,7 +1207,7 @@ class _CtorBody(object):
         assert inner_cb is not None
         return inner_cb
 
-    def proj_field_rule(self, fidx, declarations, max_depth=4):
+    def proj_field_rule(self, fidx, declarations, max_depth=4, dag=None):
         """Return a `_ProjFieldRule` if this direct `_CtorBody`'s field
         ``fidx`` statically collapses to a pure projection chain, else None."""
         if (fidx < 0 or self.delegate_const is not None
@@ -893,7 +1226,7 @@ class _CtorBody(object):
             pr.extend([None] * (fidx + 1 - len(pr)))
         # Install negative sentinel before recursing so cycles terminate.
         pr[fidx] = _NO_PROJ_RULE
-        rule = self._compute_proj_field_rule(fidx, declarations, max_depth)
+        rule = self._compute_proj_field_rule(fidx, declarations, max_depth, dag)
         if rule is not None:
             pr[fidx] = rule
         elif max_depth < 4:
@@ -903,7 +1236,7 @@ class _CtorBody(object):
         return rule
 
     @dont_inline
-    def _compute_proj_field_rule(self, fidx, declarations, max_depth):
+    def _compute_proj_field_rule(self, fidx, declarations, max_depth, dag=None):
         idx = self.num_params + fidx
         if idx >= len(self.args):
             return None
@@ -916,7 +1249,7 @@ class _CtorBody(object):
         # Case 1: direct projection chain (k == 0 or k == 1).
         if k <= 1:
             end, eta_short, names, indices = _peel_proj_chain(
-                cur, declarations, k == 0, max_depth,
+                cur, declarations, k == 0, max_depth, dag,
             )
             if len(names) > 0:
                 if eta_short:
@@ -941,7 +1274,7 @@ class _CtorBody(object):
                 stripped += 1
             if stripped == k:
                 end, eta_short, names, indices = _peel_proj_chain(
-                    base_expr, declarations, False, max_depth,
+                    base_expr, declarations, False, max_depth, dag,
                 )
                 if len(names) > 0 and not eta_short and isinstance(end, BVar):
                     bid = end.id
@@ -1019,7 +1352,7 @@ class _CtorBody(object):
             return -1
         return self._resolve_let_bvar(self.args[inner_cb.m - 1 - ibid])
 
-    def _peel_ast_expr(self, expr, cur_nlets, fidxs, pbase, rem, decls, depth=6):
+    def _peel_ast_expr(self, expr, cur_nlets, fidxs, pbase, rem, decls, depth=6, dag=None):
         """Follow ``let_vals`` bindings and pending outer projection indices
         `fidxs[pbase .. rem)` on an AST expression ``expr`` in this
         `_CtorBody`'s scope (with ``cur_nlets`` active lets below ``self.m``
@@ -1065,7 +1398,7 @@ class _CtorBody(object):
                 popped_extra += 1
                 continue
             if isinstance(c2_kind, Definition):
-                sp = simple_proj(c2_kind)
+                sp = simple_proj(c2_kind, dag)
                 if sp >= 0 and (sp & (1 << 30)) == 0:
                     sm = (sp >> 10) & 0x3FF
                     sb = sp & 0x3FF
@@ -1075,13 +1408,13 @@ class _CtorBody(object):
                 c2_c = c2_kind._cache
                 cb2 = c2_c.ctor_body if c2_c is not None else None
                 if cb2 is None:
-                    cb2 = init_ctor_body(c2_kind, decls)
+                    cb2 = init_ctor_body(c2_kind, decls, dag=dag)
                 m2 = cb2.m
                 if m2 < 0 or n_app < m2:
                     break
                 if depth > 0 and (cb2.delegate_const is None or n_app == m2):
                     bid2, pop2 = cb2.bvar_field_chain(
-                        fidxs, pbase, rem, decls, depth - 1,
+                        fidxs, pbase, rem, decls, depth - 1, dag,
                     )
                     if bid2 >= 0:
                         expr = _app_nth_from_right(expr, n_app - m2 + bid2)
@@ -1110,7 +1443,7 @@ class _CtorBody(object):
                 return bid - cur_nlets
         return -1
 
-    def bvar_field_chain(self, fidxs, pbase, ptop, decls, depth=6):
+    def bvar_field_chain(self, fidxs, pbase, ptop, decls, depth=6, dag=None):
         """When applying the projection chain `fidxs[pbase .. ptop)` (innermost
         first at `ptop - 1`) to this `_CtorBody` statically selects one of its
         lambda arguments ``BVar(bid)`` (chaining through `let_vals`, delegating
@@ -1139,13 +1472,13 @@ class _CtorBody(object):
         else:
             inner_cb = self._inner_cb()
             ibid, ipop = inner_cb.bvar_field_chain(
-                fidxs, pbase, ptop, decls, depth - 1,
+                fidxs, pbase, ptop, decls, depth - 1, dag,
             )
             if ibid < 0:
                 return -1, 0
             arg = self.args[inner_cb.m - 1 - ibid]
         expr, cur_nlets, extra = self._peel_ast_expr(
-            arg, nlets, fidxs, pbase, ptop - ipop, decls, depth - 1,
+            arg, nlets, fidxs, pbase, ptop - ipop, decls, depth - 1, dag,
         )
         bid = self._peel_bvar_id(expr, cur_nlets)
         if bid >= 0:
@@ -1206,7 +1539,7 @@ class _CtorBody(object):
             bid += 1
         return out_mask
 
-    def field_mask_chain(self, fidxs, pbase, ptop, decls, depth=6):
+    def field_mask_chain(self, fidxs, pbase, ptop, decls, depth=6, dag=None):
         """Tight bitmask of this `_CtorBody`'s ``m`` lambda arguments needed to
         evaluate the pending projection chain `fidxs[pbase .. ptop)`."""
         if ptop <= pbase:
@@ -1223,30 +1556,30 @@ class _CtorBody(object):
             if idx >= len(self.args):
                 return -2
             expr, cur_nlets, extra = self._peel_ast_expr(
-                self.args[idx], nlets, fidxs, pbase, ptop - 1, decls, depth - 1,
+                self.args[idx], nlets, fidxs, pbase, ptop - 1, decls, depth - 1, dag,
             )
             if extra == 0:
                 return self.field_mask(fidx)
             return self._expr_mask_at_nlets(expr, cur_nlets)
         inner_cb = self._inner_cb()
         ibid, ipop = inner_cb.bvar_field_chain(
-            fidxs, pbase, ptop, decls, depth - 1,
+            fidxs, pbase, ptop, decls, depth - 1, dag,
         )
         if ibid >= 0:
             expr, cur_nlets, extra = self._peel_ast_expr(
                 self.args[inner_cb.m - 1 - ibid], nlets,
-                fidxs, pbase, ptop - ipop, decls, depth - 1,
+                fidxs, pbase, ptop - ipop, decls, depth - 1, dag,
             )
             return self._expr_mask_at_nlets(expr, cur_nlets)
         inner_mask = inner_cb.field_mask_chain(
-            fidxs, pbase, ptop, decls, depth - 1,
+            fidxs, pbase, ptop, decls, depth - 1, dag,
         )
         if inner_mask < 0:
             return inner_mask
         return self._delegate_out_mask(inner_cb.m, inner_mask, nlets)
 
     @dont_inline
-    def get_peel_result(self, ckey, fidxs, pbase, ptop, decls):
+    def get_peel_result(self, ckey, fidxs, pbase, ptop, decls, dag=None):
         """Return the cached `_PeelResult` for packed chain ``ckey`` on this
         `_CtorBody` (computing and caching it on first sight)."""
         pc = self.peel_cache
@@ -1257,11 +1590,11 @@ class _CtorBody(object):
         else:
             pc = {}
             self.peel_cache = pc
-        res = self._compute_peel_result(fidxs, pbase, ptop, decls)
+        res = self._compute_peel_result(fidxs, pbase, ptop, decls, dag)
         pc[ckey] = res
         return res
 
-    def _compute_peel_result(self, fidxs, pbase, ptop, decls):
+    def _compute_peel_result(self, fidxs, pbase, ptop, decls, dag=None):
         let_vals = self.let_vals
         nlets = 0 if let_vals is None else len(let_vals)
         if self.delegate_const is None:
@@ -1270,21 +1603,21 @@ class _CtorBody(object):
             if fidx < 0 or idx >= len(self.args):
                 return _NO_PEEL
             raw_field, cur_nlets, extra = self._peel_ast_expr(
-                self.args[idx], nlets, fidxs, pbase, ptop - 1, decls,
+                self.args[idx], nlets, fidxs, pbase, ptop - 1, decls, 6, dag,
             )
             bvar_id = self._peel_bvar_id(raw_field, cur_nlets)
             return _PeelResult(raw_field, cur_nlets, 1 + extra, bvar_id, idx, -2)
         inner_cb = self._inner_cb()
         inner_m = inner_cb.m
-        ibid, ipop = inner_cb.bvar_field_chain(fidxs, pbase, ptop, decls)
+        ibid, ipop = inner_cb.bvar_field_chain(fidxs, pbase, ptop, decls, 6, dag)
         if ibid >= 0:
             arg_idx = inner_m - 1 - ibid
             raw_field, cur_nlets, extra = self._peel_ast_expr(
-                self.args[arg_idx], nlets, fidxs, pbase, ptop - ipop, decls,
+                self.args[arg_idx], nlets, fidxs, pbase, ptop - ipop, decls, 6, dag,
             )
             bvar_id = self._peel_bvar_id(raw_field, cur_nlets)
             return _PeelResult(raw_field, cur_nlets, ipop + extra, bvar_id, arg_idx, -2)
-        inner_mask = inner_cb.field_mask_chain(fidxs, pbase, ptop, decls)
+        inner_mask = inner_cb.field_mask_chain(fidxs, pbase, ptop, decls, 6, dag)
         if inner_mask < 0:
             return _NO_PEEL
         if inner_m <= 62 and inner_mask == ((1 << inner_m) - 1):
@@ -1382,12 +1715,68 @@ def _reverse_args(rev_args):
 
 
 @dont_inline
-def init_ctor_body(kind, declarations, max_depth=6):
+def init_ctor_body(kind, declarations, max_depth=6, dag=None):
     """Inspect `kind.value` once and cache a `_CtorBody` when it peels via
     leading lambdas (and up to 8 leading lets) to a constructor application
     or to a saturated application of another `_CtorBody` definition."""
     cache = kind._ensure_cache()
-    target = kind.get_delta_reduce_target()
+    if kind.value is None and kind.value_id >= 0 and dag is not None:
+        nodes = dag.nodes
+        cur_id = kind.value_id
+        while (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_LAM:
+            cur_id = _s32(nodes[cur_id * 3 + 2])
+        nlets = 0
+        while (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_LET:
+            nlets += 1
+            if nlets > 8:
+                cache.ctor_body = _NO_CTOR_BODY
+                return _NO_CTOR_BODY
+            pidx = _s32(nodes[cur_id * 3 + 2])
+            cur_id = _s32(dag.let_pairs[(pidx << 1) + 1])
+        if (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) != DAG_APP:
+            cache.ctor_body = _NO_CTOR_BODY
+            return _NO_CTOR_BODY
+        n_app = 0
+        node_id = cur_id
+        while (_s32(nodes[node_id * 3]) & DAG_TAG_MASK) == DAG_APP:
+            n_app += 1
+            node_id = _s32(nodes[node_id * 3 + 1])
+        nhdr = _s32(nodes[node_id * 3])
+        if (nhdr & DAG_TAG_MASK) != DAG_CONST:
+            cache.ctor_body = _NO_CTOR_BODY
+            return _NO_CTOR_BODY
+        target_decl = find_decl(declarations, dag.names[_s32(nodes[node_id * 3 + 1])])
+        if target_decl is None:
+            cache.ctor_body = _NO_CTOR_BODY
+            return _NO_CTOR_BODY
+        sub = (nhdr >> DAG_SUB_SHIFT) & DAG_SUB_MASK
+        if sub == 0:
+            nlvl = 0
+        elif sub == 1:
+            nlvl = 1
+        else:
+            nlvl = _s32(dag.level_ids[_s32(nodes[node_id * 3 + 2])])
+        if nlvl != len(target_decl.levels):
+            cache.ctor_body = _NO_CTOR_BODY
+            return _NO_CTOR_BODY
+        target_kind = target_decl.kind
+        if isinstance(target_kind, Definition):
+            if max_depth <= 0:
+                return _NO_CTOR_BODY
+            cache.ctor_body = _NO_CTOR_BODY
+            tc = target_kind._cache
+            inner_cb = tc.ctor_body if tc is not None else None
+            if inner_cb is None:
+                inner_cb = init_ctor_body(target_kind, declarations, max_depth - 1, dag)
+            if inner_cb.m < 0 or n_app != inner_cb.m:
+                tc2 = target_kind._cache
+                if (tc2 is None or tc2.ctor_body is None) and max_depth < 6:
+                    cache.ctor_body = None
+                return _NO_CTOR_BODY
+        elif not isinstance(target_kind, Constructor):
+            cache.ctor_body = _NO_CTOR_BODY
+            return _NO_CTOR_BODY
+    target = kind.get_delta_reduce_target(dag)
     if target is None:
         cache.ctor_body = _NO_CTOR_BODY
         return _NO_CTOR_BODY
@@ -1442,7 +1831,7 @@ def init_ctor_body(kind, declarations, max_depth=6):
         tc = target_kind._cache
         inner_cb = tc.ctor_body if tc is not None else None
         if inner_cb is None:
-            inner_cb = init_ctor_body(target_kind, declarations, max_depth - 1)
+            inner_cb = init_ctor_body(target_kind, declarations, max_depth - 1, dag)
         if inner_cb.m >= 0 and len(rev_args) == inner_cb.m:
             args = _reverse_args(rev_args)
             uses_lets = (
@@ -1485,14 +1874,170 @@ _NO_CASES_BODY = _CasesBody(-1, 0, None, None)
 
 
 @dont_inline
-def init_cases_body(kind, declarations, max_depth=2):
+def _init_cases_body_dag(kind, cache, declarations, max_depth, dag):
+    """FlatDAG-native `init_cases_body` with zero `Expr` materialization."""
+    nodes = dag.nodes
+    cur_id = kind.value_id
+    m = 0
+    while (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_LAM:
+        cur_id = _s32(nodes[cur_id * 3 + 2])
+        m += 1
+    if m < 2 or (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) != DAG_APP:
+        cache.cases_body = _NO_CASES_BODY
+        return _NO_CASES_BODY
+    rev_args = []
+    node_id = cur_id
+    while (_s32(nodes[node_id * 3]) & DAG_TAG_MASK) == DAG_APP:
+        rev_args.append(_s32(nodes[node_id * 3 + 2]))
+        node_id = _s32(nodes[node_id * 3 + 1])
+    nhdr = _s32(nodes[node_id * 3])
+    if (nhdr & DAG_TAG_MASK) != DAG_CONST:
+        cache.cases_body = _NO_CASES_BODY
+        return _NO_CASES_BODY
+    target_decl = find_decl(declarations, dag.names[_s32(nodes[node_id * 3 + 1])])
+    if target_decl is None:
+        cache.cases_body = _NO_CASES_BODY
+        return _NO_CASES_BODY
+    sub = (nhdr >> DAG_SUB_SHIFT) & DAG_SUB_MASK
+    if sub == 0:
+        nlvl = 0
+    elif sub == 1:
+        nlvl = 1
+    else:
+        nlvl = _s32(dag.level_ids[_s32(nodes[node_id * 3 + 2])])
+    if nlvl != len(target_decl.levels):
+        cache.cases_body = _NO_CASES_BODY
+        return _NO_CASES_BODY
+    target_kind = target_decl.kind
+    n_app = len(rev_args)
+    if isinstance(target_kind, Recursor):
+        skip = (
+            target_kind.num_params
+            + target_kind.num_motives
+            + target_kind.num_minors
+            + target_kind.num_indices
+        )
+        if n_app != skip + 1 or target_kind.num_minors <= 0:
+            cache.cases_body = _NO_CASES_BODY
+            return _NO_CASES_BODY
+        major_id = rev_args[0]
+        if (_s32(nodes[major_id * 3]) & DAG_TAG_MASK) != DAG_BVAR:
+            cache.cases_body = _NO_CASES_BODY
+            return _NO_CASES_BODY
+        major_bvar = _s32(nodes[major_id * 3 + 1])
+        if major_bvar < 0 or major_bvar >= m:
+            cache.cases_body = _NO_CASES_BODY
+            return _NO_CASES_BODY
+        minor_bvars = [-1] * target_kind.num_minors
+        any_ok = False
+        for rule in target_kind.rules:
+            sminor = simple_minor(
+                rule,
+                target_decl,
+                target_kind.num_params,
+                target_kind.num_motives,
+                target_kind.num_minors,
+                target_kind.num_indices,
+            )
+            if sminor < 0 or sminor >= target_kind.num_minors:
+                continue
+            pos = target_kind.num_params + target_kind.num_motives + sminor
+            marg_id = rev_args[n_app - 1 - pos]
+            nf = rule.num_fields
+            nr = 0 if rule._rec_fields is None else len(rule._rec_fields)
+            if nr == 0 and (_s32(nodes[marg_id * 3]) & DAG_TAG_MASK) == DAG_BVAR:
+                bid = _s32(nodes[marg_id * 3 + 1])
+                if 0 <= bid < m:
+                    minor_bvars[sminor] = bid
+                    any_ok = True
+                continue
+            k = 0
+            wcur_id = marg_id
+            while (_s32(nodes[wcur_id * 3]) & DAG_TAG_MASK) == DAG_LAM:
+                wcur_id = _s32(nodes[wcur_id * 3 + 2])
+                k += 1
+            if k == 0 or k != nf + nr:
+                continue
+            wrev = []
+            wnode_id = wcur_id
+            while (_s32(nodes[wnode_id * 3]) & DAG_TAG_MASK) == DAG_APP:
+                wrev.append(_s32(nodes[wnode_id * 3 + 2]))
+                wnode_id = _s32(nodes[wnode_id * 3 + 1])
+            if len(wrev) != nf or (_s32(nodes[wnode_id * 3]) & DAG_TAG_MASK) != DAG_BVAR:
+                continue
+            hbid = _s32(nodes[wnode_id * 3 + 1])
+            if hbid < k or hbid >= k + m:
+                continue
+            ok = True
+            i = 0
+            while i < nf:
+                fa_id = wrev[nf - 1 - i]
+                if ((_s32(nodes[fa_id * 3]) & DAG_TAG_MASK) != DAG_BVAR
+                        or _s32(nodes[fa_id * 3 + 1]) != k - 1 - i):
+                    ok = False
+                    break
+                i += 1
+            if ok:
+                minor_bvars[sminor] = hbid - k
+                any_ok = True
+        if any_ok:
+            cb = _CasesBody(m, major_bvar, target_decl, minor_bvars)
+            cache.cases_body = cb
+            return cb
+        cache.cases_body = _NO_CASES_BODY
+        return _NO_CASES_BODY
+    if isinstance(target_kind, Definition):
+        if max_depth <= 0:
+            return _NO_CASES_BODY
+        cache.cases_body = _NO_CASES_BODY
+        tc = target_kind._cache
+        inner = tc.cases_body if tc is not None else None
+        if inner is None:
+            inner = init_cases_body(target_kind, declarations, max_depth - 1, dag)
+        if inner.m >= 0 and n_app == inner.m:
+            major_id = rev_args[inner.major_bvar]
+            if (_s32(nodes[major_id * 3]) & DAG_TAG_MASK) == DAG_BVAR:
+                outer_major = _s32(nodes[major_id * 3 + 1])
+                if 0 <= outer_major < m:
+                    in_minors = inner.minor_bvars
+                    assert in_minors is not None
+                    nmin = len(in_minors)
+                    out_minors = [-1] * nmin
+                    any_ok = False
+                    r = 0
+                    while r < nmin:
+                        imb = in_minors[r]
+                        if imb >= 0:
+                            ma_id = rev_args[imb]
+                            if (_s32(nodes[ma_id * 3]) & DAG_TAG_MASK) == DAG_BVAR:
+                                ob = _s32(nodes[ma_id * 3 + 1])
+                                if 0 <= ob < m:
+                                    out_minors[r] = ob
+                                    any_ok = True
+                        r += 1
+                    if any_ok:
+                        cb = _CasesBody(m, outer_major, inner.rec_decl, out_minors)
+                        cache.cases_body = cb
+                        return cb
+        tc2 = target_kind._cache
+        if (tc2 is None or tc2.cases_body is None) and max_depth < 2:
+            cache.cases_body = None
+        return _NO_CASES_BODY
+    cache.cases_body = _NO_CASES_BODY
+    return _NO_CASES_BODY
+
+
+@dont_inline
+def init_cases_body(kind, declarations, max_depth=2, dag=None):
     """Inspect `kind.value` once and cache a `_CasesBody` when it peels via
     leading lambdas to a fully-applied `Recursor` (or another `_CasesBody`
     definition) whose major premise is a lambda `BVar` and at least one
     constructor minor premise maps cleanly to a lambda `BVar` without using
     induction hypotheses."""
     cache = kind._ensure_cache()
-    target = kind.get_delta_reduce_target()
+    if kind.value is None and kind.value_id >= 0 and dag is not None:
+        return _init_cases_body_dag(kind, cache, declarations, max_depth, dag)
+    target = kind.get_delta_reduce_target(dag)
     if target is None:
         cache.cases_body = _NO_CASES_BODY
         return _NO_CASES_BODY
@@ -1600,7 +2145,7 @@ def init_cases_body(kind, declarations, max_depth=2):
         tc = target_kind._cache
         inner = tc.cases_body if tc is not None else None
         if inner is None:
-            inner = init_cases_body(target_kind, declarations, max_depth - 1)
+            inner = init_cases_body(target_kind, declarations, max_depth - 1, dag)
         if inner.m >= 0 and n_app == inner.m:
             major_arg = rev_args[inner.major_bvar]
             if isinstance(major_arg, BVar):

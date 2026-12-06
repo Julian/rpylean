@@ -438,7 +438,7 @@ class _IsPropStep(ExprWalker):
                 if val is not None:
                     val = _subst_const_levels(val, decl, expr)
                     self.stack.append((val, None, True))
-            else:
+            elif decl.type is not None:
                 decl_type = _subst_const_levels(decl.type, decl, expr)
                 self.stack.append((decl_type, None, True))
 
@@ -467,7 +467,7 @@ class _IsPropStep(ExprWalker):
             if j < 0:
                 self.stack.append((val, val_env, checking_type))
                 unfolded = True
-        if not unfolded and not checking_type:
+        if not unfolded and not checking_type and decl.type is not None:
             decl_type = _subst_const_levels(decl.type, decl, head)
             dt_env = None
             j = len(args) - 1
@@ -716,7 +716,7 @@ class _ExprFormatter(ExprVisitor):
         head_fmt = None
         if isinstance(current, Const):
             decl = self.constants.get(current.name, None)
-            if decl is not None:
+            if decl is not None and decl.type is not None:
                 explicit_mask = _app_explicit_mask(decl.type, args)
                 if explicit_mask is not None:
                     head_fmt = _format.text(DECL_NAME, current.name.str())

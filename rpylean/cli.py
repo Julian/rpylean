@@ -221,7 +221,7 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
         env, runner, tracer = run.start(abort_at)
         builder = EnvironmentBuilder(env=env)
         if refcount is not None:
-            builder.set_refcount(refcount)
+            builder.set_refcount(refcount, use_dag=(run.print_mode is None))
         bytes_at_start = rgcstats.bytes_allocated()
         try:
             try:
@@ -253,6 +253,9 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
             if refcount is not None:
                 refcount.free()
                 refcount = None
+            if env.dag is not None:
+                env.dag.free()
+                env.dag = None
             run.summarize(runner, tracer, bytes_at_start)
         return runner.failures
     finally:

@@ -10,6 +10,12 @@ from rpylean._env._analyses import init_cases_body, simple_minor
 from rpylean._env._lookup import constructor_decls, find_decl, get_decl
 from rpylean._scalar._vm import eval_closed_scalar
 from rpylean.objects import (
+    DAG_APP,
+    DAG_BVAR,
+    DAG_LAM,
+    DAG_LBR_SHIFT,
+    DAG_PROJ,
+    DAG_TAG_MASK,
     NAT_ZERO,
     App,
     BVar,
@@ -627,6 +633,155 @@ class _WhnfMixin(object):
                         )
         return 0
 
+    def _encode_fast_delta_dag(self, dag, m, cur_id):
+        """Pack an argument-picker or structure-projection lambda body from
+        `FlatDAG`, or return 0 if neither matches."""
+        if m <= 0:
+            return 0
+        nodes = dag.nodes
+        cbase = cur_id * 3
+        tag = _s32(nodes[cbase]) & DAG_TAG_MASK
+        if tag == DAG_BVAR:
+            bid = _s32(nodes[cbase + 1])
+            if 0 <= bid < m and m < (1 << 28):
+                return _DB_BVAR_TAG | (m << 32) | bid
+        elif tag == DAG_PROJ and m < 256:
+            inner_id = _s32(nodes[cbase + 1])
+            if (_s32(nodes[inner_id * 3]) & DAG_TAG_MASK) == DAG_BVAR:
+                bid = _s32(nodes[inner_id * 3 + 1])
+                if 0 <= bid < m:
+                    arena = self.arena
+                    pidx = _s32(nodes[cbase + 2])
+                    ppairs = dag.proj_pairs
+                    sname = dag.names[_s32(ppairs[pidx << 1])]
+                    fidx = _s32(ppairs[(pidx << 1) + 1])
+                    name_id = arena._name_index(sname)
+                    proj_packed = arena._proj_pack(name_id, fidx)
+                    if name_id < (1 << 20) and proj_packed < (1 << 24):
+                        return (
+                            _DB_PROJ_TAG
+                            | (m << 52)
+                            | (bid << 44)
+                            | (name_id << 24)
+                            | proj_packed
+                        )
+        return 0
+
+    @dont_inline
+    def _try_unfold_first_use_dag(self, h, head, const, j, decl, dkind, dag):
+        """First-use delta unfold directly on `FlatDAG` ``dkind.value_id``."""
+        arena = self.arena
+        nodes = dag.nodes
+        vid = dkind.value_id
+        cur_id = vid
+        m = 0
+        while (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_LAM:
+            cur_id = _s32(nodes[cur_id * 3 + 2])
+            m += 1
+        fast_packed = self._encode_fast_delta_dag(dag, m, cur_id)
+        if fast_packed != 0:
+            if self.tracer.recording:
+                self.tracer.delta(const.name)
+            arena.leaf_delta_body[j] = fast_packed
+            return self._unfold_fast(
+                h, head, const, fast_packed, fast_packed >> _DB_TAG_SHIFT,
+            )
+        chdr = _s32(nodes[cur_id * 3])
+        if (m >= 2 and (chdr & DAG_TAG_MASK) == DAG_APP
+                and (_s32(arena.leaf_head_kind[j]) & _LF_CASES) == 0):
+            dc = dkind._cache
+            cases = dc.cases_body if dc is not None else None
+            if cases is None:
+                cases = init_cases_body(dkind, self.declarations, dag=dag)
+            if cases.m >= 0:
+                arena.leaf_head_kind[j] = _u32(
+                    _s32(arena.leaf_head_kind[j]) | _LF_CASES,
+                )
+                res = self._try_cases_unfold(h, head, const, j)
+                if res != 0:
+                    return res
+        if m > 0 and (chdr >> DAG_LBR_SHIFT) > 0:
+            if arena.field_a(h) == head:
+                arena.leaf_delta_body[j] = _DB_SEEN_TAG
+                if self.tracer.recording:
+                    self.tracer.delta(const.name)
+                    self.tracer.beta()
+                cur1_id = cur_id if m == 1 else _s32(nodes[vid * 3 + 2])
+                sm = arena._spine_top
+                arena.spine_push(arena.field_b(h))
+                try:
+                    return arena.import_const_dag_subst_buf(
+                        const, decl, dag, cur1_id, sm, 1,
+                    )
+                finally:
+                    arena.unapp_pop(sm)
+            mark = arena._spine_top
+            arena.unapp_push(h)
+            try:
+                n = arena._spine_top - mark
+                arena.leaf_delta_body[j] = _DB_SEEN_TAG
+                if n >= m:
+                    if self.tracer.recording:
+                        self.tracer.delta(const.name)
+                        k = 0
+                        while k < m:
+                            self.tracer.beta()
+                            k += 1
+                    res = arena.import_const_dag_subst_buf(
+                        const, decl, dag, cur_id, mark + n - m, m,
+                    )
+                    if n > m and arena.kind(res) == KIND_LAMBDA:
+                        return self._beta_spine_buf(res, mark, n - m)
+                    return arena.apply_buf_rev(res, mark, n - 1 - m)
+                if self.tracer.recording:
+                    self.tracer.delta(const.name)
+                    k = 0
+                    while k < n:
+                        self.tracer.beta()
+                        k += 1
+                cur_n_id = vid
+                k = 0
+                while k < n:
+                    cur_n_id = _s32(nodes[cur_n_id * 3 + 2])
+                    k += 1
+                return arena.import_const_dag_subst_buf(
+                    const, decl, dag, cur_n_id, mark, n,
+                )
+            finally:
+                arena.unapp_pop(mark)
+        if self.tracer.recording:
+            self.tracer.delta(const.name)
+        body_h = arena.import_const_dag(const, decl, dag, cur_id)
+        if m == 0:
+            arena.leaf_delta[j] = _i32(body_h)
+        packed = (m << 32) | body_h
+        arena.leaf_delta_body[j] = packed
+        if arena.field_a(h) == head:
+            if m == 0:
+                return arena.cons_app(body_h, arena.field_b(h))
+            if m == 1:
+                if self.tracer.recording:
+                    self.tracer.beta()
+                return arena.instantiate(body_h, arena.field_b(h), 0)
+            val = self._delta_value(head, const)
+            if val == 0:
+                return 0
+            if self.tracer.recording:
+                self.tracer.beta()
+            return arena.instantiate(arena.field_b(val), arena.field_b(h), 0)
+        mark = arena._spine_top
+        arena.unapp_push(h)
+        try:
+            n = arena._spine_top - mark
+            if n >= m:
+                return self._apply_stripped_body(body_h, m, mark, n)
+            val = self._delta_value(head, const)
+            if val == 0:
+                return 0
+            return self._beta_spine_buf(val, mark, n)
+        finally:
+            arena.unapp_pop(mark)
+
     @dont_inline
     def _try_unfold_first_use(self, h, head, const, j):
         """First-use delta unfold of ``h = head args``: when ``head`` has
@@ -640,10 +795,20 @@ class _WhnfMixin(object):
             packed = self._delta_body(head, const, j)
         else:
             decl = self._leaf_decl(head, const)
-            if decl is None or not isinstance(decl.kind, Definition):
+            if decl is None:
                 arena.leaf_delta_body[j] = -1
                 return 0
-            target = decl.kind.get_delta_reduce_target()
+            dkind = decl.kind
+            if not isinstance(dkind, Definition):
+                arena.leaf_delta_body[j] = -1
+                return 0
+            if dkind.value is None and dkind.value_id >= 0:
+                dag = self.env.dag
+                assert dag is not None
+                return self._try_unfold_first_use_dag(
+                    h, head, const, j, decl, dkind, dag,
+                )
+            target = dkind.get_delta_reduce_target()
             if target is None:
                 arena.leaf_delta_body[j] = -1
                 return 0
@@ -667,7 +832,7 @@ class _WhnfMixin(object):
                 dc = dkind._cache
                 cases = dc.cases_body if dc is not None else None
                 if cases is None:
-                    cases = init_cases_body(dkind, self.declarations)
+                    cases = init_cases_body(dkind, self.declarations, dag=self.env.dag)
                 if cases.m >= 0:
                     arena.leaf_head_kind[j] = _u32(
                         _s32(arena.leaf_head_kind[j]) | _LF_CASES,
@@ -779,10 +944,35 @@ class _WhnfMixin(object):
             arena.leaf_delta_body[j] = packed
             return packed
         decl = self._leaf_decl(head, const)
-        if decl is None or not isinstance(decl.kind, Definition):
+        if decl is None:
             arena.leaf_delta_body[j] = -1
             return -1
-        target = decl.kind.get_delta_reduce_target()
+        dkind = decl.kind
+        if not isinstance(dkind, Definition):
+            arena.leaf_delta_body[j] = -1
+            return -1
+        if dkind.value is None and dkind.value_id >= 0:
+            dag = self.env.dag
+            assert dag is not None
+            if self.tracer.recording and arena.leaf_delta_body[j] == 0:
+                self.tracer.delta(const.name)
+            nodes = dag.nodes
+            cur_id = dkind.value_id
+            m = 0
+            while (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_LAM:
+                cur_id = _s32(nodes[cur_id * 3 + 2])
+                m += 1
+            fast_packed = self._encode_fast_delta_dag(dag, m, cur_id)
+            if fast_packed != 0:
+                arena.leaf_delta_body[j] = fast_packed
+                return fast_packed
+            body_h = arena.import_const_dag(const, decl, dag, cur_id)
+            if m == 0:
+                arena.leaf_delta[j] = _i32(body_h)
+            packed = (m << 32) | body_h
+            arena.leaf_delta_body[j] = packed
+            return packed
+        target = dkind.get_delta_reduce_target()
         if target is None:
             arena.leaf_delta_body[j] = -1
             return -1
@@ -812,12 +1002,21 @@ class _WhnfMixin(object):
             return cached if cached > 0 else 0
         decl = self._leaf_decl(head, const)
         val = 0
-        if decl is not None and isinstance(decl.kind, Definition):
-            target = decl.kind.get_delta_reduce_target()
-            if target is not None:
-                if self.tracer.recording and arena.leaf_delta_body[j] == 0:
-                    self.tracer.delta(const.name)
-                val = arena.import_const_expr(const, decl, target)
+        if decl is not None:
+            dkind = decl.kind
+            if isinstance(dkind, Definition):
+                if dkind.value is None and dkind.value_id >= 0:
+                    dag = self.env.dag
+                    assert dag is not None
+                    if self.tracer.recording and arena.leaf_delta_body[j] == 0:
+                        self.tracer.delta(const.name)
+                    val = arena.import_const_dag(const, decl, dag, dkind.value_id)
+                else:
+                    target = dkind.get_delta_reduce_target()
+                    if target is not None:
+                        if self.tracer.recording and arena.leaf_delta_body[j] == 0:
+                            self.tracer.delta(const.name)
+                        val = arena.import_const_expr(const, decl, target)
         arena.leaf_delta[j] = _i32(val if val > 0 else -1)
         return val
 

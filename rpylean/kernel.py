@@ -15,6 +15,7 @@ from rpylean._kernel._checker import (
     release,
     reset_spare,
 )
+from rpylean._kernel._decl import _materialize_decl_for_error
 from rpylean._kernel._ll import (
     is_leaf,
     leaf_index,

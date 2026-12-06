@@ -1102,15 +1102,16 @@ class CodeCache(object):
     """Persistent immutable `CodeNode` compiler attached to an `Environment`."""
 
     _attrs_ = [
-        'declarations', '_consts', '_induct_ids', '_ctor_ids', '_str_vals',
+        'declarations', 'dag', '_consts', '_induct_ids', '_ctor_ids', '_str_vals',
         'v_true', 'v_false',
         '_ch_stack_h', '_ch_stack_st', '_ch_rev_args', '_ch_memo',
         '_rec_compiling_depth', '_rec_inserted',
     ]
-    _immutable_fields_ = ['declarations', 'v_true?', 'v_false?']
+    _immutable_fields_ = ['declarations', 'dag', 'v_true?', 'v_false?']
 
-    def __init__(self, declarations):
+    def __init__(self, declarations, dag=None):
         self.declarations = declarations
+        self.dag = dag
         self._consts = r_dict(_const_eq, _const_hash)
         self._induct_ids = {}
         self._ctor_ids = {}
@@ -1172,7 +1173,7 @@ class CodeCache(object):
             return 0
         dm = decl._prop_mask
         if dm == 0:
-            dm = init_prop_mask(decl, self.declarations)
+            dm = init_prop_mask(decl, self.declarations, self.dag)
         pmask = 0
         if dm > 0:
             pmask = dm
@@ -1332,8 +1333,7 @@ class CodeCache(object):
                 del self._rec_inserted[:]
             return node
         if isinstance(kind, Definition):
-            target = kind.get_delta_reduce_target()
-            if target is not None:
+            if kind.has_delta_reduce_target():
                 op_id = nat_op_id(name) if not decl.levels else OP_NONE
                 node = CDef(const, decl, op_id)
                 self._consts[const] = node
@@ -1369,7 +1369,7 @@ class CodeCache(object):
         const = def_node.const
         kind = decl.kind
         assert isinstance(kind, Definition)
-        target = kind.get_delta_reduce_target()
+        target = kind.get_delta_reduce_target(self.dag)
         assert target is not None
         level_subst = None
         if decl.levels:

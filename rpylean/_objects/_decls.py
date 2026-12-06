@@ -102,14 +102,15 @@ _DECL_GROUP_CLEAR = ~(_DECL_GROUP_MASK << _DECL_GROUP_SHIFT)
 
 class Declaration(_Item):
     _attrs_ = [
-        'name', 'type', 'kind', 'levels', '_meta', '_prop_mask',
+        'name', 'type', 'kind', 'levels', '_meta', '_prop_mask', 'type_id',
     ]
     _immutable_fields_ = ['name', 'type', 'kind?', 'levels']
 
-    def __init__(self, name, type, kind, levels, safety=SAFETY_SAFE):
+    def __init__(self, name, type, kind, levels, safety=SAFETY_SAFE, type_id=-1):
         make_sure_not_resized(levels)
         self.name = name
         self.type = type
+        self.type_id = type_id
         self.kind = kind
         for each in levels:
             assert isinstance(each, Name), "%s is not a level name" % (each,)
@@ -323,8 +324,11 @@ class DeclarationKind(_Item):
 
     # Returns the value associated with this declaration kind.
     # This is the def value for a Definition, and `None` for things like Inductive
-    def get_delta_reduce_target(self):
+    def get_delta_reduce_target(self, dag=None):
         return None
+
+    def has_delta_reduce_target(self):
+        return False
 
     def get_value(self):
         """The value expression of this declaration kind (`Definition`,
@@ -383,13 +387,14 @@ class _DefCache(object):
 
 
 class Definition(DeclarationKind):
-    _attrs_ = ['value', 'hint', '_cache']
-    _immutable_fields_ = ['value', 'hint']
+    _attrs_ = ['value', 'hint', '_cache', 'value_id']
+    _immutable_fields_ = ['value?', 'hint']
 
-    def __init__(self, value, hint):
+    def __init__(self, value, hint, value_id=-1):
         self.value = value
         self.hint = hint
         self._cache = None
+        self.value_id = value_id
 
     def _get_all(self):
         return None
@@ -430,8 +435,18 @@ class Definition(DeclarationKind):
     def accept(self, visitor):
         visitor.visit_definition(self)
 
-    def get_delta_reduce_target(self):
-        return self.value
+    def get_delta_reduce_target(self, dag=None):
+        v = self.value
+        if v is not None:
+            return v
+        if self.value_id >= 0 and dag is not None:
+            v = dag.materialize(self.value_id)
+            self.value = v
+            return v
+        return None
+
+    def has_delta_reduce_target(self):
+        return self.value is not None or self.value_id >= 0
 
     def get_value(self):
         return self.value
@@ -446,8 +461,8 @@ class _MutualDefinition(Definition):
     _attrs_ = ['_all']
     _immutable_fields_ = ['_all']
 
-    def __init__(self, value, hint, all):
-        Definition.__init__(self, value, hint)
+    def __init__(self, value, hint, all, value_id=-1):
+        Definition.__init__(self, value, hint, value_id=value_id)
         self._all = all
 
     def _get_all(self):
@@ -463,11 +478,12 @@ class Opaque(DeclarationKind):
     dropped via `drop_checked_value`.
     """
 
-    _attrs_ = ['value']
+    _attrs_ = ['value', 'value_id']
     _immutable_fields_ = ['value?']
 
-    def __init__(self, value):
+    def __init__(self, value, value_id=-1):
         self.value = value
+        self.value_id = value_id
 
     def accept(self, visitor):
         visitor.visit_opaque(self)
@@ -492,11 +508,12 @@ class Theorem(DeclarationKind):
     # sites below must — and do — prove absent before use. It is also
     # quasi-immutable (`?`): set once, read only during this theorem's
     # check, then dropped.
-    _attrs_ = ['value']
+    _attrs_ = ['value', 'value_id']
     _immutable_fields_ = ['value?']
 
-    def __init__(self, value):
+    def __init__(self, value, value_id=-1):
         self.value = value
+        self.value_id = value_id
 
     def accept(self, visitor):
         visitor.visit_theorem(self)
@@ -783,7 +800,7 @@ _QUOTIENTS = [
 
 
 class _NameDeclMethods(object):
-    def declaration(self, type, kind, levels=None, safety=SAFETY_SAFE):
+    def declaration(self, type, kind, levels=None, safety=SAFETY_SAFE, type_id=-1):
         """
         Make a declaration with this name.
         """
@@ -793,6 +810,7 @@ class _NameDeclMethods(object):
             levels=_EMPTY_LEVEL_NAMES if (levels is None or len(levels) == 0) else levels,
             kind=kind,
             safety=safety,
+            type_id=type_id,
         )
 
     def constructor(self, type, num_params=0, num_fields=-1, cidx=0,
@@ -886,7 +904,7 @@ class _NameDeclMethods(object):
         )
 
     def definition(self, type, value, hint=1, levels=None,
-                   safety=SAFETY_SAFE, all=None):
+                   safety=SAFETY_SAFE, all=None, value_id=-1, type_id=-1):
         """
         Make a definition of the given type and value with this name.
 
@@ -894,19 +912,21 @@ class _NameDeclMethods(object):
         it has one (`DefinitionVal.all`).
         """
         if all is None:
-            definition = Definition(value=value, hint=hint)
+            definition = Definition(value=value, hint=hint, value_id=value_id)
         else:
-            definition = _MutualDefinition(value=value, hint=hint, all=all)
+            definition = _MutualDefinition(
+                value=value, hint=hint, all=all, value_id=value_id,
+            )
         return self.declaration(type=type, kind=definition, levels=levels,
-                                safety=safety)
+                                safety=safety, type_id=type_id)
 
-    def opaque(self, type, value, levels=None, is_unsafe=False):
+    def opaque(self, type, value, levels=None, is_unsafe=False, value_id=-1, type_id=-1):
         """
         Make an opaque declaration with this name.
         """
-        opaque = Opaque(value=value)
+        opaque = Opaque(value=value, value_id=value_id)
         return self.declaration(type=type, kind=opaque, levels=levels,
-                                safety=_safety_of(is_unsafe))
+                                safety=_safety_of(is_unsafe), type_id=type_id)
 
     def axiom(self, type, levels=None, is_unsafe=False):
         """
@@ -924,12 +944,13 @@ class _NameDeclMethods(object):
         q = _QUOTIENTS[kind] if 0 <= kind < 4 else Quotient(kind=kind)
         return self.declaration(type=type, kind=q, levels=levels)
 
-    def theorem(self, type, value, levels=None):
+    def theorem(self, type, value, levels=None, value_id=-1, type_id=-1):
         """
         Make a theorem with this name.
         """
-        theorem = Theorem(value=value)
-        return self.declaration(type=type, kind=theorem, levels=levels)
+        theorem = Theorem(value=value, value_id=value_id)
+        return self.declaration(type=type, kind=theorem, levels=levels,
+                                type_id=type_id)
 
     def recursor(
         self,

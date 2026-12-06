@@ -6,6 +6,21 @@ from rpython.rlib.objectmodel import always_inline, dont_inline
 from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean.objects import (
+    DAG_APP,
+    DAG_BVAR,
+    DAG_CONST,
+    DAG_FORALL,
+    DAG_LAM,
+    DAG_LBR_SHIFT,
+    DAG_LET,
+    DAG_LIT,
+    DAG_LP_BIT,
+    DAG_PROJ,
+    DAG_SHARED_BIT,
+    DAG_SORT,
+    DAG_SUB_MASK,
+    DAG_SUB_SHIFT,
+    DAG_TAG_MASK,
     App,
     BVar,
     Const,
@@ -107,6 +122,309 @@ class _PatEqMixin(object):
         return self._inst_eq_inst_d0(
             p1, self._spine_buf, (s1 << 32) | n1, p2, (s2 << 32) | n2, 512,
         ) >= 0
+
+    @dont_inline
+    def dag_inst_eq_buf(self, dag, pat_id, params, clevels, start, n, target):
+        """Return True only when instantiating `FlatDAG` node ``pat_id`` with
+        universe levels ``params -> clevels`` and ``_spine_buf[start:start+n]``
+        produces a term structurally equal to handle ``target`` (modulo binder
+        names/info), without importing ``pat_id`` or allocating records."""
+        self._pe_params = params
+        self._pe_clevels = clevels
+        sub_buf = rffi.ptradd(self._spine_buf, start)
+        res = self._dag_inst_eq_d0(dag, pat_id, sub_buf, n, target, 512) >= 0
+        self._pe_params = None
+        self._pe_clevels = None
+        return res
+
+    @always_inline
+    def _dag_match_lvl(self, pl, tl, has_lp):
+        if not has_lp:
+            return pl is tl or pl.eq(tl)
+        params = self._pe_params
+        clevels = self._pe_clevels
+        assert params is not None and clevels is not None
+        if rffi.cast(lltype.Signed, pl._subst_tag) <= _LVL_TAG_PARAM:
+            sub = _subst_lvl_inline(pl, params, clevels, len(params))
+            return sub is tl or sub.eq(tl)
+        return _level_subst_eq(pl, params, clevels, tl)
+
+    @always_inline
+    def _dag_match_const_levels(self, dag, pat_id, hdr, target, budget):
+        if not is_leaf(target):
+            return -1
+        te = self.leaves[leaf_index(target)]
+        if not isinstance(te, Const):
+            return -1
+        nodes = dag.nodes
+        base = pat_id * 3
+        if dag.names[_s32(nodes[base + 1])] is not te.name:
+            return -1
+        sub = (hdr >> DAG_SUB_SHIFT) & DAG_SUB_MASK
+        tlvls = te.levels
+        nt = len(tlvls)
+        if sub == 0:
+            return budget if nt == 0 else -1
+        dlevels = dag.levels
+        has_lp = (hdr & DAG_LP_BIT) != 0
+        if sub == 1:
+            if nt != 1:
+                return -1
+            pl0 = dlevels[_s32(nodes[base + 2])]
+            return budget if self._dag_match_lvl(pl0, tlvls[0], has_lp) else -1
+        lo = _s32(nodes[base + 2])
+        lids = dag.level_ids
+        nl = _s32(lids[lo])
+        if nl != nt:
+            return -1
+        k = 0
+        while k < nl:
+            pl = dlevels[_s32(lids[lo + 1 + k])]
+            if not self._dag_match_lvl(pl, tlvls[k], has_lp):
+                return -1
+            k += 1
+        return budget
+
+    def _dag_inst_eq_d0(self, dag, pat_id, buf, n, target, budget):
+        nodes = dag.nodes
+        recs = self.recs
+        leaf_meta = self.leaf_meta
+        arena_gen = self._arena_gen
+        has_cache = bool(self._dag_p)
+        while True:
+            hdr = _s32(nodes[pat_id * 3])
+            if has_cache and (hdr & ~0x3F) == DAG_SHARED_BIT:
+                ch = self._dag_p_get(pat_id, arena_gen)
+                if ch != 0:
+                    return budget if ch == target else -1
+            tag = hdr & DAG_TAG_MASK
+            if tag == DAG_APP:
+                if is_leaf(target):
+                    return -1
+                tbase = rec_index(target) << 2
+                if (_s32(recs[tbase]) & _KIND_MASK) != KIND_APP:
+                    return -1
+                cur_id = pat_id
+                while True:
+                    if budget <= 0:
+                        return -1
+                    budget -= 1
+                    cbase = cur_id * 3
+                    pa_id = _s32(nodes[cbase + 2])
+                    tb = _s32(recs[tbase + F_B])
+                    pa_hdr = _s32(nodes[pa_id * 3])
+                    if (pa_hdr & DAG_TAG_MASK) == DAG_BVAR:
+                        bid = _s32(nodes[pa_id * 3 + 1])
+                        if bid < n:
+                            if _s32(buf[bid]) != tb:
+                                return -1
+                        else:
+                            if (not is_leaf(tb)
+                                    or (_s32(leaf_meta[leaf_index(tb)]) >> 1) - 1 != bid - n):
+                                return -1
+                    elif has_cache and (pa_hdr & ~0x3F) == DAG_SHARED_BIT:
+                        ch = self._dag_p_get(pa_id, arena_gen)
+                        if ch != 0:
+                            if ch != tb:
+                                return -1
+                        else:
+                            budget = self._dag_inst_eq_d0(
+                                dag, pa_id, buf, n, tb, budget,
+                            )
+                            if budget < 0:
+                                return -1
+                    else:
+                        budget = self._dag_inst_eq_d0(
+                            dag, pa_id, buf, n, tb, budget,
+                        )
+                        if budget < 0:
+                            return -1
+                    pf_id = _s32(nodes[cbase + 1])
+                    ta = _s32(recs[tbase + F_A])
+                    if (_s32(nodes[pf_id * 3]) & DAG_TAG_MASK) == DAG_APP:
+                        if is_leaf(ta):
+                            return -1
+                        tbase = rec_index(ta) << 2
+                        if (_s32(recs[tbase]) & _KIND_MASK) != KIND_APP:
+                            return -1
+                        cur_id = pf_id
+                        continue
+                    pat_id = pf_id
+                    target = ta
+                    break
+                continue
+            if tag == DAG_BVAR:
+                bid = _s32(nodes[pat_id * 3 + 1])
+                if bid < n:
+                    return budget if _s32(buf[bid]) == target else -1
+                if not is_leaf(target):
+                    return -1
+                return (
+                    budget
+                    if (_s32(leaf_meta[leaf_index(target)]) >> 1) - 1 == bid - n
+                    else -1
+                )
+            if tag == DAG_CONST:
+                return self._dag_match_const_levels(dag, pat_id, hdr, target, budget)
+            return self._dag_inst_eq_depth(dag, pat_id, buf, n, target, 0, budget)
+
+    @dont_inline
+    def _dag_inst_eq_depth(self, dag, pat_id, buf, n, target, depth, budget):
+        nodes = dag.nodes
+        recs = self.recs
+        leaf_meta = self.leaf_meta
+        arena_gen = self._arena_gen
+        has_cache = bool(self._dag_p)
+        while True:
+            base = pat_id * 3
+            hdr = _s32(nodes[base])
+            if (has_cache and (hdr & DAG_SHARED_BIT) != 0
+                    and (hdr >> DAG_LBR_SHIFT) <= depth
+                    and (hdr & DAG_LP_BIT) == 0):
+                ch = self._dag_p_get(pat_id, arena_gen)
+                if ch != 0:
+                    return budget if ch == target else -1
+            tag = hdr & DAG_TAG_MASK
+            if tag == DAG_BVAR:
+                bid = _s32(nodes[base + 1])
+                if bid < depth:
+                    if not is_leaf(target):
+                        return -1
+                    return (
+                        budget
+                        if (_s32(leaf_meta[leaf_index(target)]) >> 1) - 1 == bid
+                        else -1
+                    )
+                rel = bid - depth
+                if rel < n:
+                    if depth == 0:
+                        return budget if _s32(buf[rel]) == target else -1
+                    sub = _s32(buf[rel])
+                    if self.loose_bvar_range(sub) == 0:
+                        return budget if sub == target else -1
+                    return -1
+                if not is_leaf(target):
+                    return -1
+                return (
+                    budget
+                    if (_s32(leaf_meta[leaf_index(target)]) >> 1) - 1 == bid - n
+                    else -1
+                )
+            if tag == DAG_CONST:
+                return self._dag_match_const_levels(dag, pat_id, hdr, target, budget)
+            if tag == DAG_APP:
+                if is_leaf(target):
+                    return -1
+                tbase = rec_index(target) << 2
+                if (_s32(recs[tbase]) & _KIND_MASK) != KIND_APP:
+                    return -1
+                if budget <= 0:
+                    return -1
+                budget -= 1
+                budget = self._dag_inst_eq_depth(
+                    dag, _s32(nodes[base + 2]), buf, n,
+                    _s32(recs[tbase + F_B]), depth, budget,
+                )
+                if budget < 0:
+                    return -1
+                pat_id = _s32(nodes[base + 1])
+                target = _s32(recs[tbase + F_A])
+                continue
+            if tag == DAG_FORALL or tag == DAG_LAM:
+                if is_leaf(target):
+                    return -1
+                tbase = rec_index(target) << 2
+                tk = _s32(recs[tbase]) & _KIND_MASK
+                if (tag == DAG_FORALL and tk != KIND_FORALL) or (
+                        tag == DAG_LAM and tk != KIND_LAMBDA):
+                    return -1
+                if budget <= 0:
+                    return -1
+                budget -= 1
+                budget = self._dag_inst_eq_depth(
+                    dag, _s32(nodes[base + 1]), buf, n,
+                    _s32(recs[tbase + F_A]), depth, budget,
+                )
+                if budget < 0:
+                    return -1
+                pat_id = _s32(nodes[base + 2])
+                target = _s32(recs[tbase + F_B])
+                depth += 1
+                continue
+            if tag == DAG_SORT:
+                if not is_leaf(target):
+                    return -1
+                te = self.leaves[leaf_index(target)]
+                if not isinstance(te, Sort):
+                    return -1
+                pl = dag.levels[_s32(nodes[base + 1])]
+                tl = te.level
+                if (hdr & DAG_LP_BIT) == 0:
+                    return budget if (pl is tl or pl.eq(tl)) else -1
+                params = self._pe_params
+                clevels = self._pe_clevels
+                assert params is not None and clevels is not None
+                if rffi.cast(lltype.Signed, pl._subst_tag) <= _LVL_TAG_PARAM:
+                    sub = _subst_lvl_inline(pl, params, clevels, len(params))
+                    return budget if (sub is tl or sub.eq(tl)) else -1
+                return budget if _level_subst_eq(pl, params, clevels, tl) else -1
+            if tag == DAG_PROJ:
+                if is_leaf(target):
+                    return -1
+                tbase = rec_index(target) << 2
+                if (_s32(recs[tbase]) & _KIND_MASK) != KIND_PROJ:
+                    return -1
+                if budget <= 0:
+                    return -1
+                budget -= 1
+                pidx = _s32(nodes[base + 2])
+                ppairs = dag.proj_pairs
+                if _s32(ppairs[(pidx << 1) + 1]) != self.proj_index(target):
+                    return -1
+                if dag.names[_s32(ppairs[pidx << 1])] is not self.name_of(target):
+                    return -1
+                pat_id = _s32(nodes[base + 1])
+                target = _s32(recs[tbase + F_A])
+                continue
+            if tag == DAG_LET:
+                if is_leaf(target):
+                    return -1
+                tbase = rec_index(target) << 2
+                if (_s32(recs[tbase]) & _KIND_MASK) != KIND_LET:
+                    return -1
+                if budget <= 0:
+                    return -1
+                budget -= 1
+                pidx = _s32(nodes[base + 2])
+                lpairs = dag.let_pairs
+                budget = self._dag_inst_eq_depth(
+                    dag, _s32(nodes[base + 1]), buf, n,
+                    _s32(recs[tbase + F_A]), depth, budget,
+                )
+                if budget < 0:
+                    return -1
+                pair = _s32(recs[tbase + F_B])
+                budget = self._dag_inst_eq_depth(
+                    dag, _s32(lpairs[pidx << 1]), buf, n,
+                    self.field_a(pair), depth, budget,
+                )
+                if budget < 0:
+                    return -1
+                pat_id = _s32(lpairs[(pidx << 1) + 1])
+                target = self.field_b(pair)
+                depth += 1
+                continue
+            if tag == DAG_LIT:
+                if not is_leaf(target):
+                    return -1
+                te = self.leaves[leaf_index(target)]
+                le = dag.lits[_s32(nodes[base + 1])]
+                if le is te:
+                    return budget
+                if te.__class__ is le.__class__ and le.syntactic_eq(te):
+                    return budget
+                return -1
+            return -1
 
 
 def _install_ast_inst_eq(arena_cls, cow):

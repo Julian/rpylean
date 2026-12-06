@@ -109,7 +109,7 @@ class EnvironmentBuilder(object):
 
     _attrs_ = [
         'levels', 'exprs', 'names', 'declarations', 'env',
-        '_refcount', '_scanning', 'ordered',
+        '_refcount', '_scanning', 'ordered', 'dag',
     ]
 
     def __init__(self, levels=None, exprs=None, names=None, env=None):
@@ -133,6 +133,7 @@ class EnvironmentBuilder(object):
         # that counting pre-pass (used as a test oracle for `prescan_refcounts`).
         self._refcount = None
         self._scanning = False
+        self.dag = None
 
     def start_scan(self):
         """Configure this builder as the reference-counting pre-pass."""
@@ -152,11 +153,27 @@ class EnvironmentBuilder(object):
         self.names = []
         self.levels = []
         self.declarations = []
+        self.dag = None
 
-    def set_refcount(self, counts):
-        """Attach pre-scanned reference counts and pre-size the expr/name pools."""
+    def set_refcount(self, counts, use_dag=False):
+        """Attach pre-scanned reference counts and pre-size the expr/name pools.
+
+        When ``use_dag`` is True, expressions are stored directly in a compact
+        unmanaged `FlatDAG` (16 bytes/node, zero GC `Expr` allocations during
+        parsing) instead of `self.exprs`.
+        """
         self._refcount = counts
         n = counts.length
+        if len(self.names) == 1 and n > 16384:
+            nhint = n >> 4
+            names = newlist_hint(nhint if nhint >= 1024 else 1024)
+            names.append(objects.Name.ANONYMOUS)
+            self.names = names
+        if use_dag and len(self.exprs) == 0:
+            dag = objects.FlatDAG(n if n > 0 else 16, self.names, self.levels)
+            self.dag = dag
+            self.env.dag = dag
+            return
         cur_len = len(self.exprs)
         if cur_len == 0 and n > 0:
             self.exprs = [None] * n
@@ -164,11 +181,25 @@ class EnvironmentBuilder(object):
             self.exprs.extend([None] * (n - cur_len))
         elif cur_len > n:
             counts.ensure(cur_len - 1)
-        if len(self.names) == 1 and n > 16384:
-            nhint = n >> 4
-            names = newlist_hint(nhint if nhint >= 1024 else 1024)
-            names.append(objects.Name.ANONYMOUS)
-            self.names = names
+
+    def ref_dag_id(self, eidx):
+        """Validate ``eidx`` in `self.dag` and return it."""
+        dag = self.dag
+        assert dag is not None
+        if not dag.has_node(eidx):
+            raise _bad_index("expr", eidx)
+        return eidx
+
+    def _dag_sbit(self, eidx):
+        counts = self._refcount
+        if counts is not None and eidx < counts.length:
+            c = rffi.cast(lltype.Signed, counts.data[eidx])
+            if c == 0:
+                return -1
+            return 0 if c == 1 else objects.DAG_SHARED_BIT
+        if counts is not None:
+            return -1
+        return objects.DAG_SHARED_BIT
 
     def ref_expr(self, eidx):
         """
@@ -179,6 +210,11 @@ class EnvironmentBuilder(object):
         slot's count hits 0, the pool drops its hold so checked proof terms
         can be reclaimed.
         """
+        dag = self.dag
+        if dag is not None:
+            if not dag.has_node(eidx):
+                raise _bad_index("expr", eidx)
+            return dag.materialize(eidx)
         counts = self._refcount
         if counts is None:
             exprs = self.exprs
@@ -489,6 +525,9 @@ def _parse_expr_ie_first(cursor, builder):
     eidx = cursor.read_uint()
     cursor.expect(',')
     disc = cursor.read_key()
+    if builder.dag is not None:
+        _parse_expr_to_dag(cursor, builder, disc, eidx, False)
+        return
     expr = _read_expr_value(cursor, builder, disc)
     cursor.expect('}')
     builder.register_expr(eidx, expr)
@@ -496,12 +535,230 @@ def _parse_expr_ie_first(cursor, builder):
 
 def _parse_expr_disc_first(cursor, builder, disc):
     """Parse expression lines whose first key is the discriminator."""
+    if builder.dag is not None:
+        _parse_expr_to_dag(cursor, builder, disc, -1, True)
+        return
     expr = _read_expr_value(cursor, builder, disc)
     cursor.expect(',')
     cursor.expect_key("ie")
     eidx = cursor.read_uint()
     cursor.expect('}')
     builder.register_expr(eidx, expr)
+
+
+def _finish_dag_eidx(cursor, eidx, disc_first):
+    if disc_first:
+        cursor.expect(',')
+        cursor.expect_key("ie")
+        eidx = cursor.read_uint()
+    cursor.expect('}')
+    return eidx
+
+
+def _parse_expr_to_dag(cursor, builder, disc, eidx, disc_first):
+    """Slow-path JSON expression parser writing directly into `builder.dag`."""
+    dag = builder.dag
+    assert dag is not None
+    if disc == "bvar":
+        bidx = cursor.read_uint()
+        if bidx >= objects._LOOSE_MASK:
+            raise MalformedLine("bvar index out of range: %d" % bidx)
+        eidx = _finish_dag_eidx(cursor, eidx, disc_first)
+        sbit = builder._dag_sbit(eidx)
+        if sbit >= 0:
+            dag.set_bvar(eidx, bidx, sbit)
+        return
+    if disc == "sort":
+        lidx = cursor.read_uint()
+        lvl = _get_level(builder.levels, lidx)
+        eidx = _finish_dag_eidx(cursor, eidx, disc_first)
+        sbit = builder._dag_sbit(eidx)
+        if sbit >= 0:
+            dag.set_sort(eidx, lidx, lvl.has_param, sbit)
+        return
+    if disc == "app":
+        cursor.expect('{')
+        fn_eidx = 0
+        arg_eidx = 0
+        while True:
+            key = cursor.read_key()
+            if key == "fn":
+                fn_eidx = cursor.read_int()
+            elif key == "arg":
+                arg_eidx = cursor.read_int()
+            else:
+                raise MalformedLine("unexpected key %s in app" % key)
+            if cursor.maybe('}'):
+                break
+            cursor.expect(',')
+        builder.ref_dag_id(fn_eidx)
+        builder.ref_dag_id(arg_eidx)
+        eidx = _finish_dag_eidx(cursor, eidx, disc_first)
+        sbit = builder._dag_sbit(eidx)
+        if sbit >= 0:
+            dag.set_app(eidx, fn_eidx, arg_eidx, sbit)
+        return
+    if disc == "const":
+        cursor.expect('{')
+        nidx = 0
+        level_idxs = None
+        while True:
+            key = cursor.read_key()
+            if key == "name":
+                nidx = cursor.read_int()
+            elif key == "us":
+                level_idxs = cursor.read_int_array()
+            else:
+                raise MalformedLine("unexpected key %s in const" % key)
+            if cursor.maybe('}'):
+                break
+            cursor.expect(',')
+        _get_name(builder.names, nidx)
+        has_lp = False
+        if level_idxs is not None:
+            for li in level_idxs:
+                if _get_level(builder.levels, li).has_param:
+                    has_lp = True
+        eidx = _finish_dag_eidx(cursor, eidx, disc_first)
+        sbit = builder._dag_sbit(eidx)
+        if sbit >= 0:
+            if level_idxs is None or len(level_idxs) == 0:
+                dag.set_const0(eidx, nidx, sbit)
+            else:
+                dag.set_const_many(eidx, nidx, level_idxs, has_lp, sbit)
+        return
+    if disc == "lam" or disc == "forallE":
+        cursor.expect('{')
+        binder_info = ""
+        body_eidx = 0
+        name_idx = 0
+        type_eidx = 0
+        while True:
+            key = cursor.read_key()
+            if key == "binderInfo":
+                binder_info = cursor.read_string()
+            elif key == "body":
+                body_eidx = cursor.read_int()
+            elif key == "name":
+                name_idx = cursor.read_int()
+            elif key == "type":
+                type_eidx = cursor.read_int()
+            else:
+                raise MalformedLine("unexpected key %s in binder" % key)
+            if cursor.maybe('}'):
+                break
+            cursor.expect(',')
+        bcode = _binder_style_code(binder_info)
+        _get_name(builder.names, name_idx)
+        builder.ref_dag_id(type_eidx)
+        builder.ref_dag_id(body_eidx)
+        eidx = _finish_dag_eidx(cursor, eidx, disc_first)
+        sbit = builder._dag_sbit(eidx)
+        if sbit >= 0:
+            tag = objects.DAG_LAM if disc == "lam" else objects.DAG_FORALL
+            dag.set_binder(eidx, tag, bcode, name_idx, type_eidx, body_eidx, sbit)
+        return
+    if disc == "letE":
+        cursor.expect('{')
+        body_eidx = 0
+        name_idx = 0
+        type_eidx = 0
+        value_eidx = 0
+        while True:
+            key = cursor.read_key()
+            if key == "body":
+                body_eidx = cursor.read_int()
+            elif key == "name":
+                name_idx = cursor.read_int()
+            elif key == "nondep":
+                cursor.skip_value()
+            elif key == "type":
+                type_eidx = cursor.read_int()
+            elif key == "value":
+                value_eidx = cursor.read_int()
+            else:
+                raise MalformedLine("unexpected key %s in letE" % key)
+            if cursor.maybe('}'):
+                break
+            cursor.expect(',')
+        _get_name(builder.names, name_idx)
+        builder.ref_dag_id(type_eidx)
+        builder.ref_dag_id(value_eidx)
+        builder.ref_dag_id(body_eidx)
+        eidx = _finish_dag_eidx(cursor, eidx, disc_first)
+        sbit = builder._dag_sbit(eidx)
+        if sbit >= 0:
+            dag.set_let(eidx, name_idx, type_eidx, value_eidx, body_eidx, sbit)
+        return
+    if disc == "natVal":
+        raw = cursor.read_string()
+        if not raw:
+            raise MalformedLine("empty natVal")
+        for i in range(len(raw)):
+            c = raw[i]
+            if c < '0' or c > '9':
+                raise MalformedLine("invalid natVal: %s" % raw)
+        lit = objects._mk_litnat(rbigint.fromstr(raw))
+        eidx = _finish_dag_eidx(cursor, eidx, disc_first)
+        sbit = builder._dag_sbit(eidx)
+        if sbit >= 0:
+            dag.set_lit(eidx, lit, sbit)
+        return
+    if disc == "strVal":
+        lit = objects._mk_litstr(cursor.read_string())
+        eidx = _finish_dag_eidx(cursor, eidx, disc_first)
+        sbit = builder._dag_sbit(eidx)
+        if sbit >= 0:
+            dag.set_lit(eidx, lit, sbit)
+        return
+    if disc == "proj":
+        cursor.expect('{')
+        idx = 0
+        struct_eidx = 0
+        type_name_idx = 0
+        while True:
+            key = cursor.read_key()
+            if key == "idx":
+                idx = cursor.read_uint()
+            elif key == "struct":
+                struct_eidx = cursor.read_int()
+            elif key == "typeName":
+                type_name_idx = cursor.read_int()
+            else:
+                raise MalformedLine("unexpected key %s in proj" % key)
+            if cursor.maybe('}'):
+                break
+            cursor.expect(',')
+        _get_name(builder.names, type_name_idx)
+        builder.ref_dag_id(struct_eidx)
+        eidx = _finish_dag_eidx(cursor, eidx, disc_first)
+        sbit = builder._dag_sbit(eidx)
+        if sbit >= 0:
+            dag.set_proj(eidx, type_name_idx, idx, struct_eidx, sbit)
+        return
+    if disc == "mdata":
+        cursor.expect('{')
+        expr_eidx = -1
+        while True:
+            key = cursor.read_key()
+            if key == "expr":
+                expr_eidx = cursor.read_int()
+            elif key == "data":
+                cursor.skip_value()
+            else:
+                raise MalformedLine("unexpected key %s in mdata" % key)
+            if cursor.maybe('}'):
+                break
+            cursor.expect(',')
+        if expr_eidx < 0:
+            raise MalformedLine("mdata missing `expr`")
+        builder.ref_dag_id(expr_eidx)
+        eidx = _finish_dag_eidx(cursor, eidx, disc_first)
+        sbit = builder._dag_sbit(eidx)
+        if sbit >= 0:
+            dag.copy_node(eidx, expr_eidx, sbit)
+        return
+    raise MalformedLine("unknown expr discriminator: %s" % disc)
 
 
 def _read_expr_value(cursor, builder, disc):
@@ -745,6 +1002,43 @@ def _parse_simple_decl(cursor, builder, decl_kind):
             names = builder.names
             level_names = _names_from_idxs(names, levels)
             name = _get_name(names, name_idx)
+            if decl_kind == "thm" and builder.dag is not None:
+                decl = name.theorem(
+                    levels=level_names,
+                    type=None,
+                    value=None,
+                    value_id=builder.ref_dag_id(value_eidx),
+                    type_id=builder.ref_dag_id(type_eidx),
+                )
+                builder.register_declaration(decl)
+                return
+            if decl_kind == "opaque" and builder.dag is not None:
+                decl = name.opaque(
+                    levels=level_names,
+                    type=None,
+                    value=None,
+                    is_unsafe=is_unsafe,
+                    value_id=builder.ref_dag_id(value_eidx),
+                    type_id=builder.ref_dag_id(type_eidx),
+                )
+                builder.register_declaration(decl)
+                return
+            if builder.dag is not None and decl_kind == "def":
+                all_names = None
+                if all_idxs is not None and len(all_idxs) > 1:
+                    all_names = [_get_name(names, i) for i in all_idxs]
+                decl = name.definition(
+                    levels=level_names,
+                    type=None,
+                    value=None,
+                    hint=hint,
+                    safety=safety,
+                    all=all_names,
+                    value_id=builder.ref_dag_id(value_eidx),
+                    type_id=builder.ref_dag_id(type_eidx),
+                )
+                builder.register_declaration(decl)
+                return
             type_expr = builder.ref_expr(type_eidx)
             if decl_kind == "axiom":
                 decl = name.axiom(
@@ -756,18 +1050,35 @@ def _parse_simple_decl(cursor, builder, decl_kind):
                 builder.register_quotient(name, type_expr, level_names, quot_kind)
                 return
             elif decl_kind == "thm":
-                decl = name.theorem(
-                    levels=level_names,
-                    type=type_expr,
-                    value=builder.ref_expr(value_eidx),
-                )
+                if builder.dag is not None:
+                    decl = name.theorem(
+                        levels=level_names,
+                        type=type_expr,
+                        value=None,
+                        value_id=builder.ref_dag_id(value_eidx),
+                    )
+                else:
+                    decl = name.theorem(
+                        levels=level_names,
+                        type=type_expr,
+                        value=builder.ref_expr(value_eidx),
+                    )
             elif decl_kind == "opaque":
-                decl = name.opaque(
-                    levels=level_names,
-                    type=type_expr,
-                    value=builder.ref_expr(value_eidx),
-                    is_unsafe=is_unsafe,
-                )
+                if builder.dag is not None:
+                    decl = name.opaque(
+                        levels=level_names,
+                        type=type_expr,
+                        value=None,
+                        is_unsafe=is_unsafe,
+                        value_id=builder.ref_dag_id(value_eidx),
+                    )
+                else:
+                    decl = name.opaque(
+                        levels=level_names,
+                        type=type_expr,
+                        value=builder.ref_expr(value_eidx),
+                        is_unsafe=is_unsafe,
+                    )
             else:
                 all_names = None
                 if all_idxs is not None and len(all_idxs) > 1:

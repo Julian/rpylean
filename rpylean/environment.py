@@ -28,7 +28,7 @@ from rpylean.exceptions import (
     KernelError,
 )
 from rpylean.exporter import Exporter
-from rpylean.kernel import acquire
+from rpylean.kernel import _materialize_decl_for_error, acquire
 from rpylean.objects import (
     Constructor,
     Inductive,
@@ -161,7 +161,7 @@ class Environment(object):
     _attrs_ = [
         'declarations', 'tracer',
         'max_wall_time', 'max_memory',
-        'cow_mode', '_prepopulated',
+        'cow_mode', '_prepopulated', 'dag',
         '_scalar_vm', '_groups',
         '_inductive_cache_first', '_inductive_cache_specs',
     ]
@@ -190,6 +190,7 @@ class Environment(object):
         self.max_wall_time = 0.0
         self.max_memory = 0
         self.cow_mode = False
+        self.dag = None
         self._scalar_vm = None
         # Block name (see `Declaration.group_key`) -> group id, created
         # lazily when ordered registration encounters a block member.
@@ -223,11 +224,20 @@ class Environment(object):
             cached_dict = name._decl_dict
             if cached_dict is not None:
                 if cached_dict is env_decls or name in env_decls:
-                    raise AlreadyDeclared(name, env_decls)
+                    raise AlreadyDeclared(
+                        name, env_decls,
+                        _materialize_decl_for_error(env_decls[name], self.dag),
+                    )
             elif self._prepopulated and name in env_decls:
-                raise AlreadyDeclared(name, env_decls)
+                raise AlreadyDeclared(
+                    name, env_decls,
+                    _materialize_decl_for_error(env_decls[name], self.dag),
+                )
         elif name in env_decls:
-            raise AlreadyDeclared(name, env_decls)
+            raise AlreadyDeclared(
+                name, env_decls,
+                _materialize_decl_for_error(env_decls[name], self.dag),
+            )
 
     def register_declaration(self, decl, group=-1, ordered=True):
         """
@@ -245,11 +255,20 @@ class Environment(object):
             cached_dict = dname._decl_dict
             if cached_dict is not None:
                 if cached_dict is env_decls or dname in env_decls:
-                    raise AlreadyDeclared(dname, env_decls)
+                    raise AlreadyDeclared(
+                        dname, env_decls,
+                        _materialize_decl_for_error(env_decls[dname], self.dag),
+                    )
             elif self._prepopulated and dname in env_decls:
-                raise AlreadyDeclared(dname, env_decls)
+                raise AlreadyDeclared(
+                    dname, env_decls,
+                    _materialize_decl_for_error(env_decls[dname], self.dag),
+                )
         elif dname in env_decls:
-            raise AlreadyDeclared(dname, env_decls)
+            raise AlreadyDeclared(
+                dname, env_decls,
+                _materialize_decl_for_error(env_decls[dname], self.dag),
+            )
         _check_duplicate_levels(dname, decl.levels)
         if ordered:
             self._place(decl, group)
@@ -349,7 +368,7 @@ class Environment(object):
         """Return the lazily-created `ScalarVM` for this environment."""
         vm = self._scalar_vm
         if vm is None:
-            vm = ScalarVM(self.declarations)
+            vm = ScalarVM(self.declarations, self.dag)
             self._scalar_vm = vm
         return vm
 
@@ -472,7 +491,10 @@ class Environment(object):
                 err.name = decl.name
             error = err
         except KernelError as err:
-            error = InvalidDeclaration(decl, err, self.declarations)
+            error = InvalidDeclaration(
+                _materialize_decl_for_error(decl, self.dag),
+                err, self.declarations,
+            )
         except Exception:
             if not we_are_translated():
                 print_exc(None, stderr)

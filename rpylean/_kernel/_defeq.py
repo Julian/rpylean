@@ -281,7 +281,9 @@ class _DefEqMixin(object):
                     dc = kind._cache
                     cb = dc.ctor_body if dc is not None else None
                     if cb is None:
-                        cb = init_ctor_body(kind, self.declarations)
+                        cb = init_ctor_body(
+                            kind, self.declarations, dag=self.env.dag,
+                        )
                     is_cb = cb.m >= 0
         self.arena.leaf_head_kind[j] = _u32(
             flags | _LF_CTOR_BODY_KNOWN | (_LF_CTOR_BODY if is_cb else 0),

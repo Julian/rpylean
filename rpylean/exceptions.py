@@ -80,9 +80,9 @@ class AlreadyDeclared(ExportError):
 
     _attrs_ = ['name', 'existing', 'constants']
 
-    def __init__(self, name, constants):
+    def __init__(self, name, constants, existing=None):
         self.name = name
-        self.existing = constants[name]
+        self.existing = constants[name] if existing is None else existing
         self.constants = constants
 
     def tokens(self):

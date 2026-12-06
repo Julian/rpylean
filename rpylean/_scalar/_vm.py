@@ -1005,8 +1005,8 @@ class ScalarVM(object):
     _attrs_ = ['code_cache']
     _immutable_fields_ = ['code_cache']
 
-    def __init__(self, declarations):
-        self.code_cache = CodeCache(declarations)
+    def __init__(self, declarations, dag=None):
+        self.code_cache = CodeCache(declarations, dag)
 
     def eval_closed(self, checker, expr_id):
         """Evaluate a closed term `ExprId` to a Bool or Nat scalar `ExprId`

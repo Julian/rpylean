@@ -135,6 +135,26 @@ from rpylean._objects._exprs import (  # noqa: F401
     nat_op_bigint,
     nat_op_id,
 )
+from rpylean._objects._dag import (  # noqa: F401
+    DAG_APP,
+    DAG_BVAR,
+    DAG_CONST,
+    DAG_DEAD,
+    DAG_FORALL,
+    DAG_LAM,
+    DAG_LBR_MAX,
+    DAG_LBR_SHIFT,
+    DAG_LET,
+    DAG_LIT,
+    DAG_LP_BIT,
+    DAG_PROJ,
+    DAG_SHARED_BIT,
+    DAG_SORT,
+    DAG_SUB_MASK,
+    DAG_SUB_SHIFT,
+    DAG_TAG_MASK,
+    FlatDAG,
+)
 from rpylean._objects._decls import (  # noqa: F401
     Axiom,
     Constructor,

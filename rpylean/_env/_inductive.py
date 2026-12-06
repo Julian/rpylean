@@ -71,7 +71,7 @@ _OUT_PARAM = Name.simple("outParam")
 _SEMI_OUT_PARAM = Name.simple("semiOutParam")
 
 
-def _is_verified_type_annotation(head, arity, declarations, current):
+def _is_verified_type_annotation(head, arity, declarations, current, dag=None):
     """True only when ``head`` names a visible, safe-enough transparent
     definition whose body is literally ``λ α, α`` (arity 1) or ``λ α _, α``
     (arity 2) at matching universe arity."""
@@ -83,9 +83,11 @@ def _is_verified_type_annotation(head, arity, declarations, current):
     if len(head.levels) != len(decl.levels):
         return False
     dk = decl.kind
-    if not isinstance(dk, Definition) or dk.get_delta_reduce_target() is None:
+    if not isinstance(dk, Definition):
         return False
-    v = dk.value
+    v = dk.get_delta_reduce_target(dag)
+    if v is None:
+        return False
     if isinstance(v, Lambda):
         b1 = v.body
         if arity == 1:
@@ -96,7 +98,7 @@ def _is_verified_type_annotation(head, arity, declarations, current):
     return False
 
 
-def _consume_type_annotations(type, declarations, current):
+def _consume_type_annotations(type, declarations, current, dag=None):
     """``type`` without any verified `optParam`, `autoParam`, `outParam`,
     or `semiOutParam` identity wrapper at its head."""
     while isinstance(type, App):
@@ -107,7 +109,7 @@ def _consume_type_annotations(type, declarations, current):
                     and (head.name.syntactic_eq(_OPT_PARAM)
                          or head.name.syntactic_eq(_AUTO_PARAM))
                     and _is_verified_type_annotation(
-                        head, 2, declarations, current,
+                        head, 2, declarations, current, dag,
                     )):
                 type = fn.arg
                 continue
@@ -116,7 +118,7 @@ def _consume_type_annotations(type, declarations, current):
                 and (fn.name.syntactic_eq(_OUT_PARAM)
                      or fn.name.syntactic_eq(_SEMI_OUT_PARAM))
                 and _is_verified_type_annotation(
-                    fn, 1, declarations, current,
+                    fn, 1, declarations, current, dag,
                 )):
             type = type.arg
             continue
@@ -124,9 +126,9 @@ def _consume_type_annotations(type, declarations, current):
     return type
 
 
-def _local_for(binder, declarations, current):
+def _local_for(binder, declarations, current, dag=None):
     """A free variable standing for what ``binder`` binds."""
-    type = _consume_type_annotations(binder.type, declarations, current)
+    type = _consume_type_annotations(binder.type, declarations, current, dag)
     if type is not binder.type:
         binder = binder.with_type(type)
     return binder.fvar()
@@ -699,7 +701,7 @@ class _Block(object):
                 btype = _instantiate_multi_dag(binder.type, pending)
                 if btype is not binder.type:
                     binder = binder.with_type(btype)
-            param = _local_for(binder, declarations, self.first)
+            param = _local_for(binder, declarations, self.first, self.env.dag)
             self.params.append(param)
             pending.append(param)
             cur = cur.body
@@ -1014,6 +1016,7 @@ class _Block(object):
                     if not self.checker.def_eq_expr(
                         _consume_type_annotations(
                             dom, self.checker.declarations, self.first,
+                            self.env.dag,
                         ),
                         arg.binder.type,
                     ):
@@ -1027,6 +1030,7 @@ class _Block(object):
             while isinstance(type, ForAll):
                 index = _local_for(
                     type.get_binder(), self.checker.declarations, self.first,
+                    self.env.dag,
                 )
                 member.indices.append(index)
                 type = self.checker.whnf_expr(_instantiate_dag(type.body, index))
@@ -1092,6 +1096,7 @@ class _Block(object):
                         binder = binder.with_type(field_type)
                     field = _local_for(
                         binder, self.checker.declarations, self.first,
+                        self.env.dag,
                     )
                     fields.append(field)
                     if self.has_occurrence(field_type):
@@ -1179,6 +1184,7 @@ class _Block(object):
                     )
                 x = _local_for(
                     type.get_binder(), self.checker.declarations, self.first,
+                    self.env.dag,
                 )
                 xs.append(x)
                 type = checker.whnf_expr(_instantiate_dag(type.body, x))

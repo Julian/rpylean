@@ -21,6 +21,7 @@ from rpylean.objects import (
     SAFETY_SAFE,
     Axiom,
     Constructor,
+    Declaration,
     Definition,
     Inductive,
     Name,
@@ -223,23 +224,70 @@ def _check_quotient(quot, type, checker):
     return None
 
 
+def _materialize_decl_for_error(decl, dag):
+    if decl.type is not None or decl.type_id < 0 or dag is None:
+        return decl
+    ty = dag.materialize(decl.type_id)
+    wk = decl.kind
+    if isinstance(wk, Definition) and wk.value_id >= 0:
+        kind = Definition(dag.materialize(wk.value_id), wk.hint)
+    elif isinstance(wk, Theorem) and wk.value_id >= 0:
+        kind = Theorem(dag.materialize(wk.value_id))
+    elif isinstance(wk, Opaque) and wk.value_id >= 0:
+        kind = Opaque(dag.materialize(wk.value_id))
+    else:
+        kind = wk
+    return Declaration(
+        name=decl.name, type=ty, kind=kind,
+        levels=decl.levels, safety=decl.safety,
+    )
+
+
 def check_declaration(decl, checker):
     """Type-check ``decl`` using ``checker``; returns a `CheckError` or ``None``."""
     _trim_fun_binder_cache()
-    if decl.type.loose_bvar_range() > 0:
-        raise LooseBoundVariable(decl.type.loose_bvar_range() - 1)
+    if decl.type is not None:
+        if decl.type.loose_bvar_range() > 0:
+            raise LooseBoundVariable(decl.type.loose_bvar_range() - 1)
+    elif decl.type_id >= 0:
+        dag = checker.env.dag
+        assert dag is not None
+        tlbr = dag.loose_bvar_range(decl.type_id)
+        if tlbr > 0:
+            raise LooseBoundVariable(tlbr - 1)
     wk = decl.kind
     try:
         if isinstance(wk, Definition):
-            error = checker.check_value(decl.type, wk.value, False)
+            if wk.value_id >= 0:
+                dag = checker.env.dag
+                assert dag is not None
+                error = checker.check_value_dag(
+                    dag, decl.type_id, wk.value_id, False,
+                )
+            else:
+                error = checker.check_value(decl.type, wk.value, False)
         elif isinstance(wk, Theorem):
-            value = wk.value
-            assert value is not None
-            error = checker.check_value(decl.type, value, True)
+            if wk.value_id >= 0:
+                dag = checker.env.dag
+                assert dag is not None
+                error = checker.check_value_dag(
+                    dag, decl.type_id, wk.value_id, True,
+                )
+            else:
+                value = wk.value
+                assert value is not None
+                error = checker.check_value(decl.type, value, True)
         elif isinstance(wk, Opaque):
-            value = wk.value
-            assert value is not None
-            error = checker.check_value(decl.type, value, False)
+            if wk.value_id >= 0:
+                dag = checker.env.dag
+                assert dag is not None
+                error = checker.check_value_dag(
+                    dag, decl.type_id, wk.value_id, False,
+                )
+            else:
+                value = wk.value
+                assert value is not None
+                error = checker.check_value(decl.type, value, False)
         elif isinstance(wk, Axiom):
             error = checker.ensure_sort_expr(decl.type)
         elif isinstance(wk, Quotient):
@@ -254,15 +302,15 @@ def check_declaration(decl, checker):
             error = None
     except CheckError as error:
         error.name = decl.name
-        error.declaration = decl
+        error.declaration = _materialize_decl_for_error(decl, checker.env.dag)
         return error
     except StackOverflow:
         check_stack_overflow()
         error = DeepRecursion("kernel")
         error.name = decl.name
-        error.declaration = decl
+        error.declaration = _materialize_decl_for_error(decl, checker.env.dag)
         return error
     if error is not None:
         error.name = decl.name
-        error.declaration = decl
+        error.declaration = _materialize_decl_for_error(decl, checker.env.dag)
     return error

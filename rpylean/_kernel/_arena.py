@@ -149,6 +149,8 @@ class ExprArena(object):
         '_inst_memo', '_shift_memo', '_bind_memo', '_multi_memo',
         '_call_memo', '_bind_lo', '_bind_span', '_inst_all_closed',
         '_cow_mode', '_cow_p', '_cow_t',
+        '_dag_p', '_dag_t',
+        '_dag_spine', '_dag_spine_cap', '_dag_spine_len',
         '_freed', 'initial_cap',
     ]
 
@@ -287,6 +289,11 @@ class ExprArena(object):
         self._cow_mode = False
         self._cow_p = None
         self._cow_t = None
+        self._dag_p = lltype.nullptr(_SIGNED_ARRAY)
+        self._dag_t = lltype.nullptr(_SIGNED_ARRAY)
+        self._dag_spine = lltype.nullptr(_U32_ARRAY)
+        self._dag_spine_cap = 0
+        self._dag_spine_len = 0
         if cow_mode:
             self._enable_cow_mode()
 
@@ -648,6 +655,15 @@ class ExprArena(object):
             self._cow_p.free()
         if self._cow_t is not None:
             self._cow_t.free()
+        if self._dag_p:
+            _free_words(self._dag_p)
+            self._dag_p = lltype.nullptr(_SIGNED_ARRAY)
+        if self._dag_t:
+            _free_words(self._dag_t)
+            self._dag_t = lltype.nullptr(_SIGNED_ARRAY)
+        if self._dag_spine:
+            _free_u32(self._dag_spine)
+            self._dag_spine = lltype.nullptr(_U32_ARRAY)
 
     def __enter__(self):
         return self

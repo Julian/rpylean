@@ -1,0 +1,232 @@
+"""Unit tests for `rpylean._objects._dag.FlatDAG`."""
+
+from rpython.rlib.rbigint import rbigint
+
+from rpylean.objects import (
+    App,
+    Const,
+    DAG_FORALL,
+    DAG_LAM,
+    DAG_SHARED_BIT,
+    FlatDAG,
+    LEVEL_ONE,
+    LEVEL_ZERO,
+    Let,
+    LitNat,
+    LitStr,
+    Name,
+    Proj,
+    _BINDER_DEFAULT,
+    _BINDER_IMPLICIT,
+    _BINDER_INSTANCE,
+    _mk_bvar,
+    _mk_forall_flat,
+    _mk_lambda_flat,
+    _mk_litnat,
+    _mk_litstr,
+    syntactic_eq,
+)
+
+
+class TestFlatDAG(object):
+    def test_all_node_kinds_and_materialize_roundtrip(self):
+        u_name = Name.simple("u")
+        v_name = Name.simple("v")
+        w_name = Name.simple("w")
+        f_name = Name.simple("f")
+        s_name = Name.simple("Prod")
+        x_name = Name.simple("x")
+        y_name = Name.simple("y")
+
+        u_lvl = u_name.as_level_param()
+        v_lvl = v_name.as_level_param()
+        w_lvl = w_name.as_level_param()
+
+        names = [Name.ANONYMOUS, f_name, s_name, x_name, y_name]
+        levels = [LEVEL_ZERO, LEVEL_ONE, u_lvl, v_lvl, w_lvl]
+        dag = FlatDAG(16, names, levels)
+        try:
+            # 0: BVar(0)
+            dag.set_bvar(0, 0)
+            assert dag.loose_bvar_range(0) == 1
+            assert not dag.has_level_param(0)
+            assert syntactic_eq(dag.materialize(0), _mk_bvar(0))
+
+            # 1: Sort(u)
+            dag.set_sort(1, 2, True)
+            assert dag.loose_bvar_range(1) == 0
+            assert dag.has_level_param(1)
+            assert syntactic_eq(dag.materialize(1), u_lvl.sort())
+
+            # 2: Const0(f)
+            dag.set_const0(2, 1)
+            assert syntactic_eq(dag.materialize(2), f_name.const())
+
+            # 3: Const1(f, [u])
+            dag.set_const1(3, 1, 2, True)
+            assert dag.has_level_param(3)
+            assert syntactic_eq(dag.materialize(3), Const(f_name, [u_lvl]))
+
+            # 4: Const2(f, [0, v])
+            dag.set_const2(4, 1, 0, 3, True)
+            assert dag.has_level_param(4)
+            assert syntactic_eq(
+                dag.materialize(4), Const(f_name, [LEVEL_ZERO, v_lvl]),
+            )
+
+            # 5: Const3(f, [u, v, w])
+            dag.set_const_many(5, 1, [2, 3, 4], True)
+            assert dag.has_level_param(5)
+            assert syntactic_eq(
+                dag.materialize(5), Const(f_name, [u_lvl, v_lvl, w_lvl]),
+            )
+
+            # 6: App(Const0(f), BVar(0)) with unshared bit
+            dag.set_app(6, 2, 0, sbit=0)
+            assert dag.loose_bvar_range(6) == 1
+            assert not dag.is_shared(6)
+            m6 = dag.materialize(6)
+            assert syntactic_eq(m6, App(f_name.const(), _mk_bvar(0)))
+            assert not m6.is_shared()
+
+            # 7: Lambda(implicit, x : Sort(u) => App(f, BVar(0)))
+            dag.set_binder(7, DAG_LAM, _BINDER_IMPLICIT, 3, 1, 6)
+            assert dag.loose_bvar_range(7) == 0
+            assert dag.has_level_param(7)
+            m7 = dag.materialize(7)
+            expected7 = _mk_lambda_flat(
+                Name.ANONYMOUS, _BINDER_IMPLICIT, u_lvl.sort(),
+                App(f_name.const(), _mk_bvar(0)),
+            )
+            assert syntactic_eq(m7, expected7)
+
+            # 8: ForAll(instance, y : Sort(1) => BVar(0))
+            dag.set_sort(9, 1, False)
+            dag.set_binder(8, DAG_FORALL, _BINDER_INSTANCE, 4, 9, 0)
+            assert dag.loose_bvar_range(8) == 0
+            assert not dag.has_level_param(8)
+            expected8 = _mk_forall_flat(
+                Name.ANONYMOUS, _BINDER_INSTANCE, LEVEL_ONE.sort(), _mk_bvar(0),
+            )
+            assert syntactic_eq(dag.materialize(8), expected8)
+
+            # 10: Proj(Prod, 1, BVar(0))
+            dag.set_proj(10, 2, 1, 0)
+            assert dag.loose_bvar_range(10) == 1
+            assert syntactic_eq(
+                dag.materialize(10), Proj(s_name, 1, _mk_bvar(0)),
+            )
+
+            # 11: Let(x : Sort(1) := Const0(f) in App(f, BVar(0)))
+            dag.set_let(11, 3, 9, 2, 6)
+            assert dag.loose_bvar_range(11) == 0
+            assert syntactic_eq(
+                dag.materialize(11),
+                Let(Name.ANONYMOUS, LEVEL_ONE.sort(), f_name.const(),
+                    App(f_name.const(), _mk_bvar(0))),
+            )
+
+            # 12..13: LitNat and LitStr
+            ln = _mk_litnat(rbigint.fromint(42))
+            ls = _mk_litstr("hello")
+            dag.set_lit(12, ln)
+            dag.set_lit(13, ls)
+            assert dag.materialize(12) is ln
+            assert dag.materialize(13) is ls
+
+            # Shared node identity preservation across multiple materialize calls
+            dag.set_app(14, 2, 2, sbit=DAG_SHARED_BIT)
+            dag.set_app(15, 14, 14, sbit=0)
+            m15 = dag.materialize(15)
+            assert isinstance(m15, App)
+            assert m15.fn is m15.arg
+        finally:
+            dag.free()
+
+    def test_deep_chain_materializes_iteratively_and_grows(self):
+        names = [Name.ANONYMOUS, Name.simple("f")]
+        levels = [LEVEL_ZERO]
+        dag = FlatDAG(16, names, levels)
+        try:
+            dag.set_const0(0, 1)
+            depth = 2000
+            for i in range(1, depth + 1):
+                dag.set_app(i, 0, i - 1, sbit=0)
+            assert dag.cap >= depth + 1
+            e = dag.materialize(depth)
+            cur = e
+            for _ in range(depth):
+                assert isinstance(cur, App)
+                cur = cur.arg
+            assert syntactic_eq(cur, Name.simple("f").const())
+        finally:
+            dag.free()
+
+    def test_end_to_end_parse_and_check_via_flat_dag(self):
+        from StringIO import StringIO
+        from rpylean._parser._refcount import RefCountTable
+        from rpylean.exceptions import TypeMismatch
+        from rpylean.parser import EnvironmentBuilder, prescan_refcounts
+
+        ndjson = "\n".join([
+            '{"in":1,"str":{"pre":0,"str":"P"}}',
+            '{"in":2,"str":{"pre":0,"str":"x"}}',
+            '{"in":3,"str":{"pre":0,"str":"id_prop"}}',
+            '{"in":4,"str":{"pre":0,"str":"bad_thm"}}',
+            '{"ie":0,"sort":0}',
+            '{"bvar":0,"ie":1}',
+            '{"bvar":1,"ie":2}',
+            '{"forallE":{"binderInfo":"default","body":2,"name":2,"type":1},"ie":3}',
+            '{"ie":4,"lam":{"binderInfo":"default","body":1,"name":2,"type":1}}',
+            '{"forallE":{"binderInfo":"default","body":3,"name":1,"type":0},"ie":5}',
+            '{"ie":6,"lam":{"binderInfo":"default","body":4,"name":1,"type":0}}',
+            '{"thm":{"all":[3],"levelParams":[],"name":3,"type":5,"value":6}}',
+            '{"thm":{"all":[4],"levelParams":[],"name":4,"type":5,"value":0}}',
+            "",
+        ])
+        rc = prescan_refcounts(StringIO(ndjson))
+        assert isinstance(rc, RefCountTable)
+        builder = EnvironmentBuilder()
+        builder.set_refcount(rc, use_dag=True)
+        try:
+            assert builder.dag is not None
+            assert builder.exprs == []
+            builder.consume(StringIO(ndjson))
+            env = builder.env
+            assert env.dag is builder.dag
+            d_ok = env["id_prop"]
+            assert d_ok.kind.value is None
+            assert d_ok.kind.value_id == 6
+            assert env.type_check_one(d_ok, measure=False).error is None
+
+            d_bad = env["bad_thm"]
+            assert d_bad.kind.value is None
+            res_bad = env.type_check_one(d_bad, measure=False)
+            assert isinstance(res_bad.error, TypeMismatch)
+        finally:
+            rc.free()
+            if builder.env.dag is not None:
+                builder.env.dag.free()
+
+    def test_export_anon_forall_assigns_distinct_fvar_ids(self):
+        from rpylean._kernel._arena import ExprArena
+        from rpylean.objects import ForAll
+
+        names = [Name.ANONYMOUS]
+        levels = [LEVEL_ZERO]
+        dag = FlatDAG(8, names, levels)
+        arena = ExprArena()
+        try:
+            dag.set_sort(0, 0, False)
+            dag.set_binder(1, DAG_FORALL, _BINDER_DEFAULT, 0, 0, 0)
+            dag.set_binder(2, DAG_FORALL, _BINDER_DEFAULT, 0, 0, 1)
+            h = arena.import_dag(dag, 2)
+            exported = arena.export_expr(h)
+            assert isinstance(exported, ForAll)
+            assert isinstance(exported.body, ForAll)
+            b1 = exported.get_binder()
+            b2 = exported.body.get_binder()
+            assert b1.fvar().id != b2.fvar().id
+        finally:
+            arena.free()
+            dag.free()
