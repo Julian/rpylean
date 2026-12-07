@@ -1685,7 +1685,7 @@ class _InferMixin(object):
                         and self.stage_block is not None)):
                 self._raise_invalid_proj(0, h, ctx, chain)
             if struct_kind._proj_ctor is None:
-                init_proj_cache(struct_kind, struct_decl, ctor_decl)
+                init_proj_cache(struct_kind, struct_decl, ctor_decl, self.env.dag)
             rsort = struct_kind._proj_result_sort
             if rsort is not None and len(head_const.levels) == len(struct_decl.levels):
                 rlvl = rsort.level
@@ -1703,6 +1703,47 @@ class _InferMixin(object):
                 if ind_sort is None:
                     self._raise_not_a_sort(struct_type, st_sort_h)
                 is_prop_type = ind_sort.level.eq(LEVEL_ZERO)
+            field_ids = struct_kind._proj_field_ids
+            if (not is_prop_type
+                    and field_ids is not None
+                    and nt == struct_kind.num_params
+                    and 0 <= field_index < len(field_ids)
+                    and len(head_const.levels) == len(ctor_decl.levels)):
+                dag = self.env.dag
+                assert dag is not None
+                raw_ft_id = field_ids[field_index]
+                meta = _s32(dag.nodes[raw_ft_id * 3])
+                if (meta & DAG_TAG_MASK) == DAG_BVAR:
+                    bid = _s32(dag.nodes[raw_ft_id * 3 + 1])
+                    if bid >= field_index and bid - field_index < nt:
+                        return arena.spine_arg(tmark + (bid - field_index))
+                if (meta >> DAG_LBR_SHIFT) == 0:
+                    return arena.import_const_dag(head_const, ctor_decl, dag, raw_ft_id)
+                ft_h = arena.import_const_dag(head_const, ctor_decl, dag, raw_ft_id)
+                if field_index == 0:
+                    if nt == 0:
+                        return ft_h
+                    if nt == 1:
+                        return arena.instantiate(ft_h, arena.spine_arg(tmark), 0)
+                    return arena.instantiate_multi_buf(ft_h, tmark, nt, 0)
+                uses = struct_kind._proj_field_uses_earlier
+                assert uses is not None
+                mat_struct = 0
+                if uses[field_index]:
+                    mat_struct = self._materialize(struct, ctx, chain)
+                base = arena._spine_top
+                j = field_index - 1
+                while j >= 0:
+                    if mat_struct != 0:
+                        arena.spine_push(arena.proj(struct_name, j, mat_struct))
+                    else:
+                        arena.spine_push(self.h_prop)
+                    j -= 1
+                j = 0
+                while j < nt:
+                    arena.spine_push(arena.spine_arg(tmark + j))
+                    j += 1
+                return arena.instantiate_multi_buf(ft_h, base, field_index + nt, 0)
             fields = struct_kind._proj_fields
             if (not is_prop_type
                     and fields is not None
@@ -1742,9 +1783,16 @@ class _InferMixin(object):
                     j += 1
                 return arena.instantiate_multi_buf(ft_h, base, field_index + nt, 0)
 
-            ctor_type = arena.import_const_expr(
-                head_const, ctor_decl, ctor_decl.type,
-            )
+            if ctor_decl.type is not None:
+                ctor_type = arena.import_const_expr(
+                    head_const, ctor_decl, ctor_decl.type,
+                )
+            else:
+                dag = self.env.dag
+                assert dag is not None
+                ctor_type = arena.import_const_dag(
+                    head_const, ctor_decl, dag, ctor_decl.type_id,
+                )
             # Batch-instantiate leading type arguments left to right using `_spine_buf`.
             plen = 0
             i = nt - 1

@@ -73,13 +73,14 @@ def _freeze_level_names(levels):
 
 
 class RecRule(_Item):
-    _attrs_ = ['ctor_name', 'num_fields', 'rhs', '_simple_minor', '_rec_fields']
-    _immutable_fields_ = ['ctor_name', 'num_fields', 'rhs']
+    _attrs_ = ['ctor_name', 'num_fields', 'rhs', 'rhs_id', '_simple_minor', '_rec_fields']
+    _immutable_fields_ = ['ctor_name', 'num_fields', 'rhs', 'rhs_id']
 
-    def __init__(self, ctor_name, num_fields, rhs):
+    def __init__(self, ctor_name, num_fields, rhs, rhs_id=-1):
         self.ctor_name = ctor_name
         self.num_fields = num_fields
         self.rhs = rhs
+        self.rhs_id = rhs_id
         #: Cached 0-based minor index when `rhs` has the standard shape
         #: `λ params... motives... minors... fields... =>
         #:    minor_i f0..f{nf-1} (rec params... motives... minors... f_{r0})...`,
@@ -600,8 +601,8 @@ class Inductive(DeclarationKind):
         'name', 'all', 'constructors', 'recursors',
         'num_nested', 'num_params', 'num_indices',
         'is_reflexive', 'is_recursive', 'ctor_names',
-        '_proj_ctor', '_proj_fields', '_proj_field_uses_earlier',
-        '_proj_result_sort',
+        '_proj_ctor', '_proj_fields', '_proj_field_ids',
+        '_proj_field_uses_earlier', '_proj_result_sort',
     ]
 
     def group_key(self, name, safety):
@@ -653,6 +654,7 @@ class Inductive(DeclarationKind):
         self.ctor_names = ctor_names
         self._proj_ctor = None
         self._proj_fields = None
+        self._proj_field_ids = None
         self._proj_field_uses_earlier = None
         self._proj_result_sort = None
 
@@ -677,7 +679,10 @@ class Inductive(DeclarationKind):
     def field_name(self, index):
         if len(self.constructors) != 1:
             return None
-        return self.constructors[0].type.binder_name(self.num_params + index)
+        ctor_type = self.constructors[0].type
+        if ctor_type is None:
+            return None
+        return ctor_type.binder_name(self.num_params + index)
 
 
 class Constructor(DeclarationKind):
@@ -814,7 +819,7 @@ class _NameDeclMethods(object):
         )
 
     def constructor(self, type, num_params=0, num_fields=-1, cidx=0,
-                    levels=None, is_unsafe=False, induct=None):
+                    levels=None, is_unsafe=False, induct=None, type_id=-1):
         """
         Make a constructor declaration with this name.
 
@@ -839,7 +844,7 @@ class _NameDeclMethods(object):
         )
         return self.declaration(
             type=type, kind=constructor, levels=levels,
-            safety=_safety_of(is_unsafe),
+            safety=_safety_of(is_unsafe), type_id=type_id,
         )
 
     def inductive(
@@ -856,6 +861,7 @@ class _NameDeclMethods(object):
         levels=None,
         ctor_names=None,
         is_unsafe=False,
+        type_id=-1,
     ):
         """
         Make an inductive type declaration with this name.
@@ -878,7 +884,7 @@ class _NameDeclMethods(object):
         )
         return self.declaration(
             type=type, kind=inductive, levels=levels,
-            safety=_safety_of(is_unsafe),
+            safety=_safety_of(is_unsafe), type_id=type_id,
         )
 
     def structure(self, type, constructor, levels=None, num_params=-1,
@@ -928,12 +934,12 @@ class _NameDeclMethods(object):
         return self.declaration(type=type, kind=opaque, levels=levels,
                                 safety=_safety_of(is_unsafe), type_id=type_id)
 
-    def axiom(self, type, levels=None, is_unsafe=False):
+    def axiom(self, type, levels=None, is_unsafe=False, type_id=-1):
         """
         Make an axiom with this name.
         """
         return self.declaration(type=type, kind=_AXIOM, levels=levels,
-                                safety=_safety_of(is_unsafe))
+                                safety=_safety_of(is_unsafe), type_id=type_id)
 
     def quotient(self, type, kind, levels=None):
         """
@@ -964,6 +970,7 @@ class _NameDeclMethods(object):
         all=None,
         levels=None,
         is_unsafe=False,
+        type_id=-1,
     ):
         """
         Make a recursor with this name.
@@ -986,7 +993,7 @@ class _NameDeclMethods(object):
         )
         return self.declaration(
             type=type, kind=recursor, levels=levels,
-            safety=_safety_of(is_unsafe),
+            safety=_safety_of(is_unsafe), type_id=type_id,
         )
 
 

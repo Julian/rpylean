@@ -53,16 +53,120 @@ def _s32(x):
 
 # ---- Recursor rule simple-minor analysis -----------------------------------
 
-def simple_minor(rule, rec_decl, num_params, num_motives, num_minors, num_indices):
+def simple_minor(rule, rec_decl, num_params, num_motives, num_minors, num_indices, dag=None):
     """Cached 0-based minor index for standard recursor rules, or -1."""
     m = rule._simple_minor
     if m != -2:
         return m
-    m = _compute_simple_minor(
-        rule, rec_decl, num_params, num_motives, num_minors, num_indices,
-    )
+    if rule.rhs is not None:
+        m = _compute_simple_minor(
+            rule, rec_decl, num_params, num_motives, num_minors, num_indices,
+        )
+    elif rule.rhs_id >= 0 and dag is not None:
+        m = _compute_simple_minor_dag(
+            rule, rec_decl, num_params, num_motives, num_minors, num_indices, dag,
+        )
+    else:
+        m = -1
     rule._simple_minor = m
     return m
+
+
+@dont_inline
+def _compute_simple_minor_dag(
+    rule, rec_decl, num_params, num_motives, num_minors, num_indices, dag,
+):
+    nodes = dag.nodes
+    nf = rule.num_fields
+    total = num_params + num_motives + num_minors
+    expected = total + nf
+    cur = rule.rhs_id
+    k = 0
+    while k < expected:
+        if (_s32(nodes[cur * 3]) & DAG_TAG_MASK) != DAG_LAM:
+            return -1
+        cur = _s32(nodes[cur * 3 + 2])
+        k += 1
+    rev_args = []
+    while (_s32(nodes[cur * 3]) & DAG_TAG_MASK) == DAG_APP:
+        rev_args.append(_s32(nodes[cur * 3 + 2]))
+        cur = _s32(nodes[cur * 3 + 1])
+    if (_s32(nodes[cur * 3]) & DAG_TAG_MASK) != DAG_BVAR:
+        return -1
+    minor_bvar = _s32(nodes[cur * 3 + 1])
+    if minor_bvar < nf or minor_bvar >= nf + num_minors:
+        return -1
+    n_app = len(rev_args)
+    if n_app < nf:
+        return -1
+    k = 0
+    while k < nf:
+        arg = rev_args[n_app - 1 - k]
+        if ((_s32(nodes[arg * 3]) & DAG_TAG_MASK) != DAG_BVAR
+                or _s32(nodes[arg * 3 + 1]) != nf - 1 - k):
+            return -1
+        k += 1
+    sminor = (nf + num_minors - 1) - minor_bvar
+    if n_app == nf:
+        rule._rec_fields = None
+        return sminor
+    if num_indices != 0:
+        return -1
+    dlvls = rec_decl.levels
+    nlvls = len(dlvls)
+    rec_fields = []
+    idx = n_app - nf - 1
+    while idx >= 0:
+        rarg = rev_args[idx]
+        if (_s32(nodes[rarg * 3]) & DAG_TAG_MASK) != DAG_APP:
+            return -1
+        rfield = _s32(nodes[rarg * 3 + 2])
+        if (_s32(nodes[rfield * 3]) & DAG_TAG_MASK) != DAG_BVAR:
+            return -1
+        fbvar = _s32(nodes[rfield * 3 + 1])
+        if fbvar < 0 or fbvar >= nf:
+            return -1
+        rcur = _s32(nodes[rarg * 3 + 1])
+        t = 0
+        while t < total:
+            if (_s32(nodes[rcur * 3]) & DAG_TAG_MASK) != DAG_APP:
+                return -1
+            ra = _s32(nodes[rcur * 3 + 2])
+            if ((_s32(nodes[ra * 3]) & DAG_TAG_MASK) != DAG_BVAR
+                    or _s32(nodes[ra * 3 + 1]) != nf + t):
+                return -1
+            rcur = _s32(nodes[rcur * 3 + 1])
+            t += 1
+        meta = _s32(nodes[rcur * 3])
+        if (meta & DAG_TAG_MASK) != DAG_CONST:
+            return -1
+        if dag.names[_s32(nodes[rcur * 3 + 1])] is not rec_decl.name:
+            return -1
+        sub = (meta >> DAG_SUB_SHIFT) & DAG_SUB_MASK
+        if sub == 0:
+            if nlvls != 0:
+                return -1
+        elif sub == 1:
+            if nlvls != 1:
+                return -1
+            if dag.levels[_s32(nodes[rcur * 3 + 2])] is not dlvls[0].as_level_param():
+                return -1
+        else:
+            start = _s32(nodes[rcur * 3 + 2])
+            lids = dag.level_ids
+            cnt = _s32(lids[start])
+            if cnt != nlvls:
+                return -1
+            lvls = dag.levels
+            u = 0
+            while u < nlvls:
+                if lvls[_s32(lids[start + 1 + u])] is not dlvls[u].as_level_param():
+                    return -1
+                u += 1
+        rec_fields.append(nf - 1 - fbvar)
+        idx -= 1
+    rule._rec_fields = rec_fields
+    return sminor
 
 
 @dont_inline
@@ -1938,6 +2042,7 @@ def _init_cases_body_dag(kind, cache, declarations, max_depth, dag):
                 target_kind.num_motives,
                 target_kind.num_minors,
                 target_kind.num_indices,
+                dag,
             )
             if sminor < 0 or sminor >= target_kind.num_minors:
                 continue
@@ -2091,6 +2196,7 @@ def init_cases_body(kind, declarations, max_depth=2, dag=None):
                 target_kind.num_motives,
                 target_kind.num_minors,
                 target_kind.num_indices,
+                dag,
             )
             if sminor < 0 or sminor >= target_kind.num_minors:
                 continue
@@ -2179,10 +2285,81 @@ def init_cases_body(kind, declarations, max_depth=2, dag=None):
     return _NO_CASES_BODY
 
 
+def _dag_has_bvar_lt(dag, nid, limit, depth):
+    """Whether `FlatDAG` node ``nid`` mentions any ``BVar(j)`` with
+    ``depth <= j < depth + limit``."""
+    if limit <= 0:
+        return False
+    if dag.loose_bvar_range(nid) <= depth:
+        return False
+    nodes = dag.nodes
+    stack_id = [nid]
+    stack_d = [depth]
+    while stack_id:
+        cur = stack_id.pop()
+        d = stack_d.pop()
+        if dag.loose_bvar_range(cur) <= d:
+            continue
+        t = _s32(nodes[cur * 3]) & DAG_TAG_MASK
+        if t == DAG_BVAR:
+            bid = _s32(nodes[cur * 3 + 1])
+            if d <= bid < d + limit:
+                return True
+        elif t == DAG_APP:
+            stack_id.append(_s32(nodes[cur * 3 + 1]))
+            stack_d.append(d)
+            stack_id.append(_s32(nodes[cur * 3 + 2]))
+            stack_d.append(d)
+        elif t == DAG_LAM or t == DAG_FORALL:
+            stack_id.append(_s32(nodes[cur * 3 + 1]))
+            stack_d.append(d)
+            stack_id.append(_s32(nodes[cur * 3 + 2]))
+            stack_d.append(d + 1)
+        elif t == DAG_LET:
+            pidx = _s32(nodes[cur * 3 + 2])
+            lpairs = dag.let_pairs
+            stack_id.append(_s32(nodes[cur * 3 + 1]))
+            stack_d.append(d)
+            stack_id.append(_s32(lpairs[pidx << 1]))
+            stack_d.append(d)
+            stack_id.append(_s32(lpairs[(pidx << 1) + 1]))
+            stack_d.append(d + 1)
+        elif t == DAG_PROJ:
+            stack_id.append(_s32(nodes[cur * 3 + 1]))
+            stack_d.append(d)
+    return False
+
+
+def major_induct_name_dag(rec, dag, rec_type_id):
+    """`FlatDAG` counterpart of `Recursor.major_induct_name`."""
+    nodes = dag.nodes
+    n = (
+        rec.num_params
+        + rec.num_motives
+        + rec.num_minors
+        + rec.num_indices
+    )
+    cur = rec_type_id
+    k = 0
+    while k < n:
+        if (_s32(nodes[cur * 3]) & DAG_TAG_MASK) != DAG_FORALL:
+            return None
+        cur = _s32(nodes[cur * 3 + 2])
+        k += 1
+    if (_s32(nodes[cur * 3]) & DAG_TAG_MASK) != DAG_FORALL:
+        return None
+    dom = _s32(nodes[cur * 3 + 1])
+    while (_s32(nodes[dom * 3]) & DAG_TAG_MASK) == DAG_APP:
+        dom = _s32(nodes[dom * 3 + 1])
+    if (_s32(nodes[dom * 3]) & DAG_TAG_MASK) != DAG_CONST:
+        return None
+    return dag.names[_s32(nodes[dom * 3 + 1])]
+
+
 # ---- Structure projection field-type cache ---------------------------------
 
 @dont_inline
-def init_proj_cache(ind, struct_decl, ctor_decl):
+def init_proj_cache(ind, struct_decl, ctor_decl, dag=None):
     """Cache the sole constructor, pre-stripped field domain types, and
     result sort (after peeling ``num_params`` syntactic binders) on ``ind``
     for fast projection type inference."""
@@ -2190,17 +2367,55 @@ def init_proj_cache(ind, struct_decl, ctor_decl):
     np = ind.num_params
     rsort = None
     if ind.num_indices == 0:
-        rcur = struct_decl.type
+        if struct_decl.type is not None:
+            rcur = struct_decl.type
+            k = 0
+            while k < np:
+                if not isinstance(rcur, ForAll):
+                    rcur = None
+                    break
+                rcur = rcur.body
+                k += 1
+            if isinstance(rcur, Sort):
+                rsort = rcur
+        elif struct_decl.type_id >= 0 and dag is not None:
+            nodes = dag.nodes
+            rcur_id = struct_decl.type_id
+            k = 0
+            while k < np:
+                if (_s32(nodes[rcur_id * 3]) & DAG_TAG_MASK) != DAG_FORALL:
+                    rcur_id = -1
+                    break
+                rcur_id = _s32(nodes[rcur_id * 3 + 2])
+                k += 1
+            if rcur_id >= 0 and (_s32(nodes[rcur_id * 3]) & DAG_TAG_MASK) == DAG_SORT:
+                rsort = dag.levels[_s32(nodes[rcur_id * 3 + 1])].sort()
+    ind._proj_result_sort = rsort
+    if ctor_decl.type is None and ctor_decl.type_id >= 0 and dag is not None:
+        nodes = dag.nodes
+        cur_id = ctor_decl.type_id
+        ok = True
         k = 0
         while k < np:
-            if not isinstance(rcur, ForAll):
-                rcur = None
+            if (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) != DAG_FORALL:
+                ok = False
                 break
-            rcur = rcur.body
+            cur_id = _s32(nodes[cur_id * 3 + 2])
             k += 1
-        if isinstance(rcur, Sort):
-            rsort = rcur
-    ind._proj_result_sort = rsort
+        field_ids = []
+        uses = []
+        if ok:
+            fi = 0
+            while (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_FORALL:
+                ft_id = _s32(nodes[cur_id * 3 + 1])
+                field_ids.append(ft_id)
+                uses.append(_dag_has_bvar_lt(dag, ft_id, fi, 0))
+                cur_id = _s32(nodes[cur_id * 3 + 2])
+                fi += 1
+        ind._proj_field_ids = field_ids
+        ind._proj_fields = None
+        ind._proj_field_uses_earlier = uses
+        return
     cur = ctor_decl.type
     ok = True
     k = 0
@@ -2221,4 +2436,5 @@ def init_proj_cache(ind, struct_decl, ctor_decl):
             cur = cur.body
             fi += 1
     ind._proj_fields = fields
+    ind._proj_field_ids = None
     ind._proj_field_uses_earlier = uses

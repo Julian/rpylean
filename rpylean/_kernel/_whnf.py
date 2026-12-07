@@ -6,7 +6,11 @@ and import-time factories for `KernelChecker`.
 from rpython.rlib.objectmodel import always_inline, dont_inline
 from rpython.rlib.rbigint import rbigint
 
-from rpylean._env._analyses import init_cases_body, simple_minor
+from rpylean._env._analyses import (
+    init_cases_body,
+    major_induct_name_dag,
+    simple_minor,
+)
 from rpylean._env._lookup import constructor_decls, find_decl, get_decl
 from rpylean._scalar._vm import eval_closed_scalar
 from rpylean.objects import (
@@ -1189,6 +1193,7 @@ class _WhnfMixin(object):
             hi = n_ctor - 1 - ctor_kind.num_params
             sminor = simple_minor(
                 rule, decl, rec.num_params, rec.num_motives, rec.num_minors, rec.num_indices,
+                self.env.dag,
             )
             if sminor >= 0 and lo >= 0:
                 if tracer.recording:
@@ -1311,7 +1316,12 @@ class _WhnfMixin(object):
             decl = self._leaf_decl(target, const)
             if decl is None:
                 decl = get_decl(self.declarations, const.name)
-            rhs = arena.import_const_expr(const, decl, rule.rhs)
+            if rule.rhs is not None:
+                rhs = arena.import_const_expr(const, decl, rule.rhs)
+            else:
+                dag = self.env.dag
+                assert dag is not None
+                rhs = arena.import_const_dag(const, decl, dag, rule.rhs_id)
             return self._beta_spine_buf(rhs, rmark, m)
         finally:
             arena.unapp_pop(cmark)
@@ -1325,11 +1335,21 @@ class _WhnfMixin(object):
         if decl is None:
             decl = get_decl(self.declarations, const.name)
         k = 0
-        cur = rule.rhs
-        while k < max_strip and isinstance(cur, Lambda):
-            cur = cur.body
-            k += 1
-        body_h = self.arena.import_const_expr(const, decl, cur)
+        if rule.rhs is not None:
+            cur = rule.rhs
+            while k < max_strip and isinstance(cur, Lambda):
+                cur = cur.body
+                k += 1
+            body_h = self.arena.import_const_expr(const, decl, cur)
+        else:
+            dag = self.env.dag
+            assert dag is not None
+            nodes = dag.nodes
+            cur_id = rule.rhs_id
+            while k < max_strip and (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_LAM:
+                cur_id = _s32(nodes[cur_id * 3 + 2])
+                k += 1
+            body_h = self.arena.import_const_dag(const, decl, dag, cur_id)
         packed = (k << 32) | body_h
         self._rule_memo.set(key, packed)
         return packed
@@ -1392,7 +1412,12 @@ class _WhnfMixin(object):
         fire; 0 when that doesn't apply.
         """
         arena = self.arena
-        induct_name = rec.major_induct_name(rec_decl.type)
+        if rec_decl.type is not None:
+            induct_name = rec.major_induct_name(rec_decl.type)
+        elif rec_decl.type_id >= 0 and self.env.dag is not None:
+            induct_name = major_induct_name_dag(rec, self.env.dag, rec_decl.type_id)
+        else:
+            induct_name = None
         if induct_name is None:
             return 0
         ind_decl = find_decl(self.declarations, induct_name)

@@ -636,6 +636,19 @@ class KernelChecker(object):
             self.declarations, expr, inferred_type=self.export_expr(t), name=None,
         )
 
+    def ensure_sort_dag(self, dag, type_id):
+        """Verify `FlatDAG` node ``type_id`` has a `Sort` type."""
+        arena = self.arena
+        t = self.infer(arena.import_dag(dag, type_id), True)
+        if arena.sort_leaf(t) is not None or arena.sort_leaf(self.whnf(t)) is not None:
+            return None
+        return NotASort(
+            self.declarations,
+            dag.materialize(type_id),
+            inferred_type=self.export_expr(t),
+            name=None,
+        )
+
     def def_eq_expr(self, expr1, expr2):
         """Whether ``expr1`` and ``expr2`` are definitionally equal."""
         arena = self.arena

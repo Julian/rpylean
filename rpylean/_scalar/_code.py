@@ -1317,7 +1317,12 @@ class CodeCache(object):
             try:
                 for i in range(nrules):
                     r = kind.rules[i]
-                    rhs_node = self.compile_expr(r.rhs, level_subst)
+                    r_rhs = r.rhs
+                    if r_rhs is None:
+                        if self.dag is None or r.rhs_id < 0:
+                            raise _EvalBail()
+                        r_rhs = self.dag.materialize(r.rhs_id)
+                    rhs_node = self.compile_expr(r_rhs, level_subst)
                     rules_rhs[i] = rhs_node
                     rules_is_rec[i] = _code_has_rec(rhs_node)
             except:

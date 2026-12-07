@@ -1141,6 +1141,15 @@ def _parse_simple_decl(cursor, builder, decl_kind):
                 )
                 builder.register_declaration(decl)
                 return
+            if decl_kind == "axiom" and builder.dag is not None:
+                decl = name.axiom(
+                    levels=level_names,
+                    type=None,
+                    is_unsafe=is_unsafe,
+                    type_id=builder.ref_dag_id(type_eidx),
+                )
+                builder.register_declaration(decl)
+                return
             type_expr = builder.ref_expr(type_eidx)
             if decl_kind == "axiom":
                 decl = name.axiom(
@@ -1466,9 +1475,15 @@ def _register_inductive_block(
     for type_data in types:
         name = builder.get_name(type_data.nidx)
         ctor_names = [builder.get_name(i) for i in type_data.ctor_nidxs]
+        if builder.dag is not None:
+            ind_type = None
+            ind_type_id = builder.ref_dag_id(type_data.type_idx)
+        else:
+            ind_type = builder.ref_expr(type_data.type_idx)
+            ind_type_id = -1
         inductive = name.inductive(
             levels=_names_from_idxs(builder, type_data.levels),
-            type=builder.ref_expr(type_data.type_idx),
+            type=ind_type,
             all=first_all if ntypes == 1 else list(first_all),
             constructors=ctors_by_ind[name],
             recursors=recs_by_ind[name],
@@ -1479,6 +1494,7 @@ def _register_inductive_block(
             is_recursive=type_data.is_recursive,
             ctor_names=ctor_names,
             is_unsafe=type_data.is_unsafe,
+            type_id=ind_type_id,
         )
         builder.register_declaration(inductive, group=block)
 
@@ -1497,37 +1513,60 @@ def _names_from_idxs(builder, idxs):
 
 
 def _register_constructor(builder, ctor, block):
+    if builder.dag is not None:
+        ctor_type = None
+        ctor_type_id = builder.ref_dag_id(ctor.type_idx)
+    else:
+        ctor_type = builder.ref_expr(ctor.type_idx)
+        ctor_type_id = -1
     decl = builder.get_name(ctor.nidx).constructor(
         levels=_names_from_idxs(builder, ctor.levels),
-        type=builder.ref_expr(ctor.type_idx),
+        type=ctor_type,
         num_params=ctor.num_params,
         num_fields=ctor.num_fields,
         cidx=ctor.cidx,
         is_unsafe=ctor.is_unsafe,
         induct=builder.get_name(ctor.induct_nidx),
+        type_id=ctor_type_id,
     )
     builder.register_declaration(decl, group=block)
     return decl
 
 
 def _register_recursor(builder, rec, block=NO_GROUP):
-    decl = builder.get_name(rec.nidx).recursor(
-        levels=_names_from_idxs(builder, rec.levels),
-        type=builder.ref_expr(rec.type_idx),
-        all=[builder.get_name(i) for i in rec.ind_name_idxs],
-        rules=[
+    if builder.dag is not None:
+        rec_type = None
+        rec_type_id = builder.ref_dag_id(rec.type_idx)
+        rules = [
+            objects.RecRule(
+                ctor_name=builder.get_name(r.ctor_nidx),
+                num_fields=r.num_fields,
+                rhs=None,
+                rhs_id=builder.ref_dag_id(r.rhs_eidx),
+            ) for r in rec.rules
+        ]
+    else:
+        rec_type = builder.ref_expr(rec.type_idx)
+        rec_type_id = -1
+        rules = [
             objects.RecRule(
                 ctor_name=builder.get_name(r.ctor_nidx),
                 num_fields=r.num_fields,
                 rhs=builder.ref_expr(r.rhs_eidx),
             ) for r in rec.rules
-        ],
+        ]
+    decl = builder.get_name(rec.nidx).recursor(
+        levels=_names_from_idxs(builder, rec.levels),
+        type=rec_type,
+        all=[builder.get_name(i) for i in rec.ind_name_idxs],
+        rules=rules,
         k=rec.k,
         num_params=rec.num_params,
         num_indices=rec.num_indices,
         num_motives=rec.num_motives,
         num_minors=rec.num_minors,
         is_unsafe=rec.is_unsafe,
+        type_id=rec_type_id,
     )
     builder.register_declaration(decl, group=block)
     return decl

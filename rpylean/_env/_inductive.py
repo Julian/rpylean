@@ -400,6 +400,13 @@ def alpha_eq(a, b):
     return _alpha_eq_memo(a, b, _AlphaMemo())
 
 
+def _decl_type(decl, dag):
+    if decl.type is not None:
+        return decl.type
+    assert dag is not None and decl.type_id >= 0
+    return dag.materialize(decl.type_id)
+
+
 class _Member(object):
     """
     A type of the block: one being declared, applied to the block's
@@ -408,14 +415,15 @@ class _Member(object):
     """
 
     _attrs_ = [
-        'decl', 'kind', 'name', 'levels', 'args', 'rec_name',
+        'decl', 'decl_type', 'kind', 'name', 'levels', 'args', 'rec_name',
         'ctors', 'indices', 'major', 'motive',
     ]
 
-    def __init__(self, decl, levels, args, rec_name):
+    def __init__(self, decl, decl_type, levels, args, rec_name):
         kind = decl.kind
         assert isinstance(kind, Inductive)
         self.decl = decl
+        self.decl_type = decl_type
         self.kind = kind
         self.name = decl.name
         self.levels = levels
@@ -434,13 +442,14 @@ class _Ctor(object):
     """A constructor of a member, its type instantiated at the member."""
 
     _attrs_ = [
-        'decl', 'name', 'levels', 'type', 'fields',
+        'decl', 'decl_type', 'name', 'levels', 'type', 'fields',
         'rec_fields', 'rec_xs', 'rec_member', 'rec_indices',
         'result_indices',
     ]
 
-    def __init__(self, decl, levels, type):
+    def __init__(self, decl, decl_type, levels, type):
         self.decl = decl
+        self.decl_type = decl_type
         self.name = decl.name
         self.levels = levels
         self.type = type
@@ -659,7 +668,10 @@ class _Block(object):
                 ):
                     self.block_min_index = cdecl.index
             self.members.append(
-                _Member(decl, self.levels, [], name.child("rec")),
+                _Member(
+                    decl, _decl_type(decl, self.env.dag),
+                    self.levels, [], name.child("rec"),
+                ),
             )
         self.num_declared = len(self.members)
 
@@ -672,13 +684,17 @@ class _Block(object):
         checker.allowed_levels = self.level_names
         try:
             for i in range(self.num_declared):
-                decl_type = self.members[i].decl.type
+                member_decl = self.members[i].decl
+                decl_type = self.members[i].decl_type
                 if self.first.group < 0 and self.has_occurrence(decl_type):
                     raise self.fail(
                         "the type of an inductive may not mention the "
                         "types being declared",
                     )
-                err = checker.ensure_sort_expr(decl_type)
+                if member_decl.type is None and member_decl.type_id >= 0 and self.env.dag is not None:
+                    err = checker.ensure_sort_dag(self.env.dag, member_decl.type_id)
+                else:
+                    err = checker.ensure_sort_expr(decl_type)
                 if err is not None:
                     raise err
         finally:
@@ -686,7 +702,7 @@ class _Block(object):
             checker.allowed_levels = prev_levels
             checker.stage_block = prev_block
 
-        cur = self.first.type
+        cur = self.members[0].decl_type
         pending = []
         for _ in range(self.num_params):
             if not isinstance(cur, ForAll):
@@ -742,6 +758,7 @@ class _Block(object):
                     raise self.fail(
                         "%s is not a constructor" % ctor_name.str(),
                     )
+                ctor_decl_type = _decl_type(ctor_decl, self.env.dag)
                 if declared:
                     if ctor_decl.safety != self.first.safety:
                         raise self.fail(
@@ -753,11 +770,11 @@ class _Block(object):
                         and not ctor_kind.induct.syntactic_eq(member.name)
                     ):
                         raise InvalidConstructorResult(
-                            self.env.declarations, ctor_decl.type,
+                            self.env.declarations, ctor_decl_type,
                         )
                     if ctor_kind.num_params != self.num_params:
                         raise InvalidConstructorResult(
-                            self.env.declarations, ctor_decl.type,
+                            self.env.declarations, ctor_decl_type,
                         )
                     if ctor_kind.cidx != ctor_idx:
                         raise self.fail(
@@ -766,10 +783,10 @@ class _Block(object):
                         )
                     if not _names_eq(ctor_decl.levels, self.level_names):
                         raise InvalidConstructorResult(
-                            self.env.declarations, ctor_decl.type,
+                            self.env.declarations, ctor_decl_type,
                         )
                 ctor_idx += 1
-                type = ctor_decl.type
+                type = ctor_decl_type
                 if substs is not None:
                     type = type.subst_levels(substs)
                 nargs = len(member.args)
@@ -792,7 +809,7 @@ class _Block(object):
                         if not isinstance(type, ForAll):
                             if declared:
                                 raise InvalidConstructorResult(
-                                    self.env.declarations, ctor_decl.type,
+                                    self.env.declarations, ctor_decl_type,
                                 )
                             raise self.fail(
                                 "%s has fewer binders than parameters"
@@ -802,14 +819,16 @@ class _Block(object):
                 occ_gen = self._occ_gen
                 if declared:
                     self.check_uniform_occurrences(
-                        type, ctor_decl.type,
+                        type, ctor_decl_type,
                         None if occ_gen > 0 else expr_id_dict(),
                     )
                 self.find_nested(
                     type,
                     None if occ_gen > 0 else expr_id_dict(),
                 )
-                member.ctors.append(_Ctor(ctor_decl, member.levels, type))
+                member.ctors.append(
+                    _Ctor(ctor_decl, ctor_decl_type, member.levels, type),
+                )
             qhead += 1
 
     def _mark_seen(self, expr, bit, seen):
@@ -939,7 +958,10 @@ class _Block(object):
             index = len(self.members) - self.num_declared + 1
             rec_name = self.first.name.child("rec_%d" % index)
             self.members.append(
-                _Member(sibling, head.levels, container_args, rec_name),
+                _Member(
+                    sibling, _decl_type(sibling, self.env.dag),
+                    head.levels, container_args, rec_name,
+                ),
             )
         return True
 
@@ -989,7 +1011,7 @@ class _Block(object):
     def check_types(self):
         for i in range(len(self.members)):
             member = self.members[i]
-            type = member.decl.type
+            type = member.decl_type
             if i >= self.num_declared:
                 type = type.subst_levels(
                     _level_substs(member.decl.levels, member.levels),
@@ -1073,7 +1095,7 @@ class _Block(object):
             for ctor in member.ctors:
                 ctor_kind = ctor.decl.kind
                 assert isinstance(ctor_kind, Constructor)
-                orig = ctor.decl.type
+                orig = ctor.decl_type
                 if declared:
                     for _ in range(len(member.args)):
                         assert isinstance(orig, ForAll)
@@ -1109,14 +1131,14 @@ class _Block(object):
                 type = _instantiate_multi_dag(cur, fields) if fields else cur
                 if declared and len(ctor.fields) != ctor_kind.num_fields:
                     raise ConstructorFieldCountMismatch(
-                        self.env.declarations, ctor.decl.type,
+                        self.env.declarations, ctor.decl_type,
                         declared=ctor_kind.num_fields,
                         actual=len(ctor.fields),
                     )
                 if self.valid_app(type) != i:
                     if declared:
                         raise InvalidConstructorResult(
-                            self.env.declarations, ctor.decl.type,
+                            self.env.declarations, ctor.decl_type,
                         )
                     raise self.fail(
                         "%s does not construct %s"
@@ -1130,7 +1152,10 @@ class _Block(object):
                     checker.stage_block = self
                     checker.allowed_levels = self.level_names
                     try:
-                        err = checker.ensure_sort_expr(ctor.decl.type)
+                        if ctor.decl.type is None and ctor.decl.type_id >= 0 and self.env.dag is not None:
+                            err = checker.ensure_sort_dag(self.env.dag, ctor.decl.type_id)
+                        else:
+                            err = checker.ensure_sort_expr(ctor.decl_type)
                         if err is not None:
                             raise err
                         if not self.result_level.eq(LEVEL_ZERO):
@@ -1144,7 +1169,7 @@ class _Block(object):
                                     )
                                 if not f_sort.level.leq(self.result_level):
                                     raise UniverseTooHigh(
-                                        self.env.declarations, ctor.decl.type,
+                                        self.env.declarations, ctor.decl_type,
                                         field.binder.type,
                                         field_level=f_sort.level,
                                         inductive_level=self.result_level,
@@ -1200,7 +1225,7 @@ class _Block(object):
                         and self.is_declared_name(head.name)
                     ):
                         raise InvalidConstructorResult(
-                            self.env.declarations, ctor.decl.type,
+                            self.env.declarations, ctor.decl_type,
                         )
                     raise NonPositiveOccurrence(
                         self.env.declarations, orig_field_type,
@@ -1460,22 +1485,32 @@ def check_constructor(kind, type, checker):
     decls = checker.declarations
     ind_decl = find_decl(decls, kind.induct)
     if ind_decl is None or not _decl_visible(checker.decl, ind_decl):
-        return InvalidConstructorResult(decls, type)
+        return InvalidConstructorResult(
+            decls, type if type is not None else _decl_type(checker.decl, checker.env.dag),
+        )
     ind_kind = ind_decl.kind
     if not isinstance(ind_kind, Inductive):
-        return InvalidConstructorResult(decls, type)
+        return InvalidConstructorResult(
+            decls, type if type is not None else _decl_type(checker.decl, checker.env.dag),
+        )
     if not ind_kind.all:
         return InvalidInductive(decls, "inductive block is empty")
     first = find_decl(decls, ind_kind.all[0])
     if first is None or not _decl_visible(checker.decl, first):
-        return InvalidConstructorResult(decls, type)
+        return InvalidConstructorResult(
+            decls, type if type is not None else _decl_type(checker.decl, checker.env.dag),
+        )
     first_kind = first.kind
     if not isinstance(first_kind, Inductive) or not _names_eq(first_kind.all, ind_kind.all):
-        return InvalidConstructorResult(decls, type)
+        return InvalidConstructorResult(
+            decls, type if type is not None else _decl_type(checker.decl, checker.env.dag),
+        )
     if (checker.decl is not None
             and first.group >= 0
             and checker.decl.group != first.group):
-        return InvalidConstructorResult(decls, type)
+        return InvalidConstructorResult(
+            decls, type if type is not None else _decl_type(checker.decl, checker.env.dag),
+        )
     for i in range(len(ind_kind.ctor_names)):
         if ind_kind.ctor_names[i].syntactic_eq(checker.decl.name):
             if kind.cidx != i:
@@ -1485,7 +1520,9 @@ def check_constructor(kind, type, checker):
                     % (checker.decl.name.str(), kind.cidx, i),
                 )
             return None
-    return InvalidConstructorResult(decls, type)
+    return InvalidConstructorResult(
+        decls, type if type is not None else _decl_type(checker.decl, checker.env.dag),
+    )
 
 
 def check_recursor(kind, type, checker):
@@ -1656,10 +1693,15 @@ def check_recursor(kind, type, checker):
         rhs = expected.rhs
         if substs is not None:
             rhs = rhs.subst_levels(substs)
-        if not alpha_eq(rule.rhs, rhs):
-            rhs_type = checker.infer_expr(rule.rhs)
+        rule_rhs = rule.rhs
+        if rule_rhs is None:
+            dag = checker.env.dag
+            assert dag is not None and rule.rhs_id >= 0
+            rule_rhs = dag.materialize(rule.rhs_id)
+        if not alpha_eq(rule_rhs, rhs):
+            rhs_type = checker.infer_expr(rule_rhs)
             if (not checker.def_eq_expr(rhs_type, checker.infer_expr(rhs))
-                    or not checker.def_eq_expr(rule.rhs, rhs)):
+                    or not checker.def_eq_expr(rule_rhs, rhs)):
                 return InvalidRecursorRule(
                     decls,
                     "rule for %s is not the one its inductive gives "

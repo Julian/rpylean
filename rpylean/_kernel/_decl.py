@@ -27,6 +27,7 @@ from rpylean.objects import (
     Name,
     Opaque,
     Quotient,
+    RecRule,
     Recursor,
     Theorem,
     _QUOT_LIFT_NAME,
@@ -60,7 +61,12 @@ def _check_eq_for_quot(checker):
         return "`Eq` must have 1 constructor"
     alpha = Name.simple("α").implicit_binder(eq_u.sort()).fvar()
     expected_eq_type = forall_fvars([alpha], _arrow(alpha, _arrow(alpha, PROP)))
-    if not checker.def_eq_expr(eq_decl.type, expected_eq_type):
+    eq_type = eq_decl.type
+    if eq_type is None:
+        dag = checker.env.dag
+        assert dag is not None
+        eq_type = dag.materialize(eq_decl.type_id)
+    if not checker.def_eq_expr(eq_type, expected_eq_type):
         return "`Eq` does not have the expected type"
     eq_refl = find_decl(checker.declarations, eq_ind.ctor_names[0])
     if (
@@ -83,7 +89,12 @@ def _check_eq_for_quot(checker):
     expected_refl_type = forall_fvars(
         [refl_alpha, a], _EQ_NAME.const([refl_u]).app(refl_alpha, a, a),
     )
-    if not checker.def_eq_expr(eq_refl.type, expected_refl_type):
+    refl_type = eq_refl.type
+    if refl_type is None:
+        dag = checker.env.dag
+        assert dag is not None
+        refl_type = dag.materialize(eq_refl.type_id)
+    if not checker.def_eq_expr(refl_type, expected_refl_type):
         return "`Eq` constructor does not have the expected type"
     return None
 
@@ -235,6 +246,34 @@ def _materialize_decl_for_error(decl, dag):
         kind = Theorem(dag.materialize(wk.value_id))
     elif isinstance(wk, Opaque) and wk.value_id >= 0:
         kind = Opaque(dag.materialize(wk.value_id))
+    elif isinstance(wk, Inductive):
+        ctors = [_materialize_decl_for_error(c, dag) for c in wk.constructors]
+        kind = Inductive(
+            name=wk.name,
+            all=wk.all,
+            constructors=ctors,
+            recursors=wk.recursors,
+            num_nested=wk.num_nested,
+            num_params=wk.num_params,
+            num_indices=wk.num_indices,
+            is_reflexive=wk.is_reflexive,
+            is_recursive=wk.is_recursive,
+            ctor_names=wk.ctor_names,
+        )
+    elif isinstance(wk, Recursor):
+        rules = [
+            RecRule(
+                r.ctor_name,
+                r.num_fields,
+                r.rhs if r.rhs is not None else dag.materialize(r.rhs_id),
+            )
+            for r in wk.rules
+        ]
+        kind = Recursor(
+            all=wk.all, rules=rules, num_motives=wk.num_motives,
+            num_params=wk.num_params, num_indices=wk.num_indices,
+            num_minors=wk.num_minors, k=wk.k,
+        )
     else:
         kind = wk
     return Declaration(
@@ -289,7 +328,12 @@ def check_declaration(decl, checker):
                 assert value is not None
                 error = checker.check_value(decl.type, value, False)
         elif isinstance(wk, Axiom):
-            error = checker.ensure_sort_expr(decl.type)
+            if decl.type is not None:
+                error = checker.ensure_sort_expr(decl.type)
+            else:
+                dag = checker.env.dag
+                assert dag is not None
+                error = checker.ensure_sort_dag(dag, decl.type_id)
         elif isinstance(wk, Quotient):
             error = _check_quotient(wk, decl.type, checker)
         elif isinstance(wk, Inductive):
@@ -297,7 +341,12 @@ def check_declaration(decl, checker):
         elif isinstance(wk, Constructor):
             error = check_constructor(wk, decl.type, checker)
         elif isinstance(wk, Recursor):
-            error = check_recursor(wk, decl.type, checker)
+            rec_type = decl.type
+            if rec_type is None:
+                dag = checker.env.dag
+                assert dag is not None
+                rec_type = dag.materialize(decl.type_id)
+            error = check_recursor(wk, rec_type, checker)
         else:
             error = None
     except CheckError as error:
