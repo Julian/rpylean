@@ -184,33 +184,24 @@ class _ImportMixin(object):
         self._import_spine_len = mark
 
     def import_expr(self, e):
-        """The handle for the term ``e``, memoised intrusively on `Expr._cache`."""
+        """The handle for the term ``e``, memoised intrusively on `Expr._cache`
+        (or in `self._cow_p` when COW mode is active)."""
         gen = self._arena_gen
-        c = e._cache
-        if (c >> 32) == gen:
-            return c & _TABLE_SLOT_MASK
         if self._cow_mode:
-            return self._import_expr_cow(e)
+            if isinstance(e, BVar):
+                return self._bvar_leaf_fast(e)
+            cow_p = self._cow_p
+            assert cow_p is not None
+            h = cow_p.get(e, gen, gen)
+            if h != 0:
+                return h
+        else:
+            c = e._cache
+            if (c >> 32) == gen:
+                return c & _TABLE_SLOT_MASK
         mark = self._import_spine_len
         try:
             return self._import_rec(e, gen)
-        finally:
-            if self._import_spine_len > mark:
-                self._clear_import_spine(mark)
-
-    @dont_inline
-    def _import_expr_cow(self, e):
-        if isinstance(e, BVar):
-            return self._bvar_leaf_fast(e)
-        gen = self._arena_gen
-        cow_p = self._cow_p
-        assert cow_p is not None
-        h = cow_p.get(e, gen, gen)
-        if h != 0:
-            return h
-        mark = self._import_spine_len
-        try:
-            return self._import_rec_cow(e, gen)
         finally:
             if self._import_spine_len > mark:
                 self._clear_import_spine(mark)
@@ -407,8 +398,6 @@ class _ImportMixin(object):
         lgen = self._level_cache_gen(params, clevels)
         mark = self._import_spine_len
         try:
-            if self._cow_mode:
-                return self._import_with_levels_cow(target, params, clevels, lgen)
             return self._import_with_levels(target, params, clevels, lgen)
         finally:
             if self._import_spine_len > mark:
@@ -1724,17 +1713,13 @@ class _ImportMixin(object):
             self._clear_cs_state()
 
 
-def _install_import_family(arena_cls, cow):
-    """Import-time factory installing either the intrusive-`_cache` (`cow=False`)
-    or COW-free worker-private (`cow=True`) AST import family onto `ExprArena`.
-    Because `cow` is a compile-time closure constant, RPython flowspace strips
-    every opposite-mode branch before annotation, producing identical monomorphic
-    C code for both modes without hand-duplicating ~1,350 lines."""
-    suffix = "_cow" if cow else ""
+    # ---- AST import family (unified intrusive / COW-safe) ------------------
 
     @always_inline
-    def _p_get(cow_p, e, gen, sgen):
-        if cow:
+    def _p_get(self, e, gen, sgen):
+        if self._cow_mode:
+            cow_p = self._cow_p
+            assert cow_p is not None
             return cow_p.get(e, gen, sgen)
         c = e._cache
         if (c >> 32) == gen:
@@ -1742,29 +1727,30 @@ def _install_import_family(arena_cls, cow):
         return 0
 
     @always_inline
-    def _p_put(cow_p, e, gen, sgen, h):
-        if cow:
+    def _p_put(self, e, gen, sgen, h):
+        if self._cow_mode:
+            cow_p = self._cow_p
+            assert cow_p is not None
             cow_p.put(e, gen, sgen, h)
         elif gen > 0:
             e._cache = (gen << 32) | h
 
-    def _leaf_miss(self, e):
+    @dont_inline
+    def _leaf_for_miss(self, e):
         gen = self._arena_gen
-        if cow:
+        if self._cow_mode:
             cow_p = self._cow_p
             assert cow_p is not None
             h = cow_p.get(e, gen, gen)
             if h != 0:
                 return h
-        else:
-            cow_p = None
         if isinstance(e, FVar):
             uid_key = e._uid
             h = self._fvar_uid.get(uid_key, 0)
             if h == 0:
                 h = self._new_leaf(e)
                 self._fvar_uid.set(uid_key, h)
-            _p_put(cow_p, e, gen, gen, h)
+            self._p_put(e, gen, gen, h)
             return h
         orig = e
         if isinstance(e, Const):
@@ -1772,9 +1758,9 @@ def _install_import_family(arena_cls, cow):
         elif isinstance(e, Sort):
             e = _canonical_sort(e)
         if e is not orig:
-            h = _p_get(cow_p, e, gen, gen)
+            h = self._p_get(e, gen, gen)
             if h != 0:
-                _p_put(cow_p, orig, gen, gen, h)
+                self._p_put(orig, gen, gen, h)
                 return h
         h31 = e.hash() & 0x7FFFFFFF
         key = h31 if h31 != 0 else 1
@@ -1783,20 +1769,18 @@ def _install_import_family(arena_cls, cow):
         while cur != 0:
             j = leaf_index(cur)
             if syntactic_eq(self.leaves[j], e):
-                _p_put(cow_p, orig, gen, gen, cur)
+                self._p_put(orig, gen, gen, cur)
                 if e is not orig:
-                    _p_put(cow_p, e, gen, gen, cur)
+                    self._p_put(e, gen, gen, cur)
                 return cur
             cur = _s32(self.leaf_next[j])
         h = self._new_leaf(e)
         self.leaf_next[leaf_index(h)] = _u32(head)
         self._content_head.set(key, h)
-        _p_put(cow_p, orig, gen, gen, h)
+        self._p_put(orig, gen, gen, h)
         if e is not orig:
-            _p_put(cow_p, e, gen, gen, h)
+            self._p_put(e, gen, gen, h)
         return h
-    if cow:
-        _leaf_miss = dont_inline(_leaf_miss)
 
     @dont_inline
     def _import_const_levels_many(self, e, lvls, nlvls, params, clevels, np):
@@ -1827,11 +1811,6 @@ def _install_import_family(arena_cls, cow):
     @dont_inline
     def _import_const_levels(self, e, params, clevels, lgen):
         sgen = self._arena_gen
-        if cow:
-            cow_p = self._cow_p
-            assert cow_p is not None
-        else:
-            cow_p = None
         lvls = e.levels
         nlvls = len(lvls)
         np = len(params)
@@ -1849,173 +1828,120 @@ def _install_import_family(arena_cls, cow):
             if nl0 is not l0 or nl1 is not l1:
                 h = self._const_leaf2(e.name, nl0, nl1)
         elif nlvls >= 3:
-            h = _import_const_levels_many(self, e, lvls, nlvls, params, clevels, np)
+            h = self._import_const_levels_many(e, lvls, nlvls, params, clevels, np)
         if h == 0:
-            h = _p_get(cow_p, e, sgen, sgen)
+            h = self._p_get(e, sgen, sgen)
             if h == 0:
-                h = _leaf_miss(self, e)
-        _p_put(cow_p, e, lgen, sgen, h)
+                h = self._leaf_for_miss(e)
+        self._p_put(e, lgen, sgen, h)
         return h
 
     @dont_inline
     def _import_sort_levels(self, e, params, clevels, lgen):
         sgen = self._arena_gen
-        if cow:
-            cow_p = self._cow_p
-            assert cow_p is not None
-        else:
-            cow_p = None
         leaf_e = e
         lvl = e.level
         if lvl.has_param:
             nl = _subst_lvl_inline(lvl, params, clevels, len(params))
             if nl is not lvl:
                 leaf_e = nl.sort()
-        h = _p_get(cow_p, leaf_e, sgen, sgen)
+        h = self._p_get(leaf_e, sgen, sgen)
         if h == 0:
-            h = _leaf_miss(self, leaf_e)
-        _p_put(cow_p, e, lgen, sgen, h)
+            h = self._leaf_for_miss(leaf_e)
+        self._p_put(e, lgen, sgen, h)
         return h
 
     @dont_inline
     def _import_closed_miss(self, ch, sgen, save_top):
         """Cold miss path for a closed child (handles `BVar` and `Const`)."""
-        if not cow and isinstance(ch, BVar):
+        if isinstance(ch, BVar):
             return self._bvar_leaf_fast(ch)
         if isinstance(ch, Const):
-            return _leaf_miss(self, ch)
+            return self._leaf_for_miss(ch)
         if save_top >= 0:
             self._import_spine_len = save_top
-        return _import_rec(self, ch, sgen)
+        return self._import_rec(ch, sgen)
 
     @dont_inline
     def _import_lp_miss(self, ch, params, clevels, lgen, save_top):
         """Cold miss path for a closed child with `has_level_param()`."""
         if isinstance(ch, Const):
-            return _import_const_levels(self, ch, params, clevels, lgen)
+            return self._import_const_levels(ch, params, clevels, lgen)
         if save_top >= 0:
             self._import_spine_len = save_top
-        return _import_with_levels(self, ch, params, clevels, lgen)
+        return self._import_with_levels(ch, params, clevels, lgen)
 
     @always_inline
-    def _p_get_self(self, e, gen, sgen):
-        if cow:
-            cow_p = self._cow_p
-            assert cow_p is not None
-            return cow_p.get(e, gen, sgen)
-        c = e._cache
-        if (c >> 32) == gen:
-            return c & _TABLE_SLOT_MASK
-        return 0
-
-    @always_inline
-    def _p_put_self(self, e, gen, sgen, h):
-        if cow:
-            cow_p = self._cow_p
-            assert cow_p is not None
-            cow_p.put(e, gen, sgen, h)
-        elif gen > 0:
-            e._cache = (gen << 32) | h
-
-    @always_inline
-    def _import_closed_child(self, ch, sgen, cow_p, save_top):
-        """Fast inline cache-hit for a closed child using a hoisted `cow_p`."""
-        if cow:
-            if isinstance(ch, BVar):
-                return self._bvar_leaf_fast(ch)
-            h = cow_p.get(ch, sgen, sgen)
-            if h != 0:
-                return h
-        else:
-            c = ch._cache
-            if (c >> 32) == sgen:
-                return c & _TABLE_SLOT_MASK
-        return _import_closed_miss(self, ch, sgen, save_top)
-
-    @always_inline
-    def _import_closed_child_self(self, ch, sgen, save_top):
-        """Fast inline cache-hit for a closed child without reserving a
-        callee-saved register for `cow_p`."""
-        if cow:
-            if isinstance(ch, BVar):
-                return self._bvar_leaf_fast(ch)
-            cow_p = self._cow_p
-            assert cow_p is not None
-            h = cow_p.get(ch, sgen, sgen)
-            if h != 0:
-                return h
-        else:
-            c = ch._cache
-            if (c >> 32) == sgen:
-                return c & _TABLE_SLOT_MASK
+    def _import_closed_child(self, ch, sgen, save_top):
+        """Fast inline cache-hit for a closed child."""
+        if self._cow_mode and isinstance(ch, BVar):
+            return self._bvar_leaf_fast(ch)
+        h = self._p_get(ch, sgen, sgen)
+        if h != 0:
+            return h
         if not we_are_translated() and isinstance(ch, App):
             if save_top >= 0:
                 self._import_spine_len = save_top
-            return _import_rec(self, ch, sgen)
-        return _import_closed_miss(self, ch, sgen, save_top)
+            return self._import_rec(ch, sgen)
+        return self._import_closed_miss(ch, sgen, save_top)
 
     @always_inline
-    def _import_wl_child(self, ch, params, clevels, sgen, lgen, cow_p, save_top):
+    def _import_wl_child(self, ch, params, clevels, sgen, lgen, save_top):
         """Unified cache-hit for a child in `_import_with_levels`, using a
         single cache probe for both level-polymorphic and monomorphic subtrees."""
-        if cow and isinstance(ch, BVar):
+        if self._cow_mode and isinstance(ch, BVar):
             return self._bvar_leaf_fast(ch)
         use_lp = (ch._packed & _LP_BIT) != 0
         cgen = lgen if use_lp else sgen
-        if cow:
-            h = cow_p.get(ch, cgen, sgen)
-            if h != 0:
-                return h
-        else:
-            c = ch._cache
-            if (c >> 32) == cgen:
-                return c & _TABLE_SLOT_MASK
+        h = self._p_get(ch, cgen, sgen)
+        if h != 0:
+            return h
         if use_lp:
-            return _import_lp_miss(self, ch, params, clevels, lgen, save_top)
-        return _import_closed_miss(self, ch, sgen, save_top)
+            return self._import_lp_miss(ch, params, clevels, lgen, save_top)
+        return self._import_closed_miss(ch, sgen, save_top)
 
     @dont_inline
     def _import_rec_non_app(self, e, gen):
-        if not cow and isinstance(e, BVar):
+        if isinstance(e, BVar):
             return self._bvar_leaf_fast(e)
         if isinstance(e, Const):
-            return _leaf_miss(self, e)
+            return self._leaf_for_miss(e)
         if isinstance(e, FunBase):
-            type_h = _import_closed_child_self(self, e.type, gen, -1)
-            body_h = _import_rec(self, e.body, gen)
+            type_h = self._import_closed_child(e.type, gen, -1)
+            body_h = self._import_rec(e.body, gen)
             if isinstance(e, Lambda):
                 h = self.lam(e, type_h, body_h)
             else:
                 h = self.forall(e, type_h, body_h)
         elif isinstance(e, Proj):
             h = self.proj(
-                e.struct_name, e.field_index, _import_rec(self, e.struct_expr, gen),
+                e.struct_name, e.field_index, self._import_rec(e.struct_expr, gen),
             )
         elif isinstance(e, Let):
             h = self.let(
                 e.name,
-                _import_rec(self, e.type, gen),
-                _import_rec(self, e.value, gen),
-                _import_rec(self, e.body, gen),
+                self._import_rec(e.type, gen),
+                self._import_rec(e.value, gen),
+                self._import_rec(e.body, gen),
             )
         else:
-            return _leaf_miss(self, e)
-        _p_put_self(self, e, gen, gen, h)
+            return self._leaf_for_miss(e)
+        self._p_put(e, gen, gen, h)
         if self.record_nodes:
             self.set_node(h, e)
         return h
 
     def _import_rec(self, e, gen):
-        if cow and isinstance(e, BVar):
+        if self._cow_mode and isinstance(e, BVar):
             return self._bvar_leaf_fast(e)
-        h = _p_get_self(self, e, gen, gen)
+        h = self._p_get(e, gen, gen)
         if h != 0:
             return h
         if not isinstance(e, App):
-            return _import_rec_non_app(self, e, gen)
+            return self._import_rec_non_app(e, gen)
         fn = e.fn
         if isinstance(fn, App):
-            fn_h = _p_get_self(self, fn, gen, gen)
+            fn_h = self._p_get(fn, gen, gen)
             if fn_h == 0:
                 spine = self._import_spine
                 mark = self._import_spine_len
@@ -2031,9 +1957,9 @@ def _install_import_family(arena_cls, cow):
                 head = 0
                 while True:
                     if not isinstance(cur, App):
-                        head = _import_closed_child_self(self, cur, gen, top)
+                        head = self._import_closed_child(cur, gen, top)
                         break
-                    head = _p_get_self(self, cur, gen, gen)
+                    head = self._p_get(cur, gen, gen)
                     if head != 0:
                         break
                     assert top >= 0
@@ -2049,27 +1975,27 @@ def _install_import_family(arena_cls, cow):
                     spine = self._import_spine
                     app = spine[top]
                     spine[top] = None
-                    arg_h = _import_closed_child_self(self, app.arg, gen, top)
+                    arg_h = self._import_closed_child(app.arg, gen, top)
                     head = self._cons_app_fast(head, arg_h)
-                    _p_put_self(self, app, gen, gen, head)
+                    self._p_put(app, gen, gen, head)
                     if self.record_nodes:
                         self.set_node(head, app)
                 self._import_spine_len = mark
                 return head
         else:
-            if cow and isinstance(fn, BVar):
+            if self._cow_mode and isinstance(fn, BVar):
                 fn_h = self._bvar_leaf_fast(fn)
             else:
-                fn_h = _p_get_self(self, fn, gen, gen)
+                fn_h = self._p_get(fn, gen, gen)
                 if fn_h == 0:
                     fn_h = (
-                        _leaf_miss(self, fn)
+                        self._leaf_for_miss(fn)
                         if isinstance(fn, Const)
-                        else _import_rec_non_app(self, fn, gen)
+                        else self._import_rec_non_app(fn, gen)
                     )
-        arg_h = _import_closed_child_self(self, e.arg, gen, -1)
+        arg_h = self._import_closed_child(e.arg, gen, -1)
         head = self._cons_app_fast(fn_h, arg_h)
-        _p_put_self(self, e, gen, gen, head)
+        self._p_put(e, gen, gen, head)
         if self.record_nodes:
             self.set_node(head, e)
         return head
@@ -2077,18 +2003,13 @@ def _install_import_family(arena_cls, cow):
     @dont_inline
     def _import_with_levels_non_app(self, e, params, clevels, lgen):
         if isinstance(e, Const):
-            return _import_const_levels(self, e, params, clevels, lgen)
+            return self._import_const_levels(e, params, clevels, lgen)
         if isinstance(e, Sort):
-            return _import_sort_levels(self, e, params, clevels, lgen)
+            return self._import_sort_levels(e, params, clevels, lgen)
         sgen = self._arena_gen
-        if cow:
-            cow_p = self._cow_p
-            assert cow_p is not None
-        else:
-            cow_p = None
         if isinstance(e, FunBase):
-            type_h = _import_wl_child(self, e.type, params, clevels, sgen, lgen, cow_p, -1)
-            body_h = _import_wl_child(self, e.body, params, clevels, sgen, lgen, cow_p, -1)
+            type_h = self._import_wl_child(e.type, params, clevels, sgen, lgen, -1)
+            body_h = self._import_wl_child(e.body, params, clevels, sgen, lgen, -1)
             if isinstance(e, Lambda):
                 h = self.lam(e, type_h, body_h)
             else:
@@ -2096,39 +2017,34 @@ def _install_import_family(arena_cls, cow):
         elif isinstance(e, Proj):
             h = self.proj(
                 e.struct_name, e.field_index,
-                _import_with_levels(self, e.struct_expr, params, clevels, lgen),
+                self._import_with_levels(e.struct_expr, params, clevels, lgen),
             )
         elif isinstance(e, Let):
             h = self.let(
                 e.name,
-                _import_with_levels(self, e.type, params, clevels, lgen),
-                _import_with_levels(self, e.value, params, clevels, lgen),
-                _import_with_levels(self, e.body, params, clevels, lgen),
+                self._import_with_levels(e.type, params, clevels, lgen),
+                self._import_with_levels(e.value, params, clevels, lgen),
+                self._import_with_levels(e.body, params, clevels, lgen),
             )
         else:
-            h = _leaf_miss(self, e)
-        _p_put(cow_p, e, lgen, sgen, h)
+            h = self._leaf_for_miss(e)
+        self._p_put(e, lgen, sgen, h)
         return h
 
     def _import_with_levels(self, e, params, clevels, lgen):
         sgen = self._arena_gen
-        if cow:
-            cow_p = self._cow_p
-            assert cow_p is not None
-        else:
-            cow_p = None
         if (e._packed & _LP_BIT) == 0:
-            return _import_closed_child(self, e, sgen, cow_p, -1)
-        h = _p_get(cow_p, e, lgen, sgen)
+            return self._import_closed_child(e, sgen, -1)
+        h = self._p_get(e, lgen, sgen)
         if h != 0:
             return h
         if not isinstance(e, App):
-            return _import_with_levels_non_app(self, e, params, clevels, lgen)
+            return self._import_with_levels_non_app(e, params, clevels, lgen)
         fn = e.fn
         if (fn._packed & _LP_BIT) == 0:
-            fn_h = _import_closed_child(self, fn, sgen, cow_p, -1)
+            fn_h = self._import_closed_child(fn, sgen, -1)
         elif isinstance(fn, App):
-            fn_h = _p_get(cow_p, fn, lgen, sgen)
+            fn_h = self._p_get(fn, lgen, sgen)
             if fn_h == 0:
                 spine = self._import_spine
                 mark = self._import_spine_len
@@ -2144,14 +2060,14 @@ def _install_import_family(arena_cls, cow):
                 head = 0
                 while True:
                     if (cur._packed & _LP_BIT) == 0:
-                        head = _import_closed_child(self, cur, sgen, cow_p, top)
+                        head = self._import_closed_child(cur, sgen, top)
                         break
                     if not isinstance(cur, App):
-                        head = _p_get(cow_p, cur, lgen, sgen)
+                        head = self._p_get(cur, lgen, sgen)
                         if head == 0:
-                            head = _import_lp_miss(self, cur, params, clevels, lgen, top)
+                            head = self._import_lp_miss(cur, params, clevels, lgen, top)
                         break
-                    head = _p_get(cow_p, cur, lgen, sgen)
+                    head = self._p_get(cur, lgen, sgen)
                     if head != 0:
                         break
                     assert top >= 0
@@ -2167,39 +2083,22 @@ def _install_import_family(arena_cls, cow):
                     spine = self._import_spine
                     app = spine[top]
                     spine[top] = None
-                    arg_h = _import_wl_child(
-                        self, app.arg, params, clevels, sgen, lgen, cow_p, top,
+                    arg_h = self._import_wl_child(
+                        app.arg, params, clevels, sgen, lgen, top,
                     )
                     head = self._cons_app_fast(head, arg_h)
-                    _p_put(cow_p, app, lgen, sgen, head)
+                    self._p_put(app, lgen, sgen, head)
                 self._import_spine_len = mark
                 return head
         else:
-            fn_h = _p_get(cow_p, fn, lgen, sgen)
+            fn_h = self._p_get(fn, lgen, sgen)
             if fn_h == 0:
                 fn_h = (
-                    _import_const_levels(self, fn, params, clevels, lgen)
+                    self._import_const_levels(fn, params, clevels, lgen)
                     if isinstance(fn, Const)
-                    else _import_with_levels_non_app(self, fn, params, clevels, lgen)
+                    else self._import_with_levels_non_app(fn, params, clevels, lgen)
                 )
-        arg_h = _import_wl_child(self, e.arg, params, clevels, sgen, lgen, cow_p, -1)
+        arg_h = self._import_wl_child(e.arg, params, clevels, sgen, lgen, -1)
         head = self._cons_app_fast(fn_h, arg_h)
-        _p_put(cow_p, e, lgen, sgen, head)
+        self._p_put(e, lgen, sgen, head)
         return head
-
-    _import_const_levels_many.__name__ = "_import_const_levels_many" + suffix
-    _import_closed_miss.__name__ = "_import_closed_miss" + suffix
-    _import_lp_miss.__name__ = "_import_lp_miss" + suffix
-
-    methods = [
-        ("_leaf_for_cow" if cow else "_leaf_for_miss", _leaf_miss),
-        ("_import_const_levels" + suffix, _import_const_levels),
-        ("_import_sort_levels" + suffix, _import_sort_levels),
-        ("_import_rec_non_app" + suffix, _import_rec_non_app),
-        ("_import_rec" + suffix, _import_rec),
-        ("_import_with_levels_non_app" + suffix, _import_with_levels_non_app),
-        ("_import_with_levels" + suffix, _import_with_levels),
-    ]
-    for name, fn in methods:
-        fn.__name__ = name
-        setattr(arena_cls, name, fn)

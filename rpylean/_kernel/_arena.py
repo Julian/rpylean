@@ -29,7 +29,7 @@ from rpylean.objects import (
     name_dict,
 )
 
-from rpylean._kernel._import import _ImportMixin, _install_import_family
+from rpylean._kernel._import import _ImportMixin
 from rpylean._kernel._ll import (
     F_A,
     F_B,
@@ -1488,8 +1488,6 @@ class ExprArena(object):
         c = e._cache
         if (c >> 32) == gen:
             return c & _TABLE_SLOT_MASK
-        if self._cow_mode:
-            return self._leaf_for_cow(e)
         return self._leaf_for_miss(e)
 
     @dont_inline
@@ -1742,8 +1740,6 @@ def _install_const_leaf_probes(arena_cls):
 
 
 _install_const_leaf_probes(ExprArena)
-_install_import_family(ExprArena, False)
-_install_import_family(ExprArena, True)
 _install_inst_eq_family(ExprArena)
 _install_inst_family(ExprArena)
 _install_bind_fvar_family(ExprArena)
