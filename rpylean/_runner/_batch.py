@@ -329,6 +329,7 @@ class ParallelRunner(BaseRunner):
         'jobs', 'min_fork_decls', 'print_mode', '_batch', '_batch_size',
         '_max_batch_size', '_batch_start_live', '_inflight', '_inflight_batch',
         '_gc_paused', '_gc_next_collect', '_prev_cow_state',
+        '_preparsed_single_wave',
     ]
 
     def __init__(
@@ -358,12 +359,14 @@ class ParallelRunner(BaseRunner):
         self._gc_paused = False
         self._gc_next_collect = GC_INITIAL_COLLECT_THRESHOLD
         self._prev_cow_state = -1
+        self._preparsed_single_wave = False
 
     def set_preparsed_batching(self):
-        if self._batch_size < PREPARSE_INITIAL_BATCH_SIZE:
-            self._batch_size = PREPARSE_INITIAL_BATCH_SIZE
-        if self._max_batch_size < PREPARSE_MAX_BATCH_SIZE:
-            self._max_batch_size = PREPARSE_MAX_BATCH_SIZE
+        # All declarations are already preparsed in FlatDAG; finish registering
+        # them and release preparse/builder buffers first, then fork one
+        # persistent worker pool across the entire file (no wave barriers,
+        # no per-wave ExprArena / _DefCache / JIT amnesia).
+        self._preparsed_single_wave = True
 
     def on_declaration(self, decl):
         self.n_seen += 1
@@ -372,6 +375,8 @@ class ParallelRunner(BaseRunner):
             return False
         batch = self._batch
         batch.append(decl)
+        if self._preparsed_single_wave:
+            return False
         # Flush only at a clean non-grouped boundary so inductive blocks
         # stay intact within a single batch.
         if decl.group < 0:
