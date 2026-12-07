@@ -372,3 +372,40 @@ def unpack_u32_le(buf, pos=0):
         | (ord(buf[pos + 2]) << 16)
         | (ord(buf[pos + 3]) << 24)
     )
+
+
+SIGNED_ARRAY = rffi.CArray(lltype.Signed)
+U32_ARRAY = rffi.CArray(rffi.UINT)
+I32_ARRAY = rffi.CArray(rffi.INT)
+
+
+@always_inline
+def u32(x):
+    return rffi.cast(rffi.UINT, x)
+
+
+@always_inline
+def i32(x):
+    return rffi.cast(rffi.INT, x)
+
+
+@always_inline
+def s32(x):
+    return rffi.cast(lltype.Signed, x)
+
+
+@always_inline
+def si32(x):
+    return rffi.cast(lltype.Signed, x)
+
+
+(alloc_u32, alloc_u32_uninit, free_u32,
+ zero_u32, grow_u32, grow_u32_uninit) = make_raw_array_ops(
+    U32_ARRAY, rffi.UINT, u32(0), "u32", with_uninit=True,
+)
+alloc_i32, free_i32, zero_i32, grow_i32 = make_raw_array_ops(
+    I32_ARRAY, rffi.INT, i32(0), "i32",
+)
+alloc_words, free_words, zero_words, grow_words = make_raw_array_ops(
+    SIGNED_ARRAY, lltype.Signed, 0, "words",
+)

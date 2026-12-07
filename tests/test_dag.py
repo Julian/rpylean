@@ -315,6 +315,22 @@ class TestFlatDAG(object):
             assert len(builder.names) <= 4 or builder.names[4] is Name.ANONYMOUS
             assert builder.get_name(4) == Name.simple("unused_binder")
         finally:
-            if builder.env.dag is not None:
-                builder.env.dag.free()
+            builder.env.close()
             rc.free()
+
+    def test_free_resets_capacities_and_cache(self):
+        names = [Name.ANONYMOUS, Name.simple("f")]
+        levels = [LEVEL_ZERO]
+        dag = FlatDAG(8, names, levels)
+        dag.set_const0(0, 1)
+        dag.set_bvar(1, 0)
+        dag.set_app(2, 0, 1, sbit=DAG_SHARED_BIT)
+        dag.materialize(2)
+        assert dag.cap >= 8
+        assert len(dag._mat_cache) > 0
+        dag.free()
+        assert dag.cap == 0
+        assert dag.let_cap == 0
+        assert dag.proj_cap == 0
+        assert dag.level_ids_cap == 0
+        assert dag._mat_cache == {}

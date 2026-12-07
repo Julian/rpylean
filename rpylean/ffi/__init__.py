@@ -10,13 +10,19 @@ Public surface:
 and `each_local_constant`. The walker in `_runtime` converts the returned
 `lean_object *` instances into `rpylean.objects` declarations.
 """
-from rpylean.ffi._loader import FFI, FFIError, detect_prefix
+from rpylean.ffi._loader import (
+    FFI,
+    FFIError,
+    detect_prefix,
+    module_name_from_path,
+)
 from rpylean.ffi._runtime import read_constant_info, read_name
 
 __all__ = [
     "FFI",
     "FFIError",
     "detect_prefix",
+    "module_name_from_path",
     "read_constant_info",
     "read_name",
 ]

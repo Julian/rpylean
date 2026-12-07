@@ -158,6 +158,7 @@ from rpylean._objects._dag import (  # noqa: F401
     OutOfOrderDAG,
 )
 from rpylean._objects._decls import (  # noqa: F401
+    NO_GROUP,
     Axiom,
     Constructor,
     DeclKindVisitor,

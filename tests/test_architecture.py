@@ -125,17 +125,53 @@ def test_no_circular_module_imports():
             dfs(mod)
 
 
+def test_no_circular_layer_imports():
+    """The top-level package/module layer graph must itself be a strict DAG."""
+    graph = {}
+    for mod, path in _iter_modules():
+        layer = _layer_of(mod)
+        if not layer:
+            continue
+        deps = graph.setdefault(layer, set())
+        for imp in _rpylean_imports(path):
+            imp_layer = _layer_of(imp)
+            if imp_layer and imp_layer != layer:
+                deps.add(imp_layer)
+
+    WHITE, GRAY, BLACK = 0, 1, 2
+    color = dict((k, WHITE) for k in graph)
+    stack = []
+
+    def dfs(u):
+        color[u] = GRAY
+        stack.append(u)
+        for v in sorted(graph.get(u, ())):
+            if color.get(v, BLACK) == GRAY:
+                cycle = stack[stack.index(v):] + [v]
+                raise AssertionError("circular layer dependency: %s" % " -> ".join(cycle))
+            if color.get(v, BLACK) == WHITE:
+                dfs(v)
+        stack.pop()
+        color[u] = BLACK
+
+    for layer in sorted(graph):
+        if color[layer] == WHITE:
+            dfs(layer)
+
+
 def test_layer_boundaries():
     allowed_deps = {
         "_rlib": set(["_rlib"]),
         "_objects": set(["_rlib", "_objects"]),
         "_display": set(["_rlib", "_display", "objects"]),
         "_env": set(["_rlib", "_env", "objects", "exceptions"]),
-        "_scalar": set(["_rlib", "_scalar", "_env", "_kernel", "objects"]),
+        "_scalar": set(["_rlib", "_scalar", "_env", "_objects", "objects"]),
+        "_kernel": set(["_rlib", "_kernel", "_env", "_scalar", "_objects", "objects", "exceptions"]),
         "_parser": set(["_rlib", "_parser", "objects", "exceptions"]),
+        "ffi": set(["_rlib", "ffi", "objects"]),
+        "exporter": set(["_rlib", "objects", "__version__"]),
     }
     forbidden_deps = {
-        "_kernel": set(["_display", "environment", "parser", "_parser", "_runner", "cli", "repl", "ffi", "exporter"]),
         "parser": set(["_display", "_kernel", "_scalar", "_runner", "cli", "repl"]),
         "exceptions": set(["_env", "_kernel", "_scalar", "_parser", "_runner", "environment", "parser", "exporter", "cli", "repl"]),
         "repl": set(["_env", "_kernel", "_scalar", "_parser", "_runner", "parser", "cli"]),
@@ -151,11 +187,3 @@ def test_layer_boundaries():
         if layer in forbidden_deps:
             bad = deps & forbidden_deps[layer]
             assert not bad, "%s imports forbidden layer(s): %s" % (mod, sorted(bad))
-
-    # `_scalar` may only touch `_kernel._ll` (tag constants/helpers), never `KernelChecker`.
-    for mod, path in _iter_modules():
-        if _layer_of(mod) == "_scalar":
-            kernel_imps = [i for i in _rpylean_imports(path) if _layer_of(i) == "_kernel"]
-            assert all(i == "rpylean._kernel._ll" for i in kernel_imps), (
-                "%s may only import rpylean._kernel._ll, got %s" % (mod, kernel_imps)
-            )

@@ -92,6 +92,11 @@ class RecRule(_Item):
         self._rec_fields = None
 
 
+#: Sentinel passed as ``group=`` to `Environment.register_declaration` to
+#: keep a declaration ungrouped (``decl.group = -1``) without consulting or
+#: updating `Environment._groups`.
+NO_GROUP = -2
+
 _DECL_SAFETY_MASK = 3
 _DECL_INDEX_SHIFT = 2
 _DECL_INDEX_MASK = 0x3FFFFFFF
@@ -166,6 +171,55 @@ class Declaration(_Item):
             self.kind = _CHECKED_THEOREM
         elif isinstance(k, Opaque):
             self.kind = _CHECKED_OPAQUE
+
+    def materialize(self, dag):
+        """Return a declaration with AST `type` and `kind` values materialized
+        from ``dag`` (for diagnostics/formatting), or ``self`` if already
+        materialized."""
+        if self.type is not None or self.type_id < 0 or dag is None:
+            return self
+        ty = dag.materialize(self.type_id)
+        wk = self.kind
+        if isinstance(wk, Definition) and wk.value_id >= 0:
+            kind = Definition(dag.materialize(wk.value_id), wk.hint)
+        elif isinstance(wk, Theorem) and wk.value_id >= 0:
+            kind = Theorem(dag.materialize(wk.value_id))
+        elif isinstance(wk, Opaque) and wk.value_id >= 0:
+            kind = Opaque(dag.materialize(wk.value_id))
+        elif isinstance(wk, Inductive):
+            ctors = [c.materialize(dag) for c in wk.constructors]
+            kind = Inductive(
+                name=wk.name,
+                all=wk.all,
+                constructors=ctors,
+                recursors=wk.recursors,
+                num_nested=wk.num_nested,
+                num_params=wk.num_params,
+                num_indices=wk.num_indices,
+                is_reflexive=wk.is_reflexive,
+                is_recursive=wk.is_recursive,
+                ctor_names=wk.ctor_names,
+            )
+        elif isinstance(wk, Recursor):
+            rules = [
+                RecRule(
+                    r.ctor_name,
+                    r.num_fields,
+                    r.rhs if r.rhs is not None else dag.materialize(r.rhs_id),
+                )
+                for r in wk.rules
+            ]
+            kind = Recursor(
+                all=wk.all, rules=rules, num_motives=wk.num_motives,
+                num_params=wk.num_params, num_indices=wk.num_indices,
+                num_minors=wk.num_minors, k=wk.k,
+            )
+        else:
+            kind = wk
+        return Declaration(
+            name=self.name, type=ty, kind=kind,
+            levels=self.levels, safety=self.safety,
+        )
 
     @not_rpython
     def __eq__(self, other):

@@ -10,9 +10,9 @@ Static AST analyses used by `rpylean._kernel`:
 """
 
 from rpython.rlib.objectmodel import always_inline, dont_inline, r_dict
-from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean._env._lookup import find_decl
+from rpylean._rlib.rraw import s32 as _s32
 from rpylean.objects import (
     DAG_APP,
     DAG_BVAR,
@@ -44,11 +44,6 @@ from rpylean.objects import (
     _next_cache_gen,
     expr_has_bvar_lt,
 )
-
-
-@always_inline
-def _s32(x):
-    return rffi.cast(lltype.Signed, x)
 
 
 # ---- Recursor rule simple-minor analysis -----------------------------------

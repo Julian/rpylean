@@ -7,7 +7,7 @@ from traceback import print_exc
 
 from rpython.rlib import rgc
 from rpython.rlib.listsort import make_timsort_class
-from rpython.rlib.objectmodel import not_rpython, we_are_translated
+from rpython.rlib.objectmodel import always_inline, not_rpython, we_are_translated
 
 from rpylean._display._tracer import StreamTracer, Tracer  # noqa: F401 (re-exported)
 from rpylean._env._inductive import recursors_of
@@ -28,8 +28,9 @@ from rpylean.exceptions import (
     KernelError,
 )
 from rpylean.exporter import Exporter
-from rpylean.kernel import _materialize_decl_for_error, acquire
+from rpylean.kernel import acquire
 from rpylean.objects import (
+    NO_GROUP,
     Constructor,
     Inductive,
     Name,
@@ -39,10 +40,7 @@ from rpylean.objects import (
 )
 
 
-#: Sentinel passed as ``group=`` to `Environment.register_declaration` to
-#: keep a declaration ungrouped (``decl.group = -1``) without consulting or
-#: updating `Environment._groups`.
-NO_GROUP = -2
+# `NO_GROUP` is defined in `rpylean._objects._decls` and re-exported here.
 
 
 def _check_duplicate_levels(name, levels):
@@ -214,6 +212,17 @@ class Environment(object):
     def __repr__(self):
         return "<Environment with %s declarations>" % (len(self.declarations),)
 
+    def release_dag(self):
+        """Free any attached unmanaged `FlatDAG` and detach it."""
+        if self.dag is not None:
+            self.dag.free()
+            self.dag = None
+
+    def close(self):
+        """Release unmanaged resources owned by this environment."""
+        self.release_dag()
+
+    @always_inline
     def check_name(self, name):
         """
         Lean's ``environment.check_name``: nothing may already be
@@ -226,17 +235,17 @@ class Environment(object):
                 if cached_dict is env_decls or name in env_decls:
                     raise AlreadyDeclared(
                         name, env_decls,
-                        _materialize_decl_for_error(env_decls[name], self.dag),
+                        env_decls[name].materialize(self.dag),
                     )
             elif self._prepopulated and name in env_decls:
                 raise AlreadyDeclared(
                     name, env_decls,
-                    _materialize_decl_for_error(env_decls[name], self.dag),
+                    env_decls[name].materialize(self.dag),
                 )
         elif name in env_decls:
             raise AlreadyDeclared(
                 name, env_decls,
-                _materialize_decl_for_error(env_decls[name], self.dag),
+                env_decls[name].materialize(self.dag),
             )
 
     def register_declaration(self, decl, group=-1, ordered=True):
@@ -251,24 +260,7 @@ class Environment(object):
         """
         env_decls = self.declarations
         dname = decl.name
-        if isinstance(dname, StrName):
-            cached_dict = dname._decl_dict
-            if cached_dict is not None:
-                if cached_dict is env_decls or dname in env_decls:
-                    raise AlreadyDeclared(
-                        dname, env_decls,
-                        _materialize_decl_for_error(env_decls[dname], self.dag),
-                    )
-            elif self._prepopulated and dname in env_decls:
-                raise AlreadyDeclared(
-                    dname, env_decls,
-                    _materialize_decl_for_error(env_decls[dname], self.dag),
-                )
-        elif dname in env_decls:
-            raise AlreadyDeclared(
-                dname, env_decls,
-                _materialize_decl_for_error(env_decls[dname], self.dag),
-            )
+        self.check_name(dname)
         _check_duplicate_levels(dname, decl.levels)
         if ordered:
             self._place(decl, group)
@@ -492,7 +484,7 @@ class Environment(object):
             error = err
         except KernelError as err:
             error = InvalidDeclaration(
-                _materialize_decl_for_error(decl, self.dag),
+                decl.materialize(self.dag),
                 err, self.declarations,
             )
         except Exception:

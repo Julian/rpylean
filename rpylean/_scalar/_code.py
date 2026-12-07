@@ -17,7 +17,7 @@ from rpylean._env._analyses import (
     init_prop_mask,
 )
 from rpylean._env._lookup import find_decl
-from rpylean._kernel._ll import (
+from rpylean._objects._ir import (
     KIND_APP,
     KIND_LAMBDA,
     KIND_LET,

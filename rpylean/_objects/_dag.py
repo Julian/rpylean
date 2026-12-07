@@ -1,30 +1,30 @@
 """
 Compact unmanaged raw-memory expression DAG (`FlatDAG`) for parsed exports.
 
-Each parsed expression occupies 4 x u32 (16 bytes) in a contiguous raw C array
-(`nodes[eidx * 4 .. eidx * 4 + 3]`):
+Each parsed expression occupies 3 x u32 (12 bytes) in a contiguous raw C array
+(`nodes[eidx * 3 .. eidx * 3 + 2]`):
 
   Word 0 (`hdr`):
     bits  0..3  : tag (`DAG_DEAD` .. `DAG_LIT`)
     bit   4     : `DAG_LP_BIT` (whether any `LevelParam` occurs in the subtree)
     bit   5     : `DAG_SHARED_BIT` (in-degree != 1 from refcount prescan)
     bits  6..7  : `sub` (binder style 0..3 for LAM/FORALL; level-count code
-                  0, 1, 2, or 3=many for CONST)
+                  0, 1, or 2=many for CONST)
     bits  8..31 : `loose_bvar_range` (exact, clamped at `DAG_LBR_MAX`)
 
-  Word 1 (`a`), Word 2 (`b`), Word 3 (`aux`):
+  Word 1 (`a`), Word 2 (`b`):
     DAG_BVAR   : a = bvar_id
     DAG_SORT   : a = level_idx (into `levels`)
     DAG_CONST  : a = name_idx (into `names`);
                  sub=0: no levels
                  sub=1: b = l0_idx
-                 sub=2: b = l0_idx, aux = l1_idx
-                 sub=3: b = start in `level_ids`, aux = count
+                 sub=2: b = start in `level_ids` (length-prefixed:
+                        `level_ids[b] = count`, followed by `count` level ids)
     DAG_APP    : a = fn_id, b = arg_id
-    DAG_LAM    : a = type_id, b = body_id, aux = name_idx
-    DAG_FORALL : a = type_id, b = body_id, aux = name_idx
-    DAG_LET    : a = type_id, b = pair_idx (in `let_pairs`), aux = name_idx
-    DAG_PROJ   : a = struct_id, b = struct_name_idx, aux = field_index
+    DAG_LAM    : a = type_id, b = body_id (binder name dropped)
+    DAG_FORALL : a = type_id, b = body_id (binder name dropped)
+    DAG_LET    : a = type_id, b = pair_idx (in `let_pairs`: `(val_id, body_id)`)
+    DAG_PROJ   : a = struct_id, b = pair_idx (in `proj_pairs`: `(name_idx, field_idx)`)
     DAG_LIT    : a = lit_idx (into `lits`)
 
 Zero RPython GC objects are allocated per expression node; `materialize(eidx)`
@@ -51,7 +51,17 @@ from rpylean._objects._exprs import (
 from rpylean._objects._levels import LEVEL_ZERO
 from rpylean._objects._names import Name, _mk_num_name_int, _mk_str_name
 from rpylean._rlib import rposix
-from rpylean._rlib.rraw import make_raw_array_ops
+from rpylean._rlib.rraw import (
+    U32_ARRAY as _U32_ARRAY,
+    alloc_u32 as _alloc_u32,
+    alloc_u32_uninit as _alloc_u32_uninit,
+    free_u32 as _free_u32,
+    grow_u32 as _grow_u32,
+    grow_u32_uninit as _grow_u32_uninit,
+    s32 as _s32,
+    u32 as _u32,
+    zero_u32 as _zero_u32,
+)
 
 
 DAG_DEAD = 0
@@ -72,24 +82,6 @@ DAG_SUB_SHIFT = 6
 DAG_SUB_MASK = 3
 DAG_LBR_SHIFT = 8
 DAG_LBR_MAX = 0xFFFFFF
-
-_U32_ARRAY = rffi.CArray(rffi.UINT)
-
-
-@always_inline
-def _u32(x):
-    return rffi.cast(rffi.UINT, x)
-
-
-@always_inline
-def _s32(x):
-    return rffi.cast(lltype.Signed, x)
-
-
-(_alloc_u32, _alloc_u32_uninit, _free_u32,
- _zero_u32, _grow_u32, _grow_u32_uninit) = make_raw_array_ops(
-    _U32_ARRAY, rffi.UINT, _u32(0), "dag_u32", with_uninit=True,
-)
 
 
 class OutOfOrderDAG(Exception):
@@ -353,6 +345,11 @@ class FlatDAG(object):
         if self.flat_names is not None:
             self.flat_names.free()
             self.flat_names = None
+        self.cap = 0
+        self.let_cap = 0
+        self.proj_cap = 0
+        self.level_ids_cap = 0
+        self._mat_cache = {}
 
     @dont_inline
     def _materialize_name_slow(self, nidx):
@@ -374,11 +371,6 @@ class FlatDAG(object):
             if nm is not Name.ANONYMOUS:
                 return nm
         return self._materialize_name_slow(nidx)
-        self.cap = 0
-        self.let_cap = 0
-        self.proj_cap = 0
-        self.level_ids_cap = 0
-        self._mat_cache = {}
 
     def __del__(self):
         self.free()

@@ -21,13 +21,11 @@ from rpylean.objects import (
     SAFETY_SAFE,
     Axiom,
     Constructor,
-    Declaration,
     Definition,
     Inductive,
     Name,
     Opaque,
     Quotient,
-    RecRule,
     Recursor,
     Theorem,
     _QUOT_LIFT_NAME,
@@ -235,53 +233,6 @@ def _check_quotient(quot, type, checker):
     return None
 
 
-def _materialize_decl_for_error(decl, dag):
-    if decl.type is not None or decl.type_id < 0 or dag is None:
-        return decl
-    ty = dag.materialize(decl.type_id)
-    wk = decl.kind
-    if isinstance(wk, Definition) and wk.value_id >= 0:
-        kind = Definition(dag.materialize(wk.value_id), wk.hint)
-    elif isinstance(wk, Theorem) and wk.value_id >= 0:
-        kind = Theorem(dag.materialize(wk.value_id))
-    elif isinstance(wk, Opaque) and wk.value_id >= 0:
-        kind = Opaque(dag.materialize(wk.value_id))
-    elif isinstance(wk, Inductive):
-        ctors = [_materialize_decl_for_error(c, dag) for c in wk.constructors]
-        kind = Inductive(
-            name=wk.name,
-            all=wk.all,
-            constructors=ctors,
-            recursors=wk.recursors,
-            num_nested=wk.num_nested,
-            num_params=wk.num_params,
-            num_indices=wk.num_indices,
-            is_reflexive=wk.is_reflexive,
-            is_recursive=wk.is_recursive,
-            ctor_names=wk.ctor_names,
-        )
-    elif isinstance(wk, Recursor):
-        rules = [
-            RecRule(
-                r.ctor_name,
-                r.num_fields,
-                r.rhs if r.rhs is not None else dag.materialize(r.rhs_id),
-            )
-            for r in wk.rules
-        ]
-        kind = Recursor(
-            all=wk.all, rules=rules, num_motives=wk.num_motives,
-            num_params=wk.num_params, num_indices=wk.num_indices,
-            num_minors=wk.num_minors, k=wk.k,
-        )
-    else:
-        kind = wk
-    return Declaration(
-        name=decl.name, type=ty, kind=kind,
-        levels=decl.levels, safety=decl.safety,
-    )
-
-
 def check_declaration(decl, checker):
     """Type-check ``decl`` using ``checker``; returns a `CheckError` or ``None``."""
     _trim_fun_binder_cache()
@@ -351,15 +302,15 @@ def check_declaration(decl, checker):
             error = None
     except CheckError as error:
         error.name = decl.name
-        error.declaration = _materialize_decl_for_error(decl, checker.env.dag)
+        error.declaration = decl.materialize(checker.env.dag)
         return error
     except StackOverflow:
         check_stack_overflow()
         error = DeepRecursion("kernel")
         error.name = decl.name
-        error.declaration = _materialize_decl_for_error(decl, checker.env.dag)
+        error.declaration = decl.materialize(checker.env.dag)
         return error
     if error is not None:
         error.name = decl.name
-        error.declaration = _materialize_decl_for_error(decl, checker.env.dag)
+        error.declaration = decl.materialize(checker.env.dag)
     return error

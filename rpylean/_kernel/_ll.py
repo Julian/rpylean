@@ -12,7 +12,43 @@ from rpython.rlib.objectmodel import (
 from rpython.rlib.rarithmetic import intmask, r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
-from rpylean._rlib.rraw import make_raw_array_ops
+from rpylean._objects._ir import (
+    INVALID,
+    KIND_APP,
+    KIND_FORALL,
+    KIND_LAMBDA,
+    KIND_LET,
+    KIND_PAIR,
+    KIND_PROJ,
+    is_leaf,
+    leaf_id,
+    leaf_index,
+    rec_id,
+    rec_index,
+)
+from rpylean._rlib.rraw import (
+    I32_ARRAY as _I32_ARRAY,
+    SIGNED_ARRAY as _SIGNED_ARRAY,
+    U32_ARRAY as _U32_ARRAY,
+    alloc_i32 as _alloc_i32,
+    alloc_u32 as _alloc_u32,
+    alloc_u32_uninit as _alloc_u32_uninit,
+    alloc_words as _alloc_words,
+    free_i32 as _free_i32,
+    free_u32 as _free_u32,
+    free_words as _free_words,
+    grow_i32 as _grow_i32,
+    grow_u32 as _grow_u32,
+    grow_u32_uninit as _grow_u32_uninit,
+    grow_words as _grow_words,
+    i32 as _i32,
+    s32 as _s32,
+    si32 as _si32,
+    u32 as _u32,
+    zero_i32 as _zero_i32,
+    zero_u32 as _zero_u32,
+    zero_words as _zero_words,
+)
 from rpylean._rlib.rrawmap import (
     IntMap,
     IntSet,
@@ -32,15 +68,6 @@ from rpylean.objects import (
 )
 
 
-# ---- Handles --------------------------------------------------------------
-#
-# A handle is a tagged machine int. Bit 0 set: a leaf, index `h >> 1`
-# into the leaf table. Bit 0 clear and non-zero: a record, index
-# `(h >> 1) - 1`. Zero never names anything, so it doubles as the empty
-# marker of every table.
-
-INVALID = 0
-
 #: Shared placeholder binder used by `ExprArena` / `KernelChecker` during warm
 #: checking (`record_nodes=False`), where binder names and styles do not affect
 #: soundness and any error re-checks cold with `record_nodes=True` for exact
@@ -55,44 +82,12 @@ _ANON_BINDER = Binder.default(Name.ANONYMOUS, PROP)
 _ANON_FVAR = FVar(_ANON_BINDER)
 
 
-@always_inline
-def is_leaf(h):
-    return (h & 1) == 1
-
-
-@always_inline
-def leaf_index(h):
-    return h >> 1
-
-
-@always_inline
-def rec_index(h):
-    return (h >> 1) - 1
-
-
-@always_inline
-def rec_id(i):
-    return (i + 1) << 1
-
-
-@always_inline
-def leaf_id(j):
-    return (j << 1) | 1
-
-
 # ---- Records --------------------------------------------------------------
 #
 # Four 32-bit words per record: word 0 packs `kind` (bits 0..2), `has_fvar`
 # (bit 3), and `loose_bvar_range` (bits 4..31); words 1-2 hold two
 # kind-specific fields (`F_A`, `F_B`); word 3 (`F_INFO`) packs `size` (top
 # 8 bits) and an auxiliary info/name index (low 24 bits).
-
-KIND_APP = 1      # a = fn, b = arg
-KIND_LAMBDA = 2   # a = binder type, b = body; info = 1-based Binder index
-KIND_FORALL = 3   # a = binder type, b = body; info = 1-based Binder index
-KIND_PROJ = 4     # a = struct, b = packed (name_id, field_index); info = name_id
-KIND_LET = 5      # a = type, b = PAIR(value, body); info = name_id
-KIND_PAIR = 6     # a = value, b = body (auxiliary to KIND_LET)
 
 F_A = 1
 F_B = 2
@@ -120,43 +115,7 @@ M_EQV = 5
 #: (both full and cheap).
 _UNFOLD_TAG = 0x80000000
 _UNFOLD_MASK = 0x7FFFFFFF
-
-_SIGNED_ARRAY = rffi.CArray(lltype.Signed)
-_U32_ARRAY = rffi.CArray(rffi.UINT)
-_I32_ARRAY = rffi.CArray(rffi.INT)
 _NO_INFO = 0
-
-
-@always_inline
-def _u32(x):
-    return rffi.cast(rffi.UINT, x)
-
-
-@always_inline
-def _i32(x):
-    return rffi.cast(rffi.INT, x)
-
-
-@always_inline
-def _s32(x):
-    return rffi.cast(lltype.Signed, x)
-
-
-@always_inline
-def _si32(x):
-    return rffi.cast(lltype.Signed, x)
-
-
-(_alloc_u32, _alloc_u32_uninit, _free_u32,
- _zero_u32, _grow_u32, _grow_u32_uninit) = make_raw_array_ops(
-    _U32_ARRAY, rffi.UINT, _u32(0), "u32", with_uninit=True,
-)
-_alloc_i32, _free_i32, _zero_i32, _grow_i32 = make_raw_array_ops(
-    _I32_ARRAY, rffi.INT, _i32(0), "i32",
-)
-_alloc_words, _free_words, _zero_words, _grow_words = make_raw_array_ops(
-    _SIGNED_ARRAY, lltype.Signed, 0, "words",
-)
 
 
 @always_inline

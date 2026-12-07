@@ -1,0 +1,208 @@
+"""
+256 KB raw-buffer chunk-streaming drivers for consuming and prescanning
+lean4export NDJSON streams without per-chunk GC string allocations.
+"""
+
+from rpython.rlib import streamio
+from rpython.rlib.objectmodel import we_are_translated
+from rpython.rtyper.lltypesystem import lltype, rffi
+
+from rpylean._parser._general import parse_cursor, parse_cursor_general
+from rpylean._parser._prescan import _prescan_line, _prescan_line_general
+from rpylean._parser._refcount import _MAX_CAP
+from rpylean._parser._swar import (
+    _STREAM_BUF_CAP,
+    _find_nl,
+    _parse_chunk_fast_raw,
+    _prescan_chunk_fast_raw,
+    _rfind_nl,
+)
+from rpylean._rlib.rjson import Cursor
+from rpylean._rlib.rposix import raw_read as _raw_read_fd
+from rpylean._rlib.rraw import (
+    copy_str_to_raw_buf as _copy_str_to_raw_buf,
+    grow_raw_buf as _grow_raw_buf,
+    load_u8 as _load_u8,
+    move_raw_buf as _move_raw_buf,
+    slice_buf as _slice_buf,
+)
+from rpylean.exceptions import MalformedLine
+
+
+def _drain_hook(target, hook, n):
+    """Feed any newly-registered declarations to ``hook``, returning ``(n, aborted)``."""
+    decls = target.declarations
+    total = len(decls)
+    while n < total:
+        if hook.on_declaration(decls[n]):
+            return n, True
+        n += 1
+    return n, False
+
+
+def _make_stream_driver(prescan):
+    """Import-time factory generating both 256KB raw-buffer chunk-streaming loops
+    (``_consume_stream`` for `EnvironmentBuilder.consume`, ``_prescan_stream``
+    for `prescan_refcounts`) with zero per-chunk GC string allocations."""
+
+    def _stream_lines(stream, target, hook=None):
+        cursor = Cursor("")
+        n = 0
+        stop_on_decl = (not prescan) and (hook is not None)
+        if not we_are_translated():
+            tail = ""
+            while True:
+                chunk = stream.read(_STREAM_BUF_CAP)
+                if not chunk:
+                    if tail:
+                        end = len(tail)
+                        if end > 0 and tail[end - 1] == '\r':
+                            end -= 1
+                        cursor.reset(tail, 0, end)
+                        if prescan:
+                            _prescan_line(cursor, target)
+                        else:
+                            parse_cursor(cursor, target)
+                            if hook is not None:
+                                n, aborted = _drain_hook(target, hook, n)
+                                if aborted:
+                                    return
+                    return
+                if tail:
+                    chunk = tail + chunk
+                    tail = ""
+                clen = len(chunk)
+                last_nl = chunk.rfind('\n')
+                if last_nl < 0:
+                    tail = chunk
+                    continue
+                limit = last_nl + 1
+                pos = 0
+                while pos <= last_nl:
+                    if prescan:
+                        res = _prescan_chunk_fast_raw(chunk, pos, limit, target)
+                    else:
+                        res = _parse_chunk_fast_raw(
+                            chunk, pos, limit, target, stop_on_decl,
+                        )
+                    if res >= 0:
+                        pos = res
+                    else:
+                        pos = ~res
+                        nl = chunk.find('\n', pos)
+                        end = nl - 1 if nl > pos and chunk[nl - 1] == '\r' else nl
+                        cursor.reset(chunk, pos, end)
+                        if prescan:
+                            _prescan_line_general(cursor, target)
+                        else:
+                            parse_cursor_general(cursor, target)
+                        pos = nl + 1
+                    if not prescan and hook is not None:
+                        n, aborted = _drain_hook(target, hook, n)
+                        if aborted:
+                            return
+                if pos < clen:
+                    tail = chunk[pos:]
+        fd = -1
+        if isinstance(stream, streamio.DiskFile) and stream.signal_checker is None:
+            fd = stream.fd
+        cap = _STREAM_BUF_CAP
+        buf = lltype.malloc(rffi.CCHARP.TO, cap, flavor='raw')
+        rem = 0
+        try:
+            while True:
+                avail = cap - rem
+                if fd >= 0:
+                    got = _raw_read_fd(fd, rffi.ptradd(buf, rem), avail)
+                else:
+                    chunk = stream.read(avail)
+                    if not chunk:
+                        got = 0
+                    else:
+                        assert chunk is not None
+                        got = len(chunk)
+                        if rem + got > cap:
+                            if rem + got > _MAX_CAP:
+                                raise MalformedLine("line buffer overflow")
+                            new_cap = cap * 2
+                            while new_cap < rem + got:
+                                new_cap *= 2
+                            buf = _grow_raw_buf(buf, rem, new_cap)
+                            cap = new_cap
+                        _copy_str_to_raw_buf(buf, rem, chunk)
+                if got == 0:
+                    if rem > 0:
+                        end = rem
+                        if _load_u8(buf, end - 1) == 13:
+                            end -= 1
+                        if prescan:
+                            res = _prescan_chunk_fast_raw(buf, 0, end, target)
+                            if res < 0:
+                                tail = _slice_buf(buf, 0, end)
+                                cursor.reset(tail, 0, end)
+                                _prescan_line_general(cursor, target)
+                        else:
+                            res = _parse_chunk_fast_raw(
+                                buf, 0, end, target, False,
+                            )
+                            if res < 0:
+                                tail = _slice_buf(buf, 0, end)
+                                cursor.reset(tail, 0, end)
+                                parse_cursor_general(cursor, target)
+                            if hook is not None:
+                                n, aborted = _drain_hook(target, hook, n)
+                                if aborted:
+                                    return
+                    return
+                clen = rem + got
+                last_nl = _rfind_nl(buf, rem, clen)
+                if last_nl < 0:
+                    if clen == cap:
+                        buf = _grow_raw_buf(buf, clen, cap * 2)
+                        cap *= 2
+                    rem = clen
+                    continue
+                limit = last_nl + 1
+                pos = 0
+                while pos <= last_nl:
+                    if prescan:
+                        res = _prescan_chunk_fast_raw(buf, pos, limit, target)
+                    else:
+                        res = _parse_chunk_fast_raw(
+                            buf, pos, limit, target, stop_on_decl,
+                        )
+                    if res >= 0:
+                        pos = res
+                    else:
+                        pos = ~res
+                        assert pos >= 0
+                        nl_next = _find_nl(buf, pos, limit)
+                        nl = nl_next - 1
+                        end = nl
+                        if end > pos and _load_u8(buf, end - 1) == 13:
+                            end -= 1
+                        line = _slice_buf(buf, pos, end)
+                        cursor.reset(line, 0, len(line))
+                        if prescan:
+                            _prescan_line_general(cursor, target)
+                        else:
+                            parse_cursor_general(cursor, target)
+                        pos = nl_next
+                    if not prescan and hook is not None:
+                        n, aborted = _drain_hook(target, hook, n)
+                        if aborted:
+                            return
+                rem = clen - pos
+                if rem > 0:
+                    _move_raw_buf(buf, 0, pos, rem)
+        finally:
+            lltype.free(buf, flavor='raw')
+
+    _stream_lines.__name__ = (
+        "_prescan_stream" if prescan else "_consume_stream"
+    )
+    return _stream_lines
+
+
+_consume_stream = _make_stream_driver(False)
+_prescan_stream = _make_stream_driver(True)

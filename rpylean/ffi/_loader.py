@@ -827,3 +827,46 @@ class FFI(object):
         """
         cmap = _lean.ctor_get(env, 0)
         return self._walk_phashmap(_lean.ctor_get(cmap, 1), callback)
+
+
+# Matches `checkComponentPortability` in `Lean/Elab/Import.lean`.
+_FORBIDDEN_MODULE_CHARS = '<>"|?*!'
+_FORBIDDEN_MODULE_NAMES = {
+    "CON": True, "PRN": True, "AUX": True, "NUL": True,
+    "COM1": True, "COM2": True, "COM3": True, "COM4": True, "COM5": True,
+    "COM6": True, "COM7": True, "COM8": True, "COM9": True,
+    "COM\xc2\xb9": True, "COM\xc2\xb2": True, "COM\xc2\xb3": True,
+    "LPT1": True, "LPT2": True, "LPT3": True, "LPT4": True, "LPT5": True,
+    "LPT6": True, "LPT7": True, "LPT8": True, "LPT9": True,
+    "LPT\xc2\xb9": True, "LPT\xc2\xb2": True, "LPT\xc2\xb3": True,
+}
+
+
+def _is_portable_module_part(part):
+    if part.upper() in _FORBIDDEN_MODULE_NAMES:
+        return False
+    for ch in part:
+        if ch in _FORBIDDEN_MODULE_CHARS:
+            return False
+    return True
+
+
+def module_name_from_path(path):
+    """Derive a portable Lean module name for ``runFrontend`` from ``path``."""
+    if path == "-":
+        return "_stdin"
+    slash = path.rfind("/")
+    bslash = path.rfind("\\")
+    sep = slash if slash > bslash else bslash
+    base = path[sep + 1:] if sep >= 0 else path
+    if base.endswith(".lean"):
+        end = len(base) - 5
+        assert end >= 0
+        base = base[:end]
+    parts = [p for p in base.split(".") if p]
+    if not parts:
+        return "_stdin"
+    for p in parts:
+        if not _is_portable_module_part(p):
+            return "_stdin"
+    return ".".join(parts)
