@@ -1443,12 +1443,33 @@ class _ImportMixin(object):
         fbase = fn_id * 3
         fn_hdr = _s32(nodes[fbase])
         if (fn_hdr >> DAG_LBR_SHIFT) <= depth:
-            if lgen != 0 and (fn_hdr & DAG_LP_BIT) != 0:
-                fn_h = self._import_dag_with_levels(
-                    dag, fn_id, self._cs_params, self._cs_clevels, lgen,
+            if (fn_hdr & DAG_TAG_MASK) == DAG_BVAR:
+                fn_h = self.bvar(_s32(nodes[fbase + 1]))
+            elif lgen != 0 and (fn_hdr & DAG_LP_BIT) != 0:
+                fn_h = (
+                    self._dag_p_get(fn_id, lgen)
+                    if (fn_hdr & DAG_SHARED_BIT) != 0 else 0
                 )
+                if fn_h == 0:
+                    if (fn_hdr & DAG_TAG_MASK) != DAG_APP:
+                        fn_h = self._import_dag_with_levels_non_app(
+                            dag, fn_id, fn_hdr,
+                            self._cs_params, self._cs_clevels, lgen,
+                        )
+                    else:
+                        fn_h = self._import_dag_with_levels(
+                            dag, fn_id, self._cs_params, self._cs_clevels, lgen,
+                        )
             else:
-                fn_h = self._import_dag_rec(dag, fn_id, sgen)
+                fn_h = (
+                    self._dag_p_get(fn_id, sgen)
+                    if (fn_hdr & DAG_SHARED_BIT) != 0 else 0
+                )
+                if fn_h == 0:
+                    if (fn_hdr & DAG_TAG_MASK) != DAG_APP:
+                        fn_h = self._import_dag_non_app(dag, fn_id, fn_hdr, sgen)
+                    else:
+                        fn_h = self._import_dag_rec(dag, fn_id, sgen)
         elif (fn_hdr & DAG_TAG_MASK) == DAG_APP:
             fn_h = 0
             if dgen > 0 and (fn_hdr & DAG_SHARED_BIT) != 0:
@@ -1477,9 +1498,15 @@ class _ImportMixin(object):
                             )
                             if head == 0:
                                 self._dag_spine_len = top
-                                head = self._import_dag_with_levels(
-                                    dag, cur, self._cs_params, self._cs_clevels, lgen,
-                                )
+                                if (chdr & DAG_TAG_MASK) != DAG_APP:
+                                    head = self._import_dag_with_levels_non_app(
+                                        dag, cur, chdr,
+                                        self._cs_params, self._cs_clevels, lgen,
+                                    )
+                                else:
+                                    head = self._import_dag_with_levels(
+                                        dag, cur, self._cs_params, self._cs_clevels, lgen,
+                                    )
                         else:
                             head = (
                                 self._dag_p_get(cur, sgen)
@@ -1536,9 +1563,15 @@ class _ImportMixin(object):
                             )
                             if arg_h == 0:
                                 self._dag_spine_len = top
-                                arg_h = self._import_dag_with_levels(
-                                    dag, arg_id, self._cs_params, self._cs_clevels, lgen,
-                                )
+                                if (arghdr & DAG_TAG_MASK) != DAG_APP:
+                                    arg_h = self._import_dag_with_levels_non_app(
+                                        dag, arg_id, arghdr,
+                                        self._cs_params, self._cs_clevels, lgen,
+                                    )
+                                else:
+                                    arg_h = self._import_dag_with_levels(
+                                        dag, arg_id, self._cs_params, self._cs_clevels, lgen,
+                                    )
                         else:
                             arg_h = (
                                 self._dag_p_get(arg_id, sgen)
@@ -1560,10 +1593,19 @@ class _ImportMixin(object):
                         else:
                             arg_h = self.bvar(bid - m)
                     else:
-                        self._dag_spine_len = top
-                        arg_h = self._import_dag_const_subst_rec(
-                            dag, arg_id, depth, dgen, lgen,
-                        )
+                        arg_h = 0
+                        if dgen > 0 and (arghdr & DAG_SHARED_BIT) != 0:
+                            arg_h = self._dag_t_get(arg_id, dgen)
+                        if arg_h == 0:
+                            self._dag_spine_len = top
+                            if (arghdr & DAG_TAG_MASK) != DAG_APP:
+                                arg_h = self._import_dag_const_subst_non_app(
+                                    dag, arg_id, arghdr, depth, dgen, lgen,
+                                )
+                            else:
+                                arg_h = self._import_dag_const_subst_rec(
+                                    dag, arg_id, depth, dgen, lgen,
+                                )
                     head = self._cons_app_fast(head, arg_h)
                     ahdr = _s32(nodes[app_base])
                     if dgen > 0 and (ahdr & DAG_SHARED_BIT) != 0:
@@ -1588,11 +1630,30 @@ class _ImportMixin(object):
             if (arghdr & DAG_TAG_MASK) == DAG_BVAR:
                 arg_h = self.bvar(_s32(nodes[abase + 1]))
             elif lgen != 0 and (arghdr & DAG_LP_BIT) != 0:
-                arg_h = self._import_dag_with_levels(
-                    dag, arg_id, self._cs_params, self._cs_clevels, lgen,
+                arg_h = (
+                    self._dag_p_get(arg_id, lgen)
+                    if (arghdr & DAG_SHARED_BIT) != 0 else 0
                 )
+                if arg_h == 0:
+                    if (arghdr & DAG_TAG_MASK) != DAG_APP:
+                        arg_h = self._import_dag_with_levels_non_app(
+                            dag, arg_id, arghdr,
+                            self._cs_params, self._cs_clevels, lgen,
+                        )
+                    else:
+                        arg_h = self._import_dag_with_levels(
+                            dag, arg_id, self._cs_params, self._cs_clevels, lgen,
+                        )
             else:
-                arg_h = self._import_dag_rec(dag, arg_id, sgen)
+                arg_h = (
+                    self._dag_p_get(arg_id, sgen)
+                    if (arghdr & DAG_SHARED_BIT) != 0 else 0
+                )
+                if arg_h == 0:
+                    if (arghdr & DAG_TAG_MASK) != DAG_APP:
+                        arg_h = self._import_dag_non_app(dag, arg_id, arghdr, sgen)
+                    else:
+                        arg_h = self._import_dag_rec(dag, arg_id, sgen)
         elif (arghdr & DAG_TAG_MASK) == DAG_BVAR:
             bid = _s32(nodes[abase + 1])
             rel = bid - depth
@@ -1601,9 +1662,18 @@ class _ImportMixin(object):
             else:
                 arg_h = self.bvar(bid - m)
         else:
-            arg_h = self._import_dag_const_subst_rec(
-                dag, arg_id, depth, dgen, lgen,
-            )
+            arg_h = 0
+            if dgen > 0 and (arghdr & DAG_SHARED_BIT) != 0:
+                arg_h = self._dag_t_get(arg_id, dgen)
+            if arg_h == 0:
+                if (arghdr & DAG_TAG_MASK) != DAG_APP:
+                    arg_h = self._import_dag_const_subst_non_app(
+                        dag, arg_id, arghdr, depth, dgen, lgen,
+                    )
+                else:
+                    arg_h = self._import_dag_const_subst_rec(
+                        dag, arg_id, depth, dgen, lgen,
+                    )
         head = self._cons_app_fast(fn_h, arg_h)
         if dgen > 0 and (hdr & DAG_SHARED_BIT) != 0:
             self._dag_t_put(eidx, dgen, head)
