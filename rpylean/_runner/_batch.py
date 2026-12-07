@@ -454,8 +454,10 @@ class ParallelRunner(BaseRunner):
             and len(batch) >= self.min_fork_decls
             and len(batch) > 0
         )
-        if will_fork and self._prev_cow_state < 0:
-            self._prev_cow_state = self.env.set_cow_mode(True)
+        if will_fork:
+            if self._prev_cow_state < 0:
+                self._prev_cow_state = self.env.set_cow_mode(True)
+            self.env.prewarm_batch(batch)
         # Pause incremental major GC in the parent while forked children share
         # COW pages (minor nursery collections remain active), avoiding
         # parent-side mark/sweep writes across the entire COW heap.

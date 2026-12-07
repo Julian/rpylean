@@ -10,6 +10,11 @@ from rpython.rlib.listsort import make_timsort_class
 from rpython.rlib.objectmodel import always_inline, not_rpython, we_are_translated
 
 from rpylean._display._tracer import StreamTracer, Tracer  # noqa: F401 (re-exported)
+from rpylean._env._analyses import (
+    init_proj_cache,
+    init_prop_mask,
+    simple_minor,
+)
 from rpylean._env._inductive import recursors_of
 from rpylean._env._lookup import (  # noqa: F401 (Resolver/using_resolver re-exported)
     Resolver,
@@ -34,7 +39,10 @@ from rpylean.objects import (
     Constructor,
     Inductive,
     Name,
+    Opaque,
+    Recursor,
     StrName,
+    Theorem,
     _COW_FLAG,
     name_dict,
 )
@@ -339,6 +347,36 @@ class Environment(object):
         """Restore the COW state saved by `set_cow_mode`."""
         self.cow_mode = (prev & 1) != 0
         _COW_FLAG.enabled = (prev & 2) != 0
+
+    def prewarm_batch(self, batch):
+        """Pre-populate static per-declaration caches (`_prop_mask`, recursor
+        rule maps + `simple_minor`, structure projection caches) in the parent
+        before ``fork()`` so worker children share them read-only over COW
+        instead of recomputing and dirtying parent heap pages every wave."""
+        decls = self.declarations
+        dag = self.dag
+        for decl in batch:
+            k = decl.kind
+            if isinstance(k, Theorem) or isinstance(k, Opaque):
+                continue
+            if decl._prop_mask == 0:
+                init_prop_mask(decl, decls, dag)
+            if isinstance(k, Recursor):
+                if k._rules_by_ctor is None and k.rules:
+                    k.rule_for_ctor(k.rules[0].ctor_name)
+                for rule in k.rules:
+                    if rule._simple_minor == -2:
+                        simple_minor(
+                            rule, decl,
+                            k.num_params, k.num_motives,
+                            k.num_minors, k.num_indices,
+                            dag,
+                        )
+            elif isinstance(k, Inductive):
+                if k._proj_ctor is None and len(k.ctor_names) == 1:
+                    ctor_decl = find_decl(decls, k.ctor_names[0])
+                    if ctor_decl is not None:
+                        init_proj_cache(k, decl, ctor_decl, dag)
 
     def cached_recursors(self, first):
         """Return the cached `RecursorSpec` list for inductive block ``first``,
