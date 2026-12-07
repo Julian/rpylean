@@ -99,7 +99,6 @@ from rpylean._kernel._ll import (
 )
 from rpylean._kernel._pateq import (
     _PatEqMixin,
-    _install_ast_inst_eq,
     _install_inst_eq_family,
 )
 from rpylean._kernel._subst import (
@@ -1745,8 +1744,6 @@ def _install_const_leaf_probes(arena_cls):
 _install_const_leaf_probes(ExprArena)
 _install_import_family(ExprArena, False)
 _install_import_family(ExprArena, True)
-_install_ast_inst_eq(ExprArena, False)
-_install_ast_inst_eq(ExprArena, True)
 _install_inst_eq_family(ExprArena)
 _install_inst_family(ExprArena)
 _install_bind_fvar_family(ExprArena)

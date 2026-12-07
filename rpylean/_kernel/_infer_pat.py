@@ -710,14 +710,6 @@ def _install_infer_lambda_expected(checker_cls):
                              exp_start, exp_n)
             return _infer_lambda_expected_pat
 
-        if is_ast:
-            @dont_inline
-            def _infer_lambda_expected_ast(self, h, const_e, decl, dom_ast,
-                                           exp_start, exp_n):
-                return _body(self, h, 0, const_e, decl, dom_ast, None, 0,
-                             exp_start, exp_n)
-            return _infer_lambda_expected_ast
-
         @dont_inline
         def _infer_lambda_expected_dag(self, h, const_e, decl, dag, dom_id,
                                        exp_start, exp_n):
@@ -726,5 +718,4 @@ def _install_infer_lambda_expected(checker_cls):
         return _infer_lambda_expected_dag
 
     checker_cls._infer_lambda_expected_pat = _make(0)
-    checker_cls._infer_lambda_expected_ast = _make(1)
     checker_cls._infer_lambda_expected_dag = _make(2)

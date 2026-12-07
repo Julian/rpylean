@@ -904,64 +904,7 @@ class _InferMixin(object):
                 return self._infer_app1_const_dag(
                     fn, e, decl, dag, tid, arg, expected, exp_start, exp_n,
                 )
-            return self._infer_app1_const_ast_nonforall(fn, j, e, decl, arg)
-        if not isinstance(dt, ForAll):
-            return self._infer_app1_const_ast_nonforall(fn, j, e, decl, arg)
-        params = decl.levels
-        clevels = e.levels
-        dom_ast = dt.type
-        matched = False
-        if (not is_leaf(arg)
-                and (_s32(arena.recs[rec_index(arg) << 2]) & _KIND_MASK) == KIND_LAMBDA
-                and isinstance(dom_ast, ForAll)):
-            arg_type = self._infer_lambda_expected_ast(
-                arg, e, decl, dom_ast, 0, 0,
-            )
-            if (arg_type == 0
-                    or arena.ast_inst_eq_buf(dom_ast, params, clevels, 0, 0, arg_type)):
-                matched = True
-            else:
-                domain = arena.import_const_expr(e, decl, dom_ast)
-        else:
-            arg_type = self.infer(arg, True)
-            if arena.ast_inst_eq_buf(dom_ast, params, clevels, 0, 0, arg_type):
-                matched = True
-            else:
-                domain = arena.import_const_expr(e, decl, dom_ast)
-        if not matched:
-            if self.tracer.recording:
-                ok = self._def_eq_argcheck_traced(domain, arg_type, fn, 0)
-            else:
-                ok = self.def_eq(domain, arg_type)
-            if not ok:
-                self._raise_type_mismatch(arg, domain, arg_type)
-        body_ast = dt.body
-        if body_ast.loose_bvar_range() == 0:
-            if expected != 0:
-                if exp_n == 0:
-                    if arena.ast_inst_eq_buf(body_ast, params, clevels, 0, 0, expected):
-                        return expected
-                elif arena._ast_inst_eq_inst_packed(
-                        body_ast, params, clevels, 0,
-                        expected, (exp_start << 32) | exp_n):
-                    return 0
-            return arena.import_const_expr(e, decl, body_ast)
-        if isinstance(body_ast, BVar):
-            return arg if body_ast.id == 0 else arena.bvar(body_ast.id - 1)
-        sm = arena._spine_top
-        arena.spine_push(arg)
-        try:
-            if expected != 0:
-                if exp_n == 0:
-                    if arena.ast_inst_eq_buf(body_ast, params, clevels, sm, 1, expected):
-                        return expected
-                elif arena._ast_inst_eq_inst_packed(
-                        body_ast, params, clevels, (sm << 32) | 1,
-                        expected, (exp_start << 32) | exp_n):
-                    return 0
-            return arena.import_const_subst_buf(e, decl, body_ast, sm, 1)
-        finally:
-            arena.unapp_pop(sm)
+        return self._infer_app1_const_ast_nonforall(fn, j, e, decl, arg)
 
     @dont_inline
     def _infer_app1_const_dag(self, fn, e, decl, dag, tid, arg,
@@ -1156,108 +1099,15 @@ class _InferMixin(object):
             return self._finish_app_rem(
                 fn_type, mark, rem_plen, expected, exp_start, exp_n,
             )
-        if not isinstance(cur, ForAll):
-            fn_type = arena.import_const_expr(e, decl, cur)
-            arena.leaf_infer[j] = _u32(fn_type)
-            fn_type = self._infer_app_rem_buf(head, mark, n, n - 1, 0, fn_type)
-            rem_plen = self._rem_plen
-            if rem_plen == 0:
-                return fn_type
-            return self._finish_app_rem(
-                fn_type, mark, rem_plen, expected, exp_start, exp_n,
-            )
-        params = decl.levels
-        clevels = e.levels
-        plen = 0
-        i = n - 1
-        while i >= 0:
-            if not isinstance(cur, ForAll):
-                fn_type = arena.import_const_expr(e, decl, cur)
-                fn_type = self._infer_app_rem_buf(
-                    head, mark, n, i, plen, fn_type,
-                )
-                rem_plen = self._rem_plen
-                if rem_plen == 0:
-                    return fn_type
-                return self._finish_app_rem(
-                    fn_type, mark, rem_plen, expected, exp_start, exp_n,
-                )
-            arg = arena.spine_arg(mark + i)
-            dom_ast = cur.type
-            if plen > 0 and isinstance(dom_ast, BVar):
-                bid = dom_ast.id
-                if bid < plen:
-                    domain = arena.spine_arg(mark + i + 1 + bid)
-                else:
-                    domain = arena.bvar(bid - plen)
-                arg_type = self.infer_expected(arg, domain)
-            elif (not is_leaf(arg)
-                    and (_s32(arena.recs[rec_index(arg) << 2]) & _KIND_MASK) == KIND_LAMBDA
-                    and isinstance(dom_ast, ForAll)):
-                dom_n = 0 if (plen == 0 or dom_ast.loose_bvar_range() == 0) else plen
-                arg_type = self._infer_lambda_expected_ast(
-                    arg, e, decl, dom_ast, mark + i + 1, dom_n,
-                )
-                if (arg_type == 0
-                        or arena.ast_inst_eq_buf(
-                            dom_ast, params, clevels, mark + i + 1, dom_n,
-                            arg_type)):
-                    cur = cur.body
-                    if cur.loose_bvar_range() == 0:
-                        plen = 0
-                    else:
-                        plen += 1
-                    i -= 1
-                    continue
-                if dom_n == 0:
-                    domain = arena.import_const_expr(e, decl, dom_ast)
-                else:
-                    domain = arena.import_const_subst_buf(
-                        e, decl, dom_ast, mark + i + 1, dom_n,
-                    )
-            else:
-                dom_n = 0 if (plen == 0 or dom_ast.loose_bvar_range() == 0) else plen
-                arg_type = self.infer(arg, True)
-                if arena.ast_inst_eq_buf(dom_ast, params, clevels, mark + i + 1, dom_n, arg_type):
-                    cur = cur.body
-                    if cur.loose_bvar_range() == 0:
-                        plen = 0
-                    else:
-                        plen += 1
-                    i -= 1
-                    continue
-                if dom_n == 0:
-                    domain = arena.import_const_expr(e, decl, dom_ast)
-                else:
-                    domain = arena.import_const_subst_buf(
-                        e, decl, dom_ast, mark + i + 1, dom_n,
-                    )
-            if self.tracer.recording:
-                ok = self._def_eq_argcheck_traced(domain, arg_type, head, n - 1 - i)
-            else:
-                ok = self.def_eq(domain, arg_type)
-            if not ok:
-                self._raise_type_mismatch(arg, domain, arg_type)
-            cur = cur.body
-            if cur.loose_bvar_range() == 0:
-                plen = 0
-            else:
-                plen += 1
-            i -= 1
-        if plen > 0 and isinstance(cur, BVar):
-            bid = cur.id
-            return arena.spine_arg(mark + bid) if bid < plen else arena.bvar(bid - plen)
-        if expected != 0:
-            if exp_n == 0:
-                if arena.ast_inst_eq_buf(cur, params, clevels, mark, plen, expected):
-                    return expected
-            elif arena._ast_inst_eq_inst_packed(
-                    cur, params, clevels, (mark << 32) | plen,
-                    expected, (exp_start << 32) | exp_n):
-                return 0
-        if plen > 0:
-            return arena.import_const_subst_buf(e, decl, cur, mark, plen)
-        return arena.import_const_expr(e, decl, cur)
+        fn_type = arena.import_const_expr(e, decl, cur)
+        arena.leaf_infer[j] = _u32(fn_type)
+        fn_type = self._infer_app_rem_buf(head, mark, n, n - 1, 0, fn_type)
+        rem_plen = self._rem_plen
+        if rem_plen == 0:
+            return fn_type
+        return self._finish_app_rem(
+            fn_type, mark, rem_plen, expected, exp_start, exp_n,
+        )
 
     @dont_inline
     def _infer_app1_only_leaf(self, fn, j, arg):
