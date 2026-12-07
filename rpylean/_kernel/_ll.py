@@ -286,9 +286,6 @@ _LEAF_INFER_PROMOTE = 0x7FFFFFF1
 _COW_P_CAP = 1 << 17
 _COW_P_SET_MASK = _COW_P_CAP - 4
 _COW_P_DIRTY_CAP = 4096
-_COW_T_CAP = 1 << 14
-_COW_T_SET_MASK = _COW_T_CAP - 4
-_COW_T_DIRTY_CAP = 1024
 _COW_OVF_BIT = 1 << 62
 _COW_GEN_MASK = 0x3FFFFFFF
 
@@ -479,9 +476,6 @@ def _make_cow_cache_class(name, cap, set_mask, dirty_cap, shift):
 
 _CowPCache = _make_cow_cache_class(
     "_CowPCache", _COW_P_CAP, _COW_P_SET_MASK, _COW_P_DIRTY_CAP, 15,
-)
-_CowTCache = _make_cow_cache_class(
-    "_CowTCache", _COW_T_CAP, _COW_T_SET_MASK, _COW_T_DIRTY_CAP, 12,
 )
 
 

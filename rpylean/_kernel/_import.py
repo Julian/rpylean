@@ -165,16 +165,6 @@ class _ImportMixin(object):
         return new_spine
 
     @dont_inline
-    def _bvar_shifted_oob(self, bid, n):
-        return self.bvar(bid - n)
-
-    @dont_inline
-    def _cs_bvar_shift(self, sub, depth):
-        if self.loose_bvar_range(sub) > 0:
-            return self.shift(sub, depth, 0)
-        return sub
-
-    @dont_inline
     def _clear_import_spine(self, mark):
         spine = self._import_spine
         top = self._import_spine_len
@@ -216,35 +206,6 @@ class _ImportMixin(object):
             gens[depth] = g
         return g
 
-    @dont_inline
-    def _depth_multi_put(self, mm, e, depth, h):
-        if mm is None:
-            n = depth + 1 if depth >= 16 else 16
-            mm = [None] * n
-        else:
-            while depth >= len(mm):
-                mm.append(None)
-        dm = mm[depth]
-        if dm is None:
-            # In translated RPython a plain `{}` already keys object instances
-            # by identity (`ll_identityhash` + pointer compare) without indirect
-            # callback overhead; untranslated Python 2.7 needs `r_dict` to
-            # bypass `Expr.__eq__`.
-            dm = mm[depth] = (
-                {} if we_are_translated()
-                else expr_id_dict()
-            )
-        dm[e] = h
-        return mm
-
-    @dont_inline
-    def _depth_multi_get(self, mm, e, depth):
-        if mm is not None and depth < len(mm):
-            dm = mm[depth]
-            if dm is not None:
-                return dm.get(e, 0)
-        return 0
-
     def _clear_depth_gens(self, gens, n):
         i = 0
         while i < n:
@@ -257,10 +218,6 @@ class _ImportMixin(object):
             self._clear_depth_gens(self._fvar_gens, n)
             self._fvar_gens_len = 0
         self._fvar_base_gen = 0
-        if self._fvar_multi is not None:
-            self._fvar_multi = None
-        if self._cow_t is not None and self._cow_t.ovf is not None:
-            self._cow_t.ovf = None
 
     def _fvar_gen_for_depth(self, depth):
         gens = self._fvar_gens
@@ -272,14 +229,6 @@ class _ImportMixin(object):
         if depth + 1 > self._fvar_gens_len:
             self._fvar_gens_len = depth + 1
         return g
-
-    @dont_inline
-    def _fvar_multi_put(self, e, depth, h):
-        self._fvar_multi = self._depth_multi_put(self._fvar_multi, e, depth, h)
-
-    @dont_inline
-    def _fvar_multi_get(self, e, depth):
-        return self._depth_multi_get(self._fvar_multi, e, depth)
 
     def import_expr_fvars(self, e, fvars, nf, fgen):
         """Import ``e`` while substituting outer telescope bound variables
@@ -420,11 +369,6 @@ class _ImportMixin(object):
             self._clear_depth_gens(self._cs_gens, n)
             self._cs_gens_len = 0
         self._cs_base_gen = 0
-        if self._cs_multi is not None:
-            self._cs_multi = None
-        if (self._cow_t is not None and self._cow_t.ovf is not None
-                and self._fvar_base_gen == 0):
-            self._cow_t.ovf = None
         if self._cs_has_lp:
             self._cs_params = None
             self._cs_clevels = None
@@ -441,19 +385,6 @@ class _ImportMixin(object):
         if depth + 1 > self._cs_gens_len:
             self._cs_gens_len = depth + 1
         return g
-
-    @dont_inline
-    def _cs_cache_put(self, e, depth, dgen, h):
-        if dgen > 0:
-            base = self._cs_base_gen
-            if base > 0 and (e._cache >> 32) >= base and (e._cache >> 32) != dgen:
-                self._cs_multi = self._depth_multi_put(self._cs_multi, e, depth, h)
-                return
-            e._cache = (dgen << 32) | h
-
-    @dont_inline
-    def _cs_multi_get(self, e, depth):
-        return self._depth_multi_get(self._cs_multi, e, depth)
 
     @dont_inline
     def import_const_subst_buf(self, const, decl, target, arg_base, m):

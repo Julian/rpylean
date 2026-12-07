@@ -30,8 +30,6 @@ from rpylean.objects import (
     Lambda,
     Let,
     Proj,
-    _COW_FLAG,
-    _next_cache_gen,
 )
 
 
@@ -45,37 +43,13 @@ def _mask_key_hash(k):
     return k[0].hash() ^ (k[1] * 1000003)
 
 
-class _MaskMemo(object):
-    """Intrusive `Expr._cache` memo for `_expr_bvar_mask`: avoids Python
-    dict / `(e, depth)` tuple / GC identity-hash shadow allocations on the
-    99.9% single-depth path, falling back to a dict only on multi-depth
-    DAG collisions, COW-parallel mode, or cache-generation exhaustion."""
-
-    _attrs_ = ['base_gen', 'gens', 'vals', 'overflow']
-
-    def __init__(self):
-        g0 = 0 if _COW_FLAG.enabled else _next_cache_gen()
-        self.base_gen = g0
-        self.gens = [g0]
-        self.vals = []
-        self.overflow = None
-
-    def gen_for_depth(self, depth):
-        gens = self.gens
-        while depth >= len(gens):
-            gens.append(0)
-        g = gens[depth]
-        if g == 0:
-            g = _next_cache_gen()
-            gens[depth] = g
-        return g
+def _MaskMemo():
+    return r_dict(_mask_key_eq, _mask_key_hash)
 
 
 def _expr_bvar_mask(e, limit, depth, seen):
     """Bitmask of bound-variable indices ``b`` in ``[0, limit)`` occurring
-    free in ``e`` at binder depth ``depth``. Memoized intrusively on
-    `Expr._cache` via ``seen`` so shared DAGs run in O(nodes) with zero
-    GC shadow allocations."""
+    free in ``e`` at binder depth ``depth``."""
     if limit <= 0 or e.loose_bvar_range() <= depth:
         return 0
     if limit > 62 or depth > 128:
@@ -85,22 +59,11 @@ def _expr_bvar_mask(e, limit, depth, seen):
         if 0 <= b < limit:
             return 1 << b
         return 0
-    dgen = seen.gen_for_depth(depth) if seen.base_gen > 0 else -1
-    if dgen > 0:
-        c = e._cache
-        cg = c >> 32
-        if cg == dgen:
-            return seen.vals[c & 0xFFFFFFFF]
-        if cg >= seen.base_gen and seen.overflow is not None:
-            cached = seen.overflow.get((e, depth), -2)
-            if cached != -2:
-                return cached
-    elif seen.overflow is not None:
-        cached = seen.overflow.get((e, depth), -2)
-        if cached != -2:
-            return cached
-    total = len(seen.vals) + (len(seen.overflow) if seen.overflow is not None else 0)
-    if total >= 4096:
+    key = (e, depth)
+    cached = seen.get(key, -2)
+    if cached != -2:
+        return cached
+    if len(seen) >= 4096:
         return -1
     if isinstance(e, App):
         m1 = _expr_bvar_mask(e.fn, limit, depth, seen)
@@ -131,22 +94,7 @@ def _expr_bvar_mask(e, limit, depth, seen):
         res = _expr_bvar_mask(e.struct_expr, limit, depth, seen)
     else:
         res = 0
-    if dgen > 0:
-        cg = e._cache >> 32
-        if cg < seen.base_gen:
-            idx = len(seen.vals)
-            seen.vals.append(res)
-            e._cache = (dgen << 32) | idx
-        elif cg != dgen:
-            ov = seen.overflow
-            if ov is None:
-                ov = seen.overflow = r_dict(_mask_key_eq, _mask_key_hash)
-            ov[(e, depth)] = res
-    else:
-        ov = seen.overflow
-        if ov is None:
-            ov = seen.overflow = r_dict(_mask_key_eq, _mask_key_hash)
-        ov[(e, depth)] = res
+    seen[key] = res
     return res
 
 
@@ -240,7 +188,7 @@ def simple_proj(kind, dag=None):
 @dont_inline
 def _init_simple_proj(kind, dag=None):
     c = kind._ensure_cache()
-    if kind.value is None and kind.value_id >= 0 and dag is not None:
+    if kind.value_id >= 0 and dag is not None:
         nodes = dag.nodes
         cur_id = kind.value_id
         m = 0
@@ -1531,7 +1479,7 @@ def init_ctor_body(kind, declarations, max_depth=6, dag=None):
     leading lambdas (and up to 8 leading lets) to a constructor application
     or to a saturated application of another `_CtorBody` definition."""
     cache = kind._ensure_cache()
-    if kind.value is None and kind.value_id >= 0 and dag is not None:
+    if kind.value_id >= 0 and dag is not None:
         nodes = dag.nodes
         cur_id = kind.value_id
         m = 0

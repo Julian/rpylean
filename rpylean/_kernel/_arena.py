@@ -51,7 +51,6 @@ from rpylean._kernel._ll import (
     _APP_SLOT_MASK,
     _BVAR_ARR_LEN,
     _CowPCache,
-    _CowTCache,
     _HEAVY_ENC,
     _I32_ARRAY,
     _INFO_MASK,
@@ -137,8 +136,8 @@ class ExprArena(object):
         '_bvar_arr', '_bvar_max', '_bvar_leaves', '_fvar_uid', '_content_head',
         '_arena_gen', '_import_spine', '_import_spine_len',
         '_fvar_buf', '_fvar_buf_cap', '_fvar_nf',
-        '_fvar_gens', '_fvar_gens_len', '_fvar_base_gen', '_fvar_multi',
-        '_cs_gens', '_cs_gens_len', '_cs_base_gen', '_cs_multi',
+        '_fvar_gens', '_fvar_gens_len', '_fvar_base_gen',
+        '_cs_gens', '_cs_gens_len', '_cs_base_gen',
         '_cs_params', '_cs_clevels', '_cs_has_lp', '_cs_lgen',
         '_cs_base', '_cs_m',
         '_pe_params', '_pe_clevels',
@@ -148,7 +147,7 @@ class ExprArena(object):
         'rec_node', '_rec_node_dirty', 'nodes', 'record_nodes',
         '_inst_memo', '_shift_memo', '_bind_memo', '_multi_memo',
         '_call_memo', '_bind_lo', '_bind_span', '_inst_all_closed',
-        '_cow_mode', '_cow_p', '_cow_t',
+        '_cow_mode', '_cow_p',
         '_dag_p', '_dag_t',
         '_dag_spine', '_dag_spine_cap', '_dag_spine_len',
         '_freed', 'initial_cap',
@@ -206,11 +205,9 @@ class ExprArena(object):
         self._fvar_gens = [0] * 64
         self._fvar_gens_len = 0
         self._fvar_base_gen = 0
-        self._fvar_multi = None
         self._cs_gens = [0] * 64
         self._cs_gens_len = 0
         self._cs_base_gen = 0
-        self._cs_multi = None
         self._cs_params = None
         self._cs_clevels = None
         self._cs_has_lp = False
@@ -288,7 +285,6 @@ class ExprArena(object):
         self.nodes = []
         self._cow_mode = False
         self._cow_p = None
-        self._cow_t = None
         self._dag_p = lltype.nullptr(_SIGNED_ARRAY)
         self._dag_t = lltype.nullptr(_SIGNED_ARRAY)
         self._dag_spine = lltype.nullptr(_U32_ARRAY)
@@ -308,14 +304,11 @@ class ExprArena(object):
         self._cow_mode = True
         if self._cow_p is None:
             self._cow_p = _CowPCache()
-            self._cow_t = _CowTCache()
 
     @dont_inline
     def _clear_cow_caches(self):
         if self._cow_p is not None:
             self._cow_p.clear()
-        if self._cow_t is not None:
-            self._cow_t.clear()
 
     def _alloc_records(self, cap):
         self.cap = cap
@@ -653,8 +646,6 @@ class ExprArena(object):
         self._call_memo.free()
         if self._cow_p is not None:
             self._cow_p.free()
-        if self._cow_t is not None:
-            self._cow_t.free()
         if self._dag_p:
             _free_words(self._dag_p)
             self._dag_p = lltype.nullptr(_SIGNED_ARRAY)

@@ -2159,24 +2159,37 @@ class TestJointCheckAndInferExpected(object):
             )
             assert res_open == expected_open
 
-            # 2. First delta unfold of `polyDef` (both partial n < m and full n == m)
+            # 2. First delta unfold of `polyDef` on FlatDAG (both partial n < m and full n == m)
             #    uses fused 1-shot & marks `_DB_SEEN_TAG`; second unfold promotes
             #    `leaf_delta_body` to a real packed body!
+            from StringIO import StringIO
+            from rpylean import parser
+            exported = "\n".join(env.to_export_str().splitlines()[1:]) + "\n"
+            with parser.prescan_refcounts(StringIO(exported)) as rc:
+                b_dag = parser.EnvironmentBuilder()
+                b_dag.set_refcount(rc, use_dag=True)
+                b_dag.consume(StringIO(exported))
+            dag_env = b_dag.env
+            with dag_env.checker() as dm:
+                dstore = dm.arena
+                pd_head_d = dstore.import_expr(poly_def.const([v_l]))
+                pd_j_d = leaf_index(pd_head_d)
+                h_unfold1 = dstore.import_expr(poly_def.const([v_l]).app(v_l.sort(), A))
+                h_unfold2 = dstore.import_expr(poly_def.const([v_l]).app(v_l.sort(), B, A))
+                assert dm.try_unfold_head(h_unfold1) == dstore.import_expr(
+                    fun(z.binder(type=NAT))(
+                        box_decl.const([v_l]).app(v_l.sort(), fn2.app(A, b0)),
+                    ),
+                )
+                assert dstore.leaf_delta_body[pd_j_d] == _DB_SEEN_TAG
+                assert dm.try_unfold_head(h_unfold2) == dstore.import_expr(
+                    box_decl.const([v_l]).app(v_l.sort(), fn2.app(B, A)),
+                )
+                assert dstore.leaf_delta_body[pd_j_d] != _DB_SEEN_TAG
+                assert dstore.leaf_delta_body[pd_j_d] > 0
+            dag_env.close()
             pd_head = store.import_expr(poly_def.const([v_l]))
             pd_j = leaf_index(pd_head)
-            h_unfold1 = store.import_expr(poly_def.const([v_l]).app(v_l.sort(), A))
-            h_unfold2 = store.import_expr(poly_def.const([v_l]).app(v_l.sort(), B, A))
-            assert m.try_unfold_head(h_unfold1) == store.import_expr(
-                fun(z.binder(type=NAT))(
-                    box_decl.const([v_l]).app(v_l.sort(), fn2.app(A, b0)),
-                ),
-            )
-            assert store.leaf_delta_body[pd_j] == _DB_SEEN_TAG
-            assert m.try_unfold_head(h_unfold2) == store.import_expr(
-                box_decl.const([v_l]).app(v_l.sort(), fn2.app(B, A)),
-            )
-            assert store.leaf_delta_body[pd_j] != _DB_SEEN_TAG
-            assert store.leaf_delta_body[pd_j] > 0
 
             # 3. First projection of `mkCompS` uses fused 1-shot & marks `_LEAF_INFER_SEEN`;
             #    second projection promotes `_proj_field_cache` to a real handle!
@@ -2275,10 +2288,18 @@ class TestJointCheckAndInferExpected(object):
         f_decl = Name.simple("f").axiom(type=arrow(NAT, NAT))
         g_decl = Name.simple("g").axiom(type=arrow(NAT, NAT, NAT))
 
-        env = Environment.having([
+        from StringIO import StringIO
+        from rpylean import parser
+        src_env = Environment.having([
             nat_decl, rec_decl,
             cases_decl, recon_decl, match_decl, a_decl, f_decl, g_decl,
         ])
+        exported = "\n".join(src_env.to_export_str().splitlines()[1:]) + "\n"
+        with parser.prescan_refcounts(StringIO(exported)) as rc:
+            b_dag = parser.EnvironmentBuilder()
+            b_dag.set_refcount(rc, use_dag=True)
+            b_dag.consume(StringIO(exported))
+        env = b_dag.env
         with env.checker() as m:
             store = m.arena
             A = a_decl.const()
@@ -2527,7 +2548,7 @@ class TestJointCheckAndInferExpected(object):
     def test_shared_bit_and_cow_cache_split_in_fvars_and_const_subst(self):
         from StringIO import StringIO
         from rpylean import parser
-        from rpylean._kernel._ll import _CowTCache, _u32
+        from rpylean._kernel._ll import _CowPCache, _u32
         from rpylean.objects import App, _next_cache_gen
 
         # Stream with a multi-depth shared subterm (ie 3 appears at depth 0 and
@@ -2594,8 +2615,8 @@ class TestJointCheckAndInferExpected(object):
                     store.unapp_pop(mark)
                 assert c_rc == c_plain == h_plain
 
-        # 3. Exercise _CowTCache ways 0..3 + overflow (_get_slow, _put_slow, _ovf_put/get)
-        cache = _CowTCache()
+        # 3. Exercise _CowPCache ways 0..3 + overflow (_get_slow, _put_slow, _ovf_put/get)
+        cache = _CowPCache()
         try:
             # First verify way-0 overwrite while way-1 is still empty does not duplicate
             n0 = App(PROP, PROP)
@@ -2768,13 +2789,11 @@ class TestKernelCheckerLifecycle(object):
         with ExprArena(capacity=64, cow_mode=False) as arena:
             assert arena._cow_mode is False
             assert arena._cow_p is None
-            assert arena._cow_t is None
             h1 = arena.import_expr(App(PROP, PROP))
             assert syntactic_eq(arena.export_expr(h1), App(PROP, PROP))
             arena.set_cow_mode(True)
             assert arena._cow_mode is True
             assert arena._cow_p is not None
-            assert arena._cow_t is not None
             h2 = arena.import_expr(App(PROP, PROP))
             assert h2 == h1
             arena.set_cow_mode(False)

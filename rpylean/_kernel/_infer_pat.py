@@ -284,19 +284,14 @@ class _InferPatMixin(object):
 
 
 def _install_infer_lambda_expected(checker_cls):
-    """Import-time factory installing `_infer_lambda_expected_pat` (`mode=0`),
-    `_infer_lambda_expected_ast` (`mode=1`), and `_infer_lambda_expected_dag`
-    (`mode=2`) onto `KernelChecker`."""
-    def _make(mode):
-        is_pat = (mode == 0)
-        is_ast = (mode == 1)
-        is_dag = (mode == 2)
-
-        def _body(self, h, exp_pat, const_e, decl, dom_ast, dag, dom_id,
+    """Import-time factory installing `_infer_lambda_expected_pat` (`is_dag=False`)
+    and `_infer_lambda_expected_dag` (`is_dag=True`) onto `KernelChecker`."""
+    def _make(is_dag):
+        def _body(self, h, exp_pat, const_e, decl, dag, dom_id,
                   exp_start, exp_n):
             arena = self.arena
-            params = decl.levels if (is_ast or is_dag) else None
-            clevels = const_e.levels if (is_ast or is_dag) else None
+            params = decl.levels if is_dag else None
+            clevels = const_e.levels if is_dag else None
             nodes = dag.nodes if is_dag else None
             ri = rec_index(h)
             mbase = ri * MEMO_SLOTS
@@ -317,12 +312,6 @@ def _install_infer_lambda_expected(checker_cls):
                         dag, _s32(nodes[dom_id * 3 + 1]), params, clevels,
                         exp_start, exp_n, arena.field_a(h)):
                     return self._infer_miss(h, ri, mbase, True)
-            elif is_ast:
-                assert isinstance(dom_ast, ForAll)
-                if not arena.ast_inst_eq_buf(
-                        dom_ast.type, params, clevels, exp_start, exp_n,
-                        arena.field_a(h)):
-                    return self._infer_miss(h, ri, mbase, True)
             else:
                 if not arena.inst_eq_buf(
                         arena.field_a(exp_pat), exp_start, exp_n,
@@ -331,7 +320,7 @@ def _install_infer_lambda_expected(checker_cls):
             prev_np = self._saw_nonperm
             self._saw_nonperm = False
             vc = arena.field_b(h)
-            tc = dom_ast.body if is_ast else (0 if is_dag else arena.field_b(exp_pat))
+            tc = 0 if is_dag else arena.field_b(exp_pat)
             tc_id = _s32(nodes[dom_id * 3 + 2]) if is_dag else 0
             if is_dag:
                 tc_hdr = _s32(nodes[tc_id * 3])
@@ -343,7 +332,7 @@ def _install_infer_lambda_expected(checker_cls):
                 tc_hdr = 0
                 is_single_lam = (
                     arena.kind(vc) != KIND_LAMBDA
-                    or (not isinstance(tc, ForAll) if is_ast else arena.kind(tc) != KIND_FORALL)
+                    or arena.kind(tc) != KIND_FORALL
                 )
             if is_single_lam:
                 domain = arena.field_a(h)
@@ -351,59 +340,37 @@ def _install_infer_lambda_expected(checker_cls):
                 if is_dag:
                     tc_closed = (tc_hdr >> DAG_LBR_SHIFT) == 0
                     tc_is_bvar = (tc_hdr & DAG_TAG_MASK) == DAG_BVAR
-                elif is_ast:
-                    tc_closed = tc.loose_bvar_range() == 0
-                    tc_is_bvar = tc.__class__ is BVar
                 else:
                     tc_closed = arena.loose_bvar_range(tc) == 0
                     tc_is_bvar = is_leaf(tc)
-                if (is_ast or is_dag) and tc_closed:
+                if is_dag and tc_closed:
                     fvar = 0
                     if arena.loose_bvar_range(vc) > 0:
                         fvar = self._open_fvar(h, domain)
                         vc = arena.instantiate(vc, fvar, 0)
                     exp_h = 0
-                    if is_dag:
-                        if ((tc_hdr & DAG_LP_BIT) == 0
-                                and (tc_hdr & DAG_SHARED_BIT) != 0
-                                and arena._dag_p):
-                            exp_h = arena._dag_p_get(tc_id, arena._arena_gen)
-                    else:
-                        if not tc.has_level_param():
-                            if arena._cow_mode:
-                                exp_h = arena._cached_id_cow(tc)
-                            else:
-                                tc_c = tc._cache
-                                if (tc_c >> 32) == arena._arena_gen:
-                                    exp_h = tc_c & _TABLE_SLOT_MASK
+                    if ((tc_hdr & DAG_LP_BIT) == 0
+                            and (tc_hdr & DAG_SHARED_BIT) != 0
+                            and arena._dag_p):
+                        exp_h = arena._dag_p_get(tc_id, arena._arena_gen)
                     if exp_h != 0:
                         r = self._cheap_beta(self.infer_expected(vc, exp_h))
                         matched = (r == exp_h or self.def_eq(exp_h, r))
                     else:
                         r = self._cheap_beta(self.infer(vc, True))
-                        if is_dag:
-                            if arena.dag_inst_eq_buf(dag, tc_id, params, clevels, 0, 0, r):
-                                matched = True
-                            else:
-                                exp_body = arena.import_const_dag(const_e, decl, dag, tc_id)
-                                matched = (r == exp_body or self.def_eq(exp_body, r))
+                        if arena.dag_inst_eq_buf(dag, tc_id, params, clevels, 0, 0, r):
+                            matched = True
                         else:
-                            if arena.ast_inst_eq_buf(tc, params, clevels, 0, 0, r):
-                                matched = True
-                            else:
-                                exp_body = arena.import_const_expr(const_e, decl, tc)
-                                matched = (r == exp_body or self.def_eq(exp_body, r))
-                elif (is_pat and tc_closed) or tc_is_bvar:
+                            exp_body = arena.import_const_dag(const_e, decl, dag, tc_id)
+                            matched = (r == exp_body or self.def_eq(exp_body, r))
+                elif ((not is_dag) and tc_closed) or tc_is_bvar:
                     vb_open = arena.loose_bvar_range(vc) > 0
-                    if is_pat and tc_closed:
+                    if (not is_dag) and tc_closed:
                         exp_body = tc
                         tb_needs_fv = False
                     else:
                         if is_dag:
                             bid = _s32(nodes[tc_id * 3 + 1])
-                        elif is_ast:
-                            assert isinstance(tc, BVar)
-                            bid = tc.id
                         else:
                             bid = (_s32(arena.leaf_meta[leaf_index(tc)]) >> 1) - 1
                         if bid == 0:
@@ -452,16 +419,6 @@ def _install_infer_lambda_expected(checker_cls):
                                     const_e, decl, dag, tc_id, smark, total,
                                 )
                                 matched = (r == exp_body or self.def_eq(exp_body, r))
-                        elif is_ast:
-                            r = self._cheap_beta(self.infer(vc, True))
-                            if arena.ast_inst_eq_buf(
-                                    tc, params, clevels, smark, total, r):
-                                matched = True
-                            else:
-                                exp_body = arena.import_const_subst_buf(
-                                    const_e, decl, tc, smark, total,
-                                )
-                                matched = (r == exp_body or self.def_eq(exp_body, r))
                         else:
                             if not is_leaf(vc):
                                 vk = _s32(arena.recs[rec_index(vc) << 2]) & _KIND_MASK
@@ -508,12 +465,11 @@ def _install_infer_lambda_expected(checker_cls):
                     vc = arena.field_b(vc)
                     tc_id = _s32(nodes[tc_id * 3 + 2])
             else:
-                tc = tc.body if is_ast else arena.field_b(tc)
-                while (arena.kind(vc) == KIND_LAMBDA
-                       and (isinstance(tc, ForAll) if is_ast else arena.kind(tc) == KIND_FORALL)):
+                tc = arena.field_b(tc)
+                while arena.kind(vc) == KIND_LAMBDA and arena.kind(tc) == KIND_FORALL:
                     k += 1
                     vc = arena.field_b(vc)
-                    tc = tc.body if is_ast else arena.field_b(tc)
+                    tc = arena.field_b(tc)
             smark = arena._spine_top
             total = k + exp_n
             arena.ensure_spine_room(total)
@@ -530,11 +486,9 @@ def _install_infer_lambda_expected(checker_cls):
             r = 0
             try:
                 vcur = h
-                tcur = dom_ast if is_ast else (0 if is_dag else exp_pat)
+                tcur = 0 if is_dag else exp_pat
                 tcur_id = dom_id if is_dag else 0
                 while m < k:
-                    if is_ast:
-                        assert isinstance(tcur, ForAll)
                     orig_d = arena.field_a(vcur)
                     if m > 0 and arena.loose_bvar_range(orig_d) > 0:
                         if is_leaf(orig_d):
@@ -548,11 +502,6 @@ def _install_infer_lambda_expected(checker_cls):
                         if is_dag:
                             if not arena.dag_inst_eq_buf(
                                     dag, _s32(nodes[tcur_id * 3 + 1]), params, clevels,
-                                    smark + k - m, m + exp_n, domain):
-                                break
-                        elif is_ast:
-                            if not arena.ast_inst_eq_buf(
-                                    tcur.type, params, clevels,
                                     smark + k - m, m + exp_n, domain):
                                 break
                         else:
@@ -569,7 +518,7 @@ def _install_infer_lambda_expected(checker_cls):
                     if is_dag:
                         tcur_id = _s32(nodes[tcur_id * 3 + 2])
                     else:
-                        tcur = tcur.body if is_ast else arena.field_b(tcur)
+                        tcur = arena.field_b(tcur)
                 if arena.loose_bvar_range(vcur) > 0:
                     if m == 1:
                         vcur = arena.instantiate(vcur, fvars[0], 0)
@@ -581,10 +530,6 @@ def _install_infer_lambda_expected(checker_cls):
                     tcur_hdr = _s32(nodes[tcur_id * 3])
                     tcur_closed = (tcur_hdr >> DAG_LBR_SHIFT) == 0
                     tcur_is_bvar = (tcur_hdr & DAG_TAG_MASK) == DAG_BVAR
-                elif is_ast:
-                    tcur_hdr = 0
-                    tcur_closed = tcur.loose_bvar_range() == 0
-                    tcur_is_bvar = tcur.__class__ is BVar
                 else:
                     tcur_hdr = 0
                     tcur_closed = arena.loose_bvar_range(tcur) == 0
@@ -606,34 +551,12 @@ def _install_infer_lambda_expected(checker_cls):
                             else:
                                 exp_body = arena.import_const_dag(const_e, decl, dag, tcur_id)
                                 matched = (r == exp_body or self.def_eq(exp_body, r))
-                    elif is_ast:
-                        exp_h = 0
-                        if not tcur.has_level_param():
-                            if arena._cow_mode:
-                                exp_h = arena._cached_id_cow(tcur)
-                            else:
-                                tc_c = tcur._cache
-                                if (tc_c >> 32) == arena._arena_gen:
-                                    exp_h = tc_c & _TABLE_SLOT_MASK
-                        if exp_h != 0:
-                            r = self._cheap_beta(self.infer_expected(vcur, exp_h))
-                            matched = (r == exp_h or self.def_eq(exp_h, r))
-                        else:
-                            r = self._cheap_beta(self.infer(vcur, True))
-                            if arena.ast_inst_eq_buf(tcur, params, clevels, 0, 0, r):
-                                matched = True
-                            else:
-                                exp_body = arena.import_const_expr(const_e, decl, tcur)
-                                matched = (r == exp_body or self.def_eq(exp_body, r))
                     else:
                         r = self._cheap_beta(self.infer_expected(vcur, tcur))
                         matched = (r == tcur or self.def_eq(tcur, r))
                 elif tcur_is_bvar:
                     if is_dag:
                         bid = _s32(nodes[tcur_id * 3 + 1])
-                    elif is_ast:
-                        assert isinstance(tcur, BVar)
-                        bid = tcur.id
                     else:
                         bid = (_s32(arena.leaf_meta[leaf_index(tcur)]) >> 1) - 1
                     exp_body = (
@@ -652,16 +575,6 @@ def _install_infer_lambda_expected(checker_cls):
                         else:
                             exp_body = arena.import_const_dag_subst_buf(
                                 const_e, decl, dag, tcur_id, cur_start, cur_n,
-                            )
-                            matched = (r == exp_body or self.def_eq(exp_body, r))
-                    elif is_ast:
-                        r = self._cheap_beta(self.infer(vcur, True))
-                        if arena.ast_inst_eq_buf(
-                                tcur, params, clevels, cur_start, cur_n, r):
-                            matched = True
-                        else:
-                            exp_body = arena.import_const_subst_buf(
-                                const_e, decl, tcur, cur_start, cur_n,
                             )
                             matched = (r == exp_body or self.def_eq(exp_body, r))
                     else:
@@ -703,19 +616,19 @@ def _install_infer_lambda_expected(checker_cls):
             return r
 
         _body = always_inline(_body)
-        if is_pat:
+        if not is_dag:
             @dont_inline
             def _infer_lambda_expected_pat(self, h, exp_pat, exp_start, exp_n):
-                return _body(self, h, exp_pat, None, None, None, None, 0,
+                return _body(self, h, exp_pat, None, None, None, 0,
                              exp_start, exp_n)
             return _infer_lambda_expected_pat
 
         @dont_inline
         def _infer_lambda_expected_dag(self, h, const_e, decl, dag, dom_id,
                                        exp_start, exp_n):
-            return _body(self, h, 0, const_e, decl, None, dag, dom_id,
+            return _body(self, h, 0, const_e, decl, dag, dom_id,
                          exp_start, exp_n)
         return _infer_lambda_expected_dag
 
-    checker_cls._infer_lambda_expected_pat = _make(0)
-    checker_cls._infer_lambda_expected_dag = _make(2)
+    checker_cls._infer_lambda_expected_pat = _make(False)
+    checker_cls._infer_lambda_expected_dag = _make(True)
