@@ -1204,7 +1204,7 @@ class CodeCache(object):
         if decl is None:
             # Don't cache absent declarations: streaming parse may declare them later.
             return _C_OPAQUE
-        if len(decl.levels) != len(const.levels):
+        if decl.is_unsafe() or len(decl.levels) != len(const.levels):
             raise _EvalBail()
         kind = decl.kind
         if isinstance(kind, Quotient):

@@ -120,7 +120,7 @@ def _compute_simple_minor_dag(
         meta = _s32(nodes[rcur * 3])
         if (meta & DAG_TAG_MASK) != DAG_CONST:
             return -1
-        if dag.names[_s32(nodes[rcur * 3 + 1])] is not rec_decl.name:
+        if dag.get_name(_s32(nodes[rcur * 3 + 1])) is not rec_decl.name:
             return -1
         sub = (meta >> DAG_SUB_SHIFT) & DAG_SUB_MASK
         if sub == 0:
@@ -274,7 +274,7 @@ def _init_cases_body_dag(kind, cache, declarations, max_depth, dag):
     if (nhdr & DAG_TAG_MASK) != DAG_CONST:
         cache.cases_body = _NO_CASES_BODY
         return _NO_CASES_BODY
-    target_decl = find_decl(declarations, dag.names[_s32(nodes[node_id * 3 + 1])])
+    target_decl = find_decl(declarations, dag.get_name(_s32(nodes[node_id * 3 + 1])))
     if target_decl is None:
         cache.cases_body = _NO_CASES_BODY
         return _NO_CASES_BODY
@@ -446,7 +446,7 @@ def major_induct_name_dag(rec, dag, rec_type_id):
         dom = _s32(nodes[dom * 3 + 1])
     if (_s32(nodes[dom * 3]) & DAG_TAG_MASK) != DAG_CONST:
         return None
-    return dag.names[_s32(nodes[dom * 3 + 1])]
+    return dag.get_name(_s32(nodes[dom * 3 + 1]))
 
 
 # ---- Structure projection field-type cache ---------------------------------

@@ -101,8 +101,23 @@ def _expr_dict():
     return r_dict(_eq, _hash)
 
 
-def _collect_consts_into(expr, out, seen):
-    """Append every `Const` name (and `Proj.struct_name`) reachable from
+_NAT_NAME = Name.simple("Nat")
+_STRING_NAME = Name.simple("String")
+_STRING_OF_LIST_NAME = _STRING_NAME.child("ofList")
+_LIST_NAME = Name.simple("List")
+_CHAR_NAME = Name.simple("Char")
+_CHAR_OF_NAT_NAME = _CHAR_NAME.child("ofNat")
+
+
+def _enqueue_dep(name, out, seen):
+    if name not in seen:
+        seen[name] = True
+        out.append(name)
+
+
+def collect_expr_deps(expr, out, seen, lit_flags=None):
+    """Append every `Const` name (and `Proj.struct_name`, plus prelude
+    literal dependencies when ``lit_flags`` is provided) reachable from
     ``expr`` into ``out``, using ``seen`` (a name-keyed dict) to dedup."""
     visited = expr_id_dict()
     stack = [expr]
@@ -112,9 +127,7 @@ def _collect_consts_into(expr, out, seen):
             continue
         visited[cur] = True
         if isinstance(cur, Const):
-            if cur.name not in seen:
-                seen[cur.name] = True
-                out.append(cur.name)
+            _enqueue_dep(cur.name, out, seen)
         elif isinstance(cur, App):
             stack.append(cur.arg)
             stack.append(cur.fn)
@@ -126,10 +139,25 @@ def _collect_consts_into(expr, out, seen):
             stack.append(cur.value)
             stack.append(cur.type)
         elif isinstance(cur, Proj):
-            if cur.struct_name not in seen:
-                seen[cur.struct_name] = True
-                out.append(cur.struct_name)
+            _enqueue_dep(cur.struct_name, out, seen)
             stack.append(cur.struct_expr)
+        elif lit_flags is not None:
+            if isinstance(cur, LitNat):
+                lit_flags[0] = True
+                _enqueue_dep(_NAT_NAME, out, seen)
+            elif isinstance(cur, LitStr):
+                lit_flags[1] = True
+                _enqueue_dep(_STRING_NAME, out, seen)
+                _enqueue_dep(_STRING_OF_LIST_NAME, out, seen)
+                _enqueue_dep(_LIST_NAME, out, seen)
+                _enqueue_dep(_CHAR_NAME, out, seen)
+                _enqueue_dep(_CHAR_OF_NAT_NAME, out, seen)
+
+
+def _collect_consts_into(expr, out, seen):
+    """Append every `Const` name (and `Proj.struct_name`) reachable from
+    ``expr`` into ``out``, using ``seen`` (a name-keyed dict) to dedup."""
+    collect_expr_deps(expr, out, seen, None)
 
 
 def _meta_line(lean_version, lean_githash):

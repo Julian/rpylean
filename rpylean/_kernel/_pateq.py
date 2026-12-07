@@ -129,7 +129,7 @@ class _PatEqMixin(object):
             return -1
         nodes = dag.nodes
         base = pat_id * 3
-        if dag.names[_s32(nodes[base + 1])] is not te.name:
+        if dag.get_name(_s32(nodes[base + 1])) is not te.name:
             return -1
         sub = (hdr >> DAG_SUB_SHIFT) & DAG_SUB_MASK
         tlvls = te.levels
@@ -352,7 +352,7 @@ class _PatEqMixin(object):
                 ppairs = dag.proj_pairs
                 if _s32(ppairs[(pidx << 1) + 1]) != self.proj_index(target):
                     return -1
-                if dag.names[_s32(ppairs[pidx << 1])] is not self.name_of(target):
+                if dag.get_name(_s32(ppairs[pidx << 1])) is not self.name_of(target):
                     return -1
                 pat_id = _s32(nodes[base + 1])
                 target = _s32(recs[tbase + F_A])

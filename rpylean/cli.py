@@ -201,6 +201,29 @@ def check(self, args, stdin, stdout, stderr):
     return 1 if failures else 0
 
 
+class _PrescanResources(object):
+    """Owns optional prescan/preparse buffers for `_check_one_file` so eager
+    and error-path cleanup share a single idempotent lifecycle."""
+
+    def __init__(self):
+        self.preparse = None
+        self.refcount = None
+
+    def release_preparse(self):
+        if self.preparse is not None:
+            self.preparse.free()
+            self.preparse = None
+
+    def release_refcount(self):
+        if self.refcount is not None:
+            self.refcount.free()
+            self.refcount = None
+
+    def close(self):
+        self.release_preparse()
+        self.release_refcount()
+
+
 def _check_one_file(path, stdin, stderr, run, abort_at):
     """
     Stream-check a single export file, returning the number of new failures.
@@ -208,8 +231,7 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
     ``abort_at`` is the failure count at which to stop (0 means unlimited).
     """
     file = _open_export(path, stdin)
-    refcount = None
-    preparse = None
+    res = _PrescanResources()
     try:
         # A reference-counting pre-pass over a seekable stream lets the real
         # pass free each expr-pool slot the moment its last parse-time
@@ -220,9 +242,9 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
             try:
                 prescan_jobs = 1 if (run.trace or run.stats) else run.jobs
                 if prescan_jobs > 1 and run.print_mode is None:
-                    preparse = parser.try_prescan_dag(file, jobs=prescan_jobs)
-                if preparse is None:
-                    refcount = parser.try_prescan_refcounts(
+                    res.preparse = parser.try_prescan_dag(file, jobs=prescan_jobs)
+                if res.preparse is None:
+                    res.refcount = parser.try_prescan_refcounts(
                         file, jobs=prescan_jobs,
                     )
             except OSError as err:
@@ -232,24 +254,21 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
 
         env, runner, tracer = run.start(abort_at)
         builder = EnvironmentBuilder(env=env)
-        if preparse is None and refcount is not None:
-            builder.set_refcount(refcount, use_dag=(run.print_mode is None))
+        if res.preparse is None and res.refcount is not None:
+            builder.set_refcount(res.refcount, use_dag=(run.print_mode is None))
         bytes_at_start = rgcstats.bytes_allocated()
         try:
             try:
                 parser.validate_export_metadata(file)
-                if preparse is not None:
+                if res.preparse is not None:
                     if abort_at == 0 and run.max_memory == 0:
                         runner.set_preparsed_batching()
-                    builder.consume_preparsed_dag(preparse, hook=runner)
-                    preparse.free()
-                    preparse = None
+                    builder.consume_preparsed_dag(res.preparse, hook=runner)
+                    res.release_preparse()
                 else:
                     builder.consume(file, hook=runner)
                 builder.release_pools()
-                if refcount is not None:
-                    refcount.free()
-                    refcount = None
+                res.release_refcount()
                 runner.finish()
             except ExportError as err:
                 if runner.finish():
@@ -269,18 +288,12 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
         finally:
             runner.abort()
             builder.release_pools()
-            if preparse is not None:
-                preparse.free()
-                preparse = None
-            if refcount is not None:
-                refcount.free()
-                refcount = None
+            res.close()
             env.close()
             run.summarize(runner, tracer, bytes_at_start)
         return runner.failures
     finally:
-        if refcount is not None:
-            refcount.free()
+        res.close()
         if path != "-":
             file.close()
 
@@ -534,35 +547,34 @@ def ffi_check(self, args, stdin, stdout, stderr):
     check_imports = bool(args.options["check-imports"])
 
     if is_module:
-        try:
+        sources = None
+    else:
+        # File mode: read source files before loading Lean so missing files
+        # fail immediately, then elaborate and check each file in one session.
+        sources = []
+        for path in targets:
+            sources.append(_read_lean_source(path, stdin))
+
+    try:
+        if is_module:
             return _ffi_check_modules(
                 prefix, targets, run, check_deps, stderr,
             )
-        except DLOpenError as err:
-            stderr.write(
-                "error: failed to load Lean libraries: %s\n" % (err.msg,)
-            )
-            return 1
-        except FFIError as err:
-            stderr.write("error: %s\n" % (err.msg,))
-            return 1
-
-    # File mode: read source files before loading Lean so missing files fail
-    # immediately, then elaborate and check each file in a shared FFI session.
-    sources = []
-    for path in targets:
-        sources.append(_read_lean_source(path, stdin))
-
-    try:
         return _ffi_check_files(
             prefix, sources, run, check_deps, check_imports, stderr,
         )
     except DLOpenError as err:
-        stderr.write("error: failed to load Lean libraries: %s\n" % (err.msg,))
-        return 1
+        return _report_ffi_error(err.msg, stderr, dlopen=True)
     except FFIError as err:
-        stderr.write("error: %s\n" % (err.msg,))
-        return 1
+        return _report_ffi_error(err.msg, stderr)
+
+
+def _report_ffi_error(msg, stderr, dlopen=False):
+    if dlopen:
+        stderr.write("error: failed to load Lean libraries: %s\n" % (msg,))
+    else:
+        stderr.write("error: %s\n" % (msg,))
+    return 1
 
 
 def _ffi_repl_file(prefix, source, file_name, module_name, args, stdin, stdout, stderr):
@@ -600,30 +612,23 @@ def ffi_repl(self, args, stdin, stdout, stderr):
     if prefix is None:
         return 1
 
-    if is_module:
-        try:
-            env = _ffi_repl_modules(prefix, targets)
-        except DLOpenError as err:
-            stderr.write(
-                "error: failed to load Lean libraries: %s\n" % (err.msg,)
-            )
-            return 1
-        except FFIError as err:
-            stderr.write("error: %s\n" % (err.msg,))
-            return 1
-        return _run_repl(env, args, stdin, stdout, stderr)
-
-    source, file_name, module_name = _read_lean_source(targets[0], stdin)
+    if not is_module:
+        source, file_name, module_name = _read_lean_source(targets[0], stdin)
+    else:
+        source, file_name, module_name = "", "", ""
     try:
-        return _ffi_repl_file(
-            prefix, source, file_name, module_name, args, stdin, stdout, stderr,
-        )
+        if is_module:
+            env = _ffi_repl_modules(prefix, targets)
+        else:
+            return _ffi_repl_file(
+                prefix, source, file_name, module_name, args,
+                stdin, stdout, stderr,
+            )
     except DLOpenError as err:
-        stderr.write("error: failed to load Lean libraries: %s\n" % (err.msg,))
-        return 1
+        return _report_ffi_error(err.msg, stderr, dlopen=True)
     except FFIError as err:
-        stderr.write("error: %s\n" % (err.msg,))
-        return 1
+        return _report_ffi_error(err.msg, stderr)
+    return _run_repl(env, args, stdin, stdout, stderr)
 
 
 @ffi.subcommand(
@@ -668,11 +673,9 @@ def ffi_export(self, args, stdin, stdout, stderr):
             filter_names, exporter, stderr,
         )
     except DLOpenError as err:
-        stderr.write("error: failed to load Lean libraries: %s\n" % (err.msg,))
-        return 1
+        return _report_ffi_error(err.msg, stderr, dlopen=True)
     except FFIError as err:
-        stderr.write("error: %s\n" % (err.msg,))
-        return 1
+        return _report_ffi_error(err.msg, stderr)
     if not ok:
         return 1
     exporter.export(emit_names)

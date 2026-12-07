@@ -9,7 +9,7 @@ Each parsed expression occupies 3 x u32 (12 bytes) in a contiguous raw C array
     bit   4     : `DAG_LP_BIT` (whether any `LevelParam` occurs in the subtree)
     bit   5     : `DAG_SHARED_BIT` (in-degree != 1 from refcount prescan)
     bits  6..7  : `sub` (binder style 0..3 for LAM/FORALL; level-count code
-                  0, 1, or 2=many for CONST)
+                  0, 1, or 3=many for CONST)
     bits  8..31 : `loose_bvar_range` (exact, clamped at `DAG_LBR_MAX`)
 
   Word 1 (`a`), Word 2 (`b`):
@@ -18,7 +18,7 @@ Each parsed expression occupies 3 x u32 (12 bytes) in a contiguous raw C array
     DAG_CONST  : a = name_idx (into `names`);
                  sub=0: no levels
                  sub=1: b = l0_idx
-                 sub=2: b = start in `level_ids` (length-prefixed:
+                 sub=3: b = start in `level_ids` (length-prefixed:
                         `level_ids[b] = count`, followed by `count` level ids)
     DAG_APP    : a = fn_id, b = arg_id
     DAG_LAM    : a = type_id, b = body_id (binder name dropped)

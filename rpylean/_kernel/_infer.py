@@ -150,7 +150,7 @@ class _InferMixin(object):
         arena.leaf_checked[j] = _u32(self.check_gen)
         return fv
 
-    def _top_fvar(self, idx, fun_expr, domain):
+    def _top_fvar(self, idx, domain):
         """Canonical free variable for top-level telescope position ``idx``
         with domain handle ``domain``. Reused across declarations in the same
         warm epoch so shared file-level `variable` prefixes share their
@@ -162,15 +162,7 @@ class _InferMixin(object):
                 self.arena.leaf_checked[leaf_index(fv)] = _u32(self.check_gen)
                 return fv
         arena = self.arena
-        if not arena.record_nodes:
-            fv = arena._new_anon_fvar_leaf()
-        else:
-            binder = fun_expr.get_binder()
-            own = binder.fvar()
-            if arena.has_fvar_leaf(own):
-                fv = arena._new_fvar_leaf(FVar(binder))
-            else:
-                fv = arena._new_fvar_leaf(own)
+        fv = arena._new_anon_fvar_leaf()
         j = leaf_index(fv)
         arena.leaf_infer[j] = _u32(domain)
         arena.leaf_checked[j] = _u32(self.check_gen)

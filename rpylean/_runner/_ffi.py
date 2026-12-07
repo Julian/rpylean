@@ -7,6 +7,7 @@ from time import time
 
 from rpylean._rlib import rgcstats
 from rpylean.environment import Environment, Resolver, using_resolver
+from rpylean.exporter import collect_expr_deps
 from rpylean.ffi import FFI, read_constant_info, read_name
 from rpylean.objects import (
     DeclKindWalker,
@@ -158,84 +159,31 @@ def _enqueue_name(name, queue, seen):
         queue.append(name)
 
 
-class _ExportExprDepCollector(ExprWalker):
-    _attrs_ = ['queue', 'seen', 'lit_flags', 'stack']
+class _DeclDepEnqueuer(DeclKindWalker):
+    _attrs_ = ['queue', 'seen', 'lit_flags']
 
     def __init__(self, queue, seen, lit_flags):
         self.queue = queue
         self.seen = seen
         self.lit_flags = lit_flags
-        self.stack = []
-
-    def collect(self, expr):
-        visited = expr_id_dict()
-        stack = self.stack
-        stack.append(expr)
-        while stack:
-            cur = stack.pop()
-            if cur in visited:
-                continue
-            visited[cur] = True
-            cur.accept(self)
-
-    def visit_const(self, expr):
-        _enqueue_name(expr.name, self.queue, self.seen)
-
-    def visit_app(self, expr):
-        self.stack.append(expr.arg)
-        self.stack.append(expr.fn)
-
-    def visit_fun(self, expr):
-        self.stack.append(expr.body)
-        self.stack.append(expr.type)
-
-    def visit_let(self, expr):
-        self.stack.append(expr.body)
-        self.stack.append(expr.value)
-        self.stack.append(expr.type)
-
-    def visit_proj(self, expr):
-        _enqueue_name(expr.struct_name, self.queue, self.seen)
-        self.stack.append(expr.struct_expr)
-
-    def visit_lit_nat(self, expr):
-        self.lit_flags[0] = True
-        _enqueue_name(_NAT_NAME, self.queue, self.seen)
-
-    def visit_lit_str(self, expr):
-        self.lit_flags[1] = True
-        _enqueue_name(_STRING_NAME, self.queue, self.seen)
-        _enqueue_name(_STRING_OF_LIST_NAME, self.queue, self.seen)
-        _enqueue_name(_LIST_NAME, self.queue, self.seen)
-        _enqueue_name(_CHAR_NAME, self.queue, self.seen)
-        _enqueue_name(_CHAR_OF_NAT_NAME, self.queue, self.seen)
-
-
-class _DeclDepEnqueuer(DeclKindWalker):
-    _attrs_ = ['queue', 'seen', 'expr_collector']
-
-    def __init__(self, queue, seen, lit_flags):
-        self.queue = queue
-        self.seen = seen
-        self.expr_collector = _ExportExprDepCollector(queue, seen, lit_flags)
 
     def enqueue(self, decl):
-        self.expr_collector.collect(decl.type)
+        collect_expr_deps(decl.type, self.queue, self.seen, self.lit_flags)
         decl.kind.accept(self)
 
     def visit_definition(self, kind):
-        self.expr_collector.collect(kind.value)
+        collect_expr_deps(kind.value, self.queue, self.seen, self.lit_flags)
         if kind.all is not None:
             for n in kind.all:
                 _enqueue_name(n, self.queue, self.seen)
 
     def visit_theorem(self, kind):
         if kind.value is not None:
-            self.expr_collector.collect(kind.value)
+            collect_expr_deps(kind.value, self.queue, self.seen, self.lit_flags)
 
     def visit_opaque(self, kind):
         if kind.value is not None:
-            self.expr_collector.collect(kind.value)
+            collect_expr_deps(kind.value, self.queue, self.seen, self.lit_flags)
 
     def visit_inductive(self, kind):
         for n in kind.all:
@@ -257,7 +205,7 @@ class _DeclDepEnqueuer(DeclKindWalker):
             _enqueue_name(n, self.queue, self.seen)
         for rule in kind.rules:
             _enqueue_name(rule.ctor_name, self.queue, self.seen)
-            self.expr_collector.collect(rule.rhs)
+            collect_expr_deps(rule.rhs, self.queue, self.seen, self.lit_flags)
 
 
 def _load_export_closure(ffi_obj, env_obj, exporter, root_names):

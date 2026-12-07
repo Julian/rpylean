@@ -630,7 +630,7 @@ class _WhnfMixin(object):
                     arena = self.arena
                     pidx = _s32(nodes[cbase + 2])
                     ppairs = dag.proj_pairs
-                    sname = dag.names[_s32(ppairs[pidx << 1])]
+                    sname = dag.get_name(_s32(ppairs[pidx << 1]))
                     fidx = _s32(ppairs[(pidx << 1) + 1])
                     name_id = arena._name_index(sname)
                     proj_packed = arena._proj_pack(name_id, fidx)

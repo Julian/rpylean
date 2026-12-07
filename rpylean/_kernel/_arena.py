@@ -30,6 +30,7 @@ from rpylean.objects import (
 )
 
 from rpylean._kernel._import import _ImportMixin
+from rpylean._kernel._import_dag import _ImportDagMixin
 from rpylean._kernel._ll import (
     F_A,
     F_B,
@@ -122,40 +123,46 @@ class ExprArena(object):
     """
 
     _attrs_ = [
+        # Core arena records & hash-consing tables (ExprArena)
         'recs', 'memos', 'nrecs', 'cap',
         'app_table', 'app_mask', 'napps', '_app_limit', 'app_wide', 'app_wide_mask',
         'table', 'tmask', 'nother', '_other_limit',
         'call_slot', '_call_epoch',
         '_spine_buf', '_spine_cap', '_spine_top',
-        '_subst_stack', '_subst_cap', '_subst_top',
         'leaves', 'leaf_decl', 'leaf_meta', 'leaf_whnf', 'leaf_infer',
         'leaf_checked', 'leaf_delta', 'leaf_delta_body',
         'leaf_next', 'leaf_eqv', 'leaf_head_kind', 'leaf_prop_mask',
         'nleaves', 'leaf_cap',
         'infos', 'ninfos', 'names', 'nnames', '_name_ids', '_proj_overflow',
         '_bvar_arr', '_bvar_max', '_bvar_leaves', '_fvar_uid', '_content_head',
-        '_arena_gen', '_import_spine', '_import_spine_len',
+        '_arena_gen', '_freed', 'initial_cap',
+        # Substitution & binder shifting (_SubstMixin)
+        '_subst_stack', '_subst_cap', '_subst_top',
+        '_inst_memo', '_shift_memo', '_bind_memo', '_multi_memo',
+        '_call_memo', '_bind_lo', '_bind_span', '_inst_all_closed',
+        # Pattern equality matching (_PatEqMixin)
+        '_pe_params', '_pe_clevels',
+        # AST import/export & COW caches (_ImportMixin)
+        '_import_spine', '_import_spine_len',
         '_fvar_buf', '_fvar_buf_cap', '_fvar_nf',
         '_fvar_gens', '_fvar_gens_len', '_fvar_base_gen',
         '_cs_gens', '_cs_gens_len', '_cs_base_gen',
         '_cs_params', '_cs_clevels', '_cs_has_lp', '_cs_lgen',
         '_cs_base', '_cs_m',
-        '_pe_params', '_pe_clevels',
         '_lgen1_p', '_lgen1_l', '_lgen1_g', '_lgen1_dirty',
         '_lgen2_p0', '_lgen2_p1', '_lgen2_l0', '_lgen2_l1', '_lgen2_g', '_lgen2_dirty',
         '_lgenN_p', '_lgenN_l', '_lgenN_g', '_lgenN_dirty',
         'rec_node', '_rec_node_dirty', 'nodes', 'record_nodes',
-        '_inst_memo', '_shift_memo', '_bind_memo', '_multi_memo',
-        '_call_memo', '_bind_lo', '_bind_span', '_inst_all_closed',
         '_cow_mode', '_cow_p',
+        # Direct FlatDAG import caches & spine (_ImportDagMixin)
         '_dag_p', '_dag_t',
         '_dag_spine', '_dag_spine_cap', '_dag_spine_len',
-        '_freed', 'initial_cap',
     ]
 
     import_from_mixin(_SubstMixin)
     import_from_mixin(_PatEqMixin)
     import_from_mixin(_ImportMixin)
+    import_from_mixin(_ImportDagMixin)
 
     def __init__(self, capacity=1 << 14, cow_mode=False):
         cap = 1

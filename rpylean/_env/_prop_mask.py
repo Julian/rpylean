@@ -242,7 +242,7 @@ def _pm_const_tail_safe(const_name, nargs, declarations, depth,
             vnargs += 1
         if (_s32(nodes[vhead_id * 3]) & DAG_TAG_MASK) == DAG_CONST:
             return _pm_const_tail_safe(
-                dag.names[_s32(nodes[vhead_id * 3 + 1])],
+                dag.get_name(_s32(nodes[vhead_id * 3 + 1])),
                 vnargs + (nargs - m), declarations, depth - 1, False, dag,
             )
         if (allow_set_alias and nargs == m and vtag == DAG_FORALL
@@ -362,7 +362,7 @@ def _pm_tail_has_no_prop_args_dag(cur_id, declarations, depth, dag):
     if htag != DAG_CONST:
         return False
     return _pm_const_tail_safe(
-        dag.names[_s32(nodes[head_id * 3 + 1])],
+        dag.get_name(_s32(nodes[head_id * 3 + 1])),
         nargs, declarations, depth, True, dag,
     )
 
@@ -428,7 +428,7 @@ def _init_prop_mask_dag(decl, declarations, dag):
                     ok = False
                     break
             elif htag == DAG_CONST:
-                hname = dag.names[_s32(nodes[head_id * 3 + 1])]
+                hname = dag.get_name(_s32(nodes[head_id * 3 + 1]))
                 hd = find_decl(declarations, hname)
                 if hd is None:
                     ok = False

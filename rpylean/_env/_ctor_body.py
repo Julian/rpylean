@@ -215,7 +215,7 @@ def _init_simple_proj(kind, dag=None):
                     if 0 <= bid < m:
                         v = (1 << 30) | (fidx << 20) | (m << 10) | bid
                         c.simple_proj = v
-                        c.simple_proj_name = dag.names[_s32(ppairs[pidx << 1])]
+                        c.simple_proj_name = dag.get_name(_s32(ppairs[pidx << 1]))
                         return v
         c.simple_proj = -1
         return -1
@@ -409,7 +409,7 @@ def _peel_proj_chain_dag(dag, nid, declarations, allow_eta_short, max_depth):
         ctag = _s32(nodes[cbase]) & DAG_TAG_MASK
         if ctag == DAG_PROJ:
             pidx = _s32(nodes[cbase + 2])
-            names_rev.append(dag.names[_s32(ppairs[pidx << 1])])
+            names_rev.append(dag.get_name(_s32(ppairs[pidx << 1])))
             indices_rev.append(_s32(ppairs[(pidx << 1) + 1]))
             cur = _s32(nodes[cbase + 1])
             continue
@@ -422,7 +422,7 @@ def _peel_proj_chain_dag(dag, nid, declarations, allow_eta_short, max_depth):
             nhdr = _s32(nodes[node * 3])
             if (nhdr & DAG_TAG_MASK) != DAG_CONST:
                 break
-            g_decl = find_decl(declarations, dag.names[_s32(nodes[node * 3 + 1])])
+            g_decl = find_decl(declarations, dag.get_name(_s32(nodes[node * 3 + 1])))
             if g_decl is None or _dag_const_nlevels(dag, node, nhdr) != len(g_decl.levels):
                 break
             mg, bg, sname, fidx = _match_proj_wrapper(g_decl, dag)
@@ -443,7 +443,7 @@ def _peel_proj_chain_dag(dag, nid, declarations, allow_eta_short, max_depth):
                 inhdr = _s32(nodes[in_node * 3])
                 if (inhdr & DAG_TAG_MASK) != DAG_CONST:
                     break
-                h_decl = find_decl(declarations, dag.names[_s32(nodes[in_node * 3 + 1])])
+                h_decl = find_decl(declarations, dag.get_name(_s32(nodes[in_node * 3 + 1])))
                 if (h_decl is None
                         or _dag_const_nlevels(dag, in_node, inhdr) != len(h_decl.levels)):
                     break
@@ -883,7 +883,7 @@ class _CtorBody(object):
             nhdr = _s32(nodes[node * 3])
             if (nhdr & DAG_TAG_MASK) != DAG_CONST:
                 break
-            c2_decl = find_decl(decls, dag.names[_s32(nodes[node * 3 + 1])])
+            c2_decl = find_decl(decls, dag.get_name(_s32(nodes[node * 3 + 1])))
             if c2_decl is None or _dag_const_nlevels(dag, node, nhdr) != len(c2_decl.levels):
                 break
             c2_kind = c2_decl.kind
@@ -1511,7 +1511,7 @@ def init_ctor_body(kind, declarations, max_depth=6, dag=None):
         if (nhdr & DAG_TAG_MASK) != DAG_CONST:
             cache.ctor_body = _NO_CTOR_BODY
             return _NO_CTOR_BODY
-        target_decl = find_decl(declarations, dag.names[_s32(nodes[node_id * 3 + 1])])
+        target_decl = find_decl(declarations, dag.get_name(_s32(nodes[node_id * 3 + 1])))
         if target_decl is None:
             cache.ctor_body = _NO_CTOR_BODY
             return _NO_CTOR_BODY

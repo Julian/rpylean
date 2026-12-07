@@ -163,13 +163,27 @@ def test_layer_boundaries():
     allowed_deps = {
         "_rlib": set(["_rlib"]),
         "_objects": set(["_rlib", "_objects"]),
+        "objects": set(["_objects"]),
         "_display": set(["_rlib", "_display", "objects"]),
         "_env": set(["_rlib", "_env", "objects", "exceptions"]),
         "_scalar": set(["_rlib", "_scalar", "_env", "_objects", "objects"]),
         "_kernel": set(["_rlib", "_kernel", "_env", "_scalar", "_objects", "objects", "exceptions"]),
+        "kernel": set(["_kernel"]),
         "_parser": set(["_rlib", "_parser", "objects", "exceptions"]),
         "ffi": set(["_rlib", "ffi", "objects"]),
         "exporter": set(["_rlib", "objects", "__version__"]),
+        "environment": set([
+            "_rlib", "_display", "_env", "_scalar", "objects",
+            "exceptions", "exporter", "kernel",
+        ]),
+        "_runner": set([
+            "_rlib", "_display", "_runner", "objects", "exceptions",
+            "environment", "exporter", "ffi", "kernel", "parser",
+        ]),
+        "cli": set([
+            "_rlib", "_display", "_runner", "objects", "exceptions",
+            "environment", "exporter", "ffi", "parser", "repl", "__version__",
+        ]),
     }
     forbidden_deps = {
         "parser": set(["_display", "_kernel", "_scalar", "_runner", "cli", "repl"]),

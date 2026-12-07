@@ -674,100 +674,6 @@ class KernelChecker(object):
         """Type-check ``decl``; returns a `CheckError` or ``None``."""
         return check_declaration(decl, self)
 
-    def _check_value_joint_ast(self, type, value, prop):
-        """Jointly check a leading `ForAll` / `Lambda` telescope directly
-        on the raw AST: imports binder domains, codomain, and proof body with
-        canonical `_top_fvar` handles substituted inline (eliminating both
-        throwaway `BVar`-bearing records and `instantiate_multi_rev`).
-
-        Returns True when accepted, False to fall back to the general path for
-        diagnostics (top-level NotASort / NotAProp / TypeMismatch)."""
-        arena = self.arena
-        levels = []
-        fvars = arena._fvar_buf
-        nf = 0
-        tcur = type
-        vcur = value
-        try:
-            while isinstance(tcur, ForAll) and isinstance(vcur, Lambda):
-                t_dom_ast = tcur.type
-                v_dom_ast = vcur.type
-                if t_dom_ast is v_dom_ast:
-                    if nf == 0 or t_dom_ast.loose_bvar_range() == 0:
-                        dom = arena.import_expr(t_dom_ast)
-                    elif isinstance(t_dom_ast, BVar):
-                        bid = t_dom_ast.id
-                        dom = (
-                            _s32(fvars[nf - 1 - bid])
-                            if bid < nf
-                            else arena.bvar(bid - nf)
-                        )
-                    else:
-                        dom = arena.import_expr_fvars_buf(
-                            t_dom_ast, nf, _next_cache_gen(),
-                        )
-                        if arena._fvar_base_gen != 0:
-                            arena.clear_fvar_gens()
-                else:
-                    if nf == 0:
-                        dom = arena.import_expr(t_dom_ast)
-                        vdom = arena.import_expr(v_dom_ast)
-                    else:
-                        fg = _next_cache_gen()
-                        dom = arena.import_expr_fvars_buf(t_dom_ast, nf, fg)
-                        vdom = arena.import_expr_fvars_buf(v_dom_ast, nf, fg)
-                        if arena._fvar_base_gen != 0:
-                            arena.clear_fvar_gens()
-                    if vdom != dom:
-                        break
-                levels.append(self._ensure_sort(dom, True))
-                tnxt = tcur.body
-                vnxt = vcur.body
-                if (tnxt.loose_bvar_range() == 0
-                        and vnxt.loose_bvar_range() == 0):
-                    nf = 0
-                else:
-                    if nf >= arena._fvar_buf_cap:
-                        fvars = arena._grow_fvar_buf(nf + 1)
-                    fvars[nf] = _u32(self._top_fvar(nf, vcur, dom))
-                    nf += 1
-                tcur = tnxt
-                vcur = vnxt
-            if len(levels) == 0:
-                return False
-            fgen = 0
-            if nf > 0 and (
-                    tcur.loose_bvar_range() > 0 or vcur.loose_bvar_range() > 0):
-                fgen = _next_cache_gen()
-            if nf > 0 and tcur.loose_bvar_range() > 0:
-                tcur_h = arena.import_expr_fvars_buf(tcur, nf, fgen)
-                if arena._cow_mode:
-                    if arena._fvar_base_gen != 0 or arena._fvar_gens_len > 0:
-                        arena.clear_fvar_gens()
-                    fgen = _next_cache_gen()
-            else:
-                tcur_h = arena.import_expr(tcur)
-            t_ty = self.infer(tcur_h, True)
-            t_sort = arena.sort_leaf(self.whnf(t_ty))
-            if t_sort is None:
-                return False
-            level = t_sort.level
-            i = len(levels) - 1
-            while i >= 0:
-                level = levels[i].imax(level)
-                i -= 1
-            if prop and not level.eq(LEVEL_ZERO):
-                return False
-            if nf > 0 and vcur.loose_bvar_range() > 0:
-                vcur_h = arena.import_expr_fvars_buf(vcur, nf, fgen)
-            else:
-                vcur_h = arena.import_expr(vcur)
-        finally:
-            if arena._fvar_base_gen != 0 or arena._fvar_gens_len > 0:
-                arena.clear_fvar_gens()
-        val_ty = self.infer_expected(vcur_h, tcur_h)
-        return self.def_eq(tcur_h, val_ty)
-
     def check_value(self, type, value, prop):
         """
         Check a definition-like declaration: ``type`` must be a sort (a
@@ -778,15 +684,6 @@ class KernelChecker(object):
         arena = self.arena
         if value.loose_bvar_range() > 0:
             raise LooseBoundVariable(value.loose_bvar_range() - 1)
-        if (not self.def_eq_hooked
-                and isinstance(type, ForAll)
-                and isinstance(value, Lambda)
-                and type.loose_bvar_range() == 0
-                and not type.has_fvar()
-                and not value.has_fvar()
-                and arena.nrecs - self._decl_start_recs < _OPEN_RECORDS):
-            if self._check_value_joint_ast(type, value, prop):
-                return None
         ty = arena.import_expr(type)
         val = arena.import_expr(value)
         ty_ty = self.infer(ty, True)
@@ -868,7 +765,7 @@ class KernelChecker(object):
                 else:
                     if nf >= arena._fvar_buf_cap:
                         fvars = arena._grow_fvar_buf(nf + 1)
-                    fvars[nf] = _u32(self._top_fvar(nf, None, dom))
+                    fvars[nf] = _u32(self._top_fvar(nf, dom))
                     nf += 1
                 tcur_id = tnxt_id
                 vcur_id = vnxt_id
