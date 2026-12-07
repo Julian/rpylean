@@ -151,6 +151,7 @@ class KernelChecker(object):
         '_warm_max_index', '_warm_levels', '_warm_safe_cohort',
         '_can_perm', '_saw_nonperm',
         '_proj_field_cache', '_proj_fidxs', '_proj_fidx_top', '_proj_popped',
+        '_proj_raw_id',
         'h_prop', 'h_true', 'h_false', 'h_nat', 'h_nat_zero', 'h_string',
     ]
     _immutable_fields_ = [
@@ -186,6 +187,7 @@ class KernelChecker(object):
         self._proj_fidxs = fidxs
         self._proj_fidx_top = 0
         self._proj_popped = 0
+        self._proj_raw_id = -1
         #: (binder record, domain) -> the free-variable leaf opening it
         self._fvars = IntMap(1 << 8, keep_cap=1 << 13)
         #: (top-level telescope idx + 1, domain) -> canonical FVar leaf

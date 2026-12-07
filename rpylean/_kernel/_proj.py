@@ -83,7 +83,7 @@ class _ProjMixin(object):
             i += 1
         return res
 
-    def _eval_cb_let_vals(self, const, decl, let_vals, need_mask, base, nlets, m):
+    def _eval_cb_let_vals(self, const, decl, cb, need_mask, base, nlets, m):
         arena = self.arena
         if need_mask == 0:
             li = 0
@@ -91,13 +91,20 @@ class _ProjMixin(object):
                 arena._spine_buf[base + li] = _u32(self.h_prop)
                 li += 1
             return
+        let_vals = cb.let_vals
+        assert let_vals is not None
+        let_val_ids = cb.let_val_ids
+        dag = self.env.dag
         li = 0
         while li < nlets:
             if (need_mask & (1 << li)) == 0:
                 arena._spine_buf[base + nlets - 1 - li] = _u32(self.h_prop)
                 li += 1
                 continue
-            vh = arena.import_const_expr(const, decl, let_vals[li])
+            if let_val_ids is not None and dag is not None:
+                vh = arena.import_const_dag(const, decl, dag, let_val_ids[li])
+            else:
+                vh = arena.import_const_expr(const, decl, let_vals[li])
             cnt = li + m
             if cnt > 0 and arena.loose_bvar_range(vh) > 0:
                 if cnt == 1:
@@ -119,7 +126,12 @@ class _ProjMixin(object):
             fh = self._proj_field_cache.get(key, 0)
             if 0 < fh < _LEAF_INFER_SEEN:
                 return fh
-        fh = self.arena.import_const_expr(const, decl, raw_field)
+        raw_id = self._proj_raw_id
+        dag = self.env.dag
+        if raw_id >= 0 and dag is not None:
+            fh = self.arena.import_const_dag(const, decl, dag, raw_id)
+        else:
+            fh = self.arena.import_const_expr(const, decl, raw_field)
         if key != 0:
             self._proj_field_cache.set(key, fh)
         return fh
@@ -164,20 +176,33 @@ class _ProjMixin(object):
                 if 0 <= bid < m:
                     return arena.spine_arg(arg_base + bid)
             if m > 0 and raw_field.loose_bvar_range() > 0:
+                raw_id = self._proj_raw_id
+                dag = self.env.dag
                 key = self._pack_proj_cache_key(j, popped, fidxs, ptop)
                 if key != 0:
                     fh = self._proj_field_cache.get(key, 0)
                     if fh == 0:
                         self._proj_field_cache.set(key, _LEAF_INFER_SEEN)
+                        if raw_id >= 0 and dag is not None:
+                            return arena.import_const_dag_subst_buf(
+                                const, decl, dag, raw_id, arg_base, m,
+                            )
                         return arena.import_const_subst_buf(
                             const, decl, raw_field, arg_base, m,
                         )
                     if fh == _LEAF_INFER_SEEN:
-                        fh = arena.import_const_expr(const, decl, raw_field)
+                        if raw_id >= 0 and dag is not None:
+                            fh = arena.import_const_dag(const, decl, dag, raw_id)
+                        else:
+                            fh = arena.import_const_expr(const, decl, raw_field)
                         self._proj_field_cache.set(key, fh)
                     if m == 1:
                         return arena.instantiate(fh, arena.spine_arg(arg_base), 0)
                     return arena.instantiate_multi_buf(fh, arg_base, m, 0)
+                if raw_id >= 0 and dag is not None:
+                    return arena.import_const_dag_subst_buf(
+                        const, decl, dag, raw_id, arg_base, m,
+                    )
                 return arena.import_const_subst_buf(
                     const, decl, raw_field, arg_base, m,
                 )
@@ -212,7 +237,7 @@ class _ProjMixin(object):
         arena._spine_top = smark + total
         try:
             self._eval_cb_let_vals(
-                const, decl, let_vals, need_mask, smark, nlets, m,
+                const, decl, cb, need_mask, smark, nlets, m,
             )
             fh = self._import_proj_field(
                 j, popped, fidxs, ptop, const, decl, raw_field,
@@ -329,6 +354,8 @@ class _ProjMixin(object):
             return 0
         m = cb.m
         raw = cb.args[idx]
+        arg_ids = cb.arg_ids
+        raw_id = arg_ids[idx] if arg_ids is not None else -1
         let_vals = cb.let_vals
         if let_vals is None and ptop == pbase + 1:
             rule = cb.proj_field_rule(fidx, self.declarations, dag=self.env.dag)
@@ -339,6 +366,7 @@ class _ProjMixin(object):
                     rule.struct_names, rule.field_indices,
                 )
             self._proj_popped = 1
+            self._proj_raw_id = raw_id
             return self._eval_raw_field(
                 j, const, decl, cb, raw, arg_base, (idx << 32) | (ptop << 8),
             )
@@ -356,12 +384,13 @@ class _ProjMixin(object):
                 self._proj_popped = popped
                 return self.arena.spine_arg(arg_base + peel.bvar_id)
             cur_nlets = peel.cur_nlets
+            raw_field_id = peel.raw_field_id
             extra = popped - 1
         else:
             cur_nlets = 0 if let_vals is None else len(let_vals)
-            raw_field, cur_nlets, extra = cb._peel_ast_expr(
+            raw_field, raw_field_id, cur_nlets, extra = cb._peel_ast_expr(
                 raw, cur_nlets, fidxs, pbase, ptop - 1, self.declarations,
-                6, self.env.dag,
+                6, self.env.dag, raw_id,
             )
             popped = 1 + extra
         if extra == 0 and let_vals is None:
@@ -373,6 +402,7 @@ class _ProjMixin(object):
                     rule.struct_names, rule.field_indices,
                 )
         self._proj_popped = popped
+        self._proj_raw_id = raw_field_id
         return self._eval_raw_field(
             j, const, decl, cb, raw_field, arg_base,
             (idx << 32) | (ptop << 8) | (cur_nlets & 0xFF),
@@ -408,6 +438,7 @@ class _ProjMixin(object):
                 self._proj_popped = popped
                 if peel.bvar_id >= 0 and peel.bvar_id < m:
                     return arena.spine_arg(arg_base + peel.bvar_id)
+                self._proj_raw_id = peel.raw_field_id
                 return self._eval_raw_field(
                     j, const, decl, cb, raw_field, arg_base,
                     (peel.arg_idx << 32) | (ptop << 8) | (peel.cur_nlets & 0xFF),
@@ -423,14 +454,17 @@ class _ProjMixin(object):
             if ibid >= 0:
                 arg_idx = inner_m - 1 - ibid
                 raw = cb.args[arg_idx]
+                arg_ids = cb.arg_ids
+                raw_id = arg_ids[arg_idx] if arg_ids is not None else -1
                 let_vals = cb.let_vals
                 cur_nlets = 0 if let_vals is None else len(let_vals)
-                raw_field, cur_nlets, extra = cb._peel_ast_expr(
+                raw_field, raw_field_id, cur_nlets, extra = cb._peel_ast_expr(
                     raw, cur_nlets, fidxs, pbase, ptop - ipop, decls,
-                    6, self.env.dag,
+                    6, self.env.dag, raw_id,
                 )
                 popped = ipop + extra
                 self._proj_popped = popped
+                self._proj_raw_id = raw_field_id
                 return self._eval_raw_field(
                     j, const, decl, cb, raw_field, arg_base,
                     (arg_idx << 32) | (ptop << 8) | (cur_nlets & 0xFF),
@@ -444,10 +478,16 @@ class _ProjMixin(object):
                 return 0
         dkey = ((j + 1) << 28) | 1023
         inner_head = self._proj_field_cache.get(dkey, 0)
+        dag = self.env.dag
         if inner_head == 0:
-            del_const = cb.delegate_const
-            assert del_const is not None
-            inner_head = arena.import_const_expr(const, decl, del_const)
+            if cb.delegate_const_id >= 0 and dag is not None:
+                inner_head = arena.import_const_dag(
+                    const, decl, dag, cb.delegate_const_id,
+                )
+            else:
+                del_const = cb.delegate_const
+                assert del_const is not None
+                inner_head = arena.import_const_expr(const, decl, del_const)
             self._proj_field_cache.set(dkey, inner_head)
         inner_j = leaf_index(inner_head)
         inner_const = arena.leaves[inner_j]
@@ -478,7 +518,7 @@ class _ProjMixin(object):
                     k += 1
                 arena._spine_top = env_base + env_total
                 self._eval_cb_let_vals(
-                    const, decl, let_vals, need_mask, env_base, nlets, m,
+                    const, decl, cb, need_mask, env_base, nlets, m,
                 )
             imark = arena._spine_top
             arena.ensure_spine_room(inner_m)
@@ -489,12 +529,14 @@ class _ProjMixin(object):
                 k += 1
             arena._spine_top = imark + inner_m
             args = cb.args
+            arg_ids = cb.arg_ids
             bid = 0
             while bid < inner_m:
                 if inner_mask >= 0 and (inner_mask & (1 << bid)) == 0:
                     bid += 1
                     continue
-                arg_ast = args[inner_m - 1 - bid]
+                aidx = inner_m - 1 - bid
+                arg_ast = args[aidx]
                 if isinstance(arg_ast, BVar):
                     obid = arg_ast.id
                     if 0 <= obid < env_total:
@@ -506,8 +548,19 @@ class _ProjMixin(object):
                         akey = ((j + 1) << 28) | bid
                         ah = self._proj_field_cache.get(akey, 0)
                         if ah == 0:
-                            ah = arena.import_const_expr(const, decl, arg_ast)
+                            if arg_ids is not None and dag is not None:
+                                ah = arena.import_const_dag(
+                                    const, decl, dag, arg_ids[aidx],
+                                )
+                            else:
+                                ah = arena.import_const_expr(
+                                    const, decl, arg_ast,
+                                )
                             self._proj_field_cache.set(akey, ah)
+                    elif arg_ids is not None and dag is not None:
+                        ah = arena.import_const_dag(
+                            const, decl, dag, arg_ids[aidx],
+                        )
                     else:
                         ah = arena.import_const_expr(const, decl, arg_ast)
                     if env_total > 0 and arena.loose_bvar_range(ah) > 0:

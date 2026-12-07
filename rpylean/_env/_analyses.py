@@ -1201,13 +1201,19 @@ class _PeelResult(object):
     """Cached static result of peeling a projection chain `(f0, f1, ...)` on a
     `_CtorBody` (direct or delegating)."""
 
-    _attrs_ = ['raw_field', 'cur_nlets', 'popped', 'bvar_id', 'arg_idx', 'inner_mask']
+    _attrs_ = [
+        'raw_field', 'raw_field_id', 'cur_nlets', 'popped',
+        'bvar_id', 'arg_idx', 'inner_mask',
+    ]
     _immutable_fields_ = [
-        'raw_field', 'cur_nlets', 'popped', 'bvar_id', 'arg_idx', 'inner_mask',
+        'raw_field', 'raw_field_id', 'cur_nlets', 'popped',
+        'bvar_id', 'arg_idx', 'inner_mask',
     ]
 
-    def __init__(self, raw_field, cur_nlets, popped, bvar_id, arg_idx, inner_mask):
+    def __init__(self, raw_field, cur_nlets, popped, bvar_id, arg_idx, inner_mask,
+                 raw_field_id=-1):
         self.raw_field = raw_field
+        self.raw_field_id = raw_field_id
         self.cur_nlets = cur_nlets
         self.popped = popped
         self.bvar_id = bvar_id
@@ -1215,7 +1221,7 @@ class _PeelResult(object):
         self.inner_mask = inner_mask
 
 
-_NO_PEEL = _PeelResult(None, 0, 0, -1, -1, -2)
+_NO_PEEL = _PeelResult(None, 0, 0, -1, -1, -2, -1)
 
 
 @always_inline
@@ -1252,6 +1258,15 @@ def _app_nth_from_right(expr, steps):
     return cur_app.arg
 
 
+def _dag_app_nth_from_right(dag, nid, steps):
+    nodes = dag.nodes
+    cur = nid
+    while steps > 0:
+        cur = _s32(nodes[cur * 3 + 1])
+        steps -= 1
+    return _s32(nodes[cur * 3 + 2])
+
+
 def _expand_let_mask(em, cur_nlets, let_masks):
     rm = em >> cur_nlets
     b = 0
@@ -1275,15 +1290,17 @@ class _CtorBody(object):
     _attrs_ = [
         'm', 'num_params', 'let_vals', 'args', 'uses_lets',
         'delegate_const', 'delegate_decl', 'field_masks', 'proj_rules',
-        'peel_cache',
+        'peel_cache', 'let_val_ids', 'arg_ids', 'delegate_const_id',
     ]
     _immutable_fields_ = [
         'm', 'num_params', 'let_vals', 'args', 'uses_lets',
-        'delegate_const', 'delegate_decl',
+        'delegate_const', 'delegate_decl', 'let_val_ids', 'arg_ids',
+        'delegate_const_id',
     ]
 
     def __init__(self, m, num_params, let_vals, args, uses_lets,
-                 delegate_const=None, delegate_decl=None):
+                 delegate_const=None, delegate_decl=None,
+                 let_val_ids=None, arg_ids=None, delegate_const_id=-1):
         self.m = m
         self.num_params = num_params
         self.let_vals = let_vals
@@ -1291,6 +1308,9 @@ class _CtorBody(object):
         self.uses_lets = uses_lets
         self.delegate_const = delegate_const
         self.delegate_decl = delegate_decl
+        self.let_val_ids = let_val_ids
+        self.arg_ids = arg_ids
+        self.delegate_const_id = delegate_const_id
         self.field_masks = None
         self.proj_rules = None
         self.peel_cache = None
@@ -1451,16 +1471,17 @@ class _CtorBody(object):
             return -1
         return self._resolve_let_bvar(self.args[inner_cb.m - 1 - ibid])
 
-    def _peel_ast_expr(self, expr, cur_nlets, fidxs, pbase, rem, decls, depth=6, dag=None):
+    def _peel_ast_expr(self, expr, cur_nlets, fidxs, pbase, rem, decls, depth=6, dag=None, expr_id=-1):
         """Follow ``let_vals`` bindings and pending outer projection indices
         `fidxs[pbase .. rem)` on an AST expression ``expr`` in this
         `_CtorBody`'s scope (with ``cur_nlets`` active lets below ``self.m``
         lambda arguments).
 
-        Returns ``(expr, cur_nlets, popped_extra)`` where ``popped_extra`` is
-        the number of additional projection layers consumed beyond the
-        innermost one (``0 <= popped_extra <= rem - pbase``)."""
+        Returns ``(expr, expr_id, cur_nlets, popped_extra)`` where
+        ``popped_extra`` is the number of additional projection layers consumed
+        beyond the innermost one (``0 <= popped_extra <= rem - pbase``)."""
         let_vals = self.let_vals
+        let_val_ids = self.let_val_ids
         popped_extra = 0
         while True:
             while cur_nlets > 0 and isinstance(expr, BVar):
@@ -1469,6 +1490,10 @@ class _CtorBody(object):
                     assert let_vals is not None
                     li = cur_nlets - 1 - bid
                     expr = let_vals[li]
+                    if let_val_ids is not None:
+                        expr_id = let_val_ids[li]
+                    else:
+                        expr_id = -1
                     cur_nlets = li
                 else:
                     break
@@ -1492,7 +1517,10 @@ class _CtorBody(object):
                 idx2 = c2_kind.num_params + fidx2
                 if idx2 >= n_app:
                     break
-                expr = _app_nth_from_right(expr, n_app - 1 - idx2)
+                steps = n_app - 1 - idx2
+                expr = _app_nth_from_right(expr, steps)
+                if expr_id >= 0 and dag is not None:
+                    expr_id = _dag_app_nth_from_right(dag, expr_id, steps)
                 rem -= 1
                 popped_extra += 1
                 continue
@@ -1503,6 +1531,8 @@ class _CtorBody(object):
                     sb = sp & 0x3FF
                     if n_app == sm:
                         expr = _app_nth_from_right(expr, sb)
+                        if expr_id >= 0 and dag is not None:
+                            expr_id = _dag_app_nth_from_right(dag, expr_id, sb)
                         continue
                 c2_c = c2_kind._cache
                 cb2 = c2_c.ctor_body if c2_c is not None else None
@@ -1516,7 +1546,10 @@ class _CtorBody(object):
                         fidxs, pbase, rem, decls, depth - 1, dag,
                     )
                     if bid2 >= 0:
-                        expr = _app_nth_from_right(expr, n_app - m2 + bid2)
+                        steps = n_app - m2 + bid2
+                        expr = _app_nth_from_right(expr, steps)
+                        if expr_id >= 0 and dag is not None:
+                            expr_id = _dag_app_nth_from_right(dag, expr_id, steps)
                         rem -= pop2
                         popped_extra += pop2
                         continue
@@ -1528,12 +1561,15 @@ class _CtorBody(object):
                     nargs2 = len(cb2.args)
                     if nargs2 <= idx2 < nargs2 + (n_app - m2):
                         arg_idx = m2 + (idx2 - nargs2)
-                        expr = _app_nth_from_right(expr, n_app - 1 - arg_idx)
+                        steps = n_app - 1 - arg_idx
+                        expr = _app_nth_from_right(expr, steps)
+                        if expr_id >= 0 and dag is not None:
+                            expr_id = _dag_app_nth_from_right(dag, expr_id, steps)
                         rem -= 1
                         popped_extra += 1
                         continue
             break
-        return expr, cur_nlets, popped_extra
+        return expr, expr_id, cur_nlets, popped_extra
 
     def _peel_bvar_id(self, raw_field, cur_nlets):
         if isinstance(raw_field, BVar):
@@ -1576,7 +1612,7 @@ class _CtorBody(object):
             if ibid < 0:
                 return -1, 0
             arg = self.args[inner_cb.m - 1 - ibid]
-        expr, cur_nlets, extra = self._peel_ast_expr(
+        expr, _, cur_nlets, extra = self._peel_ast_expr(
             arg, nlets, fidxs, pbase, ptop - ipop, decls, depth - 1, dag,
         )
         bid = self._peel_bvar_id(expr, cur_nlets)
@@ -1654,7 +1690,7 @@ class _CtorBody(object):
             idx = self.num_params + fidx
             if idx >= len(self.args):
                 return -2
-            expr, cur_nlets, extra = self._peel_ast_expr(
+            expr, _, cur_nlets, extra = self._peel_ast_expr(
                 self.args[idx], nlets, fidxs, pbase, ptop - 1, decls, depth - 1, dag,
             )
             if extra == 0:
@@ -1665,7 +1701,7 @@ class _CtorBody(object):
             fidxs, pbase, ptop, decls, depth - 1, dag,
         )
         if ibid >= 0:
-            expr, cur_nlets, extra = self._peel_ast_expr(
+            expr, _, cur_nlets, extra = self._peel_ast_expr(
                 self.args[inner_cb.m - 1 - ibid], nlets,
                 fidxs, pbase, ptop - ipop, decls, depth - 1, dag,
             )
@@ -1696,26 +1732,36 @@ class _CtorBody(object):
     def _compute_peel_result(self, fidxs, pbase, ptop, decls, dag=None):
         let_vals = self.let_vals
         nlets = 0 if let_vals is None else len(let_vals)
+        arg_ids = self.arg_ids
         if self.delegate_const is None:
             fidx = fidxs[ptop - 1]
             idx = self.num_params + fidx
             if fidx < 0 or idx >= len(self.args):
                 return _NO_PEEL
-            raw_field, cur_nlets, extra = self._peel_ast_expr(
+            aid = arg_ids[idx] if arg_ids is not None else -1
+            raw_field, raw_field_id, cur_nlets, extra = self._peel_ast_expr(
                 self.args[idx], nlets, fidxs, pbase, ptop - 1, decls, 6, dag,
+                aid,
             )
             bvar_id = self._peel_bvar_id(raw_field, cur_nlets)
-            return _PeelResult(raw_field, cur_nlets, 1 + extra, bvar_id, idx, -2)
+            return _PeelResult(
+                raw_field, cur_nlets, 1 + extra, bvar_id, idx, -2, raw_field_id,
+            )
         inner_cb = self._inner_cb()
         inner_m = inner_cb.m
         ibid, ipop = inner_cb.bvar_field_chain(fidxs, pbase, ptop, decls, 6, dag)
         if ibid >= 0:
             arg_idx = inner_m - 1 - ibid
-            raw_field, cur_nlets, extra = self._peel_ast_expr(
+            aid = arg_ids[arg_idx] if arg_ids is not None else -1
+            raw_field, raw_field_id, cur_nlets, extra = self._peel_ast_expr(
                 self.args[arg_idx], nlets, fidxs, pbase, ptop - ipop, decls, 6, dag,
+                aid,
             )
             bvar_id = self._peel_bvar_id(raw_field, cur_nlets)
-            return _PeelResult(raw_field, cur_nlets, ipop + extra, bvar_id, arg_idx, -2)
+            return _PeelResult(
+                raw_field, cur_nlets, ipop + extra, bvar_id, arg_idx, -2,
+                raw_field_id,
+            )
         inner_mask = inner_cb.field_mask_chain(fidxs, pbase, ptop, decls, 6, dag)
         if inner_mask < 0:
             return _NO_PEEL
@@ -1819,6 +1865,9 @@ def init_ctor_body(kind, declarations, max_depth=6, dag=None):
     leading lambdas (and up to 8 leading lets) to a constructor application
     or to a saturated application of another `_CtorBody` definition."""
     cache = kind._ensure_cache()
+    dag_let_val_ids = None
+    dag_arg_ids = None
+    dag_node_id = -1
     if kind.value is None and kind.value_id >= 0 and dag is not None:
         nodes = dag.nodes
         cur_id = kind.value_id
@@ -1831,15 +1880,19 @@ def init_ctor_body(kind, declarations, max_depth=6, dag=None):
                 cache.ctor_body = _NO_CTOR_BODY
                 return _NO_CTOR_BODY
             pidx = _s32(nodes[cur_id * 3 + 2])
+            if dag_let_val_ids is None:
+                dag_let_val_ids = []
+            dag_let_val_ids.append(_s32(dag.let_pairs[pidx << 1]))
             cur_id = _s32(dag.let_pairs[(pidx << 1) + 1])
         if (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) != DAG_APP:
             cache.ctor_body = _NO_CTOR_BODY
             return _NO_CTOR_BODY
-        n_app = 0
+        dag_rev_arg_ids = []
         node_id = cur_id
         while (_s32(nodes[node_id * 3]) & DAG_TAG_MASK) == DAG_APP:
-            n_app += 1
+            dag_rev_arg_ids.append(_s32(nodes[node_id * 3 + 2]))
             node_id = _s32(nodes[node_id * 3 + 1])
+        n_app = len(dag_rev_arg_ids)
         nhdr = _s32(nodes[node_id * 3])
         if (nhdr & DAG_TAG_MASK) != DAG_CONST:
             cache.ctor_body = _NO_CTOR_BODY
@@ -1875,6 +1928,8 @@ def init_ctor_body(kind, declarations, max_depth=6, dag=None):
         elif not isinstance(target_kind, Constructor):
             cache.ctor_body = _NO_CTOR_BODY
             return _NO_CTOR_BODY
+        dag_arg_ids = [dag_rev_arg_ids[n_app - 1 - i] for i in range(n_app)]
+        dag_node_id = node_id
     target = kind.get_delta_reduce_target(dag)
     if target is None:
         cache.ctor_body = _NO_CTOR_BODY
@@ -1916,7 +1971,10 @@ def init_ctor_body(kind, declarations, max_depth=6, dag=None):
             if let_vals is not None
             else None
         )
-        cb = _CtorBody(m, target_kind.num_params, let_vals, args, uses_lets)
+        cb = _CtorBody(
+            m, target_kind.num_params, let_vals, args, uses_lets,
+            let_val_ids=dag_let_val_ids, arg_ids=dag_arg_ids,
+        )
         cache.ctor_body = cb
         return cb
     if isinstance(target_kind, Definition):
@@ -1938,7 +1996,11 @@ def init_ctor_body(kind, declarations, max_depth=6, dag=None):
                 if let_vals is not None
                 else None
             )
-            cb = _CtorBody(m, 0, let_vals, args, uses_lets, node, target_decl)
+            cb = _CtorBody(
+                m, 0, let_vals, args, uses_lets, node, target_decl,
+                let_val_ids=dag_let_val_ids, arg_ids=dag_arg_ids,
+                delegate_const_id=dag_node_id,
+            )
             cache.ctor_body = cb
             return cb
         tc2 = target_kind._cache
