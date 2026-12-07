@@ -27,6 +27,8 @@ from rpylean.objects import (
     LEVEL_ZERO,
     LitNat,
     LitStr,
+    NAT,
+    STRING,
     Sort,
 )
 
@@ -489,6 +491,17 @@ class _InferMixin(object):
             self._saw_nonperm = True
 
     @dont_inline
+    def _check_lit_leaf(self, j, type_h, const):
+        decl = self._leaf_decl(type_h, const)
+        if decl is None:
+            if self.decl is None:
+                self.arena.leaf_checked[j] = _u32(self.check_gen)
+                self._saw_nonperm = True
+                return
+            decl = get_decl(self.declarations, const.name)
+        self._check_const_leaf(j, const, decl)
+
+    @dont_inline
     def _check_leaf(self, h, t):
         arena = self.arena
         j = leaf_index(h)
@@ -505,8 +518,10 @@ class _InferMixin(object):
                 self._saw_nonperm = True
             else:
                 arena.leaf_checked[j] = _u32(_CHECKED_PERM)
-        elif isinstance(e, LitNat) or isinstance(e, LitStr):
-            arena.leaf_checked[j] = _u32(_CHECKED_PERM)
+        elif isinstance(e, LitNat):
+            self._check_lit_leaf(j, self.h_nat, NAT)
+        elif isinstance(e, LitStr):
+            self._check_lit_leaf(j, self.h_string, STRING)
         else:
             arena.leaf_checked[j] = _u32(self.check_gen)
             self._saw_nonperm = True
@@ -539,11 +554,13 @@ class _InferMixin(object):
                     arena.leaf_checked[j] = _u32(_CHECKED_PERM)
             t = arena.leaf_for(e.level.succ().sort())
         elif isinstance(e, LitNat):
+            if check:
+                self._check_lit_leaf(j, self.h_nat, NAT)
             t = self.h_nat
-            arena.leaf_checked[j] = _u32(_CHECKED_PERM)
         elif isinstance(e, LitStr):
+            if check:
+                self._check_lit_leaf(j, self.h_string, STRING)
             t = self.h_string
-            arena.leaf_checked[j] = _u32(_CHECKED_PERM)
         elif isinstance(e, FVar):
             t = arena.import_expr(e.binder.type)
             arena.leaf_checked[j] = _u32(self.check_gen)
@@ -1662,6 +1679,8 @@ class _InferMixin(object):
                 self._raise_invalid_proj(1, h, ctx, chain)
             if not head_const.is_named(struct_name):
                 self._raise_invalid_proj(2, h, ctx, chain, 0, 0, head_const.name)
+            if check and self.decl is not None and struct_decl.safety > self.decl.safety:
+                self._raise_unsafe_reference(head_const, struct_decl)
             struct_kind = struct_decl.kind
             if not isinstance(struct_kind, Inductive):
                 self._raise_invalid_proj(3, h, ctx, chain)
@@ -1684,6 +1703,8 @@ class _InferMixin(object):
                         and ctor_decl.group == self.decl.group
                         and self.stage_block is not None)):
                 self._raise_invalid_proj(0, h, ctx, chain)
+            if check and self.decl is not None and ctor_decl.safety > self.decl.safety:
+                self._raise_unsafe_reference(ctor_decl.name.const(), ctor_decl)
             if struct_kind._proj_ctor is None:
                 init_proj_cache(struct_kind, struct_decl, ctor_decl, self.env.dag)
             rsort = struct_kind._proj_result_sort

@@ -16,6 +16,7 @@ from rpylean.exceptions import (
     InvalidInductive,
     InvalidQuotient,
     InvalidRecursorRule,
+    IncorrectLevelCount,
     NonPositiveOccurrence,
     NotAFunction,
     NotAProp,
@@ -36,11 +37,13 @@ from rpylean.objects import (
     NAT_SUCC,
     NAT_ZERO,
     PROP,
+    STRING,
     TYPE,
     Name,
     BVar,
     LevelParam,
     LitNat,
+    LitStr,
     Quotient,
     RecRule,
     SAFETY_PARTIAL,
@@ -1652,6 +1655,180 @@ class TestSafety(object):
         assert len(errors) == 1
         assert isinstance(errors[0], UnsafeReference)
 
+    def test_safe_theorem_may_not_use_nat_literal_when_nat_unsafe(self):
+        # Regression for #40: `unsafe def Nat : Prop := False; theorem bad : False := 0`
+        F = self._false()
+        nat_decl = NAT.name.definition(
+            type=PROP, value=F.const(), safety=SAFETY_UNSAFE,
+        )
+        thm = Name.simple("bad").theorem(type=F.const(), value=LitNat.int(0))
+        env = Environment.having([F, nat_decl, thm])
+        errors = list(env.type_check([thm]))
+        assert len(errors) == 1
+        assert isinstance(errors[0], UnsafeReference)
+        assert "`Nat` is unsafe" in str(errors[0])
+
+    def test_safe_theorem_may_not_use_nat_literal_when_nat_partial(self):
+        F = self._false()
+        nat_decl = NAT.name.definition(
+            type=PROP, value=F.const(), safety=SAFETY_PARTIAL,
+        )
+        thm = Name.simple("bad").theorem(type=F.const(), value=LitNat.int(0))
+        env = Environment.having([F, nat_decl, thm])
+        errors = list(env.type_check([thm]))
+        assert len(errors) == 1
+        assert isinstance(errors[0], UnsafeReference)
+        assert "`Nat` is partial" in str(errors[0])
+
+    def test_safe_theorem_may_not_use_str_literal_when_string_unsafe(self):
+        F = self._false()
+        str_decl = STRING.name.definition(
+            type=PROP, value=F.const(), safety=SAFETY_UNSAFE,
+        )
+        thm = Name.simple("bad").theorem(type=F.const(), value=LitStr("x"))
+        env = Environment.having([F, str_decl, thm])
+        errors = list(env.type_check([thm]))
+        assert len(errors) == 1
+        assert isinstance(errors[0], UnsafeReference)
+        assert "`String` is unsafe" in str(errors[0])
+
+    def test_safe_theorem_may_not_use_str_literal_when_string_partial(self):
+        F = self._false()
+        str_decl = STRING.name.definition(
+            type=PROP, value=F.const(), safety=SAFETY_PARTIAL,
+        )
+        thm = Name.simple("bad").theorem(type=F.const(), value=LitStr("x"))
+        env = Environment.having([F, str_decl, thm])
+        errors = list(env.type_check([thm]))
+        assert len(errors) == 1
+        assert isinstance(errors[0], UnsafeReference)
+        assert "`String` is partial" in str(errors[0])
+
+    def test_partial_def_may_not_use_nat_literal_when_nat_unsafe(self):
+        F = self._false()
+        nat_decl = NAT.name.definition(
+            type=PROP, value=F.const(), safety=SAFETY_UNSAFE,
+        )
+        d = Name.simple("d").definition(
+            type=F.const(), value=LitNat.int(0), safety=SAFETY_PARTIAL,
+        )
+        env = Environment.having([F, nat_decl, d])
+        errors = list(env.type_check([d]))
+        assert len(errors) == 1
+        assert isinstance(errors[0], UnsafeReference)
+
+    def test_unsafe_def_may_use_nat_literal_when_nat_unsafe(self):
+        F = self._false()
+        nat_decl = NAT.name.definition(
+            type=PROP, value=F.const(), safety=SAFETY_UNSAFE,
+        )
+        d = Name.simple("d").definition(
+            type=F.const(), value=LitNat.int(0), safety=SAFETY_UNSAFE,
+        )
+        env = Environment.having([F, nat_decl, d])
+        assert list(env.type_check([d])) == []
+
+    def test_literal_rejects_forward_ref_to_nat_and_string(self):
+        F = self._false()
+        thm_nat = Name.simple("badNat").theorem(type=F.const(), value=LitNat.int(0))
+        thm_str = Name.simple("badStr").theorem(type=F.const(), value=LitStr("x"))
+        nat_decl = NAT.name.definition(type=PROP, value=F.const())
+        str_decl = STRING.name.definition(type=PROP, value=F.const())
+        env = Environment.having([F, thm_nat, thm_str, nat_decl, str_decl])
+        errors = list(env.type_check([thm_nat, thm_str]))
+        assert len(errors) == 2
+        assert all(isinstance(e, NotYetDeclared) for e in errors)
+
+    def test_literal_rejects_missing_nat_and_string(self):
+        F = self._false()
+        thm_nat = Name.simple("badNat").theorem(type=F.const(), value=LitNat.int(0))
+        thm_str = Name.simple("badStr").theorem(type=F.const(), value=LitStr("x"))
+        env = Environment.having([F, thm_nat, thm_str])
+        errors = list(env.type_check([thm_nat, thm_str]))
+        assert len(errors) == 2
+        assert all(isinstance(e, InvalidDeclaration) for e in errors)
+        assert all(isinstance(e.inner, UnknownDeclaration) for e in errors)
+
+    def test_literal_rejects_universe_polymorphic_nat(self):
+        F = self._false()
+        u = Name.simple("u")
+        nat_decl = NAT.name.definition(levels=[u], type=PROP, value=F.const())
+        thm = Name.simple("bad").theorem(type=F.const(), value=LitNat.int(0))
+        env = Environment.having([F, nat_decl, thm])
+        errors = list(env.type_check([thm]))
+        assert len(errors) == 1
+        assert isinstance(errors[0], InvalidDeclaration)
+        assert isinstance(errors[0].inner, IncorrectLevelCount)
+
+    def test_ndjson_unsafe_nat_literal_rejected(self):
+        # Exact NDJSON reproducer from #40 (both AST and FlatDAG parser paths).
+        from StringIO import StringIO
+        from rpylean.parser import EnvironmentBuilder, prescan_refcounts
+
+        ndjson = "\n".join([
+            '{"in":1,"str":{"pre":0,"str":"False"}}',
+            '{"in":2,"str":{"pre":1,"str":"rec"}}',
+            '{"in":3,"str":{"pre":0,"str":"motive"}}',
+            '{"in":4,"str":{"pre":0,"str":"t"}}',
+            '{"in":5,"str":{"pre":0,"str":"u"}}',
+            '{"in":6,"str":{"pre":0,"str":"Nat"}}',
+            '{"in":7,"str":{"pre":0,"str":"bad"}}',
+            '{"ie":0,"sort":0}',
+            '{"ie":1,"const":{"name":1,"us":[]}}',
+            '{"il":1,"param":5}',
+            '{"ie":2,"sort":1}',
+            '{"ie":3,"forallE":{"binderInfo":"default","body":2,"name":4,"type":1}}',
+            '{"ie":4,"bvar":1}',
+            '{"ie":5,"bvar":0}',
+            '{"ie":6,"app":{"arg":5,"fn":4}}',
+            '{"ie":7,"forallE":{"binderInfo":"default","body":6,"name":4,"type":1}}',
+            '{"ie":8,"forallE":{"binderInfo":"implicit","body":7,"name":3,"type":3}}',
+            '{"inductive":{"types":[{"name":1,"levelParams":[],"type":0,"all":[1],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"numIndices":0,"numNested":0,"numParams":0}],"ctors":[],"recs":[{"name":2,"levelParams":[5],"type":8,"all":[1],"k":false,"isUnsafe":false,"numIndices":0,"numMinors":0,"numMotives":1,"numParams":0,"rules":[]}]}}',
+            '{"def":{"all":[6],"hints":"opaque","levelParams":[],"name":6,"safety":"unsafe","type":0,"value":1}}',
+            '{"ie":9,"natVal":"0"}',
+            '{"thm":{"all":[7],"levelParams":[],"name":7,"type":1,"value":9}}',
+            "",
+        ])
+        # AST path
+        b_ast = EnvironmentBuilder()
+        b_ast.consume(StringIO(ndjson))
+        errs_ast = list(b_ast.env.type_check())
+        assert len(errs_ast) == 1
+        assert isinstance(errs_ast[0], UnsafeReference)
+        assert errs_ast[0].name == Name.simple("bad")
+
+        # FlatDAG path
+        rc = prescan_refcounts(StringIO(ndjson))
+        b_dag = EnvironmentBuilder()
+        b_dag.set_refcount(rc, use_dag=True)
+        try:
+            b_dag.consume(StringIO(ndjson))
+            errs_dag = list(b_dag.env.type_check())
+            assert len(errs_dag) == 1
+            assert isinstance(errs_dag[0], UnsafeReference)
+            assert errs_dag[0].name == Name.simple("bad")
+        finally:
+            if b_dag.env.dag is not None:
+                b_dag.env.dag.free()
+            rc.free()
+
+    def test_proj_rejects_forged_unsafe_ctor(self):
+        F = self._false()
+        Box = Name.simple("Box")
+        box_mk = Box.child("mk").constructor(
+            type=arrow(F.const(), Box.const()), is_unsafe=True,
+        )
+        box_decl = Box.structure(type=TYPE, constructor=box_mk)
+        b_var = Name.simple("b").binder(type=Box.const())
+        bad = Name.simple("bad").theorem(
+            type=arrow(Box.const(), F.const()),
+            value=fun(b_var)(box_decl.proj(0, b0)),
+        )
+        env = Environment.having([F, box_decl, bad])
+        errors = list(env.type_check([bad]))
+        assert len(errors) == 1
+        assert isinstance(errors[0], UnsafeReference)
+
 
 class TestWarmCacheSoundness(object):
     """
@@ -1678,6 +1855,47 @@ class TestWarmCacheSoundness(object):
         assert len(errors) == 1
         assert isinstance(errors[0], UnsafeReference)
         assert errors[0].name == bad_safe.name
+
+    def test_warm_cache_still_rejects_unsafe_literal_after_unsafe_decl(self):
+        F = Name.simple("F").inductive(type=PROP)
+        nat_decl = NAT.name.definition(
+            type=PROP, value=F.const(), safety=SAFETY_UNSAFE,
+        )
+        str_decl = STRING.name.definition(
+            type=PROP, value=F.const(), safety=SAFETY_UNSAFE,
+        )
+        ok_nat = Name.simple("okNat").definition(
+            type=F.const(), value=LitNat.int(0), safety=SAFETY_UNSAFE,
+        )
+        bad_nat = Name.simple("badNat").theorem(
+            type=F.const(), value=LitNat.int(0),
+        )
+        ok_str = Name.simple("okStr").definition(
+            type=F.const(), value=LitStr("x"), safety=SAFETY_UNSAFE,
+        )
+        bad_str = Name.simple("badStr").theorem(
+            type=F.const(), value=LitStr("x"),
+        )
+        env = Environment.having([F, nat_decl, str_decl, ok_nat, bad_nat, ok_str, bad_str])
+        errors = list(env.type_check([ok_nat, bad_nat, ok_str, bad_str]))
+        assert len(errors) == 2
+        assert all(isinstance(e, UnsafeReference) for e in errors)
+        assert [e.name for e in errors] == [bad_nat.name, bad_str.name]
+
+    def test_unchecked_literal_infer_does_not_bypass_later_check(self):
+        from rpylean._kernel._checker import KernelChecker
+
+        F = Name.simple("F").inductive(type=PROP)
+        nat_decl = NAT.name.definition(
+            type=PROP, value=F.const(), safety=SAFETY_UNSAFE,
+        )
+        thm = Name.simple("bad").theorem(type=F.const(), value=LitNat.int(0))
+        env = Environment.having([F, nat_decl, thm])
+        with KernelChecker(env, thm) as checker:
+            h = checker.arena.import_expr(LitNat.int(0))
+            assert checker.infer(h, False) == checker.h_nat
+            with pytest.raises(UnsafeReference):
+                checker.infer(h, True)
 
     def test_warm_cache_still_rejects_undeclared_level_after_poly_decl(self):
         u_name = Name.simple("u")
