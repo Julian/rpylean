@@ -805,6 +805,26 @@ class ExprArena(object):
         fvar = self.has_fvar(a) or self.has_fvar(b)
         return (loose << 1) | (1 if fvar else 0)
 
+    @try_inline
+    def _cons_app_fast(self, fn, arg):
+        """Inlineable fast path of `cons_app` for the hot substitution and
+        `FlatDAG` import spine loops (eliminating call/return overhead and
+        allowing the compiler to hoist `app_table`, `app_mask`, and the hash
+        multiplier outside the loop)."""
+        if (fn | arg) >= self._app_limit:
+            return self._cons_app_wide(fn, arg)
+        pair = (fn << 21) | arg
+        app_table = self.app_table
+        amask = self.app_mask
+        i = _spread_app(pair) & amask
+        while True:
+            entry = app_table[i]
+            if (entry >> 21) == pair:
+                return (entry & _APP_SLOT_MASK) << 1
+            if entry == 0:
+                return self._cons_app_miss(fn, arg, pair, i)
+            i = (i + 1) & amask
+
     def cons_app(self, fn, arg):
         """Dedicated fast path for `KIND_APP` records with single-word packed
         `(fn:21 | arg:21 | slot:21)` lookup (8 bytes/slot, zero `recs[]` load
@@ -1617,7 +1637,7 @@ class ExprArena(object):
         buf = self._spine_buf
         i = hi
         while i >= 0:
-            fn = self.cons_app(fn, _s32(buf[mark + i]))
+            fn = self._cons_app_fast(fn, _s32(buf[mark + i]))
             i -= 1
         return fn
 

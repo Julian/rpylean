@@ -952,7 +952,7 @@ def _install_inst_family(arena_cls):
                                             self._subst_top = stop
                                             nb2 = _rec(self, old_b, sub, buf, substs, n, tag, depth, gen, all_closed)
                             if is_oneshot:
-                                na = node if (na == old_a and nb2 == old_b) else self.cons_app(na, nb2)
+                                na = node if (na == old_a and nb2 == old_b) else self._cons_app_fast(na, nb2)
                                 if tag != 0:
                                     call_slot = self.call_slot
                                     if (call_slot[nri] >> 40) != gen:
@@ -962,10 +962,10 @@ def _install_inst_family(arena_cls):
                                 elif depth < (1 << 16):
                                     self._call_memo.set((node << 16) | depth, na)
                             elif is_d0:
-                                na = self.cons_app(na, nb2)
+                                na = self._cons_app_fast(na, nb2)
                                 self.call_slot[nri] = (tag << 32) | na
                             else:
-                                na = self.cons_app(na, nb2)
+                                na = self._cons_app_fast(na, nb2)
                                 call_slot = self.call_slot
                                 if (call_slot[nri] >> 40) != (tag >> 8):
                                     call_slot[nri] = (tag << 32) | na
@@ -991,7 +991,7 @@ def _install_inst_family(arena_cls):
                                 nb = bentry & _TABLE_SLOT_MASK
                             else:
                                 nb = _rec(self, b, sub, buf, substs, n, tag, depth, gen, all_closed)
-                r = (h if (na == a and nb == b) else self.cons_app(na, nb)) if is_oneshot else self.cons_app(na, nb)
+                r = (h if (na == a and nb == b) else self._cons_app_fast(na, nb)) if is_oneshot else self._cons_app_fast(na, nb)
             else:
                 r = _non_app_body(
                     self, h, ri, kind, a, b, sub, buf, substs, n,

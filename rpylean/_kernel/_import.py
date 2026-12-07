@@ -828,7 +828,7 @@ class _ImportMixin(object):
                                 arg_h = self._import_dag_non_app(dag, arg_id, arghdr, sgen)
                             else:
                                 arg_h = self._import_dag_rec(dag, arg_id, sgen)
-                    head = self.cons_app(head, arg_h)
+                    head = self._cons_app_fast(head, arg_h)
                     if (_s32(nodes[app_base]) & DAG_SHARED_BIT) != 0:
                         self._dag_p_put(app_id, sgen, head)
                 self._dag_spine_len = mark
@@ -857,7 +857,7 @@ class _ImportMixin(object):
                     arg_h = self._import_dag_non_app(dag, arg_id, arghdr, sgen)
                 else:
                     arg_h = self._import_dag_rec(dag, arg_id, sgen)
-        head = self.cons_app(fn_h, arg_h)
+        head = self._cons_app_fast(fn_h, arg_h)
         if (hdr & DAG_SHARED_BIT) != 0:
             self._dag_p_put(eidx, sgen, head)
         return head
@@ -1052,7 +1052,7 @@ class _ImportMixin(object):
                                 arg_h = self._import_dag_with_levels(
                                     dag, arg_id, params, clevels, lgen,
                                 )
-                    head = self.cons_app(head, arg_h)
+                    head = self._cons_app_fast(head, arg_h)
                     if (_s32(nodes[app_base]) & DAG_SHARED_BIT) != 0:
                         self._dag_p_put(app_id, lgen, head)
                 self._dag_spine_len = mark
@@ -1096,7 +1096,7 @@ class _ImportMixin(object):
                     arg_h = self._import_dag_with_levels(
                         dag, arg_id, params, clevels, lgen,
                     )
-        head = self.cons_app(fn_h, arg_h)
+        head = self._cons_app_fast(fn_h, arg_h)
         if (hdr & DAG_SHARED_BIT) != 0:
             self._dag_p_put(eidx, lgen, head)
         return head
@@ -1322,7 +1322,7 @@ class _ImportMixin(object):
                                 arg_h = self._import_dag_fvars_rec(
                                     dag, arg_id, depth, dgen,
                                 )
-                    head = self.cons_app(head, arg_h)
+                    head = self._cons_app_fast(head, arg_h)
                     ahdr = _s32(nodes[app_base])
                     if dgen > 0 and (ahdr & DAG_SHARED_BIT) != 0:
                         self._dag_t_put(app_id, dgen, head)
@@ -1371,7 +1371,7 @@ class _ImportMixin(object):
                     )
                 else:
                     arg_h = self._import_dag_fvars_rec(dag, arg_id, depth, dgen)
-        head = self.cons_app(fn_h, arg_h)
+        head = self._cons_app_fast(fn_h, arg_h)
         if dgen > 0 and (hdr & DAG_SHARED_BIT) != 0:
             self._dag_t_put(eidx, dgen, head)
         return head
@@ -1625,7 +1625,7 @@ class _ImportMixin(object):
                         arg_h = self._import_dag_const_subst_rec(
                             dag, arg_id, depth, dgen, lgen,
                         )
-                    head = self.cons_app(head, arg_h)
+                    head = self._cons_app_fast(head, arg_h)
                     ahdr = _s32(nodes[app_base])
                     if dgen > 0 and (ahdr & DAG_SHARED_BIT) != 0:
                         self._dag_t_put(app_id, dgen, head)
@@ -1665,7 +1665,7 @@ class _ImportMixin(object):
             arg_h = self._import_dag_const_subst_rec(
                 dag, arg_id, depth, dgen, lgen,
             )
-        head = self.cons_app(fn_h, arg_h)
+        head = self._cons_app_fast(fn_h, arg_h)
         if dgen > 0 and (hdr & DAG_SHARED_BIT) != 0:
             self._dag_t_put(eidx, dgen, head)
         return head
@@ -2166,7 +2166,7 @@ def _install_import_family(arena_cls, cow):
                     app = spine[top]
                     spine[top] = None
                     arg_h = _import_closed_child_self(self, app.arg, gen, top)
-                    head = self.cons_app(head, arg_h)
+                    head = self._cons_app_fast(head, arg_h)
                     _p_put_self(self, app, gen, gen, head)
                     if self.record_nodes:
                         self.set_node(head, app)
@@ -2184,7 +2184,7 @@ def _install_import_family(arena_cls, cow):
                         else _import_rec_non_app(self, fn, gen)
                     )
         arg_h = _import_closed_child_self(self, e.arg, gen, -1)
-        head = self.cons_app(fn_h, arg_h)
+        head = self._cons_app_fast(fn_h, arg_h)
         _p_put_self(self, e, gen, gen, head)
         if self.record_nodes:
             self.set_node(head, e)
@@ -2330,7 +2330,7 @@ def _install_import_family(arena_cls, cow):
                         if arg_h == 0:
                             self._import_spine_len = top
                             arg_h = _import_fvars_rec(self, arg, depth, dgen)
-                    head = self.cons_app(head, arg_h)
+                    head = self._cons_app_fast(head, arg_h)
                     _fvar_put(self, app, depth, dgen, head, cow_t, tfloor)
                 self._import_spine_len = mark
                 return head
@@ -2347,7 +2347,7 @@ def _install_import_family(arena_cls, cow):
             arg_h = _fvar_get_fast(self, arg, dgen, cow_t, tfloor)
             if arg_h == 0:
                 arg_h = _import_fvars_rec(self, arg, depth, dgen)
-        head = self.cons_app(fn_h, arg_h)
+        head = self._cons_app_fast(fn_h, arg_h)
         _fvar_put(self, e, depth, dgen, head, cow_t, tfloor)
         return head
 
@@ -2447,7 +2447,7 @@ def _install_import_family(arena_cls, cow):
                     arg_h = _import_wl_child(
                         self, app.arg, params, clevels, sgen, lgen, cow_p, top,
                     )
-                    head = self.cons_app(head, arg_h)
+                    head = self._cons_app_fast(head, arg_h)
                     _p_put(cow_p, app, lgen, sgen, head)
                 self._import_spine_len = mark
                 return head
@@ -2460,7 +2460,7 @@ def _install_import_family(arena_cls, cow):
                     else _import_with_levels_non_app(self, fn, params, clevels, lgen)
                 )
         arg_h = _import_wl_child(self, e.arg, params, clevels, sgen, lgen, cow_p, -1)
-        head = self.cons_app(fn_h, arg_h)
+        head = self._cons_app_fast(fn_h, arg_h)
         _p_put(cow_p, e, lgen, sgen, head)
         return head
 
@@ -2603,7 +2603,7 @@ def _install_import_family(arena_cls, cow):
                         if arg_h == 0:
                             self._import_spine_len = top
                             arg_h = _import_const_subst_rec(self, arg, depth, dgen, lgen)
-                    head = self.cons_app(head, arg_h)
+                    head = self._cons_app_fast(head, arg_h)
                     _cs_put(self, app, depth, dgen, head, cow_t, tfloor)
                 self._import_spine_len = mark
                 return head
@@ -2620,7 +2620,7 @@ def _install_import_family(arena_cls, cow):
             arg_h = _cs_get_fast(self, arg, dgen, cow_t, tfloor)
             if arg_h == 0:
                 arg_h = _import_const_subst_rec(self, arg, depth, dgen, lgen)
-        head = self.cons_app(fn_h, arg_h)
+        head = self._cons_app_fast(fn_h, arg_h)
         _cs_put(self, e, depth, dgen, head, cow_t, tfloor)
         return head
 
