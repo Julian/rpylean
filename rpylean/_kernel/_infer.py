@@ -14,7 +14,10 @@ from rpylean.exceptions import (
     TypeMismatch,
 )
 from rpylean.objects import (
+    NAT,
     SAFETY_SAFE,
+    STRING,
+    TYPE,
     BVar,
     Const,
     FVar,
@@ -475,8 +478,7 @@ class _InferMixin(object):
         else:
             memos[mbase + M_CHECKED_GEN] = _u32(self.check_gen)
 
-    def _check_const_leaf(self, j, e, decl):
-        self.check_reference(e, decl)
+    def _mark_const_leaf(self, j, e, decl):
         if e.has_level_param():
             for lvl in e.levels:
                 if lvl.has_param:
@@ -491,6 +493,26 @@ class _InferMixin(object):
         else:
             self.arena.leaf_checked[j] = _u32(self.check_gen)
             self._saw_nonperm = True
+
+    def _check_const_leaf(self, j, e, decl):
+        self.check_reference(e, decl)
+        self._mark_const_leaf(j, e, decl)
+
+    def _check_lit_leaf(self, h, j, e):
+        const = NAT if isinstance(e, LitNat) else STRING
+        if self.decl is None:
+            decl = find_decl(self.declarations, const.name)
+            if decl is not None:
+                self.check_reference(const, decl)
+            self.arena.leaf_checked[j] = _u32(self.check_gen)
+            self._saw_nonperm = True
+            return
+        decl = get_decl(self.declarations, const.name)
+        self.check_reference(const, decl)
+        dt_h = self.arena.import_expr(decl.type)
+        if self.def_eq(dt_h, self.h_prop):
+            self._raise_type_mismatch(h, self.arena.leaf_for(TYPE), dt_h)
+        self._mark_const_leaf(j, const, decl)
 
     @dont_inline
     def _check_leaf(self, h, t):
@@ -510,7 +532,7 @@ class _InferMixin(object):
             else:
                 arena.leaf_checked[j] = _u32(_CHECKED_PERM)
         elif isinstance(e, LitNat) or isinstance(e, LitStr):
-            arena.leaf_checked[j] = _u32(_CHECKED_PERM)
+            self._check_lit_leaf(h, j, e)
         else:
             arena.leaf_checked[j] = _u32(self.check_gen)
             self._saw_nonperm = True
@@ -538,11 +560,13 @@ class _InferMixin(object):
                     arena.leaf_checked[j] = _u32(_CHECKED_PERM)
             t = arena.leaf_for(e.level.succ().sort())
         elif isinstance(e, LitNat):
+            if check:
+                self._check_lit_leaf(h, j, e)
             t = self.h_nat
-            arena.leaf_checked[j] = _u32(_CHECKED_PERM)
         elif isinstance(e, LitStr):
+            if check:
+                self._check_lit_leaf(h, j, e)
             t = self.h_string
-            arena.leaf_checked[j] = _u32(_CHECKED_PERM)
         elif isinstance(e, FVar):
             t = arena.import_expr(e.binder.type)
             arena.leaf_checked[j] = _u32(self.check_gen)

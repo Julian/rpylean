@@ -3008,3 +3008,85 @@ class TestKernelCheckerLifecycle(object):
                     assert syntactic_eq(arena.export_expr(h), expected_ast)
                     # Second call hits lgen cache
                     assert arena.import_const_expr(inst_c, decl, c_ast) == h
+
+    def test_literal_validates_nat_and_string_declarations(self):
+        from rpylean.environment import Environment
+        from rpylean.exceptions import (
+            IncorrectLevelCount,
+            NotYetDeclared,
+            TypeMismatch,
+            UnknownDeclaration,
+            UnsafeReference,
+        )
+        from rpylean.objects import (
+            SAFETY_PARTIAL,
+            SAFETY_SAFE,
+            SAFETY_UNSAFE,
+            STRING,
+        )
+
+        false_decl = Name.simple("False").inductive(type=PROP)
+        false_const = false_decl.name.const()
+
+        # 1. Missing Nat / String in declaration checking.
+        bad_no_nat = Name.simple("noNat").theorem(type=NAT, value=LitNat.int(0))
+        res = Environment.having([bad_no_nat]).type_check_one(bad_no_nat, measure=False)
+        assert isinstance(res.error, UnknownDeclaration)
+
+        bad_no_str = Name.simple("noStr").theorem(type=STRING, value=LitStr("x"))
+        res = Environment.having([bad_no_str]).type_check_one(bad_no_str, measure=False)
+        assert isinstance(res.error, UnknownDeclaration)
+
+        # 2. Unsafe or partial Nat / String cannot be used by a safe declaration.
+        for bad_safety in (SAFETY_UNSAFE, SAFETY_PARTIAL):
+            nat_bad = NAT.name.definition(
+                type=PROP, value=false_const, safety=bad_safety,
+            )
+            thm_unsafe = Name.simple("bad_unsafe").theorem(
+                type=false_const, value=LitNat.int(0), safety=bad_safety,
+            )
+            thm_safe = Name.simple("bad_safe").theorem(
+                type=false_const, value=LitNat.int(0), safety=SAFETY_SAFE,
+            )
+            env = Environment.having([false_decl, nat_bad, thm_unsafe, thm_safe])
+            assert env.type_check_one(thm_unsafe, measure=False).error is None
+            res = env.type_check_one(thm_safe, measure=False)
+            assert isinstance(res.error, UnsafeReference)
+
+            str_bad = STRING.name.definition(
+                type=PROP, value=false_const, safety=bad_safety,
+            )
+            str_safe = Name.simple("bad_str_safe").theorem(
+                type=false_const, value=LitStr("x"), safety=SAFETY_SAFE,
+            )
+            env_s = Environment.having([false_decl, str_bad, str_safe])
+            res_s = env_s.type_check_one(str_safe, measure=False)
+            assert isinstance(res_s.error, UnsafeReference)
+
+        # 3. Safe Prop-typed Nat / String cannot bypass literal typing.
+        prop_nat = NAT.name.definition(type=PROP, value=false_const, safety=SAFETY_SAFE)
+        prop_thm = Name.simple("bad_prop").theorem(
+            type=false_const, value=LitNat.int(0), safety=SAFETY_SAFE,
+        )
+        res_p = Environment.having([false_decl, prop_nat, prop_thm]).type_check_one(
+            prop_thm, measure=False,
+        )
+        assert isinstance(res_p.error, TypeMismatch)
+
+        # 4. Forward reference and universe-polymorphic Nat are rejected.
+        early_nat_use = Name.simple("early").theorem(type=NAT, value=LitNat.int(0))
+        nat_ok = NAT.name.inductive(type=TYPE)
+        res_order = Environment.having([early_nat_use, nat_ok]).type_check_one(
+            early_nat_use, measure=False,
+        )
+        assert isinstance(res_order.error, NotYetDeclared)
+
+        poly_nat = NAT.name.axiom(levels=[u.name], type=TYPE)
+        bad_poly_val = Name.simple("bad_poly_val").definition(
+            type=TYPE, value=LitNat.int(0),
+        )
+        res_lvl = Environment.having([poly_nat, bad_poly_val]).type_check_one(
+            bad_poly_val, measure=False,
+        )
+        assert isinstance(res_lvl.error, IncorrectLevelCount)
+
