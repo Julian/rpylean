@@ -22,6 +22,7 @@ from rpython.rlib.objectmodel import newlist_hint, not_rpython
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
+from rpylean._objects import _dag
 from rpylean import objects
 from rpylean._parser._general import (  # noqa: F401
     EXPORT_VERSION,
@@ -111,7 +112,7 @@ class EnvironmentBuilder(object):
         if fn is not None:
             try:
                 return fn.materialize(nidx, names)
-            except objects.OutOfOrderDAG:
+            except _dag.OutOfOrderDAG:
                 raise _bad_index("name", nidx)
         return _get_name(names, nidx)
 
@@ -152,7 +153,7 @@ class EnvironmentBuilder(object):
 
     def set_refcount(
         self, counts, use_dag=False, compact_proofs=False,
-        scratch_threshold=objects.DAG_SCRATCH_RESET_THRESHOLD,
+        scratch_threshold=_dag.DAG_SCRATCH_RESET_THRESHOLD,
     ):
         """Attach pre-scanned reference counts and pre-size the expr/name pools.
 
@@ -172,20 +173,20 @@ class EnvironmentBuilder(object):
             self.names = names
         if use_dag and len(self.exprs) == 0:
             if compact_proofs and (
-                n >= objects.DAG_COMPACT_MIN_NODES
-                or scratch_threshold != objects.DAG_SCRATCH_RESET_THRESHOLD
+                n >= _dag.DAG_COMPACT_MIN_NODES
+                or scratch_threshold != _dag.DAG_SCRATCH_RESET_THRESHOLD
             ):
-                dag = objects.FlatDAG.new_compacting(
+                dag = _dag.FlatDAG.new_compacting(
                     n, self.names, self.levels,
                     scratch_threshold=scratch_threshold,
                 )
             else:
-                dag = objects.FlatDAG(n if n > 0 else 16, self.names, self.levels)
-            fn = objects.FlatNames(n >> 4 if n > 512 else 64)
+                dag = _dag.FlatDAG(n if n > 0 else 16, self.names, self.levels)
+            fn = _dag.FlatNames(n >> 4 if n > 512 else 64)
             dag.flat_names = fn
             self.flat_names = fn
             self.dag = dag
-            self.env.dag = dag
+            self.env.set_dag(dag)
             return
         cur_len = len(self.exprs)
         if cur_len == 0 and n > 0:
@@ -205,7 +206,7 @@ class EnvironmentBuilder(object):
             assert counts is not None
             try:
                 dag.propagate_up_to(eidx, counts.data, counts.length)
-            except objects.OutOfOrderDAG:
+            except _dag.OutOfOrderDAG:
                 raise _bad_index("expr", eidx)
         nid = dag.resolve_nid(eidx)
         if not dag.has_node(nid):
@@ -242,10 +243,10 @@ class EnvironmentBuilder(object):
             c = rffi.cast(lltype.Signed, counts.data[eidx])
             if c == 0:
                 return -1
-            return 0 if c == 1 else objects.DAG_SHARED_BIT
+            return 0 if c == 1 else _dag.DAG_SHARED_BIT
         if counts is not None:
             return -1
-        return objects.DAG_SHARED_BIT
+        return _dag.DAG_SHARED_BIT
 
     def ref_expr(self, eidx):
         """
@@ -333,7 +334,7 @@ class EnvironmentBuilder(object):
         dag.flat_names = fn
         self.flat_names = fn
         self.dag = dag
-        self.env.dag = dag
+        self.env.set_dag(dag)
         cursor = Cursor("")
         n = 0
         stop_on_decl = hook is not None

@@ -6,13 +6,15 @@ for `KernelChecker`.
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
 from rpylean._env._analyses import init_cases_body
-from rpylean.objects import (
+from rpylean._objects._dag import (
     DAG_APP,
     DAG_BVAR,
     DAG_LAM,
     DAG_LBR_SHIFT,
     DAG_PROJ,
     DAG_TAG_MASK,
+)
+from rpylean.objects import (
     Const,
     Definition,
     Recursor,
@@ -494,7 +496,7 @@ class _WhnfMixin(object):
             dc = dkind._cache
             cases = dc.cases_body if dc is not None else None
             if cases is None:
-                cases = init_cases_body(dkind, self.declarations, dag=dag)
+                cases = init_cases_body(dkind, self.env.store)
             if cases.m >= 0:
                 arena.leaf_head_kind[j] = _u32(
                     _s32(arena.leaf_head_kind[j]) | _LF_CASES,

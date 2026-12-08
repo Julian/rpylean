@@ -1,6 +1,7 @@
 from rpython.rlib.rbigint import rbigint
 import pytest
 
+from rpylean._objects._exprs import _arrow
 from rpylean.objects import (
     BOOL,
     BOOL_FALSE,
@@ -50,7 +51,6 @@ from rpylean.objects import (
     Recursor,
     Sort,
     Theorem,
-    _arrow,
     arrow,
     forall,
     forall_fvars,
@@ -1046,7 +1046,8 @@ class TestNameInterning(object):
 
 
 def test_bvar_bounds():
-    from rpylean.objects import BVar, _LOOSE_MASK
+    from rpylean._objects._exprs import _LOOSE_MASK
+    from rpylean.objects import BVar
 
     assert BVar(0).loose_bvar_range() == 1
     assert BVar(_LOOSE_MASK - 1).loose_bvar_range() == _LOOSE_MASK

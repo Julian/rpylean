@@ -2361,7 +2361,7 @@ class TestInductiveDagMemos(object):
     multi-instantiation, multi-depth sharing, and multi-partner `alpha_eq`."""
 
     def test_instantiate_multi_dag_and_multi_depth_collision(self):
-        from rpylean._env._inductive import (
+        from rpylean._kernel._inductive import (
             _instantiate_dag,
             _instantiate_multi_dag,
             _mk_pi,
@@ -2392,7 +2392,7 @@ class TestInductiveDagMemos(object):
         assert alpha_eq(pi_combined, pi_nested)
 
     def test_alpha_eq_multi_partner_overflow(self):
-        from rpylean._env._inductive import alpha_eq
+        from rpylean._kernel._inductive import alpha_eq
 
         f = Name.simple("f").const()
         lam_a = fun(x.binder(type=NAT))(BVar(0))
@@ -2498,7 +2498,7 @@ class TestP0CrashFixes(object):
         assert subst == fv.app(PROP)
 
     def test_inductive_cache_isolated_per_environment(self):
-        from rpylean._env._inductive import recursors_of
+        from rpylean._kernel._inductive import recursors_of
 
         T_name = Name.simple("Solo")
         c = T_name.child("mk").constructor(type=T_name.const())
@@ -2647,8 +2647,8 @@ class TestWaveA1SoundnessHardening(object):
             value=fun(x.binder(type=NAT))(box_mk.app(BVar(0))),
         )
         env = Environment.having([NAT.name.inductive(type=TYPE), box_decl, mk_def])
-        cb = init_ctor_body(mk_def.kind, env.declarations, dag=env.dag)
-        assert cb.proj_field_rule(100000000, env.declarations, dag=env.dag) is None
+        cb = init_ctor_body(mk_def.kind, env.store)
+        assert cb.proj_field_rule(100000000, env.store) is None
         assert cb.proj_rules is None
         assert cb.field_mask(100000000, dag=env.dag) == -2
         assert cb.field_masks is None
@@ -2929,8 +2929,8 @@ class TestWaveB2Fixes(object):
         env = Environment.having(decls + chain)
         # Querying d0 exhausts max_depth=6, so d0 gets _NO_CTOR_BODY,
         # but d2..d7 must NOT be poisoned.
-        cb0 = init_ctor_body(chain[0].kind, env.declarations, dag=env.dag)
+        cb0 = init_ctor_body(chain[0].kind, env.store)
         assert cb0.m == -1
-        cb2 = init_ctor_body(chain[2].kind, env.declarations, dag=env.dag)
+        cb2 = init_ctor_body(chain[2].kind, env.store)
         assert cb2.m == 1
         assert cb2.bvar_field(0, dag=env.dag) == 0

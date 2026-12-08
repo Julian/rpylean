@@ -5,7 +5,7 @@ Zero-allocation structural pattern-equality mixin and factory for `ExprArena`.
 from rpython.rlib.objectmodel import always_inline, dont_inline
 from rpython.rtyper.lltypesystem import lltype, rffi
 
-from rpylean.objects import (
+from rpylean._objects._dag import (
     DAG_APP,
     DAG_BVAR,
     DAG_CONST,
@@ -21,6 +21,9 @@ from rpylean.objects import (
     DAG_SUB_MASK,
     DAG_SUB_SHIFT,
     DAG_TAG_MASK,
+)
+from rpylean._objects._exprs import _CLOSED_GROUND_MASK
+from rpylean.objects import (
     App,
     BVar,
     Const,
@@ -32,7 +35,6 @@ from rpylean.objects import (
     LitStr,
     Proj,
     Sort,
-    _CLOSED_GROUND_MASK,
 )
 
 from rpylean._kernel._ll import (

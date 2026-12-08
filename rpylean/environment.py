@@ -11,8 +11,8 @@ from rpython.rlib.objectmodel import always_inline, not_rpython, we_are_translat
 
 from rpylean.display import StreamTracer, Tracer  # noqa: F401 (re-exported)
 from rpylean._env._analyses import PropMaskStore, prewarm_decl_batch
-from rpylean._env._inductive import recursors_of
 from rpylean._env._lookup import (  # noqa: F401 (Resolver/using_resolver re-exported)
+    DeclStore,
     Resolver,
     find_decl,
     get_decl,
@@ -29,20 +29,20 @@ from rpylean.exceptions import (
     KernelError,
 )
 from rpylean.exporter import Exporter
-from rpylean.kernel import acquire
+from rpylean.kernel import acquire, recursors_of
+from rpylean._objects._dag import FlatDAG
+from rpylean._objects._decls import NO_GROUP
+from rpylean._objects._names import _COW_FLAG
 from rpylean.objects import (
     LEVEL_ZERO,
-    NO_GROUP,
     Constructor,
     Definition,
-    FlatDAG,
     Inductive,
     Name,
     Opaque,
     Recursor,
     StrName,
     Theorem,
-    _COW_FLAG,
     name_dict,
 )
 
@@ -192,7 +192,7 @@ class Environment(object):
     _attrs_ = [
         'declarations', 'tracer',
         'max_wall_time', 'max_memory',
-        'cow_mode', '_prepopulated', 'dag', 'prop_masks',
+        'cow_mode', '_prepopulated', 'dag', 'prop_masks', 'store',
         '_scalar_vm', '_groups',
         '_inductive_cache_first', '_inductive_cache_specs',
     ]
@@ -204,6 +204,7 @@ class Environment(object):
     _immutable_fields_ = [
         'declarations',
         'prop_masks',
+        'store',
         'tracer?',
         'max_wall_time?',
         'max_memory?',
@@ -224,6 +225,7 @@ class Environment(object):
         self.cow_mode = False
         self.dag = None
         self.prop_masks = PropMaskStore()
+        self.store = DeclStore(self.declarations, None, self.prop_masks)
         self._scalar_vm = None
         # Block name (see `Declaration.group_key`) -> group id, created
         # lazily when ordered registration encounters a block member.
@@ -253,11 +255,16 @@ class Environment(object):
     def __repr__(self):
         return "<Environment with %s declarations>" % (len(self.declarations),)
 
+    def set_dag(self, dag):
+        """Attach ``dag`` to both `self.dag` and `self.store.dag`."""
+        self.dag = dag
+        self.store.dag = dag
+
     def release_dag(self):
         """Free any attached unmanaged `FlatDAG` and detach it."""
         if self.dag is not None:
             self.dag.free()
-            self.dag = None
+            self.set_dag(None)
 
     def close(self):
         """Release unmanaged resources owned by this environment."""
@@ -295,7 +302,7 @@ class Environment(object):
         dag = self.dag
         if dag is None:
             dag = FlatDAG.new_interning(256)
-            self.dag = dag
+            self.set_dag(dag)
         return dag
 
     def _intern_decl(self, decl):
@@ -417,7 +424,7 @@ class Environment(object):
     def prewarm_batch(self, batch):
         """Pre-populate static per-declaration caches in the parent before
         ``fork()`` so worker children share them read-only over COW."""
-        prewarm_decl_batch(batch, self.declarations, self.dag, self.prop_masks)
+        prewarm_decl_batch(batch, self.store)
 
     def cached_recursors(self, first):
         """Return the cached `RecursorSpec` list for inductive block ``first``,
@@ -439,7 +446,7 @@ class Environment(object):
         """Return the lazily-created `ScalarVM` for this environment."""
         vm = self._scalar_vm
         if vm is None:
-            vm = ScalarVM(self.declarations, self.dag, self.prop_masks)
+            vm = ScalarVM(self.store)
             self._scalar_vm = vm
         return vm
 

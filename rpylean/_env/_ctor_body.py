@@ -6,9 +6,9 @@ projection/mask/peel analysis (`init_ctor_body`, `_CtorBody`) on `FlatDAG`.
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
-from rpylean._env._lookup import find_decl
+from rpylean._env._lookup import DeclStore, find_decl
 from rpylean._rlib.rraw import s32 as _s32
-from rpylean.objects import (
+from rpylean._objects._dag import (
     DAG_APP,
     DAG_BVAR,
     DAG_CONST,
@@ -21,6 +21,8 @@ from rpylean.objects import (
     DAG_SUB_MASK,
     DAG_SUB_SHIFT,
     DAG_TAG_MASK,
+)
+from rpylean.objects import (
     Constructor,
     Definition,
 )
@@ -203,12 +205,14 @@ def _match_proj_wrapper(decl, dag=None):
     return -1, -1, None, -1
 
 
-def _peel_proj_chain_dag(dag, nid, declarations, allow_eta_short, max_depth):
+def _peel_proj_chain_dag(store, nid, allow_eta_short, max_depth):
     """Walk `FlatDAG` node ``nid`` outside-in peeling `Proj` nodes and
     saturated (or `DFunLike.coe`-style) projection-wrapper applications.
 
     Returns `(end_id, eta_short, names_innermost, indices_innermost)` where
     `names_innermost` / `indices_innermost` are empty on failure."""
+    declarations = store.declarations
+    dag = store.dag
     nodes = dag.nodes
     ppairs = dag.proj_pairs
     names_rev = []
@@ -266,13 +270,13 @@ def _peel_proj_chain_dag(dag, nid, declarations, allow_eta_short, max_depth):
                 h_c = h_kind._cache
                 h_cb = h_c.ctor_body if h_c is not None else None
                 if h_cb is None:
-                    h_cb = init_ctor_body(h_kind, declarations, dag=dag)
+                    h_cb = init_ctor_body(h_kind, store)
                 if (h_cb.m < 0
                         or h_cb.delegate_decl is not None
                         or h_cb.nlets > 0
                         or in_na < h_cb.m):
                     break
-                sub = h_cb.proj_field_rule(fidx, declarations, max_depth - 1, dag)
+                sub = h_cb.proj_field_rule(fidx, store, max_depth - 1)
                 if (sub is None
                         or sub.req_extra != 1
                         or sub.target_extra != 0
@@ -419,9 +423,10 @@ class _CtorBody(object):
         assert inner_cb is not None
         return inner_cb
 
-    def proj_field_rule(self, fidx, declarations, max_depth=4, dag=None):
+    def proj_field_rule(self, fidx, store, max_depth=4):
         """Return a `_ProjFieldRule` if this direct `_CtorBody`'s field
         ``fidx`` statically collapses to a pure projection chain, else None."""
+        dag = store.dag
         if (fidx < 0 or self.delegate_decl is not None
                 or self.nlets > 0
                 or self.num_params + fidx >= self.nargs
@@ -439,7 +444,7 @@ class _CtorBody(object):
             pr.extend([None] * (fidx + 1 - len(pr)))
         # Install negative sentinel before recursing so cycles terminate.
         pr[fidx] = _NO_PROJ_RULE
-        rule = self._compute_proj_field_rule_dag(fidx, declarations, max_depth, dag)
+        rule = self._compute_proj_field_rule_dag(fidx, store, max_depth)
         if rule is not None:
             pr[fidx] = rule
         elif max_depth < 4:
@@ -449,7 +454,8 @@ class _CtorBody(object):
         return rule
 
     @dont_inline
-    def _compute_proj_field_rule_dag(self, fidx, declarations, max_depth, dag):
+    def _compute_proj_field_rule_dag(self, fidx, store, max_depth):
+        dag = store.dag
         idx = self.num_params + fidx
         arg_ids = self.arg_ids
         if arg_ids is None or idx >= len(arg_ids):
@@ -462,7 +468,7 @@ class _CtorBody(object):
             k += 1
         if k <= 1:
             end_id, eta_short, names, indices = _peel_proj_chain_dag(
-                dag, cur, declarations, k == 0, max_depth,
+                store, cur, k == 0, max_depth,
             )
             if len(names) > 0:
                 if eta_short:
@@ -485,7 +491,7 @@ class _CtorBody(object):
                 stripped += 1
             if stripped == k:
                 end_id, eta_short, names, indices = _peel_proj_chain_dag(
-                    dag, base_id, declarations, False, max_depth,
+                    store, base_id, False, max_depth,
                 )
                 if (len(names) > 0 and not eta_short
                         and (_s32(nodes[end_id * 3]) & DAG_TAG_MASK) == DAG_BVAR):
@@ -496,7 +502,7 @@ class _CtorBody(object):
                         )
             elif stripped == k - 1 and stripped > 0:
                 end_id, eta_short, names, indices = _peel_proj_chain_dag(
-                    dag, base_id, declarations, False, max_depth,
+                    store, base_id, False, max_depth,
                 )
                 if (len(names) > 0 and not eta_short
                         and (_s32(nodes[end_id * 3]) & DAG_TAG_MASK) == DAG_BVAR):
@@ -615,7 +621,7 @@ class _CtorBody(object):
                 c2_c = c2_kind._cache
                 cb2 = c2_c.ctor_body if c2_c is not None else None
                 if cb2 is None:
-                    cb2 = init_ctor_body(c2_kind, decls, dag=dag)
+                    cb2 = init_ctor_body(c2_kind, DeclStore(decls, dag))
                 m2 = cb2.m
                 if m2 < 0 or n_app < m2:
                     break
@@ -926,11 +932,13 @@ _NO_CTOR_BODY = _CtorBody(-1, 0, None)
 
 
 @dont_inline
-def init_ctor_body(kind, declarations, max_depth=6, dag=None):
+def init_ctor_body(kind, store, max_depth=6):
     """Inspect `kind.value_id` on `FlatDAG` once and cache a `_CtorBody` when
     it peels via leading lambdas (and up to 8 leading lets) to a constructor
     application or to a saturated application of another `_CtorBody`
     definition."""
+    declarations = store.declarations
+    dag = store.dag
     cache = kind._ensure_cache()
     if kind.value_id < 0 or dag is None:
         cache.ctor_body = _NO_CTOR_BODY
@@ -994,7 +1002,7 @@ def init_ctor_body(kind, declarations, max_depth=6, dag=None):
         tc = target_kind._cache
         inner_cb = tc.ctor_body if tc is not None else None
         if inner_cb is None:
-            inner_cb = init_ctor_body(target_kind, declarations, max_depth - 1, dag)
+            inner_cb = init_ctor_body(target_kind, store, max_depth - 1)
         if inner_cb.m >= 0 and n_app == inner_cb.m:
             dag_arg_ids = [dag_rev_arg_ids[n_app - 1 - i] for i in range(n_app)]
             uses_lets = (

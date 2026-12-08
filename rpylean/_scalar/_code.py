@@ -63,6 +63,13 @@ from rpylean._scalar._nodes import (  # noqa: F401
     mk_const_nat_from_bigint,
     mk_const_small_nat,
 )
+from rpylean._objects._exprs import (
+    _NAT_REC_NAME,
+    _NAT_SUCC_NAME,
+    _QUOT_LIFT_NAME,
+    _QUOT_MK_NAME,
+    _canonical_const,
+)
 from rpylean.objects import (
     BOOL_FALSE,
     BOOL_TRUE,
@@ -81,11 +88,6 @@ from rpylean.objects import (
     Proj,
     Quotient,
     Recursor,
-    _NAT_REC_NAME,
-    _NAT_SUCC_NAME,
-    _QUOT_LIFT_NAME,
-    _QUOT_MK_NAME,
-    _canonical_const,
     expr_id_dict,
     nat_op_id,
     syntactic_eq,
@@ -376,17 +378,17 @@ class CodeCache(object):
     """Persistent immutable `CodeNode` compiler attached to an `Environment`."""
 
     _attrs_ = [
-        'declarations', 'dag', 'prop_masks', '_consts', '_induct_ids', '_ctor_ids', '_str_vals',
+        'store', 'declarations', 'prop_masks', '_consts', '_induct_ids', '_ctor_ids', '_str_vals',
         'v_true', 'v_false',
         '_ch_stack_h', '_ch_stack_st', '_ch_rev_args', '_ch_memo',
         '_rec_compiling_depth', '_rec_inserted',
     ]
-    _immutable_fields_ = ['declarations', 'dag', 'prop_masks', 'v_true?', 'v_false?']
+    _immutable_fields_ = ['store', 'declarations', 'prop_masks', 'v_true?', 'v_false?']
 
-    def __init__(self, declarations, dag=None, prop_masks=None):
-        self.declarations = declarations
-        self.dag = dag
-        self.prop_masks = prop_masks
+    def __init__(self, store):
+        self.store = store
+        self.declarations = store.declarations
+        self.prop_masks = store.prop_masks
         self._consts = r_dict(_const_eq, _const_hash)
         self._induct_ids = {}
         self._ctor_ids = {}
@@ -437,7 +439,7 @@ class CodeCache(object):
                 or not isinstance(ind_decl.kind, Inductive)
                 or len(ind_decl.levels) != len(const.levels)):
             return 0
-        m, rlvl = _pm_decl_ret_sort(ind_decl, self.dag)
+        m, rlvl = _pm_decl_ret_sort(ind_decl, self.store.dag)
         if m < 0 or rlvl is None:
             return 0
         ind_lvl = (
@@ -450,9 +452,7 @@ class CodeCache(object):
         if dm == 0:
             if self.prop_masks is None:
                 return 0
-            dm = init_prop_mask(
-                decl, self.declarations, self.dag, self.prop_masks,
-            )
+            dm = init_prop_mask(decl, self.store)
         pmask = 0
         if dm > 0:
             pmask = dm
@@ -600,9 +600,10 @@ class CodeCache(object):
                     r = kind.rules[i]
                     r_rhs = r.rhs
                     if r_rhs is None:
-                        if self.dag is None or r.rhs_id < 0:
+                        dag = self.store.dag
+                        if dag is None or r.rhs_id < 0:
                             raise _EvalBail()
-                        r_rhs = self.dag.materialize(r.rhs_id)
+                        r_rhs = dag.materialize(r.rhs_id)
                     rhs_node = self.compile_expr(r_rhs, level_subst)
                     rules_rhs[i] = rhs_node
                     rules_is_rec[i] = _code_has_rec(rhs_node)
@@ -655,7 +656,7 @@ class CodeCache(object):
         const = def_node.const
         kind = decl.kind
         assert isinstance(kind, Definition)
-        target = kind.get_delta_reduce_target(self.dag)
+        target = kind.get_delta_reduce_target(self.store.dag)
         assert target is not None
         level_subst = None
         if decl.levels:

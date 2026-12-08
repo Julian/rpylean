@@ -642,7 +642,13 @@ class TestU32Map(object):
 
     def test_recursive_rec_rule_simple_minor(self):
         from rpylean._env._analyses import simple_minor
-        from rpylean.objects import FlatDAG, RecRule, BVar, Lambda, LEVEL_ZERO
+        from rpylean._objects._dag import FlatDAG
+        from rpylean.objects import (
+            RecRule,
+            BVar,
+            Lambda,
+            LEVEL_ZERO,
+        )
         u = Name.simple("u")
         v = Name.simple("v")
         rec_name = Name.from_str("MyList.rec")
@@ -1961,7 +1967,7 @@ class TestJointCheckAndInferExpected(object):
 
             # 7. Self-recursive cycle terminates cleanly with _NO_CTOR_BODY (m == -1).
             from rpylean._env._analyses import init_ctor_body
-            assert init_ctor_body(cyc.kind, m.declarations, dag=m.env.dag).m == -1
+            assert init_ctor_body(cyc.kind, m.env.store).m == -1
 
     def test_infer_app_const_ast_skips_domain_imports_and_checks_soundly(self):
         from rpylean.environment import Environment
@@ -2517,7 +2523,8 @@ class TestJointCheckAndInferExpected(object):
             assert m.fvar_for_domain(h_id, store.field_a(h_id)) == fv
 
     def test_cow_identity_levels_does_not_mutate_name_level_cache(self):
-        from rpylean.objects import LevelParam, _LEVEL_PARAM_CACHE
+        from rpylean._objects._levels import _LEVEL_PARAM_CACHE
+        from rpylean.objects import LevelParam
 
         u = Name.simple("fresh_cow_u")
         assert u not in _LEVEL_PARAM_CACHE
@@ -2549,7 +2556,8 @@ class TestJointCheckAndInferExpected(object):
         from StringIO import StringIO
         from rpylean import parser
         from rpylean._kernel._ll import _CowPCache, _u32
-        from rpylean.objects import App, _next_cache_gen
+        from rpylean._objects._names import _next_cache_gen
+        from rpylean.objects import App
 
         # Stream with a multi-depth shared subterm (ie 3 appears at depth 0 and
         # under a Lambda at depth 1) inside an unshared App spine (ie 4, 5, 7, 8).
@@ -2855,7 +2863,12 @@ class TestKernelCheckerLifecycle(object):
 
     def test_pateq_and_d0_import_and_inst_multi_buf_cow_parity(self):
         from rpylean._kernel._ll import _u32
-        from rpylean.objects import LEVEL_ONE, LEVEL_ZERO, LevelParam, _next_cache_gen
+        from rpylean._objects._names import _next_cache_gen
+        from rpylean.objects import (
+            LEVEL_ONE,
+            LEVEL_ZERO,
+            LevelParam,
+        )
 
         u = Name.simple("u_pe")
         u_param = LevelParam(u)

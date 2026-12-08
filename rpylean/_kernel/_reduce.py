@@ -12,20 +12,24 @@ from rpylean._env._analyses import (
 )
 from rpylean._env._lookup import constructor_decls, find_decl, get_decl
 from rpylean._scalar._vm import eval_closed_scalar
-from rpylean.objects import (
+from rpylean._objects._dag import (
     DAG_LAM,
     DAG_TAG_MASK,
+)
+from rpylean._objects._exprs import (
+    _BIG_ONE,
+    _BIG_ZERO,
+    _NAT_REC_NAME,
+    _NAT_SUCC_NAME,
+    _mk_litnat,
+)
+from rpylean.objects import (
     NAT_ZERO,
     Const,
     Constructor,
     Definition,
     Inductive,
     Recursor,
-    _BIG_ONE,
-    _BIG_ZERO,
-    _NAT_REC_NAME,
-    _NAT_SUCC_NAME,
-    _mk_litnat,
     nat_binop_value,
 )
 

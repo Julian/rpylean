@@ -6,6 +6,7 @@ parsing primitives for compact lean4export NDJSON streams.
 from rpython.rlib.objectmodel import always_inline, dont_inline
 from rpython.rlib.rarithmetic import intmask, r_uint
 
+from rpylean._objects import _decls, _exprs
 from rpylean import objects
 from rpylean._parser._refcount import (
     _MAX_DIV10,
@@ -298,16 +299,16 @@ def _match_binfo_at(line, p, end):
         return -1, p
     w = _load_u64(line, p)
     if w == _W8_BINFO_DEF:
-        return objects._BINDER_DEFAULT, p + 8
+        return _exprs._BINDER_DEFAULT, p + 8
     if w == _W8_BINFO_IMP:
         if p + 9 <= end and _load_u8(line, p + 8) == 34:
-            return objects._BINDER_IMPLICIT, p + 9
+            return _exprs._BINDER_IMPLICIT, p + 9
     elif w == _W8_BINFO_INST0:
         if p + 13 <= end and _load_u64(line, p + 5) == _W8_BINFO_INST1:
-            return objects._BINDER_INSTANCE, p + 13
+            return _exprs._BINDER_INSTANCE, p + 13
     elif w == _W8_BINFO_STR0:
         if p + 15 <= end and _load_u64(line, p + 7) == _W8_BINFO_INST1:
-            return objects._BINDER_STRICT_IMPLICIT, p + 15
+            return _exprs._BINDER_STRICT_IMPLICIT, p + 15
     return -1, p
 
 
@@ -568,7 +569,7 @@ def _read_level_names_many(line, q, end, builder, n0, n1):
         levels.append(builder.get_name(lidx))
         ch = _load_u8(line, q)
         if ch == 93:
-            return objects._freeze_level_names(levels), q + 1
+            return _decls._freeze_level_names(levels), q + 1
         if ch != 44:
             return None, q
         q += 1
@@ -578,13 +579,13 @@ def _read_level_names_many(line, q, end, builder, n0, n1):
 def _read_level_names(line, q, end, builder):
     """Read ``]`` or ``N(,N)*]`` of name indices into a fixed-size list of Names."""
     if q < end and _load_u8(line, q) == 93:
-        return objects._EMPTY_LEVEL_NAMES, q + 1
+        return _decls._EMPTY_LEVEL_NAMES, q + 1
     l0, q = _read_uint(line, q, end)
     if l0 < 0 or q >= end:
         return None, q
     ch = _load_u8(line, q)
     if ch == 93:
-        return objects._level_name1(builder.get_name(l0)), q + 1
+        return _decls._level_name1(builder.get_name(l0)), q + 1
     if ch != 44:
         return None, q
     l1, q = _read_uint(line, q + 1, end)
@@ -592,7 +593,7 @@ def _read_level_names(line, q, end, builder):
         return None, q
     ch = _load_u8(line, q)
     if ch == 93:
-        return objects._level_name2(
+        return _decls._level_name2(
             builder.get_name(l0),
             builder.get_name(l1),
         ), q + 1

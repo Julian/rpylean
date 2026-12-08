@@ -36,13 +36,13 @@ from rpylean._rlib.rjson import (
     encode_bool as _json_bool,
     encode_str as json_string,
 )
+from rpylean._objects._exprs import _BINDER_INFO_NAMES
 from rpylean.objects import (
     HINT_ABBREV,
     HINT_OPAQUE,
     SAFETY_PARTIAL,
     SAFETY_SAFE,
     SAFETY_UNSAFE,
-    _BINDER_INFO_NAMES,
     Name,
     NumName,
     StrName,

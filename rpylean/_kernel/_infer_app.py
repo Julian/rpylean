@@ -6,13 +6,13 @@ from rpython.rlib.objectmodel import dont_inline
 
 from rpylean._env._lookup import get_decl
 from rpylean.exceptions import NotAFunction
-from rpylean.objects import (
+from rpylean._objects._dag import (
     DAG_BVAR,
     DAG_FORALL,
     DAG_LBR_SHIFT,
     DAG_TAG_MASK,
-    Const,
 )
+from rpylean.objects import Const
 
 from rpylean._kernel._ll import (
     KIND_APP,

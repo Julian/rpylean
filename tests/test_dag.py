@@ -2,20 +2,13 @@
 
 from rpython.rlib.rbigint import rbigint
 
-from rpylean.objects import (
-    App,
-    Const,
+from rpylean._objects._dag import (
     DAG_FORALL,
     DAG_LAM,
     DAG_SHARED_BIT,
     FlatDAG,
-    LEVEL_ONE,
-    LEVEL_ZERO,
-    Let,
-    LitNat,
-    LitStr,
-    Name,
-    Proj,
+)
+from rpylean._objects._exprs import (
     _BINDER_DEFAULT,
     _BINDER_IMPLICIT,
     _BINDER_INSTANCE,
@@ -24,6 +17,17 @@ from rpylean.objects import (
     _mk_lambda_flat,
     _mk_litnat,
     _mk_litstr,
+)
+from rpylean.objects import (
+    App,
+    Const,
+    LEVEL_ONE,
+    LEVEL_ZERO,
+    Let,
+    LitNat,
+    LitStr,
+    Name,
+    Proj,
     syntactic_eq,
 )
 

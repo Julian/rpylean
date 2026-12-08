@@ -11,6 +11,7 @@ from rpython.rlib.rarithmetic import intmask, r_uint
 from rpython.rlib.rbigint import rbigint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
+from rpylean._objects import _dag, _exprs
 from rpylean import objects
 from rpylean._parser._refcount import (
     _PrescanOverflow,
@@ -63,14 +64,14 @@ def _reg_app_slow(builder, eidx, fn_expr, arg_expr):
 @dont_inline
 def _reg_lam_slow(builder, eidx, bname, bcode, type_expr, body_expr):
     builder.register_expr(
-        eidx, objects._mk_lambda_flat(bname, bcode, type_expr, body_expr),
+        eidx, _exprs._mk_lambda_flat(bname, bcode, type_expr, body_expr),
     )
 
 
 @dont_inline
 def _reg_forall_slow(builder, eidx, bname, bcode, type_expr, body_expr):
     builder.register_expr(
-        eidx, objects._mk_forall_flat(bname, bcode, type_expr, body_expr),
+        eidx, _exprs._mk_forall_flat(bname, bcode, type_expr, body_expr),
     )
 
 
@@ -228,7 +229,7 @@ def _parse_compact_ie_leaf(line, q, end, dw, eidx, builder):
                 np = _at_eol_pos(line, q + 2, end)
                 if np >= 0:
                     assert s >= 0 and q >= s
-                    lit = objects._mk_litstr(_slice_buf(line, s, q))
+                    lit = _exprs._mk_litstr(_slice_buf(line, s, q))
                     if builder.dag is not None:
                         sbit = builder._dag_sbit(eidx)
                         if sbit >= 0:
@@ -274,7 +275,7 @@ def _parse_compact_ie_leaf(line, q, end, dw, eidx, builder):
                     and _load_u8(line, q2 + 1) == 125):
                 np = _at_eol_pos(line, q2 + 2, end)
                 if np >= 0:
-                    lit = objects._mk_litnat(rbigint.fromint(val))
+                    lit = _exprs._mk_litnat(rbigint.fromint(val))
                     if builder.dag is not None:
                         sbit = builder._dag_sbit(eidx)
                         if sbit >= 0:
@@ -419,18 +420,18 @@ def _make_compact_rare(prescan):
                         if nlev == 0:
                             const = name.const_empty()
                         elif nlev == 1:
-                            const = objects._mk_const1(
+                            const = _exprs._mk_const1(
                                 name, _get_level(target.levels, l0),
                             )
                         elif nlev == 2:
-                            const = objects._mk_const2(
+                            const = _exprs._mk_const2(
                                 name,
                                 _get_level(target.levels, l0),
                                 _get_level(target.levels, l1),
                             )
                         else:
                             assert levels is not None
-                            const = name.const(objects._freeze_levels(levels))
+                            const = name.const(_exprs._freeze_levels(levels))
                         target.register_expr(eidx, const)
                         return np << 1
             return -1
@@ -739,7 +740,7 @@ def _make_compact_rare(prescan):
         if w0 == _W8_BVAR_0:
             # {"bvar":B,"ie":E}
             bidx, q = _read_uint(line, pos + 8, end)
-            if (0 <= bidx < objects._LOOSE_MASK and q + 6 <= end
+            if (0 <= bidx < _exprs._LOOSE_MASK and q + 6 <= end
                     and _load_u32(line, q) == _W4_BVAR_IE0
                     and _load_u16(line, q + 4) == _W2_COLON):
                 eidx, q = _read_uint(line, q + 6, end)
@@ -755,7 +756,7 @@ def _make_compact_rare(prescan):
                                 dag = target.dag
                                 dag.set_bvar(dag.slot_for_ie(eidx), bidx, sbit)
                         else:
-                            target.register_expr(eidx, objects._mk_bvar(bidx))
+                            target.register_expr(eidx, _exprs._mk_bvar(bidx))
                         return np << 1
             return -1
         return -1
@@ -784,23 +785,23 @@ def _dag_record_app_plain(dag_nodes, dag_cap, rc_data, rc_len, eidx, fn_eidx, ar
     if r_uint(arg_eidx) >= r_uint(dag_cap):
         _raise_bad_index("expr", arg_eidx)
     fh = rffi.cast(lltype.Signed, dag_nodes[fn_eidx * 3])
-    if (fh & objects.DAG_TAG_MASK) == 0:
+    if (fh & _dag.DAG_TAG_MASK) == 0:
         _raise_bad_index("expr", fn_eidx)
     ah = rffi.cast(lltype.Signed, dag_nodes[arg_eidx * 3])
-    if (ah & objects.DAG_TAG_MASK) == 0:
+    if (ah & _dag.DAG_TAG_MASK) == 0:
         _raise_bad_index("expr", arg_eidx)
     if r_uint(eidx) < r_uint(rc_len):
         c = rffi.cast(lltype.Signed, rc_data[eidx])
         if c != 0:
-            fl = fh >> objects.DAG_LBR_SHIFT
-            al = ah >> objects.DAG_LBR_SHIFT
+            fl = fh >> _dag.DAG_LBR_SHIFT
+            al = ah >> _dag.DAG_LBR_SHIFT
             lbr = fl if fl >= al else al
-            sbit = 0 if c == 1 else objects.DAG_SHARED_BIT
+            sbit = 0 if c == 1 else _dag.DAG_SHARED_BIT
             base = eidx * 3
             dag_nodes[base] = rffi.cast(
                 rffi.UINT,
-                objects.DAG_APP | ((fh | ah) & objects.DAG_LP_BIT)
-                | sbit | (lbr << objects.DAG_LBR_SHIFT),
+                _dag.DAG_APP | ((fh | ah) & _dag.DAG_LP_BIT)
+                | sbit | (lbr << _dag.DAG_LBR_SHIFT),
             )
             dag_nodes[base + 1] = rffi.cast(rffi.UINT, fn_eidx)
             dag_nodes[base + 2] = rffi.cast(rffi.UINT, arg_eidx)
@@ -831,18 +832,18 @@ def _dag_record_app(
     if r_uint(arg_nid) >= r_uint(dag_cap):
         _raise_bad_index("expr", arg_eidx)
     fh = rffi.cast(lltype.Signed, dag_nodes[fn_nid * 3])
-    if (fh & objects.DAG_TAG_MASK) == 0:
+    if (fh & _dag.DAG_TAG_MASK) == 0:
         _raise_bad_index("expr", fn_eidx)
     ah = rffi.cast(lltype.Signed, dag_nodes[arg_nid * 3])
-    if (ah & objects.DAG_TAG_MASK) == 0:
+    if (ah & _dag.DAG_TAG_MASK) == 0:
         _raise_bad_index("expr", arg_eidx)
     if r_uint(eidx) < r_uint(rc_len):
         c = rffi.cast(lltype.Signed, rc_data[eidx])
         if c != 0:
-            fl = fh >> objects.DAG_LBR_SHIFT
-            al = ah >> objects.DAG_LBR_SHIFT
+            fl = fh >> _dag.DAG_LBR_SHIFT
+            al = ah >> _dag.DAG_LBR_SHIFT
             lbr = fl if fl >= al else al
-            sbit = 0 if c == 1 else objects.DAG_SHARED_BIT
+            sbit = 0 if c == 1 else _dag.DAG_SHARED_BIT
             if s_base == 0:
                 dst_nid = eidx
             elif eidx >= s_ie:
@@ -854,8 +855,8 @@ def _dag_record_app(
             base = dst_nid * 3
             dag_nodes[base] = rffi.cast(
                 rffi.UINT,
-                objects.DAG_APP | ((fh | ah) & objects.DAG_LP_BIT)
-                | sbit | (lbr << objects.DAG_LBR_SHIFT),
+                _dag.DAG_APP | ((fh | ah) & _dag.DAG_LP_BIT)
+                | sbit | (lbr << _dag.DAG_LBR_SHIFT),
             )
             dag_nodes[base + 1] = rffi.cast(rffi.UINT, fn_nid)
             dag_nodes[base + 2] = rffi.cast(rffi.UINT, arg_nid)
@@ -924,32 +925,32 @@ def _parse_non_app_dag(line, pos, end, target, stop_on_decl):
                         if r_uint(body_nid) >= r_uint(dag_cap):
                             _raise_bad_index("expr", body_eidx)
                         th = rffi.cast(lltype.Signed, dag_nodes[type_nid * 3])
-                        if (th & objects.DAG_TAG_MASK) == 0:
+                        if (th & _dag.DAG_TAG_MASK) == 0:
                             _raise_bad_index("expr", type_eidx)
                         bh = rffi.cast(lltype.Signed, dag_nodes[body_nid * 3])
-                        if (bh & objects.DAG_TAG_MASK) == 0:
+                        if (bh & _dag.DAG_TAG_MASK) == 0:
                             _raise_bad_index("expr", body_eidx)
                         if r_uint(eidx) < r_uint(rc_len):
                             assert eidx >= 0
                             c = rffi.cast(lltype.Signed, rc_data[eidx])
                             if c != 0:
-                                tl = th >> objects.DAG_LBR_SHIFT
-                                bl = bh >> objects.DAG_LBR_SHIFT
+                                tl = th >> _dag.DAG_LBR_SHIFT
+                                bl = bh >> _dag.DAG_LBR_SHIFT
                                 bl1 = bl - 1 if bl > 0 else 0
                                 lbr = tl if tl >= bl1 else bl1
-                                sbit = 0 if c == 1 else objects.DAG_SHARED_BIT
+                                sbit = 0 if c == 1 else _dag.DAG_SHARED_BIT
                                 tag = (
-                                    objects.DAG_LAM
-                                    if is_binder == 1 else objects.DAG_FORALL
+                                    _dag.DAG_LAM
+                                    if is_binder == 1 else _dag.DAG_FORALL
                                 )
                                 dst_nid = dag.slot_for_ie(eidx)
                                 base = dst_nid * 3
                                 dag_nodes[base] = rffi.cast(
                                     rffi.UINT,
-                                    tag | ((th | bh) & objects.DAG_LP_BIT)
-                                    | sbit | ((bcode & objects.DAG_SUB_MASK)
-                                              << objects.DAG_SUB_SHIFT)
-                                    | (lbr << objects.DAG_LBR_SHIFT),
+                                    tag | ((th | bh) & _dag.DAG_LP_BIT)
+                                    | sbit | ((bcode & _dag.DAG_SUB_MASK)
+                                              << _dag.DAG_SUB_SHIFT)
+                                    | (lbr << _dag.DAG_LBR_SHIFT),
                                 )
                                 dag_nodes[base + 1] = rffi.cast(rffi.UINT, type_nid)
                                 dag_nodes[base + 2] = rffi.cast(rffi.UINT, body_nid)
@@ -1078,13 +1079,13 @@ def _parse_non_app_rc(line, pos, end, target, stop_on_decl):
                             assert eidx >= 0
                             c = rffi.cast(lltype.Signed, rc_data[eidx])
                             if c != 0:
-                                sbit = 0 if c == 1 else objects._SHARED_BIT
+                                sbit = 0 if c == 1 else _exprs._SHARED_BIT
                                 if is_binder == 1:
-                                    exprs[eidx] = objects._mk_lambda_flat(
+                                    exprs[eidx] = _exprs._mk_lambda_flat(
                                         bname, bcode, type_expr, body_expr, sbit,
                                     )
                                 else:
-                                    exprs[eidx] = objects._mk_forall_flat(
+                                    exprs[eidx] = _exprs._mk_forall_flat(
                                         bname, bcode, type_expr, body_expr, sbit,
                                     )
                         else:
@@ -1223,7 +1224,7 @@ def _parse_chunk_tail_rc(line, pos, end, target, stop_on_decl):
                                 if c != 0:
                                     exprs[eidx] = objects.App(
                                         fn_expr, arg_expr,
-                                        0 if c == 1 else objects._SHARED_BIT,
+                                        0 if c == 1 else _exprs._SHARED_BIT,
                                     )
                             else:
                                 _reg_app_slow(target, eidx, fn_expr, arg_expr)
@@ -1364,7 +1365,7 @@ def _make_chunk_fast(mode):
                                         )
                                         _pdag_write_node(
                                             dag_nodes, dag_cap, eidx,
-                                            objects.DAG_APP, fn_eidx, arg_eidx,
+                                            _dag.DAG_APP, fn_eidx, arg_eidx,
                                         )
                                     elif is_dag:
                                         _dag_record_app_plain(
@@ -1390,7 +1391,7 @@ def _make_chunk_fast(mode):
                                             if c != 0:
                                                 exprs[eidx] = objects.App(
                                                     fn_expr, arg_expr,
-                                                    0 if c == 1 else objects._SHARED_BIT,
+                                                    0 if c == 1 else _exprs._SHARED_BIT,
                                                 )
                                         else:
                                             _reg_app_slow(target, eidx, fn_expr, arg_expr)
@@ -1492,7 +1493,7 @@ def _make_chunk_fast(mode):
                             if np >= 0:
                                 target.register_expr(
                                     eidx,
-                                    objects._mk_lambda_flat(
+                                    _exprs._mk_lambda_flat(
                                         target.get_name(name_idx),
                                         bcode,
                                         target.ref_expr(type_eidx),
@@ -1517,7 +1518,7 @@ def _make_chunk_fast(mode):
                             if np >= 0:
                                 target.register_expr(
                                     eidx,
-                                    objects._mk_forall_flat(
+                                    _exprs._mk_forall_flat(
                                         target.get_name(name_idx),
                                         bcode,
                                         target.ref_expr(type_eidx),

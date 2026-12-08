@@ -167,18 +167,18 @@ def test_layer_boundaries():
         "_display": set(["_rlib", "_display", "objects"]),
         "display": set(["_display"]),
         "exceptions": set(["display", "objects"]),
-        "_env": set(["_rlib", "_env", "objects", "exceptions"]),
+        "_env": set(["_rlib", "_env", "_objects", "objects", "exceptions"]),
         "_scalar": set(["_rlib", "_scalar", "_env", "_objects", "objects"]),
         "_kernel": set(["_rlib", "_kernel", "_env", "_scalar", "_objects", "objects", "exceptions"]),
         "kernel": set(["_kernel"]),
-        "_parser": set(["_rlib", "_parser", "objects", "exceptions"]),
-        "ffi": set(["_rlib", "ffi", "objects"]),
-        "exporter": set(["_rlib", "objects", "__version__"]),
+        "_parser": set(["_rlib", "_parser", "_objects", "objects", "exceptions"]),
+        "ffi": set(["_rlib", "ffi", "_objects", "objects"]),
+        "exporter": set(["_rlib", "_objects", "objects", "__version__"]),
         "environment": set([
-            "_rlib", "display", "_env", "_scalar", "objects",
+            "_rlib", "display", "_env", "_scalar", "_objects", "objects",
             "exceptions", "exporter", "kernel",
         ]),
-        "parser": set(["_rlib", "_parser", "objects", "exceptions", "environment"]),
+        "parser": set(["_rlib", "_parser", "_objects", "objects", "exceptions", "environment"]),
         "repl": set(["_rlib", "display", "objects", "exceptions", "environment"]),
         "_runner": set([
             "_rlib", "display", "_runner", "objects", "exceptions",
@@ -197,3 +197,20 @@ def test_layer_boundaries():
         if layer in allowed_deps:
             bad = deps - allowed_deps[layer]
             assert not bad, "%s imports disallowed layer(s): %s" % (mod, sorted(bad))
+
+
+def test_objects_public_surface():
+    """`rpylean/objects.py` must only re-export public symbols listed in `__all__`."""
+    import rpylean.objects as objects_mod
+
+    all_set = set(objects_mod.__all__)
+    tree = ast.parse(open(os.path.join(_RPYLEAN_ROOT, "objects.py")).read())
+    imported = set()
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                imported.add(alias.asname or alias.name)
+    leaked = sorted(imported - all_set)
+    assert not leaked, "rpylean/objects.py leaks non-__all__ symbols: %s" % leaked
+    private = sorted(s for s in all_set if s.startswith("_"))
+    assert not private, "rpylean/objects.py exposes private symbols in __all__: %s" % private

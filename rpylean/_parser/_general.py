@@ -5,12 +5,13 @@ General ``rjson.Cursor`` NDJSON record decoder for lean4export streams.
 from rpython.rlib.objectmodel import specialize
 from rpython.rlib.rbigint import rbigint
 
+from rpylean._objects import _dag, _decls, _exprs
 from rpylean import objects
 from rpylean._parser._refcount import _get_level
 from rpylean._parser._swar import _parse_chunk_fast
 from rpylean._rlib.rjson import Cursor, JSONError
 from rpylean.exceptions import ExportVersionError, MalformedLine, ReflexiveKError
-from rpylean.objects import NO_GROUP
+from rpylean._objects._decls import NO_GROUP
 
 
 EXPORT_VERSION = "3.1.0"
@@ -218,7 +219,7 @@ def _parse_expr_to_dag(cursor, builder, disc, eidx, disc_first):
     assert dag is not None
     if disc == "bvar":
         bidx = cursor.read_uint()
-        if bidx >= objects._LOOSE_MASK:
+        if bidx >= _exprs._LOOSE_MASK:
             raise MalformedLine("bvar index out of range: %d" % bidx)
         eidx = _finish_dag_eidx(cursor, eidx, disc_first)
         sbit = builder._dag_sbit(eidx)
@@ -313,7 +314,7 @@ def _parse_expr_to_dag(cursor, builder, disc, eidx, disc_first):
         eidx = _finish_dag_eidx(cursor, eidx, disc_first)
         sbit = builder._dag_sbit(eidx)
         if sbit >= 0:
-            tag = objects.DAG_LAM if disc == "lam" else objects.DAG_FORALL
+            tag = _dag.DAG_LAM if disc == "lam" else _dag.DAG_FORALL
             dag.set_binder(
                 dag.slot_for_ie(eidx), tag, bcode, name_idx,
                 type_nid, body_nid, sbit,
@@ -362,14 +363,14 @@ def _parse_expr_to_dag(cursor, builder, disc, eidx, disc_first):
             c = raw[i]
             if c < '0' or c > '9':
                 raise MalformedLine("invalid natVal: %s" % raw)
-        lit = objects._mk_litnat(rbigint.fromstr(raw))
+        lit = _exprs._mk_litnat(rbigint.fromstr(raw))
         eidx = _finish_dag_eidx(cursor, eidx, disc_first)
         sbit = builder._dag_sbit(eidx)
         if sbit >= 0:
             dag.set_lit(dag.slot_for_ie(eidx), lit, sbit)
         return
     if disc == "strVal":
-        lit = objects._mk_litstr(cursor.read_string())
+        lit = _exprs._mk_litstr(cursor.read_string())
         eidx = _finish_dag_eidx(cursor, eidx, disc_first)
         sbit = builder._dag_sbit(eidx)
         if sbit >= 0:
@@ -433,9 +434,9 @@ def _read_expr_value(cursor, builder, disc):
     ``:`` following the discriminator key."""
     if disc == "bvar":
         bidx = cursor.read_uint()
-        if bidx >= objects._LOOSE_MASK:
+        if bidx >= _exprs._LOOSE_MASK:
             raise MalformedLine("bvar index out of range: %d" % bidx)
-        return objects._mk_bvar(bidx)
+        return _exprs._mk_bvar(bidx)
     if disc == "sort":
         return _get_level(builder.levels, cursor.read_uint()).sort()
     if disc == "app":
@@ -456,9 +457,9 @@ def _read_expr_value(cursor, builder, disc):
             c = raw[i]
             if c < '0' or c > '9':
                 raise MalformedLine("invalid natVal: %s" % raw)
-        return objects._mk_litnat(rbigint.fromstr(raw))
+        return _exprs._mk_litnat(rbigint.fromstr(raw))
     if disc == "strVal":
-        return objects._mk_litstr(cursor.read_string())
+        return _exprs._mk_litstr(cursor.read_string())
     if disc == "proj":
         return _read_proj(cursor, builder)
     if disc == "mdata":
@@ -532,20 +533,20 @@ def _read_binder_expr(cursor, builder, is_lam):
             body = builder.ref_expr(body_eidx)
             bname = builder.get_name(name_idx)
             if is_lam:
-                return objects._mk_lambda_flat(bname, bcode, btype, body)
-            return objects._mk_forall_flat(bname, bcode, btype, body)
+                return _exprs._mk_lambda_flat(bname, bcode, btype, body)
+            return _exprs._mk_forall_flat(bname, bcode, btype, body)
         cursor.expect(',')
 
 
 def _binder_style_code(info):
     if info == "default":
-        return objects._BINDER_DEFAULT
+        return _exprs._BINDER_DEFAULT
     if info == "implicit":
-        return objects._BINDER_IMPLICIT
+        return _exprs._BINDER_IMPLICIT
     if info == "strictImplicit":
-        return objects._BINDER_STRICT_IMPLICIT
+        return _exprs._BINDER_STRICT_IMPLICIT
     if info == "instImplicit":
-        return objects._BINDER_INSTANCE
+        return _exprs._BINDER_INSTANCE
     raise MalformedLine("Unknown binder info %s" % info)
 
 
@@ -1074,7 +1075,7 @@ def _register_inductive_block(
 def _names_from_idxs(builder, idxs):
     """Convert a list of name indices into a fixed-size `list[Name]`."""
     if idxs is None or len(idxs) == 0:
-        return objects._EMPTY_LEVEL_NAMES
+        return _decls._EMPTY_LEVEL_NAMES
     n = len(idxs)
     out = [objects.Name.ANONYMOUS] * n
     i = 0

@@ -6,6 +6,15 @@ Shared inductive/recursor DAG helpers, data structures (`_Member`, `_Ctor`,
 from rpython.rlib.objectmodel import r_dict, specialize
 
 from rpylean._env._lookup import find_decl
+from rpylean._objects._exprs import (
+    _DepthMemo,
+    _mk_binders,
+    _mk_bvar,
+)
+from rpylean._objects._names import (
+    _COW_FLAG,
+    _next_cache_gen,
+)
 from rpylean.objects import (
     App,
     BVar,
@@ -19,11 +28,6 @@ from rpylean.objects import (
     Proj,
     RecRule,
     Recursor,
-    _COW_FLAG,
-    _DepthMemo,
-    _mk_binders,
-    _mk_bvar,
-    _next_cache_gen,
     forall_fvars,
     syntactic_eq,
 )

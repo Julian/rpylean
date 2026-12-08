@@ -15,6 +15,7 @@ from rpylean._kernel._checker import (
     release,
     reset_spare,
 )
+from rpylean._kernel._inductive import recursors_of
 from rpylean._kernel._ll import (
     is_leaf,
     leaf_index,
@@ -29,6 +30,7 @@ __all__ = [
     "is_leaf",
     "leaf_index",
     "rec_index",
+    "recursors_of",
     "release",
     "reset_spare",
 ]

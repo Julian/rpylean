@@ -6,7 +6,7 @@ uniform-parameter checking, nested inductive discovery, and constructor checks.
 from rpython.rlib.objectmodel import import_from_mixin
 
 from rpylean._env._lookup import _decl_visible, find_decl, get_decl
-from rpylean._env._recursor_gen import (
+from rpylean._kernel._recursor_gen import (
     _Ctor,
     _Member,
     _RecursorGenMixin,
@@ -28,6 +28,10 @@ from rpylean.exceptions import (
     NonPositiveOccurrence,
     UniverseTooHigh,
 )
+from rpylean._objects._names import (
+    _COW_FLAG,
+    _next_cache_gen,
+)
 from rpylean.objects import (
     App,
     BVar,
@@ -44,8 +48,6 @@ from rpylean.objects import (
     Name,
     Proj,
     Sort,
-    _COW_FLAG,
-    _next_cache_gen,
     expr_id_dict,
     name_dict,
 )

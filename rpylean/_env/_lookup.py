@@ -8,6 +8,19 @@ from rpylean.exceptions import UnknownDeclaration
 from rpylean.objects import StrName
 
 
+class DeclStore(object):
+    """Lightweight handle bundling an `Environment`'s declaration table,
+    `FlatDAG`, and `PropMaskStore` for static analyses and `ScalarVM`."""
+
+    _attrs_ = ['declarations', 'dag', 'prop_masks']
+    _immutable_fields_ = ['declarations', 'prop_masks', 'dag?']
+
+    def __init__(self, declarations, dag=None, prop_masks=None):
+        self.declarations = declarations
+        self.dag = dag
+        self.prop_masks = prop_masks
+
+
 def get_decl(declarations, name):
     """
     Look up a declaration by name.

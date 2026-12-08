@@ -9,7 +9,7 @@ from rpython.rlib.objectmodel import dont_inline
 from rpylean._env._ctor_body import simple_proj
 from rpylean._env._lookup import find_decl
 from rpylean._rlib.rraw import s32 as _s32
-from rpylean.objects import (
+from rpylean._objects._dag import (
     DAG_APP,
     DAG_BVAR,
     DAG_CONST,
@@ -19,6 +19,8 @@ from rpylean.objects import (
     DAG_SUB_MASK,
     DAG_SUB_SHIFT,
     DAG_TAG_MASK,
+)
+from rpylean.objects import (
     Definition,
     LEVEL_ZERO,
     LevelParam,
@@ -237,11 +239,14 @@ def _pm_tail_has_no_prop_args_dag(cur_id, declarations, depth, dag):
 
 
 @dont_inline
-def init_prop_mask(decl, declarations, dag, prop_masks):
+def init_prop_mask(decl, store):
     """Statically analyze `decl.type_id` on `FlatDAG` once to cache which
     argument positions (0..61) live in `Prop`, avoiding `ExprArena`
     instantiation and type inference in `KernelChecker._compute_prop_mask`."""
-    if decl.type_id < 0 or dag is None:
+    declarations = store.declarations
+    dag = store.dag
+    prop_masks = store.prop_masks
+    if decl.type_id < 0 or dag is None or prop_masks is None:
         return -1
     nodes = dag.nodes
     cur_id = decl.type_id

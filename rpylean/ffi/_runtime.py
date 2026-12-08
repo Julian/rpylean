@@ -74,6 +74,19 @@ from rpython.rlib.rbigint import rbigint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean.ffi import _lltypes as _lean
+from rpylean._objects._decls import _freeze_level_names
+from rpylean._objects._exprs import (
+    _BINDER_DEFAULT,
+    _BINDER_IMPLICIT,
+    _BINDER_INSTANCE,
+    _BINDER_STRICT_IMPLICIT,
+    _freeze_levels,
+    _mk_bvar,
+    _mk_forall_flat,
+    _mk_lambda_flat,
+    _mk_litnat,
+    _mk_litstr,
+)
 from rpylean.objects import (
     HINT_ABBREV,
     HINT_OPAQUE,
@@ -83,17 +96,6 @@ from rpylean.objects import (
     Name,
     LEVEL_ZERO,
     RecRule,
-    _BINDER_DEFAULT,
-    _BINDER_IMPLICIT,
-    _BINDER_INSTANCE,
-    _BINDER_STRICT_IMPLICIT,
-    _freeze_level_names,
-    _freeze_levels,
-    _mk_bvar,
-    _mk_forall_flat,
-    _mk_lambda_flat,
-    _mk_litnat,
-    _mk_litstr,
     level_imax,
     level_max,
 )

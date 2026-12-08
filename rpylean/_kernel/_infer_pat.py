@@ -5,13 +5,15 @@ for `KernelChecker`.
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
-from rpylean.objects import (
+from rpylean._objects._dag import (
     DAG_BVAR,
     DAG_FORALL,
     DAG_LBR_SHIFT,
     DAG_LP_BIT,
     DAG_SHARED_BIT,
     DAG_TAG_MASK,
+)
+from rpylean.objects import (
     BVar,
     ForAll,
 )

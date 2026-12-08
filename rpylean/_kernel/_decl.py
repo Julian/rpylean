@@ -4,7 +4,7 @@ Declaration-level kernel checking (`check_declaration` and quotient rules).
 
 from rpython.rlib.rstackovf import StackOverflow, check_stack_overflow
 
-from rpylean._env._inductive import (
+from rpylean._kernel._inductive import (
     check_constructor,
     check_inductive,
     check_recursor,
@@ -15,6 +15,12 @@ from rpylean.exceptions import (
     DeepRecursion,
     InvalidQuotient,
     LooseBoundVariable,
+)
+from rpylean._objects._exprs import (
+    _QUOT_LIFT_NAME,
+    _QUOT_MK_NAME,
+    _arrow,
+    _trim_fun_binder_cache,
 )
 from rpylean.objects import (
     PROP,
@@ -28,10 +34,6 @@ from rpylean.objects import (
     Quotient,
     Recursor,
     Theorem,
-    _QUOT_LIFT_NAME,
-    _QUOT_MK_NAME,
-    _arrow,
-    _trim_fun_binder_cache,
     forall_fvars,
     name_eq,
 )

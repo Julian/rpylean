@@ -11,6 +11,7 @@ from rpython.rlib.objectmodel import (
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
+from rpylean._objects import _exprs
 from rpylean import objects
 from rpylean._rlib.rraw import make_raw_array_ops
 from rpylean.exceptions import MalformedLine
@@ -264,7 +265,7 @@ class ParallelDagTarget(RefCountTable):
 #: Write-only placeholder handed back by `EnvironmentBuilder.ref_expr` during
 #: the counting pre-pass (`start_scan`), where sub-expressions are built only
 #: to tally references and immediately discarded.
-_SCAN_SCAFFOLD = objects._mk_bvar(0)
+_SCAN_SCAFFOLD = _exprs._mk_bvar(0)
 
 
 @specialize.call_location()

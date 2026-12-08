@@ -82,12 +82,12 @@ from rpylean._scalar._nodes import (
     mk_nat_from_bigint,
     mk_small_nat,
 )
-from rpylean.objects import (
-    NAT_OP_NONE as OP_NONE,
+from rpylean._objects._exprs import (
     _BIG_ONE,
     _BIG_ZERO,
     _mk_litnat,
 )
+from rpylean.objects import NAT_OP_NONE as OP_NONE
 
 
 # ---- The meta-traced call-by-need abstract machine -----------------------
@@ -1005,8 +1005,8 @@ class ScalarVM(object):
     _attrs_ = ['code_cache']
     _immutable_fields_ = ['code_cache']
 
-    def __init__(self, declarations, dag=None, prop_masks=None):
-        self.code_cache = CodeCache(declarations, dag, prop_masks)
+    def __init__(self, store):
+        self.code_cache = CodeCache(store)
 
     def eval_closed(self, checker, expr_id):
         """Evaluate a closed term `ExprId` to a Bool or Nat scalar `ExprId`

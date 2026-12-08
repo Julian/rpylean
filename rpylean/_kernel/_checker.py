@@ -12,7 +12,7 @@ from rpylean._env._analyses import (
     _PROP_MASK_DONE,
     init_prop_mask,
 )
-from rpylean._env._inductive import STAGE_IND_ONLY, STAGE_PRE_BLOCK
+from rpylean._kernel._inductive import STAGE_IND_ONLY, STAGE_PRE_BLOCK
 from rpylean._env._lookup import find_decl
 from rpylean._rlib import rgcstats
 from rpylean._scalar._vm import eval_closed_scalar
@@ -28,6 +28,19 @@ from rpylean.exceptions import (
     UnsafeReference,
     WallTimeExceeded,
 )
+from rpylean._objects._dag import (
+    DAG_BVAR,
+    DAG_FORALL,
+    DAG_LAM,
+    DAG_LBR_SHIFT,
+    DAG_TAG_MASK,
+)
+from rpylean._objects._exprs import (
+    _NAT_SUCC_NAME,
+    _QUOT_LIFT_NAME,
+    _QUOT_MK_NAME,
+)
+from rpylean._objects._names import _next_cache_gen
 from rpylean.objects import (
     BOOL_FALSE,
     BOOL_TRUE,
@@ -39,21 +52,12 @@ from rpylean.objects import (
     STRING,
     Const,
     Constructor,
-    DAG_BVAR,
-    DAG_FORALL,
-    DAG_LAM,
-    DAG_LBR_SHIFT,
-    DAG_TAG_MASK,
     Definition,
     FVar,
     Inductive,
     Name,
     Quotient,
     Recursor,
-    _NAT_SUCC_NAME,
-    _QUOT_LIFT_NAME,
-    _QUOT_MK_NAME,
-    _next_cache_gen,
     is_nat_binop,
 )
 
@@ -487,9 +491,7 @@ class KernelChecker(object):
             dm = decl._prop_mask
             prop_masks = self.env.prop_masks
             if dm == 0:
-                dm = init_prop_mask(
-                    decl, self.declarations, self.env.dag, prop_masks,
-                )
+                dm = init_prop_mask(decl, self.env.store)
             if dm > 0:
                 arena.leaf_prop_mask[j] = dm
                 return dm

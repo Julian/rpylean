@@ -14,6 +14,12 @@ from rpython.rlib.objectmodel import (
 from rpython.rlib.rarithmetic import intmask, r_uint
 from rpython.rtyper.lltypesystem import lltype
 
+from rpylean._objects._exprs import (
+    _mk_const,
+    _mk_const1,
+    _mk_const2,
+)
+from rpylean._objects._names import _next_cache_gen
 from rpylean.objects import (
     LEVEL_ZERO,
     Name,
@@ -22,10 +28,6 @@ from rpylean.objects import (
     Const,
     FVar,
     LitNat,
-    _mk_const,
-    _mk_const1,
-    _mk_const2,
-    _next_cache_gen,
     name_dict,
 )
 

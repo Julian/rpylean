@@ -12,10 +12,12 @@ from rpylean.exceptions import (
     NotASort,
     TypeMismatch,
 )
-from rpylean.objects import (
+from rpylean._objects._dag import (
     DAG_BVAR,
     DAG_LBR_SHIFT,
     DAG_TAG_MASK,
+)
+from rpylean.objects import (
     SAFETY_SAFE,
     Const,
     FVar,

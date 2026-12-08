@@ -326,8 +326,14 @@ def test_direct_lam_def_and_rec_binding_paths():
 def test_unused_binders_bvar_closure_and_canon_bit():
     """Unused lambda/let/Nat.casesOn binders skip argument/IH thunks, CBVar
     closures bind directly, and `_CANON_BIT` preserves level normalization."""
+    from rpylean._objects._exprs import (
+        _CANON_BIT,
+        _canonical_const,
+        _canonical_sort,
+    )
     from rpylean.objects import (
-        Let, LevelMax, _CANON_BIT, _canonical_const, _canonical_sort,
+        Let,
+        LevelMax,
     )
 
     a, b, f, n, ih, x = names("a", "b", "f", "n", "ih", "x")
@@ -388,6 +394,7 @@ def test_unused_binders_bvar_closure_and_canon_bit():
 
 
 def test_eval_shl_overflow_proj_validation_and_succ_peeling():
+    from rpylean._env._lookup import DeclStore
     from rpylean._scalar._code import CodeCache, _EvalBail, lookup_env
     from rpylean._scalar._vm import eval_whnf
     from rpython.rlib.rarithmetic import LONG_BIT
@@ -426,7 +433,7 @@ def test_eval_shl_overflow_proj_validation_and_succ_peeling():
     s2_mk = s2.child("mk").constructor(type=arrow(NAT, s2.const()))
     s2_ind = s2.structure(type=TYPE, constructor=s2_mk)
     env2 = _bool_nat_env(extra=[s1_ind, s2_ind])
-    cache = CodeCache(env2.declarations, dag=env2.dag, prop_masks=env2.prop_masks)
+    cache = CodeCache(env2.store)
     with env2.checker() as tc:
         # Correct struct projection succeeds
         ok_code = cache.compile_expr(s1.proj(0, s1_mk.app(LitNat.int(7))), None)
@@ -487,7 +494,7 @@ def test_prop_field_erasure():
     hp_ax = Name.simple("hp").axiom(type=P_ax.const())
 
     env = _bool_nat_env(extra=[box_ind, acc_ind, dec_ind, P_ax, hp_ax])
-    cache = CodeCache(env.declarations, dag=env.dag, prop_masks=env.prop_masks)
+    cache = CodeCache(env.store)
     box_cnode = cache.const_node(box_mk.const())
     acc_cnode = cache.const_node(acc_intro.const())
     dec_cnode = cache.const_node(dec_true.const())
@@ -549,7 +556,7 @@ def test_let_floating_full_laziness():
         ),
     )
     env = _bool_nat_env(extra=[f_def])
-    cache = CodeCache(env.declarations, dag=env.dag, prop_masks=env.prop_masks)
+    cache = CodeCache(env.store)
     f_node = cache.const_node(f_def.const())
     body = cache.ensure_def_body(f_node)
 
@@ -598,6 +605,7 @@ def test_let_floating_full_laziness():
 def test_prop_mask_store_isolation_and_none_fallback():
     """Sequential reuse of a level-polymorphic declaration across Environments
     resets stale plan indices, and CodeCache(prop_masks=None) never crashes."""
+    from rpylean._env._lookup import DeclStore
     from rpylean._scalar._code import CodeCache
     from rpylean.objects import LEVEL_ZERO, Sort
 
@@ -620,16 +628,16 @@ def test_prop_mask_store_isolation_and_none_fallback():
 
     # First environment populates a level-dependent plan on `poly_mk` (dm <= -2).
     env1 = _bool_nat_env(extra=[poly_ind])
-    c1 = CodeCache(env1.declarations, dag=env1.dag, prop_masks=env1.prop_masks)
+    c1 = CodeCache(env1.store)
     assert c1.const_node(poly_mk.const([LEVEL_ZERO])).prop_field_mask == 1
     assert poly_mk._prop_mask <= -2
 
     # CodeCache without prop_masks must not crash when seeing dm <= -2.
-    c_no_store = CodeCache(env1.declarations, dag=env1.dag)
+    c_no_store = CodeCache(DeclStore(env1.declarations, env1.dag, None))
     assert c_no_store.const_node(poly_mk.const([LEVEL_ZERO])).prop_field_mask == 0
 
     # Second environment resets stale plan index on registration and computes cleanly.
     env2 = _bool_nat_env(extra=[poly_ind])
     assert poly_mk._prop_mask == 0
-    c2 = CodeCache(env2.declarations, dag=env2.dag, prop_masks=env2.prop_masks)
+    c2 = CodeCache(env2.store)
     assert c2.const_node(poly_mk.const([LEVEL_ZERO])).prop_field_mask == 1

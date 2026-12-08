@@ -8,14 +8,14 @@ Entry points (`generate`, `recursors_of`, `check_inductive`,
 - `_inductive_block`: `_Block` validation and nested inductive discovery
 """
 
-from rpylean._env._inductive_block import (  # noqa: F401
+from rpylean._kernel._inductive_block import (  # noqa: F401
     STAGE_ALL,
     STAGE_IND_ONLY,
     STAGE_PRE_BLOCK,
     _Block,
 )
 from rpylean._env._lookup import _decl_visible, find_decl, get_decl
-from rpylean._env._recursor_gen import (  # noqa: F401
+from rpylean._kernel._recursor_gen import (  # noqa: F401
     RecursorSpec,
     _decl_type,
     _instantiate_dag,

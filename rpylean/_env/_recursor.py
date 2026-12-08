@@ -9,7 +9,7 @@ from rpython.rlib.objectmodel import dont_inline
 from rpylean._env._ctor_body import _dag_has_bvar_lt
 from rpylean._env._lookup import find_decl
 from rpylean._rlib.rraw import s32 as _s32
-from rpylean.objects import (
+from rpylean._objects._dag import (
     DAG_APP,
     DAG_BVAR,
     DAG_CONST,
@@ -19,6 +19,8 @@ from rpylean.objects import (
     DAG_SUB_MASK,
     DAG_SUB_SHIFT,
     DAG_TAG_MASK,
+)
+from rpylean.objects import (
     Definition,
     Recursor,
 )
@@ -162,8 +164,10 @@ _NO_CASES_BODY = _CasesBody(-1, 0, None, None)
 
 
 @dont_inline
-def _init_cases_body_dag(kind, cache, declarations, max_depth, dag):
+def _init_cases_body_dag(kind, cache, store, max_depth):
     """FlatDAG-native `init_cases_body` with zero `Expr` materialization."""
+    declarations = store.declarations
+    dag = store.dag
     nodes = dag.nodes
     cur_id = kind.value_id
     m = 0
@@ -282,7 +286,7 @@ def _init_cases_body_dag(kind, cache, declarations, max_depth, dag):
         tc = target_kind._cache
         inner = tc.cases_body if tc is not None else None
         if inner is None:
-            inner = init_cases_body(target_kind, declarations, max_depth - 1, dag)
+            inner = init_cases_body(target_kind, store, max_depth - 1)
         if inner.m >= 0 and n_app == inner.m:
             major_id = rev_args[inner.major_bvar]
             if (_s32(nodes[major_id * 3]) & DAG_TAG_MASK) == DAG_BVAR:
@@ -317,15 +321,15 @@ def _init_cases_body_dag(kind, cache, declarations, max_depth, dag):
 
 
 @dont_inline
-def init_cases_body(kind, declarations, max_depth=2, dag=None):
+def init_cases_body(kind, store, max_depth=2):
     """Inspect `kind.value_id` once on `FlatDAG` and cache a `_CasesBody` when
     it peels via leading lambdas to a fully-applied `Recursor` (or another
     `_CasesBody` definition) whose major premise is a lambda `BVar` and at
     least one constructor minor premise maps cleanly to a lambda `BVar` without
     using induction hypotheses."""
     cache = kind._ensure_cache()
-    if kind.value_id >= 0 and dag is not None:
-        return _init_cases_body_dag(kind, cache, declarations, max_depth, dag)
+    if kind.value_id >= 0 and store.dag is not None:
+        return _init_cases_body_dag(kind, cache, store, max_depth)
     cache.cases_body = _NO_CASES_BODY
     return _NO_CASES_BODY
 

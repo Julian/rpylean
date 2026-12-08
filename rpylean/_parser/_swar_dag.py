@@ -7,6 +7,7 @@ from rpython.rlib.objectmodel import always_inline, dont_inline
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
+from rpylean._objects import _dag, _exprs
 from rpylean import objects
 from rpylean._parser._refcount import _PrescanOverflow, _RC_SAT
 from rpylean._parser._swar_ops import *  # noqa: F401,F403
@@ -169,7 +170,7 @@ def _prescan_dag_non_app_raw(line, pos, end, target, try_rare):
                             rc_cap = target.cap
                             _pdag_write_node(
                                 dag_nodes, dag_cap, eidx,
-                                objects.DAG_SORT, lidx, 0,
+                                _dag.DAG_SORT, lidx, 0,
                             )
                             pos = np
                             continue
@@ -185,7 +186,7 @@ def _prescan_dag_non_app_raw(line, pos, end, target, try_rare):
                 return ~pos
         elif w0 == _W8_BVAR_0:
             bidx, bq = _read_uint(line, pos + 8, end)
-            if (0 <= bidx < objects._LOOSE_MASK and bq + 6 <= end
+            if (0 <= bidx < _exprs._LOOSE_MASK and bq + 6 <= end
                     and _load_u32(line, bq) == _W4_BVAR_IE0
                     and _load_u16(line, bq + 4) == _W2_COLON):
                 beidx, bq = _read_uint(line, bq + 6, end)
@@ -199,7 +200,7 @@ def _prescan_dag_non_app_raw(line, pos, end, target, try_rare):
                         rc_cap = target.cap
                         _pdag_write_node(
                             dag_nodes, dag_cap, beidx,
-                            objects.DAG_BVAR, bidx, 0,
+                            _dag.DAG_BVAR, bidx, 0,
                         )
                         pos = np
                         continue
@@ -222,7 +223,7 @@ def _prescan_dag_non_app_raw(line, pos, end, target, try_rare):
                             rc_cap = target.cap
                             _pdag_write_node(
                                 dag_nodes, dag_cap, ceidx,
-                                objects.DAG_CONST, nidx, 0,
+                                _dag.DAG_CONST, nidx, 0,
                             )
                             pos = np
                             continue
@@ -238,7 +239,7 @@ def _prescan_dag_non_app_raw(line, pos, end, target, try_rare):
                                 rc_cap = target.cap
                                 _pdag_write_node(
                                     dag_nodes, dag_cap, ceidx,
-                                    objects.DAG_CONST | (1 << objects.DAG_SUB_SHIFT),
+                                    _dag.DAG_CONST | (1 << _dag.DAG_SUB_SHIFT),
                                     nidx, l0,
                                 )
                                 pos = np
@@ -259,10 +260,10 @@ def _prescan_dag_non_app_raw(line, pos, end, target, try_rare):
                             target, rc_data, rc_len, rc_cap,
                             eidx, type_eidx, body_eidx,
                         )
-                        tag = objects.DAG_LAM if is_binder == 1 else objects.DAG_FORALL
+                        tag = _dag.DAG_LAM if is_binder == 1 else _dag.DAG_FORALL
                         _pdag_write_node(
                             dag_nodes, dag_cap, eidx,
-                            tag | (bcode << objects.DAG_SUB_SHIFT),
+                            tag | (bcode << _dag.DAG_SUB_SHIFT),
                             type_eidx, body_eidx,
                         )
                         pos = np
@@ -311,7 +312,7 @@ def _prescan_dag_chunk_tail_raw(line, pos, end, target, try_rare):
                             )
                             _pdag_write_node(
                                 dag_nodes, dag_cap, eidx,
-                                objects.DAG_APP, fn_eidx, arg_eidx,
+                                _dag.DAG_APP, fn_eidx, arg_eidx,
                             )
                             pos = np
                             continue

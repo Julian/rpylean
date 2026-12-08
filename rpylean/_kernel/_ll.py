@@ -56,14 +56,16 @@ from rpylean._rlib.rrawmap import (
     U32Map,
     mix_int as _spread,
 )
+from rpylean._objects._exprs import (
+    _canonical_const,
+    _canonical_sort,
+)
 from rpylean.objects import (
     Binder,
     Name,
     PROP,
     FVar,
     LevelSucc,
-    _canonical_const,
-    _canonical_sort,
     expr_id_dict,
 )
 

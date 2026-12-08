@@ -11,9 +11,11 @@ from rpylean._env._analyses import (
     pack_proj_chain_key,
     simple_proj,
 )
-from rpylean.objects import (
+from rpylean._objects._dag import (
     DAG_BVAR,
     DAG_TAG_MASK,
+)
+from rpylean.objects import (
     Const,
     Constructor,
     Definition,
@@ -271,11 +273,11 @@ class _ProjMixin(object):
             dc = kind._cache
             cb = dc.ctor_body if dc is not None else None
             if cb is None:
-                cb = init_ctor_body(kind, self.declarations, dag=self.env.dag)
+                cb = init_ctor_body(kind, self.env.store)
             cm = cb.m
             if cm < 0 or cb.delegate_decl is not None or cb.nlets > 0:
                 break
-            rule = cb.proj_field_rule(cur_fidx, self.declarations, dag=self.env.dag)
+            rule = cb.proj_field_rule(cur_fidx, self.env.store)
             if rule is None or cur_extra < rule.req_extra:
                 break
             if rule.target_bvar >= 0:
@@ -338,7 +340,7 @@ class _ProjMixin(object):
         raw_id = arg_ids[idx]
         nlets = cb.nlets
         if nlets == 0 and ptop == pbase + 1:
-            rule = cb.proj_field_rule(fidx, self.declarations, dag=self.env.dag)
+            rule = cb.proj_field_rule(fidx, self.env.store)
             if rule is not None and rule.req_extra == 0 and rule.target_bvar >= 0:
                 self._proj_popped = 1
                 return self._emit_proj_chain(
@@ -374,7 +376,7 @@ class _ProjMixin(object):
             )
             popped = 1 + extra
         if extra == 0 and nlets == 0:
-            rule = cb.proj_field_rule(fidx, self.declarations, dag=self.env.dag)
+            rule = cb.proj_field_rule(fidx, self.env.store)
             if rule is not None and rule.req_extra == 0 and rule.target_bvar >= 0:
                 self._proj_popped = 1
                 return self._emit_proj_chain(
@@ -572,7 +574,7 @@ class _ProjMixin(object):
         dc = kind._cache
         cb = dc.ctor_body if dc is not None else None
         if cb is None:
-            cb = init_ctor_body(kind, self.declarations, dag=self.env.dag)
+            cb = init_ctor_body(kind, self.env.store)
         m = cb.m
         if m < 0:
             return 0

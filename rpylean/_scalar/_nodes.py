@@ -9,6 +9,7 @@ from rpython.rlib import jit
 from rpython.rlib.rarithmetic import LONG_BIT, ovfcheck
 from rpython.rlib.rbigint import rbigint
 
+from rpylean._objects._exprs import _BIG_ZERO
 from rpylean.objects import (
     NAT_OP_ADD as OP_ADD,
     NAT_OP_BEQ as OP_BEQ,
@@ -25,7 +26,6 @@ from rpylean.objects import (
     NAT_OP_SHR as OP_SHR,
     NAT_OP_SUB as OP_SUB,
     NAT_OP_XOR as OP_XOR,
-    _BIG_ZERO,
     nat_op_bigint,
 )
 

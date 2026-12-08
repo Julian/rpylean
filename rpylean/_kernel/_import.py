@@ -11,6 +11,12 @@ from rpython.rlib.objectmodel import (
 from rpython.rlib.rstack import stack_almost_full
 
 from rpylean.exceptions import DeepRecursion, IncorrectLevelCount
+from rpylean._objects._exprs import (
+    _LP_BIT,
+    _mk_forall,
+    _mk_lambda,
+)
+from rpylean._objects._names import _next_cache_gen
 from rpylean.objects import (
     App,
     BVar,
@@ -25,10 +31,6 @@ from rpylean.objects import (
     Name,
     Proj,
     Sort,
-    _LP_BIT,
-    _mk_forall,
-    _mk_lambda,
-    _next_cache_gen,
     syntactic_eq,
 )
 

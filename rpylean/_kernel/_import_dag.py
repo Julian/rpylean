@@ -6,8 +6,7 @@ from rpython.rlib.objectmodel import always_inline, dont_inline
 from rpython.rlib.rarithmetic import intmask
 
 from rpylean.exceptions import IncorrectLevelCount
-from rpylean.objects import (
-    Const,
+from rpylean._objects._dag import (
     DAG_APP,
     DAG_BVAR,
     DAG_CONST,
@@ -23,8 +22,11 @@ from rpylean.objects import (
     DAG_SUB_MASK,
     DAG_SUB_SHIFT,
     DAG_TAG_MASK,
+)
+from rpylean._objects._names import _next_cache_gen
+from rpylean.objects import (
+    Const,
     Name,
-    _next_cache_gen,
 )
 
 from rpylean._kernel._import import _is_identity_levels

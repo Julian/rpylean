@@ -10,6 +10,7 @@ from rpython.rlib.objectmodel import we_are_translated
 from rpython.rlib.rarithmetic import intmask
 from rpython.rtyper.lltypesystem import lltype, rffi
 
+from rpylean._objects import _dag
 from rpylean import objects
 from rpylean._parser._general import validate_export_metadata
 from rpylean._parser._prescan import _prescan_line_general
@@ -455,7 +456,7 @@ class ParallelDagPreparse(object):
         self.str_caps = str_caps
 
     def take_dag(self, names, levels):
-        dag = objects.FlatDAG.from_mmap_nodes(
+        dag = _dag.FlatDAG.from_mmap_nodes(
             self.nodes_ptr, self.nodes_cap, self.nodes_mmap_bytes,
             names, levels,
         )
@@ -464,7 +465,7 @@ class ParallelDagPreparse(object):
         return dag
 
     def take_flat_names(self):
-        fn = objects.FlatNames.from_mmap(
+        fn = _dag.FlatNames.from_mmap(
             self.name_nodes_ptr, self.names_cap, self.name_nodes_mmap_bytes,
             self.str_bufs, self.str_caps,
         )
