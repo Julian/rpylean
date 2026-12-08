@@ -402,5 +402,4 @@ def init_proj_cache(ind, struct_decl, ctor_decl, dag=None):
                 cur_id = _s32(nodes[cur_id * 3 + 2])
                 fi += 1
     ind._proj_field_ids = field_ids
-    ind._proj_fields = None
     ind._proj_field_uses_earlier = uses

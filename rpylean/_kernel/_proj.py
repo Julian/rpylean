@@ -19,7 +19,6 @@ from rpylean.objects import (
     Constructor,
     Definition,
     LitStr,
-    expr_has_bvar_lt,
 )
 
 from rpylean._kernel._ll import (

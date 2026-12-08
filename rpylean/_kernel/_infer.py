@@ -1103,10 +1103,8 @@ class _InferMixin(object):
             decl = self._leaf_decl(fn, e)
             if decl is None:
                 decl = get_decl(self.declarations, e.name)
-            dt = decl.type
-            if dt is None:
-                dag = self.env.dag
-                assert dag is not None
+            dag = self.env.dag
+            if decl.type_id >= 0 and dag is not None:
                 tid = decl.type_id
                 if dag.tag(tid) == DAG_FORALL:
                     nodes = dag.nodes
@@ -1125,19 +1123,6 @@ class _InferMixin(object):
                         )
                     finally:
                         arena.unapp_pop(sm)
-            elif isinstance(dt, ForAll):
-                cur = dt.body
-                if isinstance(cur, BVar):
-                    bid = cur.id
-                    return arg if bid == 0 else arena.bvar(bid - 1)
-                if cur.loose_bvar_range() == 0:
-                    return arena.import_const_expr(e, decl, cur)
-                sm = arena._spine_top
-                arena.spine_push(arg)
-                try:
-                    return arena.import_const_subst_buf(e, decl, cur, sm, 1)
-                finally:
-                    arena.unapp_pop(sm)
         fn_type = self._infer_leaf(fn, False)
         if arena.kind(fn_type) != KIND_FORALL:
             fn_type = self.whnf(fn_type)
@@ -1164,10 +1149,8 @@ class _InferMixin(object):
             decl = self._leaf_decl(head, e)
             if decl is None:
                 decl = get_decl(self.declarations, e.name)
-            cur = decl.type
-            if cur is None:
-                dag = self.env.dag
-                assert dag is not None
+            dag = self.env.dag
+            if decl.type_id >= 0 and dag is not None:
                 nodes = dag.nodes
                 cur_id = decl.type_id
                 k = 0
@@ -1199,32 +1182,6 @@ class _InferMixin(object):
                         fn_type = arena.import_const_dag_subst_buf(
                             e, decl, dag, cur_id, mark + rem, k,
                         )
-                    return self._infer_app_only_buf(head, mark, n, fn_type, rem)
-            else:
-                k = 0
-                while k < n and isinstance(cur, ForAll):
-                    cur = cur.body
-                    k += 1
-                if k > 0:
-                    if k == n:
-                        if isinstance(cur, BVar):
-                            bid = cur.id
-                            return (
-                                arena.spine_arg(mark + bid)
-                                if bid < n
-                                else arena.bvar(bid - n)
-                            )
-                        return arena.import_const_subst_buf(e, decl, cur, mark, n)
-                    rem = n - k
-                    if isinstance(cur, BVar):
-                        bid = cur.id
-                        fn_type = (
-                            arena.spine_arg(mark + rem + bid)
-                            if bid < k
-                            else arena.bvar(bid - k)
-                        )
-                    else:
-                        fn_type = arena.import_const_subst_buf(e, decl, cur, mark + rem, k)
                     return self._infer_app_only_buf(head, mark, n, fn_type, rem)
         fn_type = self._infer_leaf(head, False)
         return self._infer_app_only_buf(head, mark, n, fn_type, n)
@@ -1574,44 +1531,6 @@ class _InferMixin(object):
                 if (meta >> DAG_LBR_SHIFT) == 0:
                     return arena.import_const_dag(head_const, ctor_decl, dag, raw_ft_id)
                 ft_h = arena.import_const_dag(head_const, ctor_decl, dag, raw_ft_id)
-                if field_index == 0:
-                    if nt == 0:
-                        return ft_h
-                    if nt == 1:
-                        return arena.instantiate(ft_h, arena.spine_arg(tmark), 0)
-                    return arena.instantiate_multi_buf(ft_h, tmark, nt, 0)
-                uses = struct_kind._proj_field_uses_earlier
-                assert uses is not None
-                mat_struct = 0
-                if uses[field_index]:
-                    mat_struct = self._materialize(struct, ctx, chain)
-                base = arena._spine_top
-                j = field_index - 1
-                while j >= 0:
-                    if mat_struct != 0:
-                        arena.spine_push(arena.proj(struct_name, j, mat_struct))
-                    else:
-                        arena.spine_push(self.h_prop)
-                    j -= 1
-                j = 0
-                while j < nt:
-                    arena.spine_push(arena.spine_arg(tmark + j))
-                    j += 1
-                return arena.instantiate_multi_buf(ft_h, base, field_index + nt, 0)
-            fields = struct_kind._proj_fields
-            if (not is_prop_type
-                    and fields is not None
-                    and nt == struct_kind.num_params
-                    and 0 <= field_index < len(fields)
-                    and len(head_const.levels) == len(ctor_decl.levels)):
-                raw_ft = fields[field_index]
-                if isinstance(raw_ft, BVar):
-                    bid = raw_ft.id
-                    if bid >= field_index and bid - field_index < nt:
-                        return arena.spine_arg(tmark + (bid - field_index))
-                if raw_ft.loose_bvar_range() == 0:
-                    return arena.import_const_expr(head_const, ctor_decl, raw_ft)
-                ft_h = arena.import_const_expr(head_const, ctor_decl, raw_ft)
                 if field_index == 0:
                     if nt == 0:
                         return ft_h

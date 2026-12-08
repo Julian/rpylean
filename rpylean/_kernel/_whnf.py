@@ -861,23 +861,8 @@ class _WhnfMixin(object):
             packed = (m << 32) | body_h
             arena.leaf_delta_body[j] = packed
             return packed
-        target = dkind.get_delta_reduce_target()
-        if target is None:
-            arena.leaf_delta_body[j] = -1
-            return -1
-        if self.tracer.recording and arena.leaf_delta_body[j] == 0:
-            self.tracer.delta(const.name)
-        m = 0
-        cur = target
-        while isinstance(cur, Lambda):
-            cur = cur.body
-            m += 1
-        body_h = arena.import_const_expr(const, decl, cur)
-        if m == 0:
-            arena.leaf_delta[j] = _i32(body_h)
-        packed = (m << 32) | body_h
-        arena.leaf_delta_body[j] = packed
-        return packed
+        arena.leaf_delta_body[j] = -1
+        return -1
 
     def _delta_value(self, head, const):
         arena = self.arena
@@ -1215,21 +1200,18 @@ class _WhnfMixin(object):
         if decl is None:
             decl = get_decl(self.declarations, const.name)
         k = 0
-        if rule.rhs is not None:
-            cur = rule.rhs
-            while k < max_strip and isinstance(cur, Lambda):
-                cur = cur.body
-                k += 1
-            body_h = self.arena.import_const_expr(const, decl, cur)
-        else:
-            dag = self.env.dag
-            assert dag is not None
+        dag = self.env.dag
+        if rule.rhs_id >= 0 and dag is not None:
             nodes = dag.nodes
             cur_id = rule.rhs_id
             while k < max_strip and (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_LAM:
                 cur_id = _s32(nodes[cur_id * 3 + 2])
                 k += 1
             body_h = self.arena.import_const_dag(const, decl, dag, cur_id)
+        else:
+            cur = rule.rhs
+            assert cur is not None
+            body_h = self.arena.import_const_expr(const, decl, cur)
         packed = (k << 32) | body_h
         self._rule_memo.set(key, packed)
         return packed
@@ -1292,12 +1274,11 @@ class _WhnfMixin(object):
         fire; 0 when that doesn't apply.
         """
         arena = self.arena
-        if rec_decl.type is not None:
-            induct_name = rec.major_induct_name(rec_decl.type)
-        elif rec_decl.type_id >= 0 and self.env.dag is not None:
-            induct_name = major_induct_name_dag(rec, self.env.dag, rec_decl.type_id)
-        else:
-            induct_name = None
+        induct_name = (
+            major_induct_name_dag(rec, self.env.dag, rec_decl.type_id)
+            if rec_decl.type_id >= 0 and self.env.dag is not None
+            else None
+        )
         if induct_name is None:
             return 0
         ind_decl = find_decl(self.declarations, induct_name)

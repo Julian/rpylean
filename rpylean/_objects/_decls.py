@@ -657,7 +657,7 @@ class Inductive(DeclarationKind):
         'name', 'all', 'constructors', 'recursors',
         'num_nested', 'num_params', 'num_indices',
         'is_reflexive', 'is_recursive', 'ctor_names',
-        '_proj_ctor', '_proj_fields', '_proj_field_ids',
+        '_proj_ctor', '_proj_field_ids',
         '_proj_field_uses_earlier', '_proj_result_sort',
     ]
 
@@ -709,7 +709,6 @@ class Inductive(DeclarationKind):
             ctor_names = [c.name for c in constructors]
         self.ctor_names = ctor_names
         self._proj_ctor = None
-        self._proj_fields = None
         self._proj_field_ids = None
         self._proj_field_uses_earlier = None
         self._proj_result_sort = None
@@ -803,37 +802,6 @@ class Recursor(DeclarationKind):
         #: Lean's `RecursorVal.all`.
         self.all = all
         self.rules = rules
-
-    def major_induct_name(self, rec_type):
-        """
-        The name of this recursor's major-premise inductive, read off
-        the recursor's type: skip the params/motives/minors/indices
-        binders, then take the head constant of the major's domain.
-        Mirrors lean4's ``recursor_val::get_major_induct``
-        (declaration.cpp). ``None`` if the type isn't the expected pi
-        chain (malformed exports).
-
-        For an ordinary recursor this is `all[0]`; for the split
-        recursors of a nested block it's the nested container (e.g.
-        `Lean.Syntax.rec_1`'s major is an `Array Lean.Syntax`).
-        """
-        n = (
-            self.num_params
-            + self.num_motives
-            + self.num_minors
-            + self.num_indices
-        )
-        t = rec_type
-        for _ in range(n):
-            if not isinstance(t, ForAll):
-                return None
-            t = t.body
-        if not isinstance(t, ForAll):
-            return None
-        head = t.type.head()
-        if not isinstance(head, Const):
-            return None
-        return head.name
 
     def rule_for_ctor(self, ctor_name):
         """The rec rule matching ``ctor_name``, or None if no rule does.
