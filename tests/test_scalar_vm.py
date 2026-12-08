@@ -426,7 +426,7 @@ def test_eval_shl_overflow_proj_validation_and_succ_peeling():
     s2_mk = s2.child("mk").constructor(type=arrow(NAT, s2.const()))
     s2_ind = s2.structure(type=TYPE, constructor=s2_mk)
     env2 = _bool_nat_env(extra=[s1_ind, s2_ind])
-    cache = CodeCache(env2.declarations)
+    cache = CodeCache(env2.declarations, dag=env2.dag, prop_masks=env2.prop_masks)
     with env2.checker() as tc:
         # Correct struct projection succeeds
         ok_code = cache.compile_expr(s1.proj(0, s1_mk.app(LitNat.int(7))), None)
@@ -487,7 +487,7 @@ def test_prop_field_erasure():
     hp_ax = Name.simple("hp").axiom(type=P_ax.const())
 
     env = _bool_nat_env(extra=[box_ind, acc_ind, dec_ind, P_ax, hp_ax])
-    cache = CodeCache(env.declarations, dag=env.dag)
+    cache = CodeCache(env.declarations, dag=env.dag, prop_masks=env.prop_masks)
     box_cnode = cache.const_node(box_mk.const())
     acc_cnode = cache.const_node(acc_intro.const())
     dec_cnode = cache.const_node(dec_true.const())
@@ -549,7 +549,7 @@ def test_let_floating_full_laziness():
         ),
     )
     env = _bool_nat_env(extra=[f_def])
-    cache = CodeCache(env.declarations, dag=env.dag)
+    cache = CodeCache(env.declarations, dag=env.dag, prop_masks=env.prop_masks)
     f_node = cache.const_node(f_def.const())
     body = cache.ensure_def_body(f_node)
 
@@ -593,3 +593,43 @@ def test_let_floating_full_laziness():
         # Both floated thunks are now memoized on the shared closure!
         assert a_th.val.n == 11
         assert b_th.val.n == 22
+
+
+def test_prop_mask_store_isolation_and_none_fallback():
+    """Sequential reuse of a level-polymorphic declaration across Environments
+    resets stale plan indices, and CodeCache(prop_masks=None) never crashes."""
+    from rpylean._scalar._code import CodeCache
+    from rpylean.objects import LEVEL_ZERO, Sort
+
+    u = Name.simple("u")
+    u_lvl = u.level()
+    alpha, x = names("alpha", "x")
+    alpha_fv = alpha.binder(type=Sort(u_lvl)).fvar()
+    poly_name = Name.simple("PolyBox")
+    poly_mk = poly_name.child("mk").constructor(
+        type=forall(alpha_fv, x.binder(type=alpha_fv))(poly_name.const([u_lvl]).app(alpha_fv)),
+        levels=[u],
+        num_params=1,
+    )
+    poly_ind = poly_name.structure(
+        type=forall(alpha_fv)(Sort(u_lvl.succ())),
+        constructor=poly_mk,
+        levels=[u],
+        num_params=1,
+    )
+
+    # First environment populates a level-dependent plan on `poly_mk` (dm <= -2).
+    env1 = _bool_nat_env(extra=[poly_ind])
+    c1 = CodeCache(env1.declarations, dag=env1.dag, prop_masks=env1.prop_masks)
+    assert c1.const_node(poly_mk.const([LEVEL_ZERO])).prop_field_mask == 1
+    assert poly_mk._prop_mask <= -2
+
+    # CodeCache without prop_masks must not crash when seeing dm <= -2.
+    c_no_store = CodeCache(env1.declarations, dag=env1.dag)
+    assert c_no_store.const_node(poly_mk.const([LEVEL_ZERO])).prop_field_mask == 0
+
+    # Second environment resets stale plan index on registration and computes cleanly.
+    env2 = _bool_nat_env(extra=[poly_ind])
+    assert poly_mk._prop_mask == 0
+    c2 = CodeCache(env2.declarations, dag=env2.dag, prop_masks=env2.prop_masks)
+    assert c2.const_node(poly_mk.const([LEVEL_ZERO])).prop_field_mask == 1

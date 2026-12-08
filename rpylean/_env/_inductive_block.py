@@ -17,9 +17,6 @@ from rpylean._env._recursor_gen import (
     _instantiate_multi_dag,
     _level_substs,
     _levels_eq,
-    _local,
-    _mk_app,
-    _mk_pi,
     _names_eq,
     _take,
     alpha_eq,
@@ -30,7 +27,6 @@ from rpylean.exceptions import (
     InvalidInductive,
     NonPositiveOccurrence,
     UniverseTooHigh,
-    UnknownDeclaration,
 )
 from rpylean.objects import (
     App,

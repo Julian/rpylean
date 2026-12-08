@@ -12,7 +12,6 @@ from rpython.rlib.rarithmetic import LONG_BIT, ovfcheck
 from rpython.rlib.rbigint import rbigint
 
 from rpylean._env._analyses import (
-    PropMaskStore,
     _pm_decl_ret_sort,
     init_prop_mask,
 )
@@ -1112,7 +1111,7 @@ class CodeCache(object):
     def __init__(self, declarations, dag=None, prop_masks=None):
         self.declarations = declarations
         self.dag = dag
-        self.prop_masks = PropMaskStore() if prop_masks is None else prop_masks
+        self.prop_masks = prop_masks
         self._consts = r_dict(_const_eq, _const_hash)
         self._induct_ids = {}
         self._ctor_ids = {}
@@ -1174,6 +1173,8 @@ class CodeCache(object):
             return 0
         dm = decl._prop_mask
         if dm == 0:
+            if self.prop_masks is None:
+                return 0
             dm = init_prop_mask(
                 decl, self.declarations, self.dag, self.prop_masks,
             )
@@ -1181,6 +1182,8 @@ class CodeCache(object):
         if dm > 0:
             pmask = dm
         elif dm <= -2:
+            if self.prop_masks is None:
+                return 0
             pmask = self.prop_masks.get((-dm) - 2).eval(
                 decl.levels, const.levels,
             )

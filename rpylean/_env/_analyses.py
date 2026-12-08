@@ -3,7 +3,7 @@ Static declaration analyses used by `rpylean._kernel`, `rpylean._scalar`, and
 `rpylean.environment`.
 
 Thin re-export facade over:
-- `_prop_mask`: Prop-argument bitmasks (`init_prop_mask`, `_PROP_MASK_DONE`, `_PROP_MASK_PLANS`)
+- `_prop_mask`: Prop-argument bitmasks (`init_prop_mask`, `_PROP_MASK_DONE`, `PropMaskStore`)
 - `_ctor_body`: Bound-variable bitmasks, `simple_proj`, and `_CtorBody` (`init_ctor_body`, `pack_proj_chain_key`)
 - `_recursor`: `simple_minor`, `_CasesBody` (`init_cases_body`), `major_induct_name_dag`, `init_proj_cache`
 """

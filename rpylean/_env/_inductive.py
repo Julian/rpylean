@@ -25,14 +25,12 @@ from rpylean._env._recursor_gen import (  # noqa: F401
     alpha_eq,
 )
 from rpylean.exceptions import (
-    ConstructorFieldCountMismatch,
     InvalidConstructorResult,
     InvalidInductive,
     InvalidRecursorRule,
     UnknownDeclaration,
 )
 from rpylean.objects import (
-    Constructor,
     Inductive,
     Recursor,
 )

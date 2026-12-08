@@ -21,14 +21,10 @@ from rpylean.objects import (
     DAG_PROJ,
     DAG_TAG_MASK,
     NAT_ZERO,
-    App,
-    BVar,
     Const,
     Constructor,
     Definition,
     Inductive,
-    Lambda,
-    Proj,
     Recursor,
     _BIG_ONE,
     _BIG_ZERO,
@@ -762,8 +758,8 @@ class _WhnfMixin(object):
     @dont_inline
     def _try_unfold_first_use(self, h, head, const, j):
         """First-use delta unfold of ``h = head args``: when ``head`` has
-        leading lambdas and a BVar-bearing body, fuse level+argument
-        substitution directly on the AST (`import_const_subst_buf`) and mark
+        leading lambdas and a BVar-bearing body in `FlatDAG`, fuse level+argument
+        substitution directly (`_try_unfold_first_use_dag`) and mark
         `leaf_delta_body[j] = _DB_SEEN_TAG` so single-use definitions (~40-55%
         of `_delta_body` records) never allocate throwaway BVar records, while
         a second unfold promotes the stripped body into `ExprArena`."""
@@ -859,6 +855,16 @@ class _WhnfMixin(object):
             if m == 0:
                 arena.leaf_delta[j] = _i32(body_h)
             packed = (m << 32) | body_h
+            arena.leaf_delta_body[j] = packed
+            return packed
+        val = self._delta_value(head, const)
+        if val > 0:
+            m = 0
+            cur_h = val
+            while arena.kind(cur_h) == KIND_LAMBDA:
+                cur_h = arena.field_b(cur_h)
+                m += 1
+            packed = (m << 32) | cur_h
             arena.leaf_delta_body[j] = packed
             return packed
         arena.leaf_delta_body[j] = -1

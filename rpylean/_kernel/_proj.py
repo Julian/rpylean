@@ -14,7 +14,6 @@ from rpylean._env._analyses import (
 from rpylean.objects import (
     DAG_BVAR,
     DAG_TAG_MASK,
-    BVar,
     Const,
     Constructor,
     Definition,

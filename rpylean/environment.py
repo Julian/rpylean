@@ -234,6 +234,8 @@ class Environment(object):
             for decl in self.declarations.itervalues():
                 if decl.type is not None:
                     self._intern_decl(decl)
+                elif decl._prop_mask <= -2:
+                    decl._prop_mask = 0
 
     @not_rpython
     def __getitem__(self, value):
@@ -332,6 +334,8 @@ class Environment(object):
         _check_duplicate_levels(dname, decl.levels)
         if decl.type is not None and (self.dag is None or self.dag._intern_mode):
             self._intern_decl(decl)
+        elif decl._prop_mask <= -2:
+            decl._prop_mask = 0
         if ordered:
             self._place(decl, group)
         env_decls[dname] = decl

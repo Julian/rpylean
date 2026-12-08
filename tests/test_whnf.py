@@ -1033,3 +1033,18 @@ def test_struct_eta_does_not_expand_prop_structure():
     # Must stay stuck (no illegal projection `e.0 : Nat` out of Prop `Exists`).
     res = redex.whnf(env)
     assert syntactic_eq(res, redex)
+
+
+def test_applied_delta_without_dag():
+    """Applied delta reduction still unfolds AST definitions when `env.dag` is None."""
+    x = Name.simple("x")
+    f = Name.simple("f").definition(
+        type=arrow(NAT, NAT),
+        value=fun(x.binder(type=NAT))(b0),
+    )
+    a = Name.simple("a").axiom(type=NAT)
+    env = Environment.having([NAT.name.inductive(type=TYPE), f, a])
+    env.release_dag()
+    assert env.dag is None
+    res = f.app(a.const()).whnf(env)
+    assert syntactic_eq(res, a.const())
