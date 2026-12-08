@@ -12,7 +12,6 @@ from rpython.rlib.rstack import stack_almost_full
 
 from rpylean.exceptions import DeepRecursion, IncorrectLevelCount
 from rpylean._objects._exprs import (
-    _LP_BIT,
     _mk_forall,
     _mk_lambda,
 )
@@ -23,7 +22,6 @@ from rpylean.objects import (
     Binder,
     Const,
     FVar,
-    ForAll,
     FunBase,
     Lambda,
     Let,
@@ -31,6 +29,7 @@ from rpylean.objects import (
     Name,
     Proj,
     Sort,
+    name_dict,
     syntactic_eq,
 )
 
@@ -48,7 +47,6 @@ from rpylean._kernel._ll import (
     _canonical_const,
     _canonical_sort,
     _s32,
-    _subst_lvl_inline,
     _u32,
     is_leaf,
     leaf_index,
@@ -268,33 +266,21 @@ class _ImportMixin(object):
             self._lgenN_dirty = True
         return lgen
 
-    def _import_expr_levels(self, target, params, clevels):
-        """Import ``target`` instantiated with ``params -> clevels``."""
-        n = len(params)
-        if n == 0 or not target.has_level_param():
-            return self.import_expr(target)
-        # Identity instantiation (e.g. polymorphic decl referring to another
-        # at the same universe params): reuse `_arena_gen` directly.
-        if _is_identity_levels(params, clevels, n):
-            return self.import_expr(target)
-        lgen = self._level_cache_gen(params, clevels)
-        mark = self._import_spine_len
-        try:
-            return self._import_with_levels(target, params, clevels, lgen)
-        finally:
-            if self._import_spine_len > mark:
-                self._clear_import_spine(mark)
-
     def import_const_expr(self, const, decl, target):
-        """Import ``target`` (a declaration's type, body, or recursor rule)
-        instantiated with ``const.levels`` directly into record handles,
-        avoiding intermediate `Expr` tree allocation."""
+        """Import ``target`` instantiated with ``const.levels`` (cold fallback
+        when `FlatDAG` is unavailable, plus unit tests)."""
         params = decl.levels
         n = len(params)
         clevels = const.levels
         if len(clevels) != n:
             raise IncorrectLevelCount(const.name, n, len(clevels))
-        return self._import_expr_levels(target, params, clevels)
+        if (n > 0 and target.has_level_param()
+                and not _is_identity_levels(params, clevels, n)):
+            substs = name_dict()
+            for i in range(n):
+                substs[params[i]] = clevels[i]
+            target = target.subst_levels(substs)
+        return self.import_expr(target)
 
     def _clear_cs_state(self):
         n = self._cs_gens_len
@@ -465,75 +451,6 @@ class _ImportMixin(object):
         return h
 
     @dont_inline
-    def _import_const_levels_many(self, e, lvls, nlvls, params, clevels, np):
-        if nlvls == 3:
-            l0 = lvls[0]
-            l1 = lvls[1]
-            l2 = lvls[2]
-            nl0 = _subst_lvl_inline(l0, params, clevels, np)
-            nl1 = _subst_lvl_inline(l1, params, clevels, np)
-            nl2 = _subst_lvl_inline(l2, params, clevels, np)
-            if nl0 is not l0 or nl1 is not l1 or nl2 is not l2:
-                return self._const_leaf3(e.name, nl0, nl1, nl2)
-            return 0
-        if nlvls == 4:
-            l0 = lvls[0]
-            l1 = lvls[1]
-            l2 = lvls[2]
-            l3 = lvls[3]
-            nl0 = _subst_lvl_inline(l0, params, clevels, np)
-            nl1 = _subst_lvl_inline(l1, params, clevels, np)
-            nl2 = _subst_lvl_inline(l2, params, clevels, np)
-            nl3 = _subst_lvl_inline(l3, params, clevels, np)
-            if nl0 is not l0 or nl1 is not l1 or nl2 is not l2 or nl3 is not l3:
-                return self._const_leaf4(e.name, nl0, nl1, nl2, nl3)
-            return 0
-        return self._const_leaf_many(e, params, clevels)
-
-    @dont_inline
-    def _import_const_levels(self, e, params, clevels, lgen):
-        sgen = self._arena_gen
-        lvls = e.levels
-        nlvls = len(lvls)
-        np = len(params)
-        h = 0
-        if nlvls == 1:
-            l0 = lvls[0]
-            nl0 = _subst_lvl_inline(l0, params, clevels, np)
-            if nl0 is not l0:
-                h = self._const_leaf1(e.name, nl0)
-        elif nlvls == 2:
-            l0 = lvls[0]
-            l1 = lvls[1]
-            nl0 = _subst_lvl_inline(l0, params, clevels, np)
-            nl1 = _subst_lvl_inline(l1, params, clevels, np)
-            if nl0 is not l0 or nl1 is not l1:
-                h = self._const_leaf2(e.name, nl0, nl1)
-        elif nlvls >= 3:
-            h = self._import_const_levels_many(e, lvls, nlvls, params, clevels, np)
-        if h == 0:
-            h = self._p_get(e, sgen, sgen)
-            if h == 0:
-                h = self._leaf_for_miss(e)
-        self._p_put(e, lgen, sgen, h)
-        return h
-
-    @dont_inline
-    def _import_sort_levels(self, e, params, clevels, lgen):
-        sgen = self._arena_gen
-        leaf_e = e
-        lvl = e.level
-        if lvl.has_param:
-            nl = _subst_lvl_inline(lvl, params, clevels, len(params))
-            if nl is not lvl:
-                leaf_e = nl.sort()
-        h = self._p_get(leaf_e, sgen, sgen)
-        if h == 0:
-            h = self._leaf_for_miss(leaf_e)
-        self._p_put(e, lgen, sgen, h)
-        return h
-
-    @dont_inline
     def _import_closed_miss(self, ch, sgen, save_top):
         """Cold miss path for a closed child (handles `BVar` and `Const`)."""
         if isinstance(ch, BVar):
@@ -543,15 +460,6 @@ class _ImportMixin(object):
         if save_top >= 0:
             self._import_spine_len = save_top
         return self._import_rec(ch, sgen)
-
-    @dont_inline
-    def _import_lp_miss(self, ch, params, clevels, lgen, save_top):
-        """Cold miss path for a closed child with `has_level_param()`."""
-        if isinstance(ch, Const):
-            return self._import_const_levels(ch, params, clevels, lgen)
-        if save_top >= 0:
-            self._import_spine_len = save_top
-        return self._import_with_levels(ch, params, clevels, lgen)
 
     @always_inline
     def _import_closed_child(self, ch, sgen, save_top):
@@ -565,21 +473,6 @@ class _ImportMixin(object):
             if save_top >= 0:
                 self._import_spine_len = save_top
             return self._import_rec(ch, sgen)
-        return self._import_closed_miss(ch, sgen, save_top)
-
-    @always_inline
-    def _import_wl_child(self, ch, params, clevels, sgen, lgen, save_top):
-        """Unified cache-hit for a child in `_import_with_levels`, using a
-        single cache probe for both level-polymorphic and monomorphic subtrees."""
-        if self._cow_mode and isinstance(ch, BVar):
-            return self._bvar_leaf_fast(ch)
-        use_lp = (ch._packed & _LP_BIT) != 0
-        cgen = lgen if use_lp else sgen
-        h = self._p_get(ch, cgen, sgen)
-        if h != 0:
-            return h
-        if use_lp:
-            return self._import_lp_miss(ch, params, clevels, lgen, save_top)
         return self._import_closed_miss(ch, sgen, save_top)
 
     @dont_inline
@@ -680,107 +573,4 @@ class _ImportMixin(object):
         self._p_put(e, gen, gen, head)
         if self.record_nodes:
             self.set_node(head, e)
-        return head
-
-    @dont_inline
-    def _import_with_levels_non_app(self, e, params, clevels, lgen):
-        if isinstance(e, Const):
-            return self._import_const_levels(e, params, clevels, lgen)
-        if isinstance(e, Sort):
-            return self._import_sort_levels(e, params, clevels, lgen)
-        sgen = self._arena_gen
-        if isinstance(e, FunBase):
-            type_h = self._import_wl_child(e.type, params, clevels, sgen, lgen, -1)
-            body_h = self._import_wl_child(e.body, params, clevels, sgen, lgen, -1)
-            if isinstance(e, Lambda):
-                h = self.lam(e, type_h, body_h)
-            else:
-                h = self.forall(e, type_h, body_h)
-        elif isinstance(e, Proj):
-            h = self.proj(
-                e.struct_name, e.field_index,
-                self._import_with_levels(e.struct_expr, params, clevels, lgen),
-            )
-        elif isinstance(e, Let):
-            h = self.let(
-                e.name,
-                self._import_with_levels(e.type, params, clevels, lgen),
-                self._import_with_levels(e.value, params, clevels, lgen),
-                self._import_with_levels(e.body, params, clevels, lgen),
-            )
-        else:
-            h = self._leaf_for_miss(e)
-        self._p_put(e, lgen, sgen, h)
-        return h
-
-    def _import_with_levels(self, e, params, clevels, lgen):
-        sgen = self._arena_gen
-        if (e._packed & _LP_BIT) == 0:
-            return self._import_closed_child(e, sgen, -1)
-        h = self._p_get(e, lgen, sgen)
-        if h != 0:
-            return h
-        if not isinstance(e, App):
-            return self._import_with_levels_non_app(e, params, clevels, lgen)
-        fn = e.fn
-        if (fn._packed & _LP_BIT) == 0:
-            fn_h = self._import_closed_child(fn, sgen, -1)
-        elif isinstance(fn, App):
-            fn_h = self._p_get(fn, lgen, sgen)
-            if fn_h == 0:
-                spine = self._import_spine
-                mark = self._import_spine_len
-                top = mark
-                assert top >= 0
-                if top + 1 < len(spine):
-                    spine[top] = e
-                    spine[top + 1] = fn
-                else:
-                    spine = self._grow_import_spine2(top, e, fn)
-                top += 2
-                cur = fn.fn
-                head = 0
-                while True:
-                    if (cur._packed & _LP_BIT) == 0:
-                        head = self._import_closed_child(cur, sgen, top)
-                        break
-                    if not isinstance(cur, App):
-                        head = self._p_get(cur, lgen, sgen)
-                        if head == 0:
-                            head = self._import_lp_miss(cur, params, clevels, lgen, top)
-                        break
-                    head = self._p_get(cur, lgen, sgen)
-                    if head != 0:
-                        break
-                    assert top >= 0
-                    if top < len(spine):
-                        spine[top] = cur
-                    else:
-                        spine = self._grow_import_spine(top, cur)
-                    top += 1
-                    cur = cur.fn
-                while top > mark:
-                    top -= 1
-                    assert top >= 0
-                    spine = self._import_spine
-                    app = spine[top]
-                    spine[top] = None
-                    arg_h = self._import_wl_child(
-                        app.arg, params, clevels, sgen, lgen, top,
-                    )
-                    head = self._cons_app_fast(head, arg_h)
-                    self._p_put(app, lgen, sgen, head)
-                self._import_spine_len = mark
-                return head
-        else:
-            fn_h = self._p_get(fn, lgen, sgen)
-            if fn_h == 0:
-                fn_h = (
-                    self._import_const_levels(fn, params, clevels, lgen)
-                    if isinstance(fn, Const)
-                    else self._import_with_levels_non_app(fn, params, clevels, lgen)
-                )
-        arg_h = self._import_wl_child(e.arg, params, clevels, sgen, lgen, -1)
-        head = self._cons_app_fast(fn_h, arg_h)
-        self._p_put(e, lgen, sgen, head)
         return head

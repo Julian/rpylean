@@ -15,13 +15,11 @@ from rpython.rlib.rarithmetic import intmask, r_uint
 from rpython.rtyper.lltypesystem import lltype
 
 from rpylean._objects._exprs import (
-    _mk_const,
     _mk_const1,
     _mk_const2,
 )
 from rpylean._objects._names import _next_cache_gen
 from rpylean.objects import (
-    LEVEL_ZERO,
     Name,
     PROP,
     BVar,
@@ -32,7 +30,10 @@ from rpylean.objects import (
 )
 
 from rpylean._kernel._import import _ImportMixin
-from rpylean._kernel._import_dag import _ImportDagMixin
+from rpylean._kernel._import_dag import (
+    _ImportDagMixin,
+    _install_import_dag_subst,
+)
 from rpylean._kernel._ll import (
     F_A,
     F_B,
@@ -88,7 +89,6 @@ from rpylean._kernel._ll import (
     _hash_rec,
     _s32,
     _spread,
-    _subst_level_fast,
     _u32,
     _zero_i32,
     _zero_u32,
@@ -1498,39 +1498,6 @@ class ExprArena(object):
     def _const_leaf2_miss(self, name, nl0, nl1):
         return self.leaf_for(_mk_const2(name, nl0, nl1))
 
-    @dont_inline
-    def _const_leaf3_miss(self, name, nl0, nl1, nl2):
-        return self.leaf_for(_mk_const(name, [nl0, nl1, nl2]))
-
-    @dont_inline
-    def _const_leaf4_miss(self, name, nl0, nl1, nl2, nl3):
-        return self.leaf_for(_mk_const(name, [nl0, nl1, nl2, nl3]))
-
-    @dont_inline
-    def _const_leaf_many(self, e, params, clevels):
-        """Slow path for `Const` with >= 5 universe levels."""
-        lvls = e.levels
-        nlvls = len(lvls)
-        new_lvls = None
-        i = 0
-        while i < nlvls:
-            lvl = lvls[i]
-            nl = _subst_level_fast(lvl, params, clevels)
-            if nl is not lvl:
-                if new_lvls is None:
-                    new_lvls = [LEVEL_ZERO] * nlvls
-                    k = 0
-                    while k < nlvls:
-                        new_lvls[k] = lvls[k]
-                        k += 1
-                new_lvls[i] = nl
-            i += 1
-        leaf_e = e.name.const(new_lvls) if new_lvls is not None else e
-        h = self.cached_id(leaf_e)
-        if h != 0:
-            return h
-        return self.leaf_for(leaf_e)
-
     # ---- spines ----------------------------------------------------------
 
     @always_inline
@@ -1658,7 +1625,7 @@ class ExprArena(object):
 
 
 def _install_const_leaf_probes(arena_cls):
-    """Import-time factory installing `_const_leaf1..4` onto `ExprArena`."""
+    """Import-time factory installing `_const_leaf1..2` onto `ExprArena`."""
     @always_inline
     def _norm_lvl(l):
         nl = l._normal
@@ -1668,14 +1635,10 @@ def _install_const_leaf_probes(arena_cls):
 
     def _make_probe(k):
         @always_inline
-        def _probe(self, name, nl0, nl1, nl2, nl3):
+        def _probe(self, name, nl0, nl1):
             h = (name.hash() * 1000003) ^ nl0.hash()
             if k >= 2:
                 h = (h * 1000003) ^ nl1.hash()
-            if k >= 3:
-                h = (h * 1000003) ^ nl2.hash()
-            if k >= 4:
-                h = (h * 1000003) ^ nl3.hash()
             h31 = (((h * 1000003) ^ 0xC057) & 0x7FFFFFFF)
             key = h31 if h31 != 0 else 1
             cur = self._content_head.get(key, 0)
@@ -1686,9 +1649,7 @@ def _install_const_leaf_probes(arena_cls):
                     if le.name is name:
                         el = le.levels
                         if (len(el) == k and el[0] is nl0
-                                and (k < 2 or el[1] is nl1)
-                                and (k < 3 or el[2] is nl2)
-                                and (k < 4 or el[3] is nl3)):
+                                and (k < 2 or el[1] is nl1)):
                             return cur
                 cur = _s32(self.leaf_next[j])
             return 0
@@ -1696,12 +1657,10 @@ def _install_const_leaf_probes(arena_cls):
 
     _probe1 = _make_probe(1)
     _probe2 = _make_probe(2)
-    _probe3 = _make_probe(3)
-    _probe4 = _make_probe(4)
 
     def _const_leaf1(self, name, l0):
         nl0 = _norm_lvl(l0)
-        cur = _probe1(self, name, nl0, nl0, nl0, nl0)
+        cur = _probe1(self, name, nl0, nl0)
         if cur != 0:
             return cur
         return self._const_leaf1_miss(name, nl0)
@@ -1709,37 +1668,17 @@ def _install_const_leaf_probes(arena_cls):
     def _const_leaf2(self, name, l0, l1):
         nl0 = _norm_lvl(l0)
         nl1 = _norm_lvl(l1)
-        cur = _probe2(self, name, nl0, nl1, nl0, nl0)
+        cur = _probe2(self, name, nl0, nl1)
         if cur != 0:
             return cur
         return self._const_leaf2_miss(name, nl0, nl1)
 
-    def _const_leaf3(self, name, l0, l1, l2):
-        nl0 = _norm_lvl(l0)
-        nl1 = _norm_lvl(l1)
-        nl2 = _norm_lvl(l2)
-        cur = _probe3(self, name, nl0, nl1, nl2, nl0)
-        if cur != 0:
-            return cur
-        return self._const_leaf3_miss(name, nl0, nl1, nl2)
-
-    def _const_leaf4(self, name, l0, l1, l2, l3):
-        nl0 = _norm_lvl(l0)
-        nl1 = _norm_lvl(l1)
-        nl2 = _norm_lvl(l2)
-        nl3 = _norm_lvl(l3)
-        cur = _probe4(self, name, nl0, nl1, nl2, nl3)
-        if cur != 0:
-            return cur
-        return self._const_leaf4_miss(name, nl0, nl1, nl2, nl3)
-
     arena_cls._const_leaf1 = _const_leaf1
     arena_cls._const_leaf2 = _const_leaf2
-    arena_cls._const_leaf3 = _const_leaf3
-    arena_cls._const_leaf4 = _const_leaf4
 
 
 _install_const_leaf_probes(ExprArena)
 _install_inst_eq_family(ExprArena)
+_install_import_dag_subst(ExprArena)
 _install_inst_family(ExprArena)
 _install_bind_fvar_family(ExprArena)

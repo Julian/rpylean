@@ -32,7 +32,6 @@ from rpylean.objects import (
 from rpylean._kernel._import import _is_identity_levels
 from rpylean._kernel._ll import (
     _ANON_BINDER,
-    _TABLE_SLOT_MASK,
     _alloc_u32_uninit,
     _alloc_words,
     _grow_u32_uninit,
@@ -47,6 +46,36 @@ _DAG_P_BASE_MASK = (_DAG_P_SETS - 1) << 2
 _DAG_T_SETS = 1 << 13
 _DAG_T_WORDS = _DAG_T_SETS << 2
 _DAG_T_BASE_MASK = (_DAG_T_SETS - 1) << 2
+
+
+@always_inline
+def _import_dag_closed_child(self, dag, nodes, nid, nhdr, sgen, save_top):
+    """Fast inline dispatch for a closed monomorphic `FlatDAG` child."""
+    if (nhdr & DAG_TAG_MASK) == DAG_BVAR:
+        return self.bvar(_s32(nodes[nid * 3 + 1]))
+    h = self._dag_p_get(nid, sgen) if (nhdr & DAG_SHARED_BIT) != 0 else 0
+    if h != 0:
+        return h
+    if save_top >= 0:
+        self._dag_spine_len = save_top
+    if (nhdr & DAG_TAG_MASK) != DAG_APP:
+        return self._import_dag_non_app(dag, nid, nhdr, sgen)
+    return self._import_dag_rec(dag, nid, sgen)
+
+
+@always_inline
+def _import_dag_lvl_child(self, dag, nodes, nid, nhdr, params, clevels, lgen, save_top):
+    """Fast inline dispatch for a level-polymorphic `FlatDAG` child."""
+    h = self._dag_p_get(nid, lgen) if (nhdr & DAG_SHARED_BIT) != 0 else 0
+    if h != 0:
+        return h
+    if save_top >= 0:
+        self._dag_spine_len = save_top
+    if (nhdr & DAG_TAG_MASK) != DAG_APP:
+        return self._import_dag_with_levels_non_app(
+            dag, nid, nhdr, params, clevels, lgen,
+        )
+    return self._import_dag_with_levels(dag, nid, params, clevels, lgen)
 
 
 class _ImportDagMixin(object):
@@ -217,8 +246,7 @@ class _ImportDagMixin(object):
             h = self._dag_p_get(eidx, sgen)
             if h != 0:
                 return h
-        tag = hdr & DAG_TAG_MASK
-        if tag != DAG_APP:
+        if (hdr & DAG_TAG_MASK) != DAG_APP:
             return self._import_dag_non_app(dag, eidx, hdr, sgen)
         fn_id = _s32(nodes[ebase + 1])
         fbase = fn_id * 3
@@ -263,50 +291,23 @@ class _ImportDagMixin(object):
                     app_id = _s32(self._dag_spine[top])
                     app_base = app_id * 3
                     arg_id = _s32(nodes[app_base + 2])
-                    abase = arg_id * 3
-                    arghdr = _s32(nodes[abase])
-                    if (arghdr & DAG_TAG_MASK) == DAG_BVAR:
-                        arg_h = self.bvar(_s32(nodes[abase + 1]))
-                    else:
-                        arg_h = (
-                            self._dag_p_get(arg_id, sgen)
-                            if (arghdr & DAG_SHARED_BIT) != 0 else 0
-                        )
-                        if arg_h == 0:
-                            self._dag_spine_len = top
-                            if (arghdr & DAG_TAG_MASK) != DAG_APP:
-                                arg_h = self._import_dag_non_app(dag, arg_id, arghdr, sgen)
-                            else:
-                                arg_h = self._import_dag_rec(dag, arg_id, sgen)
+                    arg_h = _import_dag_closed_child(
+                        self, dag, nodes, arg_id, _s32(nodes[arg_id * 3]),
+                        sgen, top,
+                    )
                     head = self._cons_app_fast(head, arg_h)
                     if (_s32(nodes[app_base]) & DAG_SHARED_BIT) != 0:
                         self._dag_p_put(app_id, sgen, head)
                 self._dag_spine_len = mark
                 return head
-        elif (fn_hdr & DAG_TAG_MASK) == DAG_BVAR:
-            fn_h = self.bvar(_s32(nodes[fbase + 1]))
         else:
-            fn_h = (
-                self._dag_p_get(fn_id, sgen)
-                if (fn_hdr & DAG_SHARED_BIT) != 0 else 0
+            fn_h = _import_dag_closed_child(
+                self, dag, nodes, fn_id, fn_hdr, sgen, -1,
             )
-            if fn_h == 0:
-                fn_h = self._import_dag_non_app(dag, fn_id, fn_hdr, sgen)
         arg_id = _s32(nodes[ebase + 2])
-        abase = arg_id * 3
-        arghdr = _s32(nodes[abase])
-        if (arghdr & DAG_TAG_MASK) == DAG_BVAR:
-            arg_h = self.bvar(_s32(nodes[abase + 1]))
-        else:
-            arg_h = (
-                self._dag_p_get(arg_id, sgen)
-                if (arghdr & DAG_SHARED_BIT) != 0 else 0
-            )
-            if arg_h == 0:
-                if (arghdr & DAG_TAG_MASK) != DAG_APP:
-                    arg_h = self._import_dag_non_app(dag, arg_id, arghdr, sgen)
-                else:
-                    arg_h = self._import_dag_rec(dag, arg_id, sgen)
+        arg_h = _import_dag_closed_child(
+            self, dag, nodes, arg_id, _s32(nodes[arg_id * 3]), sgen, -1,
+        )
         head = self._cons_app_fast(fn_h, arg_h)
         if (hdr & DAG_SHARED_BIT) != 0:
             self._dag_p_put(eidx, sgen, head)
@@ -443,11 +444,9 @@ class _ImportDagMixin(object):
                     cbase = cur * 3
                     chdr = _s32(nodes[cbase])
                     if (chdr & DAG_LP_BIT) == 0:
-                        if (chdr & DAG_TAG_MASK) == DAG_BVAR:
-                            head = self.bvar(_s32(nodes[cbase + 1]))
-                        else:
-                            self._dag_spine_len = top
-                            head = self._import_dag_rec(dag, cur, sgen)
+                        head = _import_dag_closed_child(
+                            self, dag, nodes, cur, chdr, sgen, top,
+                        )
                         break
                     if (chdr & DAG_SHARED_BIT) != 0:
                         head = self._dag_p_get(cur, lgen)
@@ -469,83 +468,35 @@ class _ImportDagMixin(object):
                     app_id = _s32(self._dag_spine[top])
                     app_base = app_id * 3
                     arg_id = _s32(nodes[app_base + 2])
-                    abase = arg_id * 3
-                    arghdr = _s32(nodes[abase])
+                    arghdr = _s32(nodes[arg_id * 3])
                     if (arghdr & DAG_LP_BIT) == 0:
-                        if (arghdr & DAG_TAG_MASK) == DAG_BVAR:
-                            arg_h = self.bvar(_s32(nodes[abase + 1]))
-                        else:
-                            arg_h = (
-                                self._dag_p_get(arg_id, sgen)
-                                if (arghdr & DAG_SHARED_BIT) != 0 else 0
-                            )
-                            if arg_h == 0:
-                                self._dag_spine_len = top
-                                if (arghdr & DAG_TAG_MASK) != DAG_APP:
-                                    arg_h = self._import_dag_non_app(
-                                        dag, arg_id, arghdr, sgen,
-                                    )
-                                else:
-                                    arg_h = self._import_dag_rec(dag, arg_id, sgen)
-                    else:
-                        arg_h = (
-                            self._dag_p_get(arg_id, lgen)
-                            if (arghdr & DAG_SHARED_BIT) != 0 else 0
+                        arg_h = _import_dag_closed_child(
+                            self, dag, nodes, arg_id, arghdr, sgen, top,
                         )
-                        if arg_h == 0:
-                            self._dag_spine_len = top
-                            if (arghdr & DAG_TAG_MASK) != DAG_APP:
-                                arg_h = self._import_dag_with_levels_non_app(
-                                    dag, arg_id, arghdr, params, clevels, lgen,
-                                )
-                            else:
-                                arg_h = self._import_dag_with_levels(
-                                    dag, arg_id, params, clevels, lgen,
-                                )
+                    else:
+                        arg_h = _import_dag_lvl_child(
+                            self, dag, nodes, arg_id, arghdr,
+                            params, clevels, lgen, top,
+                        )
                     head = self._cons_app_fast(head, arg_h)
                     if (_s32(nodes[app_base]) & DAG_SHARED_BIT) != 0:
                         self._dag_p_put(app_id, lgen, head)
                 self._dag_spine_len = mark
                 return head
         else:
-            fn_h = (
-                self._dag_p_get(fn_id, lgen)
-                if (fn_hdr & DAG_SHARED_BIT) != 0 else 0
+            fn_h = _import_dag_lvl_child(
+                self, dag, nodes, fn_id, fn_hdr, params, clevels, lgen, -1,
             )
-            if fn_h == 0:
-                fn_h = self._import_dag_with_levels_non_app(
-                    dag, fn_id, fn_hdr, params, clevels, lgen,
-                )
         arg_id = _s32(nodes[ebase + 2])
-        abase = arg_id * 3
-        arghdr = _s32(nodes[abase])
+        arghdr = _s32(nodes[arg_id * 3])
         if (arghdr & DAG_LP_BIT) == 0:
-            if (arghdr & DAG_TAG_MASK) == DAG_BVAR:
-                arg_h = self.bvar(_s32(nodes[abase + 1]))
-            else:
-                arg_h = (
-                    self._dag_p_get(arg_id, sgen)
-                    if (arghdr & DAG_SHARED_BIT) != 0 else 0
-                )
-                if arg_h == 0:
-                    if (arghdr & DAG_TAG_MASK) != DAG_APP:
-                        arg_h = self._import_dag_non_app(dag, arg_id, arghdr, sgen)
-                    else:
-                        arg_h = self._import_dag_rec(dag, arg_id, sgen)
-        else:
-            arg_h = (
-                self._dag_p_get(arg_id, lgen)
-                if (arghdr & DAG_SHARED_BIT) != 0 else 0
+            arg_h = _import_dag_closed_child(
+                self, dag, nodes, arg_id, arghdr, sgen, -1,
             )
-            if arg_h == 0:
-                if (arghdr & DAG_TAG_MASK) != DAG_APP:
-                    arg_h = self._import_dag_with_levels_non_app(
-                        dag, arg_id, arghdr, params, clevels, lgen,
-                    )
-                else:
-                    arg_h = self._import_dag_with_levels(
-                        dag, arg_id, params, clevels, lgen,
-                    )
+        else:
+            arg_h = _import_dag_lvl_child(
+                self, dag, nodes, arg_id, arghdr, params, clevels, lgen, -1,
+            )
         head = self._cons_app_fast(fn_h, arg_h)
         if (hdr & DAG_SHARED_BIT) != 0:
             self._dag_p_put(eidx, lgen, head)
@@ -574,258 +525,6 @@ class _ImportDagMixin(object):
         finally:
             self._dag_spine_len = mark
 
-    @dont_inline
-    def _import_dag_fvars_non_app(self, dag, eidx, hdr, depth, dgen):
-        nodes = dag.nodes
-        base = eidx * 3
-        tag = hdr & DAG_TAG_MASK
-        if tag == DAG_BVAR:
-            bid = _s32(nodes[base + 1])
-            if bid < depth:
-                return self.bvar(bid)
-            rel = bid - depth
-            nf = self._fvar_nf
-            if rel < nf:
-                return _s32(self._fvar_buf[nf - 1 - rel])
-            return self.bvar(bid - nf)
-        sgen = self._arena_gen
-        if tag == DAG_LAM or tag == DAG_FORALL:
-            ty_id = _s32(nodes[base + 1])
-            body_id = _s32(nodes[base + 2])
-            ty_h = self._import_dag_fvars_rec(dag, ty_id, depth, dgen)
-            if (_s32(nodes[body_id * 3]) >> DAG_LBR_SHIFT) <= depth + 1:
-                body_h = self._import_dag_rec(dag, body_id, sgen)
-            else:
-                ndepth = depth + 1
-                ndgen = self._fvar_gen_for_depth(ndepth)
-                body_h = self._import_dag_fvars_rec(dag, body_id, ndepth, ndgen)
-            if tag == DAG_LAM:
-                h = self.lam(_ANON_BINDER, ty_h, body_h)
-            else:
-                h = self.forall(_ANON_BINDER, ty_h, body_h)
-        elif tag == DAG_PROJ:
-            sh = self._import_dag_fvars_rec(
-                dag, _s32(nodes[base + 1]), depth, dgen,
-            )
-            pidx = _s32(nodes[base + 2])
-            ppairs = dag.proj_pairs
-            h = self.proj(
-                dag.get_name(_s32(ppairs[pidx << 1])),
-                _s32(ppairs[(pidx << 1) + 1]), sh,
-            )
-        elif tag == DAG_LET:
-            pidx = _s32(nodes[base + 2])
-            lpairs = dag.let_pairs
-            ty_id = _s32(nodes[base + 1])
-            val_id = _s32(lpairs[pidx << 1])
-            body_id = _s32(lpairs[(pidx << 1) + 1])
-            th = self._import_dag_fvars_rec(dag, ty_id, depth, dgen)
-            vh = self._import_dag_fvars_rec(dag, val_id, depth, dgen)
-            if (_s32(nodes[body_id * 3]) >> DAG_LBR_SHIFT) <= depth + 1:
-                bh = self._import_dag_rec(dag, body_id, sgen)
-            else:
-                ndepth = depth + 1
-                ndgen = self._fvar_gen_for_depth(ndepth)
-                bh = self._import_dag_fvars_rec(dag, body_id, ndepth, ndgen)
-            h = self.let(Name.ANONYMOUS, th, vh, bh)
-        else:
-            return self._import_dag_leaf(dag, eidx, hdr, base)
-        if dgen > 0 and (hdr & DAG_SHARED_BIT) != 0:
-            self._dag_t_put(eidx, dgen, h)
-        return h
-
-    def _import_dag_fvars_rec(self, dag, eidx, depth, dgen):
-        nodes = dag.nodes
-        sgen = self._arena_gen
-        ebase = eidx * 3
-        hdr = _s32(nodes[ebase])
-        if (hdr >> DAG_LBR_SHIFT) <= depth:
-            return self._import_dag_rec(dag, eidx, sgen)
-        if dgen > 0 and (hdr & DAG_SHARED_BIT) != 0:
-            th = self._dag_t_get(eidx, dgen)
-            if th != 0:
-                return th
-        tag = hdr & DAG_TAG_MASK
-        if tag != DAG_APP:
-            return self._import_dag_fvars_non_app(dag, eidx, hdr, depth, dgen)
-        fvars = self._fvar_buf
-        nf = self._fvar_nf
-        fn_id = _s32(nodes[ebase + 1])
-        fbase = fn_id * 3
-        fn_hdr = _s32(nodes[fbase])
-        if (fn_hdr >> DAG_LBR_SHIFT) <= depth:
-            if (fn_hdr & DAG_TAG_MASK) == DAG_BVAR:
-                fn_h = self.bvar(_s32(nodes[fbase + 1]))
-            else:
-                fn_h = (
-                    self._dag_p_get(fn_id, sgen)
-                    if (fn_hdr & DAG_SHARED_BIT) != 0 else 0
-                )
-                if fn_h == 0:
-                    if (fn_hdr & DAG_TAG_MASK) != DAG_APP:
-                        fn_h = self._import_dag_non_app(dag, fn_id, fn_hdr, sgen)
-                    else:
-                        fn_h = self._import_dag_rec(dag, fn_id, sgen)
-        elif (fn_hdr & DAG_TAG_MASK) == DAG_APP:
-            fn_h = 0
-            if dgen > 0 and (fn_hdr & DAG_SHARED_BIT) != 0:
-                fn_h = self._dag_t_get(fn_id, dgen)
-            if fn_h == 0:
-                mark = self._dag_spine_len
-                top = mark
-                spine = self._dag_spine
-                if top + 2 > self._dag_spine_cap:
-                    spine = self._grow_dag_spine(top + 2)
-                spine[top] = _u32(eidx)
-                spine[top + 1] = _u32(fn_id)
-                top += 2
-                cur = _s32(nodes[fbase + 1])
-                head = 0
-                while True:
-                    cbase = cur * 3
-                    chdr = _s32(nodes[cbase])
-                    if (chdr >> DAG_LBR_SHIFT) <= depth:
-                        if (chdr & DAG_TAG_MASK) == DAG_BVAR:
-                            head = self.bvar(_s32(nodes[cbase + 1]))
-                        else:
-                            head = (
-                                self._dag_p_get(cur, sgen)
-                                if (chdr & DAG_SHARED_BIT) != 0 else 0
-                            )
-                            if head == 0:
-                                self._dag_spine_len = top
-                                if (chdr & DAG_TAG_MASK) != DAG_APP:
-                                    head = self._import_dag_non_app(
-                                        dag, cur, chdr, sgen,
-                                    )
-                                else:
-                                    head = self._import_dag_rec(dag, cur, sgen)
-                        break
-                    if dgen > 0 and (chdr & DAG_SHARED_BIT) != 0:
-                        head = self._dag_t_get(cur, dgen)
-                        if head != 0:
-                            break
-                    ctag = chdr & DAG_TAG_MASK
-                    if ctag == DAG_APP:
-                        if top >= self._dag_spine_cap:
-                            spine = self._grow_dag_spine(top + 1)
-                        spine[top] = _u32(cur)
-                        top += 1
-                        cur = _s32(nodes[cbase + 1])
-                        continue
-                    if ctag == DAG_BVAR:
-                        bid = _s32(nodes[cbase + 1])
-                        rel = bid - depth
-                        if rel < nf:
-                            head = _s32(fvars[nf - 1 - rel])
-                        else:
-                            head = self.bvar(bid - nf)
-                    else:
-                        self._dag_spine_len = top
-                        head = self._import_dag_fvars_non_app(
-                            dag, cur, chdr, depth, dgen,
-                        )
-                    break
-                while top > mark:
-                    top -= 1
-                    app_id = _s32(self._dag_spine[top])
-                    app_base = app_id * 3
-                    arg_id = _s32(nodes[app_base + 2])
-                    abase = arg_id * 3
-                    arghdr = _s32(nodes[abase])
-                    if (arghdr >> DAG_LBR_SHIFT) <= depth:
-                        if (arghdr & DAG_TAG_MASK) == DAG_BVAR:
-                            arg_h = self.bvar(_s32(nodes[abase + 1]))
-                        else:
-                            arg_h = (
-                                self._dag_p_get(arg_id, sgen)
-                                if (arghdr & DAG_SHARED_BIT) != 0 else 0
-                            )
-                            if arg_h == 0:
-                                self._dag_spine_len = top
-                                if (arghdr & DAG_TAG_MASK) != DAG_APP:
-                                    arg_h = self._import_dag_non_app(
-                                        dag, arg_id, arghdr, sgen,
-                                    )
-                                else:
-                                    arg_h = self._import_dag_rec(
-                                        dag, arg_id, sgen,
-                                    )
-                    elif (arghdr & DAG_TAG_MASK) == DAG_BVAR:
-                        bid = _s32(nodes[abase + 1])
-                        rel = bid - depth
-                        if rel < nf:
-                            arg_h = _s32(fvars[nf - 1 - rel])
-                        else:
-                            arg_h = self.bvar(bid - nf)
-                    else:
-                        arg_h = 0
-                        if dgen > 0 and (arghdr & DAG_SHARED_BIT) != 0:
-                            arg_h = self._dag_t_get(arg_id, dgen)
-                        if arg_h == 0:
-                            self._dag_spine_len = top
-                            if (arghdr & DAG_TAG_MASK) != DAG_APP:
-                                arg_h = self._import_dag_fvars_non_app(
-                                    dag, arg_id, arghdr, depth, dgen,
-                                )
-                            else:
-                                arg_h = self._import_dag_fvars_rec(
-                                    dag, arg_id, depth, dgen,
-                                )
-                    head = self._cons_app_fast(head, arg_h)
-                    ahdr = _s32(nodes[app_base])
-                    if dgen > 0 and (ahdr & DAG_SHARED_BIT) != 0:
-                        self._dag_t_put(app_id, dgen, head)
-                self._dag_spine_len = mark
-                return head
-        elif (fn_hdr & DAG_TAG_MASK) == DAG_BVAR:
-            bid = _s32(nodes[fbase + 1])
-            rel = bid - depth
-            if rel < nf:
-                fn_h = _s32(fvars[nf - 1 - rel])
-            else:
-                fn_h = self.bvar(bid - nf)
-        else:
-            fn_h = self._import_dag_fvars_non_app(dag, fn_id, fn_hdr, depth, dgen)
-        arg_id = _s32(nodes[ebase + 2])
-        abase = arg_id * 3
-        arghdr = _s32(nodes[abase])
-        if (arghdr >> DAG_LBR_SHIFT) <= depth:
-            if (arghdr & DAG_TAG_MASK) == DAG_BVAR:
-                arg_h = self.bvar(_s32(nodes[abase + 1]))
-            else:
-                arg_h = (
-                    self._dag_p_get(arg_id, sgen)
-                    if (arghdr & DAG_SHARED_BIT) != 0 else 0
-                )
-                if arg_h == 0:
-                    if (arghdr & DAG_TAG_MASK) != DAG_APP:
-                        arg_h = self._import_dag_non_app(dag, arg_id, arghdr, sgen)
-                    else:
-                        arg_h = self._import_dag_rec(dag, arg_id, sgen)
-        elif (arghdr & DAG_TAG_MASK) == DAG_BVAR:
-            bid = _s32(nodes[abase + 1])
-            rel = bid - depth
-            if rel < nf:
-                arg_h = _s32(fvars[nf - 1 - rel])
-            else:
-                arg_h = self.bvar(bid - nf)
-        else:
-            arg_h = 0
-            if dgen > 0 and (arghdr & DAG_SHARED_BIT) != 0:
-                arg_h = self._dag_t_get(arg_id, dgen)
-            if arg_h == 0:
-                if (arghdr & DAG_TAG_MASK) != DAG_APP:
-                    arg_h = self._import_dag_fvars_non_app(
-                        dag, arg_id, arghdr, depth, dgen,
-                    )
-                else:
-                    arg_h = self._import_dag_fvars_rec(dag, arg_id, depth, dgen)
-        head = self._cons_app_fast(fn_h, arg_h)
-        if dgen > 0 and (hdr & DAG_SHARED_BIT) != 0:
-            self._dag_t_put(eidx, dgen, head)
-        return head
-
     def import_dag_fvars_buf(self, dag, eidx, nf, fgen=0):
         """Import `FlatDAG` node ``eidx``, substituting loose bvars `0..nf-1`
         with `self._fvar_buf[0..nf-1]`."""
@@ -847,348 +546,9 @@ class _ImportDagMixin(object):
             self._fvar_base_gen = fgen
         mark = self._dag_spine_len
         try:
-            return self._import_dag_fvars_rec(dag, eidx, 0, fgen)
+            return self._import_dag_fvars_rec(dag, eidx, 0, fgen, 0)
         finally:
             self._dag_spine_len = mark
-
-    @dont_inline
-    def _import_dag_const_subst_non_app(self, dag, eidx, hdr, depth, dgen, lgen):
-        nodes = dag.nodes
-        base = eidx * 3
-        tag = hdr & DAG_TAG_MASK
-        if tag == DAG_BVAR:
-            bid = _s32(nodes[base + 1])
-            if bid < depth:
-                return self.bvar(bid)
-            rel = bid - depth
-            m = self._cs_m
-            if rel < m:
-                return _s32(self._spine_buf[self._cs_base + rel])
-            return self.bvar(bid - m)
-        sgen = self._arena_gen
-        if tag == DAG_LAM or tag == DAG_FORALL:
-            ty_id = _s32(nodes[base + 1])
-            body_id = _s32(nodes[base + 2])
-            ty_h = self._import_dag_const_subst_rec(dag, ty_id, depth, dgen, lgen)
-            bhdr = _s32(nodes[body_id * 3])
-            ndepth = depth + 1
-            if (bhdr >> DAG_LBR_SHIFT) <= ndepth:
-                if lgen != 0 and (bhdr & DAG_LP_BIT) != 0:
-                    body_h = self._import_dag_with_levels(
-                        dag, body_id, self._cs_params, self._cs_clevels, lgen,
-                    )
-                else:
-                    body_h = self._import_dag_rec(dag, body_id, sgen)
-            else:
-                ndgen = self._cs_gen_for_depth(ndepth)
-                body_h = self._import_dag_const_subst_rec(
-                    dag, body_id, ndepth, ndgen, lgen,
-                )
-            if tag == DAG_LAM:
-                h = self.lam(_ANON_BINDER, ty_h, body_h)
-            else:
-                h = self.forall(_ANON_BINDER, ty_h, body_h)
-        elif tag == DAG_PROJ:
-            sh = self._import_dag_const_subst_rec(
-                dag, _s32(nodes[base + 1]), depth, dgen, lgen,
-            )
-            pidx = _s32(nodes[base + 2])
-            ppairs = dag.proj_pairs
-            h = self.proj(
-                dag.get_name(_s32(ppairs[pidx << 1])),
-                _s32(ppairs[(pidx << 1) + 1]), sh,
-            )
-        elif tag == DAG_LET:
-            pidx = _s32(nodes[base + 2])
-            lpairs = dag.let_pairs
-            ty_id = _s32(nodes[base + 1])
-            val_id = _s32(lpairs[pidx << 1])
-            body_id = _s32(lpairs[(pidx << 1) + 1])
-            th = self._import_dag_const_subst_rec(dag, ty_id, depth, dgen, lgen)
-            vh = self._import_dag_const_subst_rec(dag, val_id, depth, dgen, lgen)
-            bhdr = _s32(nodes[body_id * 3])
-            ndepth = depth + 1
-            if (bhdr >> DAG_LBR_SHIFT) <= ndepth:
-                if lgen != 0 and (bhdr & DAG_LP_BIT) != 0:
-                    bh = self._import_dag_with_levels(
-                        dag, body_id, self._cs_params, self._cs_clevels, lgen,
-                    )
-                else:
-                    bh = self._import_dag_rec(dag, body_id, sgen)
-            else:
-                ndgen = self._cs_gen_for_depth(ndepth)
-                bh = self._import_dag_const_subst_rec(
-                    dag, body_id, ndepth, ndgen, lgen,
-                )
-            h = self.let(Name.ANONYMOUS, th, vh, bh)
-        else:
-            return self._import_dag_leaf(dag, eidx, hdr, base)
-        if dgen > 0 and (hdr & DAG_SHARED_BIT) != 0:
-            self._dag_t_put(eidx, dgen, h)
-        return h
-
-    def _import_dag_const_subst_rec(self, dag, eidx, depth, dgen, lgen):
-        nodes = dag.nodes
-        sgen = self._arena_gen
-        ebase = eidx * 3
-        hdr = _s32(nodes[ebase])
-        if (hdr >> DAG_LBR_SHIFT) <= depth:
-            if lgen != 0 and (hdr & DAG_LP_BIT) != 0:
-                return self._import_dag_with_levels(
-                    dag, eidx, self._cs_params, self._cs_clevels, lgen,
-                )
-            return self._import_dag_rec(dag, eidx, sgen)
-        if dgen > 0 and (hdr & DAG_SHARED_BIT) != 0:
-            th = self._dag_t_get(eidx, dgen)
-            if th != 0:
-                return th
-        tag = hdr & DAG_TAG_MASK
-        if tag != DAG_APP:
-            return self._import_dag_const_subst_non_app(
-                dag, eidx, hdr, depth, dgen, lgen,
-            )
-        sbuf = self._spine_buf
-        cs_base = self._cs_base
-        m = self._cs_m
-        fn_id = _s32(nodes[ebase + 1])
-        fbase = fn_id * 3
-        fn_hdr = _s32(nodes[fbase])
-        if (fn_hdr >> DAG_LBR_SHIFT) <= depth:
-            if (fn_hdr & DAG_TAG_MASK) == DAG_BVAR:
-                fn_h = self.bvar(_s32(nodes[fbase + 1]))
-            elif lgen != 0 and (fn_hdr & DAG_LP_BIT) != 0:
-                fn_h = (
-                    self._dag_p_get(fn_id, lgen)
-                    if (fn_hdr & DAG_SHARED_BIT) != 0 else 0
-                )
-                if fn_h == 0:
-                    if (fn_hdr & DAG_TAG_MASK) != DAG_APP:
-                        fn_h = self._import_dag_with_levels_non_app(
-                            dag, fn_id, fn_hdr,
-                            self._cs_params, self._cs_clevels, lgen,
-                        )
-                    else:
-                        fn_h = self._import_dag_with_levels(
-                            dag, fn_id, self._cs_params, self._cs_clevels, lgen,
-                        )
-            else:
-                fn_h = (
-                    self._dag_p_get(fn_id, sgen)
-                    if (fn_hdr & DAG_SHARED_BIT) != 0 else 0
-                )
-                if fn_h == 0:
-                    if (fn_hdr & DAG_TAG_MASK) != DAG_APP:
-                        fn_h = self._import_dag_non_app(dag, fn_id, fn_hdr, sgen)
-                    else:
-                        fn_h = self._import_dag_rec(dag, fn_id, sgen)
-        elif (fn_hdr & DAG_TAG_MASK) == DAG_APP:
-            fn_h = 0
-            if dgen > 0 and (fn_hdr & DAG_SHARED_BIT) != 0:
-                fn_h = self._dag_t_get(fn_id, dgen)
-            if fn_h == 0:
-                mark = self._dag_spine_len
-                top = mark
-                spine = self._dag_spine
-                if top + 2 > self._dag_spine_cap:
-                    spine = self._grow_dag_spine(top + 2)
-                spine[top] = _u32(eidx)
-                spine[top + 1] = _u32(fn_id)
-                top += 2
-                cur = _s32(nodes[fbase + 1])
-                head = 0
-                while True:
-                    cbase = cur * 3
-                    chdr = _s32(nodes[cbase])
-                    if (chdr >> DAG_LBR_SHIFT) <= depth:
-                        if (chdr & DAG_TAG_MASK) == DAG_BVAR:
-                            head = self.bvar(_s32(nodes[cbase + 1]))
-                        elif lgen != 0 and (chdr & DAG_LP_BIT) != 0:
-                            head = (
-                                self._dag_p_get(cur, lgen)
-                                if (chdr & DAG_SHARED_BIT) != 0 else 0
-                            )
-                            if head == 0:
-                                self._dag_spine_len = top
-                                if (chdr & DAG_TAG_MASK) != DAG_APP:
-                                    head = self._import_dag_with_levels_non_app(
-                                        dag, cur, chdr,
-                                        self._cs_params, self._cs_clevels, lgen,
-                                    )
-                                else:
-                                    head = self._import_dag_with_levels(
-                                        dag, cur, self._cs_params, self._cs_clevels, lgen,
-                                    )
-                        else:
-                            head = (
-                                self._dag_p_get(cur, sgen)
-                                if (chdr & DAG_SHARED_BIT) != 0 else 0
-                            )
-                            if head == 0:
-                                self._dag_spine_len = top
-                                if (chdr & DAG_TAG_MASK) != DAG_APP:
-                                    head = self._import_dag_non_app(
-                                        dag, cur, chdr, sgen,
-                                    )
-                                else:
-                                    head = self._import_dag_rec(dag, cur, sgen)
-                        break
-                    if dgen > 0 and (chdr & DAG_SHARED_BIT) != 0:
-                        head = self._dag_t_get(cur, dgen)
-                        if head != 0:
-                            break
-                    ctag = chdr & DAG_TAG_MASK
-                    if ctag == DAG_APP:
-                        if top >= self._dag_spine_cap:
-                            spine = self._grow_dag_spine(top + 1)
-                        spine[top] = _u32(cur)
-                        top += 1
-                        cur = _s32(nodes[cbase + 1])
-                        continue
-                    if ctag == DAG_BVAR:
-                        bid = _s32(nodes[cbase + 1])
-                        rel = bid - depth
-                        if rel < m:
-                            head = _s32(sbuf[cs_base + rel])
-                        else:
-                            head = self.bvar(bid - m)
-                    else:
-                        self._dag_spine_len = top
-                        head = self._import_dag_const_subst_non_app(
-                            dag, cur, chdr, depth, dgen, lgen,
-                        )
-                    break
-                while top > mark:
-                    top -= 1
-                    app_id = _s32(self._dag_spine[top])
-                    app_base = app_id * 3
-                    arg_id = _s32(nodes[app_base + 2])
-                    abase = arg_id * 3
-                    arghdr = _s32(nodes[abase])
-                    if (arghdr >> DAG_LBR_SHIFT) <= depth:
-                        if (arghdr & DAG_TAG_MASK) == DAG_BVAR:
-                            arg_h = self.bvar(_s32(nodes[abase + 1]))
-                        elif lgen != 0 and (arghdr & DAG_LP_BIT) != 0:
-                            arg_h = (
-                                self._dag_p_get(arg_id, lgen)
-                                if (arghdr & DAG_SHARED_BIT) != 0 else 0
-                            )
-                            if arg_h == 0:
-                                self._dag_spine_len = top
-                                if (arghdr & DAG_TAG_MASK) != DAG_APP:
-                                    arg_h = self._import_dag_with_levels_non_app(
-                                        dag, arg_id, arghdr,
-                                        self._cs_params, self._cs_clevels, lgen,
-                                    )
-                                else:
-                                    arg_h = self._import_dag_with_levels(
-                                        dag, arg_id, self._cs_params, self._cs_clevels, lgen,
-                                    )
-                        else:
-                            arg_h = (
-                                self._dag_p_get(arg_id, sgen)
-                                if (arghdr & DAG_SHARED_BIT) != 0 else 0
-                            )
-                            if arg_h == 0:
-                                self._dag_spine_len = top
-                                if (arghdr & DAG_TAG_MASK) != DAG_APP:
-                                    arg_h = self._import_dag_non_app(
-                                        dag, arg_id, arghdr, sgen,
-                                    )
-                                else:
-                                    arg_h = self._import_dag_rec(dag, arg_id, sgen)
-                    elif (arghdr & DAG_TAG_MASK) == DAG_BVAR:
-                        bid = _s32(nodes[abase + 1])
-                        rel = bid - depth
-                        if rel < m:
-                            arg_h = _s32(sbuf[cs_base + rel])
-                        else:
-                            arg_h = self.bvar(bid - m)
-                    else:
-                        arg_h = 0
-                        if dgen > 0 and (arghdr & DAG_SHARED_BIT) != 0:
-                            arg_h = self._dag_t_get(arg_id, dgen)
-                        if arg_h == 0:
-                            self._dag_spine_len = top
-                            if (arghdr & DAG_TAG_MASK) != DAG_APP:
-                                arg_h = self._import_dag_const_subst_non_app(
-                                    dag, arg_id, arghdr, depth, dgen, lgen,
-                                )
-                            else:
-                                arg_h = self._import_dag_const_subst_rec(
-                                    dag, arg_id, depth, dgen, lgen,
-                                )
-                    head = self._cons_app_fast(head, arg_h)
-                    ahdr = _s32(nodes[app_base])
-                    if dgen > 0 and (ahdr & DAG_SHARED_BIT) != 0:
-                        self._dag_t_put(app_id, dgen, head)
-                self._dag_spine_len = mark
-                return head
-        elif (fn_hdr & DAG_TAG_MASK) == DAG_BVAR:
-            bid = _s32(nodes[fbase + 1])
-            rel = bid - depth
-            if rel < m:
-                fn_h = _s32(sbuf[cs_base + rel])
-            else:
-                fn_h = self.bvar(bid - m)
-        else:
-            fn_h = self._import_dag_const_subst_non_app(
-                dag, fn_id, fn_hdr, depth, dgen, lgen,
-            )
-        arg_id = _s32(nodes[ebase + 2])
-        abase = arg_id * 3
-        arghdr = _s32(nodes[abase])
-        if (arghdr >> DAG_LBR_SHIFT) <= depth:
-            if (arghdr & DAG_TAG_MASK) == DAG_BVAR:
-                arg_h = self.bvar(_s32(nodes[abase + 1]))
-            elif lgen != 0 and (arghdr & DAG_LP_BIT) != 0:
-                arg_h = (
-                    self._dag_p_get(arg_id, lgen)
-                    if (arghdr & DAG_SHARED_BIT) != 0 else 0
-                )
-                if arg_h == 0:
-                    if (arghdr & DAG_TAG_MASK) != DAG_APP:
-                        arg_h = self._import_dag_with_levels_non_app(
-                            dag, arg_id, arghdr,
-                            self._cs_params, self._cs_clevels, lgen,
-                        )
-                    else:
-                        arg_h = self._import_dag_with_levels(
-                            dag, arg_id, self._cs_params, self._cs_clevels, lgen,
-                        )
-            else:
-                arg_h = (
-                    self._dag_p_get(arg_id, sgen)
-                    if (arghdr & DAG_SHARED_BIT) != 0 else 0
-                )
-                if arg_h == 0:
-                    if (arghdr & DAG_TAG_MASK) != DAG_APP:
-                        arg_h = self._import_dag_non_app(dag, arg_id, arghdr, sgen)
-                    else:
-                        arg_h = self._import_dag_rec(dag, arg_id, sgen)
-        elif (arghdr & DAG_TAG_MASK) == DAG_BVAR:
-            bid = _s32(nodes[abase + 1])
-            rel = bid - depth
-            if rel < m:
-                arg_h = _s32(sbuf[cs_base + rel])
-            else:
-                arg_h = self.bvar(bid - m)
-        else:
-            arg_h = 0
-            if dgen > 0 and (arghdr & DAG_SHARED_BIT) != 0:
-                arg_h = self._dag_t_get(arg_id, dgen)
-            if arg_h == 0:
-                if (arghdr & DAG_TAG_MASK) != DAG_APP:
-                    arg_h = self._import_dag_const_subst_non_app(
-                        dag, arg_id, arghdr, depth, dgen, lgen,
-                    )
-                else:
-                    arg_h = self._import_dag_const_subst_rec(
-                        dag, arg_id, depth, dgen, lgen,
-                    )
-        head = self._cons_app_fast(fn_h, arg_h)
-        if dgen > 0 and (hdr & DAG_SHARED_BIT) != 0:
-            self._dag_t_put(eidx, dgen, head)
-        return head
 
     @dont_inline
     def import_const_dag_subst_buf(self, const, decl, dag, root_id, arg_base, m):
@@ -1233,3 +593,244 @@ class _ImportDagMixin(object):
         finally:
             self._dag_spine_len = mark
             self._clear_cs_state()
+
+
+def _install_import_dag_subst(arena_cls):
+    """Import-time factory installing both fused `FlatDAG` substitution walkers
+    (`_import_dag_fvars_*` and `_import_dag_const_subst_*`) onto `ExprArena`
+    with zero runtime branches on mode."""
+
+    def _make_subst_walker(is_fvars):
+        @always_inline
+        def _lookup_bvar(self, bid, depth):
+            rel = bid - depth
+            if is_fvars:
+                nf = self._fvar_nf
+                if rel < nf:
+                    return _s32(self._fvar_buf[nf - 1 - rel])
+                return self.bvar(bid - nf)
+            m = self._cs_m
+            if rel < m:
+                return _s32(self._spine_buf[self._cs_base + rel])
+            return self.bvar(bid - m)
+
+        @always_inline
+        def _closed_sub(self, dag, nodes, nid, nhdr, sgen, lgen, save_top):
+            if (nhdr & DAG_TAG_MASK) == DAG_BVAR:
+                return self.bvar(_s32(nodes[nid * 3 + 1]))
+            if not is_fvars and lgen != 0 and (nhdr & DAG_LP_BIT) != 0:
+                return _import_dag_lvl_child(
+                    self, dag, nodes, nid, nhdr,
+                    self._cs_params, self._cs_clevels, lgen, save_top,
+                )
+            return _import_dag_closed_child(
+                self, dag, nodes, nid, nhdr, sgen, save_top,
+            )
+
+        @dont_inline
+        def _non_app(self, dag, eidx, hdr, depth, dgen, lgen):
+            nodes = dag.nodes
+            base = eidx * 3
+            tag = hdr & DAG_TAG_MASK
+            if tag == DAG_BVAR:
+                bid = _s32(nodes[base + 1])
+                if bid < depth:
+                    return self.bvar(bid)
+                return _lookup_bvar(self, bid, depth)
+            sgen = self._arena_gen
+            if tag == DAG_LAM or tag == DAG_FORALL:
+                ty_id = _s32(nodes[base + 1])
+                body_id = _s32(nodes[base + 2])
+                ty_h = _rec(self, dag, ty_id, depth, dgen, lgen)
+                bhdr = _s32(nodes[body_id * 3])
+                ndepth = depth + 1
+                if (bhdr >> DAG_LBR_SHIFT) <= ndepth:
+                    if not is_fvars and lgen != 0 and (bhdr & DAG_LP_BIT) != 0:
+                        body_h = self._import_dag_with_levels(
+                            dag, body_id, self._cs_params, self._cs_clevels, lgen,
+                        )
+                    else:
+                        body_h = self._import_dag_rec(dag, body_id, sgen)
+                else:
+                    ndgen = (
+                        self._fvar_gen_for_depth(ndepth)
+                        if is_fvars else self._cs_gen_for_depth(ndepth)
+                    )
+                    body_h = _rec(self, dag, body_id, ndepth, ndgen, lgen)
+                if tag == DAG_LAM:
+                    h = self.lam(_ANON_BINDER, ty_h, body_h)
+                else:
+                    h = self.forall(_ANON_BINDER, ty_h, body_h)
+            elif tag == DAG_PROJ:
+                sh = _rec(self, dag, _s32(nodes[base + 1]), depth, dgen, lgen)
+                pidx = _s32(nodes[base + 2])
+                ppairs = dag.proj_pairs
+                h = self.proj(
+                    dag.get_name(_s32(ppairs[pidx << 1])),
+                    _s32(ppairs[(pidx << 1) + 1]), sh,
+                )
+            elif tag == DAG_LET:
+                pidx = _s32(nodes[base + 2])
+                lpairs = dag.let_pairs
+                ty_id = _s32(nodes[base + 1])
+                val_id = _s32(lpairs[pidx << 1])
+                body_id = _s32(lpairs[(pidx << 1) + 1])
+                th = _rec(self, dag, ty_id, depth, dgen, lgen)
+                vh = _rec(self, dag, val_id, depth, dgen, lgen)
+                bhdr = _s32(nodes[body_id * 3])
+                ndepth = depth + 1
+                if (bhdr >> DAG_LBR_SHIFT) <= ndepth:
+                    if not is_fvars and lgen != 0 and (bhdr & DAG_LP_BIT) != 0:
+                        bh = self._import_dag_with_levels(
+                            dag, body_id, self._cs_params, self._cs_clevels, lgen,
+                        )
+                    else:
+                        bh = self._import_dag_rec(dag, body_id, sgen)
+                else:
+                    ndgen = (
+                        self._fvar_gen_for_depth(ndepth)
+                        if is_fvars else self._cs_gen_for_depth(ndepth)
+                    )
+                    bh = _rec(self, dag, body_id, ndepth, ndgen, lgen)
+                h = self.let(Name.ANONYMOUS, th, vh, bh)
+            else:
+                return self._import_dag_leaf(dag, eidx, hdr, base)
+            if dgen > 0 and (hdr & DAG_SHARED_BIT) != 0:
+                self._dag_t_put(eidx, dgen, h)
+            return h
+
+        def _rec(self, dag, eidx, depth, dgen, lgen):
+            nodes = dag.nodes
+            sgen = self._arena_gen
+            ebase = eidx * 3
+            hdr = _s32(nodes[ebase])
+            if (hdr >> DAG_LBR_SHIFT) <= depth:
+                if not is_fvars and lgen != 0 and (hdr & DAG_LP_BIT) != 0:
+                    return self._import_dag_with_levels(
+                        dag, eidx, self._cs_params, self._cs_clevels, lgen,
+                    )
+                return self._import_dag_rec(dag, eidx, sgen)
+            if dgen > 0 and (hdr & DAG_SHARED_BIT) != 0:
+                th = self._dag_t_get(eidx, dgen)
+                if th != 0:
+                    return th
+            if (hdr & DAG_TAG_MASK) != DAG_APP:
+                return _non_app(self, dag, eidx, hdr, depth, dgen, lgen)
+            fn_id = _s32(nodes[ebase + 1])
+            fbase = fn_id * 3
+            fn_hdr = _s32(nodes[fbase])
+            if (fn_hdr >> DAG_LBR_SHIFT) <= depth:
+                fn_h = _closed_sub(self, dag, nodes, fn_id, fn_hdr, sgen, lgen, -1)
+            elif (fn_hdr & DAG_TAG_MASK) == DAG_APP:
+                fn_h = (
+                    self._dag_t_get(fn_id, dgen)
+                    if dgen > 0 and (fn_hdr & DAG_SHARED_BIT) != 0 else 0
+                )
+                if fn_h == 0:
+                    mark = self._dag_spine_len
+                    top = mark
+                    spine = self._dag_spine
+                    if top + 2 > self._dag_spine_cap:
+                        spine = self._grow_dag_spine(top + 2)
+                    spine[top] = _u32(eidx)
+                    spine[top + 1] = _u32(fn_id)
+                    top += 2
+                    cur = _s32(nodes[fbase + 1])
+                    head = 0
+                    while True:
+                        cbase = cur * 3
+                        chdr = _s32(nodes[cbase])
+                        if (chdr >> DAG_LBR_SHIFT) <= depth:
+                            head = _closed_sub(
+                                self, dag, nodes, cur, chdr, sgen, lgen, top,
+                            )
+                            break
+                        if dgen > 0 and (chdr & DAG_SHARED_BIT) != 0:
+                            head = self._dag_t_get(cur, dgen)
+                            if head != 0:
+                                break
+                        ctag = chdr & DAG_TAG_MASK
+                        if ctag == DAG_APP:
+                            if top >= self._dag_spine_cap:
+                                spine = self._grow_dag_spine(top + 1)
+                            spine[top] = _u32(cur)
+                            top += 1
+                            cur = _s32(nodes[cbase + 1])
+                            continue
+                        if ctag == DAG_BVAR:
+                            head = _lookup_bvar(self, _s32(nodes[cbase + 1]), depth)
+                        else:
+                            self._dag_spine_len = top
+                            head = _non_app(self, dag, cur, chdr, depth, dgen, lgen)
+                        break
+                    while top > mark:
+                        top -= 1
+                        app_id = _s32(self._dag_spine[top])
+                        app_base = app_id * 3
+                        arg_id = _s32(nodes[app_base + 2])
+                        arghdr = _s32(nodes[arg_id * 3])
+                        if (arghdr >> DAG_LBR_SHIFT) <= depth:
+                            arg_h = _closed_sub(
+                                self, dag, nodes, arg_id, arghdr, sgen, lgen, top,
+                            )
+                        elif (arghdr & DAG_TAG_MASK) == DAG_BVAR:
+                            arg_h = _lookup_bvar(
+                                self, _s32(nodes[arg_id * 3 + 1]), depth,
+                            )
+                        else:
+                            arg_h = (
+                                self._dag_t_get(arg_id, dgen)
+                                if dgen > 0 and (arghdr & DAG_SHARED_BIT) != 0
+                                else 0
+                            )
+                            if arg_h == 0:
+                                self._dag_spine_len = top
+                                if (arghdr & DAG_TAG_MASK) != DAG_APP:
+                                    arg_h = _non_app(
+                                        self, dag, arg_id, arghdr, depth, dgen, lgen,
+                                    )
+                                else:
+                                    arg_h = _rec(
+                                        self, dag, arg_id, depth, dgen, lgen,
+                                    )
+                        head = self._cons_app_fast(head, arg_h)
+                        if dgen > 0 and (_s32(nodes[app_base]) & DAG_SHARED_BIT) != 0:
+                            self._dag_t_put(app_id, dgen, head)
+                    self._dag_spine_len = mark
+                    return head
+            elif (fn_hdr & DAG_TAG_MASK) == DAG_BVAR:
+                fn_h = _lookup_bvar(self, _s32(nodes[fbase + 1]), depth)
+            else:
+                fn_h = _non_app(self, dag, fn_id, fn_hdr, depth, dgen, lgen)
+            arg_id = _s32(nodes[ebase + 2])
+            arghdr = _s32(nodes[arg_id * 3])
+            if (arghdr >> DAG_LBR_SHIFT) <= depth:
+                arg_h = _closed_sub(self, dag, nodes, arg_id, arghdr, sgen, lgen, -1)
+            elif (arghdr & DAG_TAG_MASK) == DAG_BVAR:
+                arg_h = _lookup_bvar(self, _s32(nodes[arg_id * 3 + 1]), depth)
+            else:
+                arg_h = (
+                    self._dag_t_get(arg_id, dgen)
+                    if dgen > 0 and (arghdr & DAG_SHARED_BIT) != 0 else 0
+                )
+                if arg_h == 0:
+                    if (arghdr & DAG_TAG_MASK) != DAG_APP:
+                        arg_h = _non_app(self, dag, arg_id, arghdr, depth, dgen, lgen)
+                    else:
+                        arg_h = _rec(self, dag, arg_id, depth, dgen, lgen)
+            head = self._cons_app_fast(fn_h, arg_h)
+            if dgen > 0 and (hdr & DAG_SHARED_BIT) != 0:
+                self._dag_t_put(eidx, dgen, head)
+            return head
+
+        tag = "fvars" if is_fvars else "const_subst"
+        _non_app.__name__ = "_import_dag_%s_non_app" % tag
+        _rec.__name__ = "_import_dag_%s_rec" % tag
+        return _non_app, _rec
+
+    fvars_na, fvars_rec = _make_subst_walker(True)
+    cs_na, cs_rec = _make_subst_walker(False)
+    arena_cls._import_dag_fvars_non_app = fvars_na
+    arena_cls._import_dag_fvars_rec = fvars_rec
+    arena_cls._import_dag_const_subst_non_app = cs_na
+    arena_cls._import_dag_const_subst_rec = cs_rec
