@@ -154,13 +154,13 @@ class EnvironmentBuilder(object):
     def set_refcount(
         self, counts, use_dag=False, compact_proofs=False,
         scratch_threshold=_dag.DAG_SCRATCH_RESET_THRESHOLD,
+        parallel_compact=False,
     ):
         """Attach pre-scanned reference counts and pre-size the expr/name pools.
 
         When ``use_dag`` is True, expressions are stored directly in a compact
         unmanaged `FlatDAG` (12 bytes/node, zero GC `Expr` allocations during
-        parsing) instead of `self.exprs`. When ``compact_proofs`` is also True
-        (serial streaming where each declaration is checked immediately),
+        parsing) instead of `self.exprs`. When ``compact_proofs`` is also True,
         `FlatDAG` uses a two-slab layout that promotes persistent declaration
         subgraphs into a permanent live slab and reclaims checked proof terms.
         """
@@ -174,11 +174,15 @@ class EnvironmentBuilder(object):
         if use_dag and len(self.exprs) == 0:
             if compact_proofs and (
                 n >= _dag.DAG_COMPACT_MIN_NODES
-                or scratch_threshold != _dag.DAG_SCRATCH_RESET_THRESHOLD
+                or scratch_threshold < _dag.DAG_SCRATCH_RESET_THRESHOLD
             ):
+                eff_threshold = scratch_threshold
+                if (parallel_compact
+                        and eff_threshold == _dag.DAG_SCRATCH_RESET_THRESHOLD):
+                    eff_threshold = _dag.DAG_PARALLEL_SCRATCH_RESET_THRESHOLD
                 dag = _dag.FlatDAG.new_compacting(
                     n, self.names, self.levels,
-                    scratch_threshold=scratch_threshold,
+                    scratch_threshold=eff_threshold,
                 )
             else:
                 dag = _dag.FlatDAG(n if n > 0 else 16, self.names, self.levels)

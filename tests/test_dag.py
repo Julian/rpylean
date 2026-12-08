@@ -419,3 +419,110 @@ class TestFlatDAG(object):
         finally:
             rc.free()
             builder.env.close()
+
+    def test_parallel_compacting_dag_resets_scratch_between_waves(self, tmpdir):
+        """ParallelRunner with compacting FlatDAG flushes waves synchronously
+        at chunk boundaries and reclaims checked proof-only scratch nodes."""
+        from rpython.rlib import streamio
+        from rpylean.display import BufferTokenWriter
+        from rpylean._runner._batch import ParallelRunner
+        from rpylean.parser import (
+            EnvironmentBuilder,
+            prescan_refcounts,
+            try_prescan_dag,
+            validate_export_metadata,
+        )
+
+        # Build a multi-chunk (> 256 KB) stream with shared cross-wave proof
+        # subexpressions, valid theorems, a persistent definition, and one
+        # intentionally failing theorem.
+        lines = [
+            '{"meta":{"format":{"version":"3.1.0"}}}',
+            '{"in":1,"str":{"pre":0,"str":"P"}}',
+            '{"in":2,"str":{"pre":0,"str":"x"}}',
+            '{"il":1,"succ":0}',
+            '{"ie":0,"sort":0}',
+            '{"bvar":0,"ie":1}',
+            '{"bvar":1,"ie":2}',
+            '{"forallE":{"binderInfo":"default","body":2,"name":2,"type":1},"ie":3}',
+            '{"ie":4,"lam":{"binderInfo":"default","body":1,"name":2,"type":1}}',
+            '{"forallE":{"binderInfo":"default","body":3,"name":1,"type":0},"ie":5}',
+            # Shared proof body (ie=6) used across multiple waves:
+            '{"ie":6,"lam":{"binderInfo":"default","body":4,"name":1,"type":0}}',
+        ]
+        nidx = 3
+        eidx = 7
+        # Pad with enough theorems (each with its own proof wrapper) to span
+        # multiple 256 KB stream chunks so `on_chunk_end()` triggers wave
+        # flushes and `reset_scratch()` mid-file.
+        n_thms = 1800
+        for i in range(n_thms):
+            tname = "thm_long_padding_name_for_chunk_boundary_%04d" % i
+            lines.append('{"in":%d,"str":{"pre":0,"str":"%s"}}' % (nidx, tname))
+            # Unique proof-only wrapper per theorem: (λ _ : Prop => ie6) Prop
+            # Wait: simplest valid proof of `∀ P : Prop, ∀ x : P, P` is `ie6`,
+            # or a fresh beta-equivalent lam: `λ P : Prop => λ x : P => x`.
+            lines.append('{"ie":%d,"lam":{"binderInfo":"default","body":1,"name":2,"type":1}}' % eidx)
+            lines.append('{"ie":%d,"lam":{"binderInfo":"default","body":%d,"name":1,"type":0}}' % (eidx + 1, eidx))
+            val_id = 0 if i == 900 else (6 if i % 5 == 0 else eidx + 1)
+            lines.append('{"thm":{"all":[%d],"levelParams":[],"name":%d,"type":5,"value":%d}}' % (nidx, nidx, val_id))
+            nidx += 1
+            eidx += 2
+        lines.append("")
+        p = tmpdir.join("parallel_compact.ndjson")
+        p.write("\n".join(lines))
+
+        # Verify max_parallel_bytes gate triggers fallback to None.
+        f = streamio.open_file_as_stream(str(p), "r", 0)
+        try:
+            assert try_prescan_dag(f, jobs=2, min_parallel_bytes=1, max_parallel_bytes=1) is None
+        finally:
+            f.close()
+
+        f1 = streamio.open_file_as_stream(str(p), "r", 0)
+        try:
+            validate_export_metadata(f1)
+            rc = prescan_refcounts(f1)
+        finally:
+            f1.close()
+
+        builder = EnvironmentBuilder()
+        builder.set_refcount(
+            rc, use_dag=True, compact_proofs=True,
+            scratch_threshold=64, parallel_compact=True,
+        )
+        outw = BufferTokenWriter()
+        errw = BufferTokenWriter()
+        runner = ParallelRunner(
+            env=builder.env,
+            stdoutw=outw,
+            stderrw=errw,
+            slow_secs=-1.0,
+            filter_match=None,
+            filter_names=None,
+            abort_at=0,
+            jobs=2,
+            print_mode="none",
+            batch_size=64,
+            min_fork_decls=4,
+        )
+        f2 = streamio.open_file_as_stream(str(p), "r", 0)
+        try:
+            dag = builder.dag
+            assert dag is not None
+            assert dag.compacting
+            validate_export_metadata(f2)
+            builder.consume(f2, hook=runner)
+            runner.finish()
+            builder.release_pools()
+            assert runner.n_checked == n_thms
+            assert runner.failures == 1
+            # Scratch must have been reset between parallel waves!
+            assert dag.scratch_ie_base > 0
+            # Proof-only nodes stayed out of the live slab.
+            assert 0 < dag.live_len < 100
+        finally:
+            runner.abort()
+            rc.free()
+            builder.env.close()
+            f2.close()

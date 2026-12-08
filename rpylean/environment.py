@@ -61,6 +61,16 @@ class DeclarationHook(object):
         """Return a truthy value to abort the consume loop early."""
         return False
 
+    def on_chunk_end(self):
+        """Called after all declarations parsed in one stream chunk have been
+        fed to `on_declaration`. Return truthy to abort early."""
+        return False
+
+    def can_reset_dag_scratch(self):
+        """Return True when no unchecked declarations still reference the
+        compacting `FlatDAG` scratch slab."""
+        return True
+
     def should_skip(self, decl):
         """Whether ``decl`` is filtered out before type-checking."""
         return False

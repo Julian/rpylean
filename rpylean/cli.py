@@ -354,7 +354,7 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
         if path != "-":
             try:
                 prescan_jobs = 1 if (run.trace or run.stats) else run.jobs
-                if prescan_jobs > 1 and run.print_mode is None:
+                if prescan_jobs > 1 and run.print_mode is None and run.max_memory == 0:
                     res.preparse = parser.try_prescan_dag(file, jobs=prescan_jobs)
                 if res.preparse is None:
                     res.refcount = parser.try_prescan_refcounts(
@@ -371,7 +371,8 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
             builder.set_refcount(
                 res.refcount,
                 use_dag=(run.print_mode is None),
-                compact_proofs=runner.checks_immediately(),
+                compact_proofs=(run.print_mode is None),
+                parallel_compact=(not runner.checks_immediately()),
             )
         bytes_at_start = rgcstats.bytes_allocated()
         try:
@@ -382,11 +383,14 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
                         runner.set_preparsed_batching()
                     builder.consume_preparsed_dag(res.preparse, hook=runner)
                     res.release_preparse()
+                    builder.release_pools()
+                    res.release_refcount()
+                    runner.finish()
                 else:
                     builder.consume(file, hook=runner)
-                builder.release_pools()
-                res.release_refcount()
-                runner.finish()
+                    runner.finish()
+                    builder.release_pools()
+                    res.release_refcount()
             except ExportError as err:
                 if runner.finish():
                     return runner.failures

@@ -809,8 +809,15 @@ def _prescan_dag_parallel(fd, body_start, total_end, size_hint, dag_cap, jobs):
             counts.free()
 
 
+# Above ~32M estimated exprs (~1.6 GB), fall back to parallel refcount prescan
+# + two-slab compacting FlatDAG so proof pages are reclaimed between waves
+# instead of holding the entire file's proof nodes in MAP_SHARED.
+_MAX_PREPARSE_DAG_BYTES = _dag.DAG_COMPACT_MIN_NODES * 50
+
+
 def try_prescan_dag(
     stream, jobs=1, min_parallel_bytes=_MIN_PARALLEL_PRESCAN_BYTES,
+    max_parallel_bytes=_MAX_PREPARSE_DAG_BYTES,
 ):
     """Fused parallel refcount prescan + `MAP_SHARED` `FlatDAG.nodes` parse
     when ``jobs > 1`` on a seekable POSIX `DiskFile`. Returns a
@@ -830,6 +837,8 @@ def try_prescan_dag(
     except OSError:
         return None
     if file_size < min_parallel_bytes:
+        return None
+    if max_parallel_bytes > 0 and file_size >= max_parallel_bytes:
         return None
     est = intmask(file_size // 50) + 1024
     size_hint = est if est > 4096 else 4096

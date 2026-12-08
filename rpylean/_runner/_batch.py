@@ -298,6 +298,9 @@ class ParallelRunner(BaseRunner):
         # no per-wave ExprArena / _DefCache / JIT amnesia).
         self._preparsed_single_wave = True
 
+    def can_reset_dag_scratch(self):
+        return len(self._batch) == 0 and self._inflight is None
+
     def on_declaration(self, decl):
         self.n_seen += 1
         self._poll_progress(decl)
@@ -306,6 +309,11 @@ class ParallelRunner(BaseRunner):
         batch = self._batch
         batch.append(decl)
         if self._preparsed_single_wave:
+            return False
+        dag = self.env.dag
+        if dag is not None and dag.compacting:
+            # Defer wave flush to `on_chunk_end()` so all declarations parsed
+            # in the current stream chunk are checked before `reset_scratch()`.
             return False
         # Flush only at a clean non-grouped boundary so inductive blocks
         # stay intact within a single batch.
@@ -322,6 +330,28 @@ class ParallelRunner(BaseRunner):
                 return self._dispatch_batch()
         return False
 
+    def on_chunk_end(self):
+        dag = self.env.dag
+        if dag is None or not dag.compacting:
+            return False
+        batch = self._batch
+        blen = len(batch)
+        if blen == 0 or batch[blen - 1].group >= 0:
+            return False
+        should_flush = (
+            blen >= self._batch_size
+            or (dag.scratch_hi - dag.scratch_ie_base >= dag.scratch_threshold)
+        )
+        if (not should_flush
+                and we_are_translated()
+                and blen >= MIN_MEM_FLUSH_BATCH
+                and (rgcstats.live_memory() - self._batch_start_live
+                     >= MAX_BATCH_LIVE_GROWTH)):
+            should_flush = True
+        if should_flush:
+            return self._dispatch_batch()
+        return False
+
     def _dispatch_batch(self):
         # Harvest any previously launched batch before starting the next wave.
         if self._inflight is not None:
@@ -336,9 +366,11 @@ class ParallelRunner(BaseRunner):
         if next_size > self._max_batch_size:
             next_size = self._max_batch_size
         self._batch_size = next_size
-        # When --max-fail is active, finish synchronously so we stop parsing
-        # as soon as the failure threshold is reached.
-        if self.abort_at > 0:
+        # When --max-fail is active or FlatDAG is compacting, finish
+        # synchronously so we stop promptly on failures and so all forked
+        # children exit before `_drain_hook` resets the scratch slab.
+        dag = self.env.dag
+        if self.abort_at > 0 or (dag is not None and dag.compacting):
             return self._finish_inflight()
         return False
 
@@ -498,6 +530,12 @@ class ParallelRunner(BaseRunner):
             reset_spare()
             if 0 < self.abort_at <= self.failures:
                 aborted = True
+        dag = self.env.dag
+        if dag is not None and dag.compacting:
+            # Ensure no errored or un-dropped declaration retains a scratch
+            # `value_id` across the upcoming `reset_scratch()`.
+            for decl in batch:
+                decl.drop_checked_value()
 
         # Reclaim dropped proof terms cleanly between waves while all pages
         # are exclusively owned by the parent (zero COW faults).
