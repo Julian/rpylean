@@ -68,23 +68,6 @@ class _PatEqMixin(object):
             pat, rffi.ptradd(self._spine_buf, start), n, target, 512,
         ) >= 0
 
-    @dont_inline
-    def ast_inst_eq_buf(self, pat, params, clevels, start, n, target):
-        """Return True when instantiating AST ``pat`` with universe levels
-        ``params -> clevels`` and ``_spine_buf[start:start+n]`` produces a
-        term structurally equal to handle ``target``."""
-        pat_h = self._import_expr_levels(pat, params, clevels)
-        if n == 0:
-            return pat_h == target
-        return self.inst_eq_buf(pat_h, start, n, target)
-
-    def ast_inst_eq_inst_buf(self, pat, params, clevels, s1, n1, h2, s2, n2):
-        """Return True when instantiating AST ``pat`` with levels
-        ``params -> clevels`` and ``_spine_buf[s1:s1+n1]`` produces a term
-        structurally equal to ``instantiate_multi_buf(h2, s2, n2, 0)``."""
-        pat_h = self._import_expr_levels(pat, params, clevels)
-        return self.inst_eq_inst_buf(pat_h, s1, n1, h2, s2, n2)
-
     def inst_eq_inst_buf(self, p1, s1, n1, p2, s2, n2):
         """Return True only when ``instantiate_multi_buf(p1, s1, n1, 0)`` and
         ``instantiate_multi_buf(p2, s2, n2, 0)`` would produce the exact same

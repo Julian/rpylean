@@ -290,193 +290,183 @@ _COW_OVF_BIT = 1 << 62
 _COW_GEN_MASK = 0x3FFFFFFF
 
 
-def _make_cow_cache_class(name, cap, set_mask, dirty_cap, shift):
-    """Import-time factory generating a monomorphic 4-way set-associative
-    COW-free `Expr -> handle` cache with compile-time power-of-two sizing."""
+class _CowPCache(object):
+    """4-way set-associative COW-free `Expr -> handle` cache."""
 
-    class _CowCache(object):
-        _attrs_ = ['keys', 'vals', 'dirty', 'dirty_n', 'ovf']
+    _attrs_ = ['keys', 'vals', 'dirty', 'dirty_n', 'ovf']
 
-        def __init__(self):
-            keys = [None] * cap
-            make_sure_not_resized(keys)
-            self.keys = keys
-            self.vals = _alloc_words(cap)
-            self.dirty = _alloc_u32_uninit(dirty_cap)
+    def __init__(self):
+        keys = [None] * _COW_P_CAP
+        make_sure_not_resized(keys)
+        self.keys = keys
+        self.vals = _alloc_words(_COW_P_CAP)
+        self.dirty = _alloc_u32_uninit(_COW_P_DIRTY_CAP)
+        self.dirty_n = 0
+        self.ovf = None
+
+    @dont_inline
+    def clear(self):
+        dn = self.dirty_n
+        if dn > 0:
+            keys = self.keys
+            if dn <= _COW_P_DIRTY_CAP:
+                dirty = self.dirty
+                i = 0
+                while i < dn:
+                    slot = _s32(dirty[i])
+                    assert slot >= 0
+                    keys[slot] = None
+                    i += 1
+            else:
+                i = 0
+                while i < _COW_P_CAP:
+                    keys[i] = None
+                    i += 1
             self.dirty_n = 0
+        if self.ovf is not None:
             self.ovf = None
 
-        @dont_inline
-        def clear(self):
-            dn = self.dirty_n
-            if dn > 0:
-                keys = self.keys
-                if dn <= dirty_cap:
-                    dirty = self.dirty
-                    i = 0
-                    while i < dn:
-                        slot = _s32(dirty[i])
-                        assert slot >= 0
-                        keys[slot] = None
-                        i += 1
-                else:
-                    i = 0
-                    while i < cap:
-                        keys[i] = None
-                        i += 1
-                self.dirty_n = 0
-            if self.ovf is not None:
-                self.ovf = None
+    def free(self):
+        if self.vals:
+            _free_words(self.vals)
+            self.vals = lltype.nullptr(_SIGNED_ARRAY)
+        if self.dirty:
+            _free_u32(self.dirty)
+            self.dirty = lltype.nullptr(_U32_ARRAY)
 
-        def free(self):
-            if self.vals:
-                _free_words(self.vals)
-                self.vals = lltype.nullptr(_SIGNED_ARRAY)
-            if self.dirty:
-                _free_u32(self.dirty)
-                self.dirty = lltype.nullptr(_U32_ARRAY)
-
-        @dont_inline
-        def _ovf_get(self, e, gen):
-            ovf = self.ovf
-            if ovf is not None:
-                d = ovf.get(gen, None)
-                if d is not None:
-                    return d.get(e, 0)
-            return 0
-
-        @dont_inline
-        def _ovf_put(self, e, gen, h):
-            ovf = self.ovf
-            if ovf is None:
-                ovf = self.ovf = {}
+    @dont_inline
+    def _ovf_get(self, e, gen):
+        ovf = self.ovf
+        if ovf is not None:
             d = ovf.get(gen, None)
-            if d is None:
-                # Keep `r_dict` even when translated: plain `{}` invokes
-                # `incminimark.identityhash`, which allocates old-gen shadows
-                # and sets `GCFLAG_HAS_SHADOW` on shared nursery COW pages in
-                # forked workers, adding ~200K COW page reclaims on Mathlib.
-                d = ovf[gen] = expr_id_dict()
-            d[e] = h
+            if d is not None:
+                return d.get(e, 0)
+        return 0
 
-        @always_inline
-        def _record_dirty(self, slot):
-            dn = self.dirty_n
-            if dn < dirty_cap:
-                self.dirty[dn] = _u32(slot)
-                self.dirty_n = dn + 1
-            elif dn == dirty_cap:
-                self.dirty_n = dirty_cap + 1
+    @dont_inline
+    def _ovf_put(self, e, gen, h):
+        ovf = self.ovf
+        if ovf is None:
+            ovf = self.ovf = {}
+        d = ovf.get(gen, None)
+        if d is None:
+            # Keep `r_dict` even when translated: plain `{}` invokes
+            # `incminimark.identityhash`, which allocates old-gen shadows
+            # and sets `GCFLAG_HAS_SHADOW` on shared nursery COW pages in
+            # forked workers, adding ~200K COW page reclaims on Mathlib.
+            d = ovf[gen] = expr_id_dict()
+        d[e] = h
 
-        @dont_inline
-        def _get_slow(self, e, gen, floor, base, v0):
-            keys = self.keys
-            vals = self.vals
-            v2 = vals[base + 2]
-            g2 = v2 >> 32
-            if g2 < floor:
-                return 0
-            if g2 == gen and keys[base + 2] is e:
-                return v2 & _TABLE_SLOT_MASK
-            v3 = vals[base + 3]
-            g3 = v3 >> 32
-            if g3 < floor:
-                return 0
-            if g3 == gen and keys[base + 3] is e:
-                return v3 & _TABLE_SLOT_MASK
-            if (v0 & _COW_OVF_BIT) != 0 and self.ovf is not None:
-                return self._ovf_get(e, gen)
+    @always_inline
+    def _record_dirty(self, slot):
+        dn = self.dirty_n
+        if dn < _COW_P_DIRTY_CAP:
+            self.dirty[dn] = _u32(slot)
+            self.dirty_n = dn + 1
+        elif dn == _COW_P_DIRTY_CAP:
+            self.dirty_n = _COW_P_DIRTY_CAP + 1
+
+    @dont_inline
+    def _get_slow(self, e, gen, floor, base, v0):
+        keys = self.keys
+        vals = self.vals
+        v2 = vals[base + 2]
+        g2 = v2 >> 32
+        if g2 < floor:
             return 0
+        if g2 == gen and keys[base + 2] is e:
+            return v2 & _TABLE_SLOT_MASK
+        v3 = vals[base + 3]
+        g3 = v3 >> 32
+        if g3 < floor:
+            return 0
+        if g3 == gen and keys[base + 3] is e:
+            return v3 & _TABLE_SLOT_MASK
+        if (v0 & _COW_OVF_BIT) != 0 and self.ovf is not None:
+            return self._ovf_get(e, gen)
+        return 0
 
-        @always_inline
-        def get(self, e, gen, floor):
-            if gen <= 0:
-                return 0
-            keys = self.keys
-            vals = self.vals
-            hh = e.hash() ^ intmask(gen * 1000003)
-            base = ((hh ^ (hh >> shift)) << 2) & set_mask
-            assert base >= 0
-            v0 = vals[base]
-            g0 = (v0 >> 32) & _COW_GEN_MASK
-            if g0 < floor:
-                return 0
-            if g0 == gen and keys[base] is e:
-                return v0 & _TABLE_SLOT_MASK
-            v1 = vals[base + 1]
-            g1 = v1 >> 32
-            if g1 < floor:
-                return 0
-            if g1 == gen and keys[base + 1] is e:
-                return v1 & _TABLE_SLOT_MASK
-            return self._get_slow(e, gen, floor, base, v0)
+    @always_inline
+    def get(self, e, gen, floor):
+        if gen <= 0:
+            return 0
+        keys = self.keys
+        vals = self.vals
+        hh = e.hash() ^ intmask(gen * 1000003)
+        base = ((hh ^ (hh >> 15)) << 2) & _COW_P_SET_MASK
+        assert base >= 0
+        v0 = vals[base]
+        g0 = (v0 >> 32) & _COW_GEN_MASK
+        if g0 < floor:
+            return 0
+        if g0 == gen and keys[base] is e:
+            return v0 & _TABLE_SLOT_MASK
+        v1 = vals[base + 1]
+        g1 = v1 >> 32
+        if g1 < floor:
+            return 0
+        if g1 == gen and keys[base + 1] is e:
+            return v1 & _TABLE_SLOT_MASK
+        return self._get_slow(e, gen, floor, base, v0)
 
-        @dont_inline
-        def _put_slow(self, e, gen, floor, h, base, v0):
-            keys = self.keys
-            vals = self.vals
-            tagged = (gen << 32) | h
-            g0 = (v0 >> 32) & _COW_GEN_MASK
-            if g0 == gen and keys[base] is e:
-                vals[base] = (v0 & _COW_OVF_BIT) | tagged
+    @dont_inline
+    def _put_slow(self, e, gen, floor, h, base, v0):
+        keys = self.keys
+        vals = self.vals
+        tagged = (gen << 32) | h
+        g0 = (v0 >> 32) & _COW_GEN_MASK
+        if g0 == gen and keys[base] is e:
+            vals[base] = (v0 & _COW_OVF_BIT) | tagged
+            return
+        slot1 = base + 1
+        v1 = vals[slot1]
+        if (v1 >> 32) == gen and keys[slot1] is e:
+            vals[slot1] = tagged
+            return
+        i = 2
+        while i < 4:
+            slot = base + i
+            v = vals[slot]
+            vg = v >> 32
+            if vg < floor:
+                if keys[slot] is None:
+                    self._record_dirty(slot)
+                keys[slot] = e
+                vals[slot] = tagged
                 return
+            if vg == gen and keys[slot] is e:
+                vals[slot] = tagged
+                return
+            i += 1
+        vals[base] = v0 | _COW_OVF_BIT
+        self._ovf_put(e, gen, h)
+
+    @always_inline
+    def put(self, e, gen, floor, h):
+        if gen <= 0:
+            return
+        keys = self.keys
+        vals = self.vals
+        hh = e.hash() ^ intmask(gen * 1000003)
+        base = ((hh ^ (hh >> 15)) << 2) & _COW_P_SET_MASK
+        assert base >= 0
+        v0 = vals[base]
+        g0 = (v0 >> 32) & _COW_GEN_MASK
+        if g0 < floor:
+            if keys[base] is None:
+                self._record_dirty(base)
+            keys[base] = e
+            vals[base] = (gen << 32) | h
+            return
+        if g0 != gen or keys[base] is not e:
             slot1 = base + 1
-            v1 = vals[slot1]
-            if (v1 >> 32) == gen and keys[slot1] is e:
-                vals[slot1] = tagged
+            if (vals[slot1] >> 32) < floor:
+                if keys[slot1] is None:
+                    self._record_dirty(slot1)
+                keys[slot1] = e
+                vals[slot1] = (gen << 32) | h
                 return
-            i = 2
-            while i < 4:
-                slot = base + i
-                v = vals[slot]
-                vg = v >> 32
-                if vg < floor:
-                    if keys[slot] is None:
-                        self._record_dirty(slot)
-                    keys[slot] = e
-                    vals[slot] = tagged
-                    return
-                if vg == gen and keys[slot] is e:
-                    vals[slot] = tagged
-                    return
-                i += 1
-            vals[base] = v0 | _COW_OVF_BIT
-            self._ovf_put(e, gen, h)
-
-        @always_inline
-        def put(self, e, gen, floor, h):
-            if gen <= 0:
-                return
-            keys = self.keys
-            vals = self.vals
-            hh = e.hash() ^ intmask(gen * 1000003)
-            base = ((hh ^ (hh >> shift)) << 2) & set_mask
-            assert base >= 0
-            v0 = vals[base]
-            g0 = (v0 >> 32) & _COW_GEN_MASK
-            if g0 < floor:
-                if keys[base] is None:
-                    self._record_dirty(base)
-                keys[base] = e
-                vals[base] = (gen << 32) | h
-                return
-            if g0 != gen or keys[base] is not e:
-                slot1 = base + 1
-                if (vals[slot1] >> 32) < floor:
-                    if keys[slot1] is None:
-                        self._record_dirty(slot1)
-                    keys[slot1] = e
-                    vals[slot1] = (gen << 32) | h
-                    return
-            self._put_slow(e, gen, floor, h, base, v0)
-
-    _CowCache.__name__ = name
-    return _CowCache
-
-
-_CowPCache = _make_cow_cache_class(
-    "_CowPCache", _COW_P_CAP, _COW_P_SET_MASK, _COW_P_DIRTY_CAP, 15,
-)
+        self._put_slow(e, gen, floor, h, base, v0)
 
 
 @always_inline

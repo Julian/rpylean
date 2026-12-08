@@ -2198,18 +2198,18 @@ class TestJointCheckAndInferExpected(object):
             cached_fh = m._proj_field_cache.get(pkey, 0)
             assert 0 < cached_fh < _LEAF_INFER_SEEN
 
-            # 4. ast_inst_eq_buf comparing LitNat / LitStr against a different
+            # 4. inst_eq_buf comparing LitNat / LitStr against a different
             #    leaf class (e.g. Const) must return False rather than asserting.
             from rpython.rlib.rbigint import rbigint
             lit0 = LitNat(rbigint.fromint(0))
             lits = LitStr("hi")
             h_lit0 = store.import_expr(lit0)
             h_lits = store.import_expr(lits)
-            assert not store.ast_inst_eq_buf(lit0, [], [], 0, 0, h_a)
-            assert not store.ast_inst_eq_buf(lits, [], [], 0, 0, h_a)
-            assert not store.ast_inst_eq_buf(lit0, [], [], 0, 0, h_lits)
-            assert store.ast_inst_eq_buf(lit0, [], [], 0, 0, h_lit0)
-            assert store.ast_inst_eq_buf(lits, [], [], 0, 0, h_lits)
+            assert not store.inst_eq_buf(h_lit0, 0, 0, h_a)
+            assert not store.inst_eq_buf(h_lits, 0, 0, h_a)
+            assert not store.inst_eq_buf(h_lit0, 0, 0, h_lits)
+            assert store.inst_eq_buf(h_lit0, 0, 0, h_lit0)
+            assert store.inst_eq_buf(h_lits, 0, 0, h_lits)
 
             # 5. ExprArena.reset() clears GC side tables in place without reallocating.
             leaves_id = id(store.leaves)
@@ -2423,10 +2423,10 @@ class TestJointCheckAndInferExpected(object):
             h_box_nat = store.import_const_expr(
                 box_decl.const([LEVEL_ONE]), box_decl, box_nat_ast,
             )
-            # Spine-prefix cache hit in `_ast_inst_eq`: monomorphic closed subterm.
+            # Monomorphic closed subterm pattern match.
             mono_sub = box_decl.const([LEVEL_ONE]).app(NAT)
             h_mono = store.import_expr(mono_sub)
-            assert store.ast_inst_eq_buf(mono_sub, [], [], 0, 0, h_mono)
+            assert store.inst_eq_buf(h_mono, 0, 0, h_mono)
 
             # Check `ho.{1} Nat (fun _ : Nat => mkBox.{1} Nat) (fun x y : Nat => x) (fun x : MyNat => x)`
             # Exercising: single-binder open codomain, multi-binder BVar codomain,
@@ -2586,16 +2586,7 @@ class TestJointCheckAndInferExpected(object):
                 if cow:
                     store._enable_cow_mode()
                 h_arg = store.import_expr(NAT_ZERO)
-                # 1. import_expr_fvars: RC (unshared spine) vs plain (all shared)
-                fgen1 = _next_cache_gen()
-                h_rc = store.import_expr_fvars(ast_rc, [h_arg], 1, fgen1)
-                store.clear_fvar_gens()
-                fgen2 = _next_cache_gen()
-                h_plain = store.import_expr_fvars(ast_plain, [h_arg], 1, fgen2)
-                store.clear_fvar_gens()
-                assert h_rc == h_plain
-
-                # 2. import_const_subst_buf: RC vs plain
+                # 1. import_const_subst_buf: RC vs plain
                 decl = Name.simple("D").axiom(type=PROP)
                 const = decl.const()
                 mark = store._spine_top
@@ -2607,7 +2598,7 @@ class TestJointCheckAndInferExpected(object):
                     c_plain = store.import_const_subst_buf(const, decl, ast_plain, mark, 1)
                 finally:
                     store.unapp_pop(mark)
-                assert c_rc == c_plain == h_plain
+                assert c_rc == c_plain
 
         # 3. Exercise _CowPCache ways 0..3 + overflow (_get_slow, _put_slow, _ovf_put/get)
         cache = _CowPCache()
@@ -2902,42 +2893,22 @@ class TestKernelCheckerLifecycle(object):
                 arena._spine_buf[mark + 3] = _u32(h_b)
                 arena._spine_top = mark + 4
                 try:
-                    # 1. import_expr_fvars (d0 + depth>0) vs import_expr + instantiate_multi_buf
+                    # 1. inst_eq_buf & inst_eq_inst_buf (mono, match + mismatch)
                     h_pat_mono = arena.import_expr(pat_mono)
                     h_inst_mono = arena.instantiate_multi_buf(h_pat_mono, mark, 2, 0)
-                    fgen = _next_cache_gen()
-                    h_fvars = arena.import_expr_fvars(pat_mono, [h_b, h_a], 2, fgen)
-                    arena.clear_fvar_gens()
-                    assert h_fvars == h_inst_mono
-
-                    # 2. ast_inst_eq_buf & ast_inst_eq_inst_buf (mono + poly, match + mismatch)
-                    assert arena.ast_inst_eq_buf(pat_mono, [], [], mark, 2, h_inst_mono)
-                    assert not arena.ast_inst_eq_buf(pat_mono, [], [], mark, 2, h_c)
-                    pat_no_let = f_mono.app(
-                        c_closed,
-                        b0,
-                        fun(x.binder(type=NAT))(f_mono.app(b1, b0, c_closed)),
-                        forall(y.binder(type=c_closed))(s_name.proj(0, f_mono.app(b1, b0))),
-                    )
-                    h_pat_no_let = arena.import_expr(pat_no_let)
-                    assert arena.ast_inst_eq_inst_buf(
-                        pat_no_let, [], [], mark, 2, h_pat_no_let, mark + 2, 2,
-                    )
+                    assert arena.inst_eq_buf(h_pat_mono, mark, 2, h_inst_mono)
+                    assert not arena.inst_eq_buf(h_pat_mono, mark, 2, h_c)
                     assert arena.inst_eq_inst_buf(h_pat_mono, mark, 2, h_pat_mono, mark + 2, 2)
                     assert arena._pe_params is None
                     assert arena._pe_clevels is None
 
-                    # 3. import_const_subst_buf (poly, d0 + depth>0) vs import_const_expr + instantiate_multi_buf
+                    # 2. import_const_subst_buf (poly, d0 + depth>0) vs import_const_expr + instantiate_multi_buf
                     h_poly_raw = arena.import_const_expr(const_poly, decl_poly, pat_poly)
                     h_poly_ref = arena.instantiate_multi_buf(h_poly_raw, mark, 2, 0)
                     h_poly_cs = arena.import_const_subst_buf(const_poly, decl_poly, pat_poly, mark, 2)
                     assert h_poly_cs == h_poly_ref
-                    assert arena.ast_inst_eq_buf(
-                        pat_poly, [u], [LEVEL_ONE], mark, 2, h_poly_ref,
-                    )
-                    assert not arena.ast_inst_eq_buf(
-                        pat_poly, [u], [LEVEL_ZERO], mark, 2, h_poly_ref,
-                    )
+                    assert arena.inst_eq_buf(h_poly_raw, mark, 2, h_poly_ref)
+                    assert not arena.inst_eq_buf(h_poly_raw, mark, 2, h_c)
 
                     # 4. instantiate_multi_buf at depth > 0 with both closed and open substitutes
                     #    (compare against independent instantiate_multi_rev walker)

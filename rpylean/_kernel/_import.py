@@ -200,45 +200,6 @@ class _ImportMixin(object):
             self._fvar_gens_len = depth + 1
         return g
 
-    def import_expr_fvars(self, e, fvars, nf, fgen):
-        """Import ``e`` while substituting outer telescope bound variables
-        ``BVar(k) -> fvars[nf - 1 - k]`` (all closed `FVar` leaves) directly
-        on the AST, avoiding allocating throwaway `BVar`-bearing records."""
-        if nf == 0 or e.loose_bvar_range() == 0:
-            return self.import_expr(e)
-        if isinstance(e, BVar):
-            bid = e.id
-            return fvars[nf - 1 - bid] if bid < nf else self.bvar(bid - nf)
-        buf = self._fvar_buf
-        if nf > self._fvar_buf_cap:
-            buf = self._grow_fvar_buf(nf)
-        i = 0
-        while i < nf:
-            buf[i] = _u32(fvars[i])
-            i += 1
-        return self.import_expr_fvars_buf(e, nf, fgen)
-
-    def import_expr_fvars_buf(self, e, nf, fgen):
-        """Import ``e`` substituting outer telescope bound variables from
-        ``self._fvar_buf[0..nf-1]``."""
-        if nf == 0 or e.loose_bvar_range() == 0:
-            return self.import_expr(e)
-        if isinstance(e, BVar):
-            bid = e.id
-            if bid < nf:
-                return _s32(self._fvar_buf[nf - 1 - bid])
-            return self.bvar(bid - nf)
-        h = self.import_expr(e)
-        mark = self._spine_top
-        i = nf - 1
-        while i >= 0:
-            self.spine_push(_s32(self._fvar_buf[i]))
-            i -= 1
-        try:
-            return self.instantiate_multi_buf(h, mark, nf, 0)
-        finally:
-            self.unapp_pop(mark)
-
     def _level_cache_gen(self, params, clevels):
         """Return (and lazily allocate) the persistent per-epoch cache
         generation for universe-level substitution ``params -> clevels``."""
