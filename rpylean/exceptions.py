@@ -1,8 +1,6 @@
 from __future__ import print_function
 
-from rpylean._display._format import using_render_budget
-from rpylean._display._pretty import decl_tokens, expr_tokens, name_tokens
-from rpylean._display._tokens import (
+from rpylean.display import (
     DECL_NAME,
     Diagnostic,
     ERROR,
@@ -12,6 +10,10 @@ from rpylean._display._tokens import (
     NO_SPAN,
     PLAIN,
     PUNCT,
+    decl_tokens,
+    expr_tokens,
+    name_tokens,
+    using_render_budget,
 )
 from rpylean.objects import Name, SAFETY_UNSAFE
 

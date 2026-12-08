@@ -18,6 +18,7 @@ from rpylean._env._ctor_body import (  # noqa: F401
     pack_proj_chain_key,
     simple_proj,
 )
+from rpylean._env._lookup import find_decl
 from rpylean._env._prop_mask import (  # noqa: F401
     _PROP_MASK_DONE,
     _PROP_MASK_PLANS,
@@ -32,3 +33,32 @@ from rpylean._env._recursor import (  # noqa: F401
     major_induct_name_dag,
     simple_minor,
 )
+from rpylean.objects import Inductive, Opaque, Recursor, Theorem
+
+
+def prewarm_decl_batch(batch, declarations, dag=None):
+    """Pre-populate static per-declaration caches (`_prop_mask`, recursor
+    rule maps + `simple_minor`, structure projection caches) in the parent
+    before ``fork()`` so worker children share them read-only over COW."""
+    for decl in batch:
+        k = decl.kind
+        if isinstance(k, Theorem) or isinstance(k, Opaque):
+            continue
+        if decl._prop_mask == 0:
+            init_prop_mask(decl, declarations, dag)
+        if isinstance(k, Recursor):
+            if k._rules_by_ctor is None and k.rules:
+                k.rule_for_ctor(k.rules[0].ctor_name)
+            for rule in k.rules:
+                if rule._simple_minor == -2:
+                    simple_minor(
+                        rule, decl,
+                        k.num_params, k.num_motives,
+                        k.num_minors, k.num_indices,
+                        dag,
+                    )
+        elif isinstance(k, Inductive):
+            if k._proj_ctor is None and len(k.ctor_names) == 1:
+                ctor_decl = find_decl(declarations, k.ctor_names[0])
+                if ctor_decl is not None:
+                    init_proj_cache(k, decl, ctor_decl, dag)

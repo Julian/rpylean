@@ -55,36 +55,12 @@ from rpylean._parser._swar import (  # noqa: F401
 )
 from rpylean._rlib.rjson import Cursor
 from rpylean._rlib.rraw import load_u8 as _load_u8, slice_buf as _slice_buf
-from rpylean.environment import NO_GROUP, Environment
+from rpylean.environment import NO_GROUP, DeclarationHook, Environment
 from rpylean.exceptions import ExportVersionError, UnknownQuotient
 
 
 # ---- EnvironmentBuilder & public entry points ----------------------------
-
-class DeclarationHook(object):
-    """
-    Base class for streaming hooks invoked on each newly-registered declaration.
-    """
-
-    _attrs_ = []
-
-    def on_declaration(self, decl):
-        """Return a truthy value to abort the consume loop early."""
-        return False
-
-    def should_skip(self, decl):
-        """Whether ``decl`` is filtered out before type-checking."""
-        return False
-
-    def uncount_skipped(self):
-        """Undo a prior seen-count increment when a skipped decl is re-queued."""
-
-    def finish(self):
-        """Flush any buffered work at end-of-stream. Return truthy if aborted."""
-        return False
-
-    def abort(self):
-        """Clean up any in-flight background work on unexpected exception."""
+# `DeclarationHook` is defined in `rpylean.environment` and re-exported here.
 
 
 class EnvironmentBuilder(object):

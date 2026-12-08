@@ -8,31 +8,18 @@ import os
 
 from rpython.rlib import debug, rgc
 from rpython.rlib.objectmodel import we_are_translated
-from rpython.rlib.rarithmetic import ovfcheck
 
-from rpylean._display._pretty import name_tokens
-from rpylean._display._printers import Printer
-from rpylean._display._tokens import BufferTokenWriter
-from rpylean._display._tracer import StreamTracer
 from rpylean._rlib import rgcstats, rsignal
-from rpylean._rlib.rcli import UsageError
 from rpylean._runner import _parallel
-from rpylean.environment import Environment
+from rpylean.display import BufferTokenWriter, Printer, StreamTracer, name_tokens
+from rpylean.environment import DeclarationHook, Environment
 from rpylean.kernel import reset_spare
-from rpylean.objects import Name, name_dict
-from rpylean.parser import DeclarationHook
 
 
 #: Ramp-up batch sizes: start small so workers launch immediately during
 #: pipelined parsing, then grow to amortize fork and COW overhead.
 INITIAL_BATCH_SIZE = 8192
 DEFAULT_BATCH_SIZE = 98304
-#: Larger ramp-up batch sizes when ``ParallelDagPreparse`` already parsed the
-#: file in parallel: ``consume_preparsed_dag`` is ~5x faster than streaming
-#: parsing and proof terms live in ``FlatDAG``, so fewer, larger waves cut
-#: fork/reclaim overhead while still overlapping ``consume`` with checking.
-PREPARSE_INITIAL_BATCH_SIZE = 65536
-PREPARSE_MAX_BATCH_SIZE = 393216
 #: Minimum declarations in a batch before auto-parallel mode forks workers
 #: (avoids paying ``fork()`` startup overhead on tiny export files).
 MIN_FORK_DECLS = 256
@@ -44,71 +31,6 @@ MAX_BATCH_LIVE_GROWTH = 512 * 1024 * 1024
 GC_INITIAL_COLLECT_THRESHOLD = 1024 * 1024 * 1024
 GC_MIN_HEADROOM = 512 * 1024 * 1024
 GC_MAX_HEADROOM = 1536 * 1024 * 1024
-
-
-def _parse_seconds(s):
-    """Parse a wall-clock duration into seconds. Returns 0.0 for ``None``.
-
-    Bare numbers and ``s`` suffix are seconds; ``ms`` is milliseconds; ``m`` is
-    minutes.
-    """
-    if s is None:
-        return 0.0
-    length = len(s)
-    if s.endswith("ms"):
-        end = length - 2
-        assert end >= 0
-        return _pos_int(s, s[:end]) * 0.001
-    if s.endswith("s"):
-        end = length - 1
-        assert end >= 0
-        return float(_pos_int(s, s[:end]))
-    if s.endswith("m"):
-        end = length - 1
-        assert end >= 0
-        return _pos_int(s, s[:end]) * 60.0
-    return float(_pos_int(s, s))
-
-
-def _parse_bytes(s):
-    """Parse a memory size into bytes. Returns 0 for ``None``.
-
-    Bare numbers are bytes; ``K``/``M``/``G`` (or ``KB``/``MB``/``GB``) suffixes
-    are binary multiples.
-    """
-    if s is None:
-        return 0
-    scaled = s
-    if scaled.endswith("B"):
-        end = len(scaled) - 1
-        assert end >= 0
-        scaled = scaled[:end]
-    multiplier = 1
-    if scaled.endswith("K"):
-        multiplier = 1024
-    elif scaled.endswith("M"):
-        multiplier = 1024 * 1024
-    elif scaled.endswith("G"):
-        multiplier = 1024 * 1024 * 1024
-    if multiplier > 1:
-        end = len(scaled) - 1
-        assert end >= 0
-        scaled = scaled[:end]
-    base = _pos_int(s, scaled)
-    try:
-        return ovfcheck(base * multiplier)
-    except OverflowError:
-        raise UsageError("Invalid threshold: %s" % (s,))
-
-
-def _pos_int(orig, n):
-    try:
-        value = int(n)
-    except (ValueError, OverflowError):
-        raise UsageError("Invalid threshold: %s" % (orig,))
-    if value < 0:
-        raise UsageError("Invalid threshold: %s" % (orig,))
-    return value
 
 
 def _write_progress_heap_dump(stderrw, directory="/tmp"):
@@ -376,9 +298,6 @@ class ParallelRunner(BaseRunner):
         # no per-wave ExprArena / _DefCache / JIT amnesia).
         self._preparsed_single_wave = True
 
-    def checks_immediately(self):
-        return True
-
     def on_declaration(self, decl):
         self.n_seen += 1
         self._poll_progress(decl)
@@ -615,60 +534,28 @@ class CheckRun(object):
         'jobs', 'min_fork_decls',
     ]
 
-    def __init__(self, args, stdoutw, stderrw):
+    def __init__(
+        self, stdoutw, stderrw,
+        max_fail, max_wall_time, max_memory,
+        printer, print_mode, slow_secs,
+        filter_match, filter_names, break_at, trace, stats,
+        jobs, min_fork_decls,
+    ):
         self.stdoutw = stdoutw
         self.stderrw = stderrw
-
-        raw_max_fail = args.options["max-fail"]
-        self.max_fail = (
-            _pos_int(raw_max_fail, raw_max_fail)
-            if raw_max_fail is not None else 0
-        )
-        self.max_wall_time = _parse_seconds(
-            args.options["max-wall-time-per-decl"],
-        )
-        self.max_memory = _parse_bytes(args.options["max-memory-per-decl"])
-        raw_print = args.options["print"]
-        self.printer = Printer.from_str(raw_print, stdoutw)
-        self.print_mode = None if self.printer is None else raw_print
-        slower_than = args.options["slower-than"]
-        self.slow_secs = (
-            _parse_seconds(slower_than) if slower_than is not None else -1.0
-        )
-
-        self.filter_match = args.options["filter-match"]
-        filter_names = None
-        if self.filter_match is None and args.options["filter"] is not None:
-            filter_names = name_dict()
-            for each in args.options["filter"].split(","):
-                filter_names[Name.from_str(each)] = True
+        self.max_fail = max_fail
+        self.max_wall_time = max_wall_time
+        self.max_memory = max_memory
+        self.printer = printer
+        self.print_mode = print_mode
+        self.slow_secs = slow_secs
+        self.filter_match = filter_match
         self.filter_names = filter_names
-
-        self.break_at = args.options["break-at"]
-        if self.break_at is not None and we_are_translated():
-            raise UsageError(
-                "--break-at requires running rpylean untranslated "
-                "(`pypy -m rpylean check ...`); pdb is unavailable in the "
-                "translated binary."
-            )
-
-        self.trace = args.options["trace"]
-        self.stats = args.options["stats"]
-        if "jobs" in args.options:
-            raw_jobs = args.options["jobs"]
-            if self.break_at is not None and raw_jobs is None:
-                self.jobs = 1
-                self.min_fork_decls = 0
-            else:
-                self.jobs, is_auto = _parallel.parse_jobs_spec(raw_jobs)
-                if self.jobs > 1 and self.break_at is not None:
-                    raise UsageError(
-                        "--break-at cannot be combined with --jobs > 1"
-                    )
-                self.min_fork_decls = MIN_FORK_DECLS if is_auto else 0
-        else:
-            self.jobs = 1
-            self.min_fork_decls = 0
+        self.break_at = break_at
+        self.trace = trace
+        self.stats = stats
+        self.jobs = jobs
+        self.min_fork_decls = min_fork_decls
 
     def start(self, abort_at):
         """

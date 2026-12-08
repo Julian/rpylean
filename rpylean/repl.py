@@ -5,17 +5,18 @@ Interactive REPL for rpylean.
 from __future__ import print_function
 from rpython.rlib.rfile import create_stdio
 
-from rpylean._display._pretty import decl_tokens, name_tokens
-from rpylean._display._tokens import (
+from rpylean._rlib import rlineedit
+from rpylean._rlib.rterminal import ANSI_RESET
+from rpylean.display import (
     DEFAULT_THEME,
     ERROR,
     FORMAT_COLOR,
     PROMPT,
+    StreamTracer,
+    decl_tokens,
+    name_tokens,
     writer_from_arg,
 )
-from rpylean._display._tracer import StreamTracer
-from rpylean._rlib import rlineedit
-from rpylean._rlib.rterminal import ANSI_RESET
 from rpylean.exceptions import KernelError
 from rpylean.objects import Name
 

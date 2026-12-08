@@ -8,17 +8,17 @@ from time import time
 import errno
 import os
 
+from rpython.rlib.objectmodel import we_are_translated
+from rpython.rlib.rarithmetic import ovfcheck
 from rpython.rlib.rdynload import DLOpenError
 from rpython.rlib.streamio import fdopen_as_stream, open_file_as_stream
 
-from rpylean import __version__ as _VERSION, parser
-from rpylean._display import _format
-from rpylean._display._pretty import decl_tokens
-from rpylean._display._tokens import writer_from_arg
+from rpylean import __version__ as _VERSION, display, parser
 from rpylean._rlib import rgcstats, rsignal
 from rpylean._rlib.rcli import CLI, UsageError
 from rpylean._rlib.rterminal import terminal_width
-from rpylean._runner._batch import CheckRun
+from rpylean._runner import _parallel
+from rpylean._runner._batch import MIN_FORK_DECLS, CheckRun
 from rpylean._runner._ffi import (  # noqa: F401
     _FFICollector,
     _FFILoader,
@@ -28,6 +28,7 @@ from rpylean._runner._ffi import (  # noqa: F401
     _ffi_export_load,
     _ffi_repl_modules,
 )
+from rpylean.display import Printer, decl_tokens, writer_from_arg
 from rpylean.environment import Environment, using_resolver
 from rpylean.exceptions import ExportError
 from rpylean.exporter import Exporter
@@ -37,7 +38,7 @@ from rpylean.ffi import (
     detect_prefix,
     module_name_from_path as _module_name_from_path,
 )
-from rpylean.objects import Name
+from rpylean.objects import Name, name_dict
 from rpylean.parser import EnvironmentBuilder, from_export
 
 
@@ -55,7 +56,7 @@ WIDTH = (
     "width",
     "wrap pretty-printed output at this many columns "
     "(default: the terminal width, or %d when not a terminal)"
-    % (_format.DEFAULT_WIDTH,),
+    % (display.DEFAULT_WIDTH,),
 )
 
 
@@ -74,17 +75,129 @@ def apply_width(width_arg, stdout):
             raise UsageError("Invalid --width: %s" % (width_arg,))
         if width <= 0:
             raise UsageError("Invalid --width: %s" % (width_arg,))
-        _format.set_render_width(width)
+        display.set_render_width(width)
         return
     if stdout.isatty():
         width = terminal_width(stdout.fileno())
         if width > 0:
-            _format.set_render_width(width)
+            display.set_render_width(width)
             return
-    _format.set_render_width(_format.DEFAULT_WIDTH)
+    display.set_render_width(display.DEFAULT_WIDTH)
 
 
-#: The options shared by ``check`` and ``ffi check``, parsed by ``CheckRun``.
+def _pos_int(orig, n):
+    try:
+        value = int(n)
+    except (ValueError, OverflowError):
+        raise UsageError("Invalid threshold: %s" % (orig,))
+    if value < 0:
+        raise UsageError("Invalid threshold: %s" % (orig,))
+    return value
+
+
+def _parse_seconds(s):
+    """Parse a wall-clock duration into seconds. Returns 0.0 for ``None``."""
+    if s is None:
+        return 0.0
+    length = len(s)
+    if s.endswith("ms"):
+        end = length - 2
+        assert end >= 0
+        return _pos_int(s, s[:end]) * 0.001
+    if s.endswith("s"):
+        end = length - 1
+        assert end >= 0
+        return float(_pos_int(s, s[:end]))
+    if s.endswith("m"):
+        end = length - 1
+        assert end >= 0
+        return _pos_int(s, s[:end]) * 60.0
+    return float(_pos_int(s, s))
+
+
+def _parse_bytes(s):
+    """Parse a memory size into bytes. Returns 0 for ``None``."""
+    if s is None:
+        return 0
+    scaled = s
+    if scaled.endswith("B"):
+        end = len(scaled) - 1
+        assert end >= 0
+        scaled = scaled[:end]
+    multiplier = 1
+    if scaled.endswith("K"):
+        multiplier = 1024
+    elif scaled.endswith("M"):
+        multiplier = 1024 * 1024
+    elif scaled.endswith("G"):
+        multiplier = 1024 * 1024 * 1024
+    if multiplier > 1:
+        end = len(scaled) - 1
+        assert end >= 0
+        scaled = scaled[:end]
+    base = _pos_int(s, scaled)
+    try:
+        return ovfcheck(base * multiplier)
+    except OverflowError:
+        raise UsageError("Invalid threshold: %s" % (s,))
+
+
+def _make_check_run(args, stdoutw, stderrw):
+    """Parse CLI check options into a `CheckRun`."""
+    raw_max_fail = args.options["max-fail"]
+    max_fail = (
+        _pos_int(raw_max_fail, raw_max_fail)
+        if raw_max_fail is not None else 0
+    )
+    max_wall_time = _parse_seconds(args.options["max-wall-time-per-decl"])
+    max_memory = _parse_bytes(args.options["max-memory-per-decl"])
+    raw_print = args.options["print"]
+    printer = Printer.from_str(raw_print, stdoutw)
+    print_mode = None if printer is None else raw_print
+    slower_than = args.options["slower-than"]
+    slow_secs = _parse_seconds(slower_than) if slower_than is not None else -1.0
+
+    filter_match = args.options["filter-match"]
+    filter_names = None
+    if filter_match is None and args.options["filter"] is not None:
+        filter_names = name_dict()
+        for each in args.options["filter"].split(","):
+            filter_names[Name.from_str(each)] = True
+
+    break_at = args.options["break-at"]
+    if break_at is not None and we_are_translated():
+        raise UsageError(
+            "--break-at requires running rpylean untranslated "
+            "(`pypy -m rpylean check ...`); pdb is unavailable in the "
+            "translated binary."
+        )
+
+    trace = args.options["trace"]
+    stats = args.options["stats"]
+    if "jobs" in args.options:
+        raw_jobs = args.options["jobs"]
+        if break_at is not None and raw_jobs is None:
+            jobs = 1
+            min_fork_decls = 0
+        else:
+            jobs, is_auto = _parallel.parse_jobs_spec(raw_jobs)
+            if jobs > 1 and break_at is not None:
+                raise UsageError("--break-at cannot be combined with --jobs > 1")
+            min_fork_decls = MIN_FORK_DECLS if is_auto else 0
+    else:
+        jobs = 1
+        min_fork_decls = 0
+
+    return CheckRun(
+        stdoutw, stderrw,
+        max_fail, max_wall_time, max_memory,
+        printer, print_mode, slow_secs,
+        filter_match, filter_names, break_at, trace, stats,
+        jobs, min_fork_decls,
+    )
+
+
+#: The options shared by ``check`` and ``ffi check``, parsed by ``_make_check_run``.
 CHECK_OPTIONS = [
     (
         "max-fail",
@@ -182,7 +295,7 @@ def check(self, args, stdin, stdout, stderr):
     # per declaration, zero work on the no-signal path.
     rsignal.install_flag()
 
-    run = CheckRun(args, stdoutw, stderrw)
+    run = _make_check_run(args, stdoutw, stderrw)
     failures = 0
     for path in args.varargs:
         start = time()
@@ -546,7 +659,7 @@ def ffi_check(self, args, stdin, stdout, stderr):
     stdoutw, stderrw = _setup_writers(args, stdout, stderr)
     rsignal.install_flag()
 
-    run = CheckRun(args, stdoutw, stderrw)
+    run = _make_check_run(args, stdoutw, stderrw)
     check_deps = bool(args.options["check-deps"])
     check_imports = bool(args.options["check-imports"])
 

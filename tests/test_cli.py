@@ -8,9 +8,11 @@ from rpylean._display._tokens import BufferTokenWriter, FORMAT_COLOR, FORMAT_PLA
 from rpylean._rlib.rcli import CLI, Args, UsageError
 from rpylean._runner._batch import (
     MIN_FORK_DECLS, DeclChunkRunner, ParallelRunner, StreamingRunner,
-    _parse_bytes, _parse_seconds, _write_progress_heap_dump,
+    _write_progress_heap_dump,
 )
-from rpylean.cli import _module_name_from_path, cli as rpylean_cli
+from rpylean.cli import (
+    _module_name_from_path, _parse_bytes, _parse_seconds, cli as rpylean_cli,
+)
 from rpylean.environment import CheckResult, Environment
 from rpylean.objects import (
     HINT_ABBREV,
