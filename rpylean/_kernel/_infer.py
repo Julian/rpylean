@@ -1058,10 +1058,8 @@ class _InferMixin(object):
     def _infer_app_const_ast_buf(self, head, e, mark, n,
                                  expected, exp_start, exp_n):
         """Check multi-arg application ``head args`` (at `_spine_buf[mark:mark+n]`)
-        directly on ``decl.type`` AST when ``head`` is an unimported `Const`
-        leaf (``leaf_infer[j] == 0``), verifying binder domains structurally via
-        `ast_inst_eq_buf` so matched domains and `KIND_FORALL` records are never
-        imported into `ExprArena`."""
+        when ``head`` is an unimported `Const` leaf (``leaf_infer[j] == 0``),
+        dispatching `FlatDAG` `ForAll` types to `_infer_app_const_dag_buf`."""
         arena = self.arena
         j = leaf_index(head)
         decl = self._leaf_decl(head, e)
@@ -1083,15 +1081,8 @@ class _InferMixin(object):
                     expected, exp_start, exp_n,
                 )
             fn_type = arena.import_const_dag(e, decl, dag, tid)
-            arena.leaf_infer[j] = _u32(fn_type)
-            fn_type = self._infer_app_rem_buf(head, mark, n, n - 1, 0, fn_type)
-            rem_plen = self._rem_plen
-            if rem_plen == 0:
-                return fn_type
-            return self._finish_app_rem(
-                fn_type, mark, rem_plen, expected, exp_start, exp_n,
-            )
-        fn_type = arena.import_const_expr(e, decl, cur)
+        else:
+            fn_type = arena.import_const_expr(e, decl, cur)
         arena.leaf_infer[j] = _u32(fn_type)
         fn_type = self._infer_app_rem_buf(head, mark, n, n - 1, 0, fn_type)
         rem_plen = self._rem_plen

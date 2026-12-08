@@ -300,102 +300,12 @@ def _match_proj_wrapper(decl, dag=None):
     return -1, -1, None, -1
 
 
-def _peel_proj_chain(expr, declarations, allow_eta_short, max_depth, dag=None):
-    """Walk ``expr`` outside-in peeling `Proj` nodes and saturated (or
-    `DFunLike.coe`-style) projection-wrapper applications.
-
-    Returns `(end_expr, eta_short, names_innermost, indices_innermost)` where
-    `names_innermost` / `indices_innermost` are empty on failure."""
-    names_rev = []
-    indices_rev = []
-    cur = expr
-    eta_short = False
-    steps = 0
-    while steps < 16:
-        steps += 1
-        if isinstance(cur, Proj):
-            names_rev.append(cur.struct_name)
-            indices_rev.append(cur.field_index)
-            cur = cur.struct_expr
-            continue
-        if isinstance(cur, App):
-            rev_args = []
-            node = cur
-            while isinstance(node, App):
-                rev_args.append(node.arg)
-                node = node.fn
-            if not isinstance(node, Const):
-                break
-            g_decl = find_decl(declarations, node.name)
-            if g_decl is None or len(node.levels) != len(g_decl.levels):
-                break
-            mg, bg, sname, fidx = _match_proj_wrapper(g_decl, dag)
-            if mg < 0 or sname is None:
-                break
-            na = len(rev_args)
-            if na == mg:
-                names_rev.append(sname)
-                indices_rev.append(fidx)
-                cur = rev_args[bg]
-                continue
-            if na == mg + 1 and max_depth > 0:
-                # e.g. `DFunLike.coe α β (LinearMap.instFunLike ...) x`
-                inst_ast = rev_args[1 + bg]
-                in_node = inst_ast
-                in_na = 0
-                while isinstance(in_node, App):
-                    in_node = in_node.fn
-                    in_na += 1
-                if not isinstance(in_node, Const):
-                    break
-                h_decl = find_decl(declarations, in_node.name)
-                if h_decl is None or len(in_node.levels) != len(h_decl.levels):
-                    break
-                h_kind = h_decl.kind
-                if not isinstance(h_kind, Definition):
-                    break
-                h_c = h_kind._cache
-                h_cb = h_c.ctor_body if h_c is not None else None
-                if h_cb is None:
-                    h_cb = init_ctor_body(h_kind, declarations, dag=dag)
-                if (h_cb.m < 0
-                        or h_cb.delegate_decl is not None
-                        or h_cb.nlets > 0
-                        or in_na < h_cb.m):
-                    break
-                sub = h_cb.proj_field_rule(fidx, declarations, max_depth - 1, dag)
-                if (sub is None
-                        or sub.req_extra != 1
-                        or sub.target_extra != 0
-                        or sub.tail_start != 1):
-                    break
-                j = len(sub.struct_names) - 1
-                while j >= 0:
-                    names_rev.append(sub.struct_names[j])
-                    indices_rev.append(sub.field_indices[j])
-                    j -= 1
-                cur = rev_args[0]
-                continue
-            if (allow_eta_short
-                    and len(names_rev) == 0
-                    and na == mg - 1
-                    and bg == 0):
-                # e.g. `ContinuousMap.instFunLike.field[0] = ContinuousMap.toFun α β tα tβ`
-                names_rev.append(sname)
-                indices_rev.append(fidx)
-                eta_short = True
-                break
-        break
-    n = len(names_rev)
-    if n == 0:
-        return cur, False, [], []
-    names = [names_rev[n - 1 - i] for i in range(n)]
-    indices = [indices_rev[n - 1 - i] for i in range(n)]
-    return cur, eta_short, names, indices
-
-
 def _peel_proj_chain_dag(dag, nid, declarations, allow_eta_short, max_depth):
-    """FlatDAG counterpart of `_peel_proj_chain`."""
+    """Walk `FlatDAG` node ``nid`` outside-in peeling `Proj` nodes and
+    saturated (or `DFunLike.coe`-style) projection-wrapper applications.
+
+    Returns `(end_id, eta_short, names_innermost, indices_innermost)` where
+    `names_innermost` / `indices_innermost` are empty on failure."""
     nodes = dag.nodes
     ppairs = dag.proj_pairs
     names_rev = []
@@ -631,7 +541,9 @@ class _CtorBody(object):
         ``fidx`` statically collapses to a pure projection chain, else None."""
         if (fidx < 0 or self.delegate_decl is not None
                 or self.nlets > 0
-                or self.num_params + fidx >= self.nargs):
+                or self.num_params + fidx >= self.nargs
+                or self.args is not None
+                or dag is None):
             return None
         pr = self.proj_rules
         if pr is not None and fidx < len(pr):
@@ -645,7 +557,7 @@ class _CtorBody(object):
             pr.extend([None] * (fidx + 1 - len(pr)))
         # Install negative sentinel before recursing so cycles terminate.
         pr[fidx] = _NO_PROJ_RULE
-        rule = self._compute_proj_field_rule(fidx, declarations, max_depth, dag)
+        rule = self._compute_proj_field_rule_dag(fidx, declarations, max_depth, dag)
         if rule is not None:
             pr[fidx] = rule
         elif max_depth < 4:
@@ -707,68 +619,6 @@ class _CtorBody(object):
                 if (len(names) > 0 and not eta_short
                         and (_s32(nodes[end_id * 3]) & DAG_TAG_MASK) == DAG_BVAR):
                     if _s32(nodes[end_id * 3 + 1]) == stripped:
-                        return _ProjFieldRule(k, -1, 0, 1, names, indices)
-        return None
-
-    @dont_inline
-    def _compute_proj_field_rule(self, fidx, declarations, max_depth, dag=None):
-        if self.args is None:
-            if dag is None:
-                return None
-            return self._compute_proj_field_rule_dag(
-                fidx, declarations, max_depth, dag,
-            )
-        idx = self.num_params + fidx
-        if idx >= len(self.args):
-            return None
-        raw = self.args[idx]
-        k = 0
-        cur = raw
-        while isinstance(cur, Lambda):
-            cur = cur.body
-            k += 1
-        # Case 1: direct projection chain (k == 0 or k == 1).
-        if k <= 1:
-            end, eta_short, names, indices = _peel_proj_chain(
-                cur, declarations, k == 0, max_depth, dag,
-            )
-            if len(names) > 0:
-                if eta_short:
-                    return _ProjFieldRule(1, -1, 0, 1, names, indices)
-                if isinstance(end, BVar):
-                    bid = end.id
-                    if k == 0 and 0 <= bid < self.m:
-                        return _ProjFieldRule(0, bid, -1, 0, names, indices)
-                    if k == 1 and bid == 0:
-                        return _ProjFieldRule(1, -1, 0, 1, names, indices)
-        # Case 2: k >= 1 lambdas whose trailing arguments pass through to a
-        # projection chain on a constructor-wrapper BVar (e.g. `instHAdd`,
-        # `instHMul`, `instHSub`, `instHPow`) or on the first lambda arg.
-        if k >= 1:
-            base_expr = cur
-            stripped = 0
-            while stripped < k and isinstance(base_expr, App):
-                arg = base_expr.arg
-                if not isinstance(arg, BVar) or arg.id != stripped:
-                    break
-                base_expr = base_expr.fn
-                stripped += 1
-            if stripped == k:
-                end, eta_short, names, indices = _peel_proj_chain(
-                    base_expr, declarations, False, max_depth, dag,
-                )
-                if len(names) > 0 and not eta_short and isinstance(end, BVar):
-                    bid = end.id
-                    if k <= bid < k + self.m:
-                        return _ProjFieldRule(
-                            k, bid - k, -1, 0, names, indices,
-                        )
-            elif stripped == k - 1 and stripped > 0:
-                end, eta_short, names, indices = _peel_proj_chain(
-                    base_expr, declarations, False, max_depth, dag,
-                )
-                if len(names) > 0 and not eta_short and isinstance(end, BVar):
-                    if end.id == stripped:
                         return _ProjFieldRule(k, -1, 0, 1, names, indices)
         return None
 
@@ -937,17 +787,16 @@ class _CtorBody(object):
             break
         return nid, cur_nlets, popped_extra
 
-    def _peel_ast_expr(self, expr, cur_nlets, fidxs, pbase, rem, decls, depth=6, dag=None, expr_id=-1):
+    def _peel_ast_expr(self, expr, cur_nlets, fidxs, pbase, rem, decls, depth=6):
         """Follow ``let_vals`` bindings and pending outer projection indices
         `fidxs[pbase .. rem)` on an AST expression ``expr`` in this
         `_CtorBody`'s scope (with ``cur_nlets`` active lets below ``self.m``
         lambda arguments).
 
-        Returns ``(expr, expr_id, cur_nlets, popped_extra)`` where
-        ``popped_extra`` is the number of additional projection layers consumed
-        beyond the innermost one (``0 <= popped_extra <= rem - pbase``)."""
+        Returns ``(expr, cur_nlets, popped_extra)`` where ``popped_extra`` is
+        the number of additional projection layers consumed beyond the
+        innermost one (``0 <= popped_extra <= rem - pbase``)."""
         let_vals = self.let_vals
-        let_val_ids = self.let_val_ids
         popped_extra = 0
         while True:
             while cur_nlets > 0 and isinstance(expr, BVar):
@@ -956,10 +805,6 @@ class _CtorBody(object):
                     assert let_vals is not None
                     li = cur_nlets - 1 - bid
                     expr = let_vals[li]
-                    if let_val_ids is not None:
-                        expr_id = let_val_ids[li]
-                    else:
-                        expr_id = -1
                     cur_nlets = li
                 else:
                     break
@@ -983,39 +828,31 @@ class _CtorBody(object):
                 idx2 = c2_kind.num_params + fidx2
                 if idx2 >= n_app:
                     break
-                steps = n_app - 1 - idx2
-                expr = _app_nth_from_right(expr, steps)
-                if expr_id >= 0 and dag is not None:
-                    expr_id = _dag_app_nth_from_right(dag, expr_id, steps)
+                expr = _app_nth_from_right(expr, n_app - 1 - idx2)
                 rem -= 1
                 popped_extra += 1
                 continue
             if isinstance(c2_kind, Definition):
-                sp = simple_proj(c2_kind, dag)
+                sp = simple_proj(c2_kind)
                 if sp >= 0 and (sp & (1 << 30)) == 0:
                     sm = (sp >> 10) & 0x3FF
                     sb = sp & 0x3FF
                     if n_app == sm:
                         expr = _app_nth_from_right(expr, sb)
-                        if expr_id >= 0 and dag is not None:
-                            expr_id = _dag_app_nth_from_right(dag, expr_id, sb)
                         continue
                 c2_c = c2_kind._cache
                 cb2 = c2_c.ctor_body if c2_c is not None else None
                 if cb2 is None:
-                    cb2 = init_ctor_body(c2_kind, decls, dag=dag)
+                    cb2 = init_ctor_body(c2_kind, decls)
                 m2 = cb2.m
                 if m2 < 0 or n_app < m2:
                     break
                 if depth > 0 and (cb2.delegate_decl is None or n_app == m2):
                     bid2, pop2 = cb2.bvar_field_chain(
-                        fidxs, pbase, rem, decls, depth - 1, dag,
+                        fidxs, pbase, rem, decls, depth - 1,
                     )
                     if bid2 >= 0:
-                        steps = n_app - m2 + bid2
-                        expr = _app_nth_from_right(expr, steps)
-                        if expr_id >= 0 and dag is not None:
-                            expr_id = _dag_app_nth_from_right(dag, expr_id, steps)
+                        expr = _app_nth_from_right(expr, n_app - m2 + bid2)
                         rem -= pop2
                         popped_extra += pop2
                         continue
@@ -1027,15 +864,12 @@ class _CtorBody(object):
                     nargs2 = cb2.nargs
                     if nargs2 <= idx2 < nargs2 + (n_app - m2):
                         arg_idx = m2 + (idx2 - nargs2)
-                        steps = n_app - 1 - arg_idx
-                        expr = _app_nth_from_right(expr, steps)
-                        if expr_id >= 0 and dag is not None:
-                            expr_id = _dag_app_nth_from_right(dag, expr_id, steps)
+                        expr = _app_nth_from_right(expr, n_app - 1 - arg_idx)
                         rem -= 1
                         popped_extra += 1
                         continue
             break
-        return expr, expr_id, cur_nlets, popped_extra
+        return expr, cur_nlets, popped_extra
 
     def _peel_bvar_id(self, raw_field, cur_nlets):
         if isinstance(raw_field, BVar):
@@ -1092,9 +926,9 @@ class _CtorBody(object):
             )
             bid = self._peel_bvar_id_dag(dag, nid, cur_nlets)
         else:
-            expr, _, cur_nlets, extra = self._peel_ast_expr(
+            expr, cur_nlets, extra = self._peel_ast_expr(
                 self.args[idx], nlets, fidxs, pbase, ptop - ipop,
-                decls, depth - 1, dag,
+                decls, depth - 1,
             )
             bid = self._peel_bvar_id(expr, cur_nlets)
         if bid >= 0:
@@ -1228,9 +1062,9 @@ class _CtorBody(object):
                 if extra == 0:
                     return self.field_mask(fidx, dag)
                 return self._dag_mask_at_nlets(dag, nid, cur_nlets)
-            expr, _, cur_nlets, extra = self._peel_ast_expr(
+            expr, cur_nlets, extra = self._peel_ast_expr(
                 self.args[idx], nlets, fidxs, pbase, ptop - 1,
-                decls, depth - 1, dag,
+                decls, depth - 1,
             )
             if extra == 0:
                 return self.field_mask(fidx, dag)
@@ -1248,9 +1082,9 @@ class _CtorBody(object):
                     fidxs, pbase, ptop - ipop, decls, depth - 1,
                 )
                 return self._dag_mask_at_nlets(dag, nid, cur_nlets)
-            expr, _, cur_nlets, extra = self._peel_ast_expr(
+            expr, cur_nlets, extra = self._peel_ast_expr(
                 self.args[arg_idx], nlets,
-                fidxs, pbase, ptop - ipop, decls, depth - 1, dag,
+                fidxs, pbase, ptop - ipop, decls, depth - 1,
             )
             return self._expr_mask_at_nlets(expr, cur_nlets)
         inner_mask = inner_cb.field_mask_chain(
@@ -1293,14 +1127,12 @@ class _CtorBody(object):
                 return _PeelResult(
                     None, cur_nlets, 1 + extra, bvar_id, idx, -2, raw_field_id,
                 )
-            aid = arg_ids[idx] if arg_ids is not None else -1
-            raw_field, raw_field_id, cur_nlets, extra = self._peel_ast_expr(
-                self.args[idx], nlets, fidxs, pbase, ptop - 1, decls, 6, dag,
-                aid,
+            raw_field, cur_nlets, extra = self._peel_ast_expr(
+                self.args[idx], nlets, fidxs, pbase, ptop - 1, decls, 6,
             )
             bvar_id = self._peel_bvar_id(raw_field, cur_nlets)
             return _PeelResult(
-                raw_field, cur_nlets, 1 + extra, bvar_id, idx, -2, raw_field_id,
+                raw_field, cur_nlets, 1 + extra, bvar_id, idx, -2, -1,
             )
         inner_cb = self._inner_cb()
         inner_m = inner_cb.m
@@ -1318,15 +1150,12 @@ class _CtorBody(object):
                     None, cur_nlets, ipop + extra, bvar_id, arg_idx, -2,
                     raw_field_id,
                 )
-            aid = arg_ids[arg_idx] if arg_ids is not None else -1
-            raw_field, raw_field_id, cur_nlets, extra = self._peel_ast_expr(
-                self.args[arg_idx], nlets, fidxs, pbase, ptop - ipop, decls, 6, dag,
-                aid,
+            raw_field, cur_nlets, extra = self._peel_ast_expr(
+                self.args[arg_idx], nlets, fidxs, pbase, ptop - ipop, decls, 6,
             )
             bvar_id = self._peel_bvar_id(raw_field, cur_nlets)
             return _PeelResult(
-                raw_field, cur_nlets, ipop + extra, bvar_id, arg_idx, -2,
-                raw_field_id,
+                raw_field, cur_nlets, ipop + extra, bvar_id, arg_idx, -2, -1,
             )
         inner_mask = inner_cb.field_mask_chain(fidxs, pbase, ptop, decls, 6, dag)
         if inner_mask < 0:

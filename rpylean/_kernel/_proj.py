@@ -423,10 +423,10 @@ class _ProjMixin(object):
             )
             popped = 1 + extra
         else:
-            raw_field, raw_field_id, cur_nlets, extra = cb._peel_ast_expr(
-                raw, nlets, fidxs, pbase, ptop - 1, self.declarations,
-                6, self.env.dag, raw_id,
+            raw_field, cur_nlets, extra = cb._peel_ast_expr(
+                raw, nlets, fidxs, pbase, ptop - 1, self.declarations, 6,
             )
+            raw_field_id = -1
             popped = 1 + extra
         if extra == 0 and nlets == 0:
             rule = cb.proj_field_rule(fidx, self.declarations, dag=self.env.dag)
@@ -500,10 +500,10 @@ class _ProjMixin(object):
                     )
                 else:
                     raw = cb.args[arg_idx]
-                    raw_field, raw_field_id, cur_nlets, extra = cb._peel_ast_expr(
-                        raw, cb.nlets, fidxs, pbase, ptop - ipop, decls,
-                        6, self.env.dag, raw_id,
+                    raw_field, cur_nlets, extra = cb._peel_ast_expr(
+                        raw, cb.nlets, fidxs, pbase, ptop - ipop, decls, 6,
                     )
+                    raw_field_id = -1
                 popped = ipop + extra
                 self._proj_popped = popped
                 self._proj_raw_id = raw_field_id
