@@ -131,7 +131,7 @@ class Declaration(_Item):
         #:   0   = uncomputed
         #:   >0  = permanent level-independent `_PROP_MASK_DONE | mask`
         #:   -1  = requires dynamic computation
-        #:   <=-2 = level-dependent static plan at `_PROP_MASK_PLANS[(-m) - 2]`
+        #:   <=-2 = level-dependent static plan at `env.prop_masks.plans[(-m) - 2]`
         self._prop_mask = 0
 
     @property

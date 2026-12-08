@@ -10,7 +10,7 @@ from rpython.rlib.listsort import make_timsort_class
 from rpython.rlib.objectmodel import always_inline, not_rpython, we_are_translated
 
 from rpylean.display import StreamTracer, Tracer  # noqa: F401 (re-exported)
-from rpylean._env._analyses import prewarm_decl_batch
+from rpylean._env._analyses import PropMaskStore, prewarm_decl_batch
 from rpylean._env._inductive import recursors_of
 from rpylean._env._lookup import (  # noqa: F401 (Resolver/using_resolver re-exported)
     Resolver,
@@ -192,7 +192,7 @@ class Environment(object):
     _attrs_ = [
         'declarations', 'tracer',
         'max_wall_time', 'max_memory',
-        'cow_mode', '_prepopulated', 'dag',
+        'cow_mode', '_prepopulated', 'dag', 'prop_masks',
         '_scalar_vm', '_groups',
         '_inductive_cache_first', '_inductive_cache_specs',
     ]
@@ -203,6 +203,7 @@ class Environment(object):
     # command boundaries — never inside the check loop.
     _immutable_fields_ = [
         'declarations',
+        'prop_masks',
         'tracer?',
         'max_wall_time?',
         'max_memory?',
@@ -222,6 +223,7 @@ class Environment(object):
         self.max_memory = 0
         self.cow_mode = False
         self.dag = None
+        self.prop_masks = PropMaskStore()
         self._scalar_vm = None
         # Block name (see `Declaration.group_key`) -> group id, created
         # lazily when ordered registration encounters a block member.
@@ -299,6 +301,8 @@ class Environment(object):
         into `self.dag` so static analyses always run on `FlatDAG`."""
         dag = self.ensure_dag()
         decl.type_id = dag.intern_expr(decl.type)
+        if decl._prop_mask != 0:
+            decl._prop_mask = 0
         kind = decl.kind
         if isinstance(kind, Definition):
             if kind.value is not None:
@@ -409,7 +413,7 @@ class Environment(object):
     def prewarm_batch(self, batch):
         """Pre-populate static per-declaration caches in the parent before
         ``fork()`` so worker children share them read-only over COW."""
-        prewarm_decl_batch(batch, self.declarations, self.dag)
+        prewarm_decl_batch(batch, self.declarations, self.dag, self.prop_masks)
 
     def cached_recursors(self, first):
         """Return the cached `RecursorSpec` list for inductive block ``first``,
@@ -431,7 +435,7 @@ class Environment(object):
         """Return the lazily-created `ScalarVM` for this environment."""
         vm = self._scalar_vm
         if vm is None:
-            vm = ScalarVM(self.declarations, self.dag)
+            vm = ScalarVM(self.declarations, self.dag, self.prop_masks)
             self._scalar_vm = vm
         return vm
 

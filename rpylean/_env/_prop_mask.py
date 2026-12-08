@@ -1,6 +1,7 @@
 """
 Static prop-argument bitmask analysis (`init_prop_mask`, `_PROP_MASK_DONE`,
-`_PROP_MASK_PLANS`) used by `rpylean._kernel` to skip proof-irrelevant arguments.
+`PropMaskStore`) used by `rpylean._kernel` and `rpylean._scalar` to skip
+proof-irrelevant arguments.
 """
 
 from rpython.rlib.objectmodel import dont_inline
@@ -37,21 +38,19 @@ _PM_SORT_NON_PROP = 2
 _PM_SORT_LEVEL = 3
 
 
-class _PropMaskPlanTable(object):
-    """Runtime table of level-dependent `_PropMaskPlan`s indexed by
-    `(-_prop_mask) - 2` so `Declaration` avoids carrying an extra GC
-    pointer slot for the ~95% of declarations whose prop mask is
-    level-independent.
+class PropMaskStore(object):
+    """Per-`Environment` table of level-dependent `_PropMaskPlan`s indexed by
+    `(-_prop_mask) - 2` (so `Declaration` avoids carrying an extra GC pointer
+    slot for the ~95% of declarations whose prop mask is level-independent),
+    plus lazily allocated scratch arrays for non-reentrant `init_prop_mask`."""
 
-    Held on an instance with a runtime-allocated list rather than a
-    module-level `[]` literal so RPython's flowspace cannot constant-fold
-    `len(...)` to 0 at translation time.
-    """
-
-    _attrs_ = ['plans']
+    _attrs_ = ['plans', '_binder_arity', '_binder_sort', '_binder_lvl']
 
     def __init__(self):
         self.plans = None
+        self._binder_arity = None
+        self._binder_sort = None
+        self._binder_lvl = None
 
     def add(self, plan):
         plans = self.plans
@@ -66,15 +65,6 @@ class _PropMaskPlanTable(object):
         plans = self.plans
         assert plans is not None
         return plans[idx]
-
-
-_PROP_MASK_PLANS = _PropMaskPlanTable()
-
-#: Reusable scratch arrays for non-reentrant `init_prop_mask`,
-#: avoiding per-declaration list allocations.
-_PM_BINDER_ARITY = [0] * 62
-_PM_BINDER_SORT = [0] * 62
-_PM_BINDER_LVL = [None] * 62
 
 
 class _PropMaskPlan(object):
@@ -247,7 +237,7 @@ def _pm_tail_has_no_prop_args_dag(cur_id, declarations, depth, dag):
 
 
 @dont_inline
-def init_prop_mask(decl, declarations, dag=None):
+def init_prop_mask(decl, declarations, dag, prop_masks):
     """Statically analyze `decl.type_id` on `FlatDAG` once to cache which
     argument positions (0..61) live in `Prop`, avoiding `ExprArena`
     instantiation and type inference in `KernelChecker._compute_prop_mask`."""
@@ -259,9 +249,18 @@ def init_prop_mask(decl, declarations, dag=None):
     cond_bits = None
     cond_pidxs = None
     cond_lvls = None
-    binder_arity = _PM_BINDER_ARITY
-    binder_sort = _PM_BINDER_SORT
-    binder_lvl = _PM_BINDER_LVL
+    binder_arity = prop_masks._binder_arity
+    if binder_arity is None:
+        binder_arity = [0] * 62
+        binder_sort = [0] * 62
+        binder_lvl = [None] * 62
+        prop_masks._binder_arity = binder_arity
+        prop_masks._binder_sort = binder_sort
+        prop_masks._binder_lvl = binder_lvl
+    else:
+        binder_sort = prop_masks._binder_sort
+        binder_lvl = prop_masks._binder_lvl
+        assert binder_sort is not None and binder_lvl is not None
     lvl_dirty = False
     ok = True
     k = 0
@@ -390,7 +389,7 @@ def init_prop_mask(decl, declarations, dag=None):
     if cond_bits is None:
         decl._prop_mask = base
         return base
-    idx = _PROP_MASK_PLANS.add(
+    idx = prop_masks.add(
         _PropMaskPlan(base, cond_bits, cond_pidxs, cond_lvls),
     )
     dm = -(idx + 2)

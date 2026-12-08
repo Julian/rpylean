@@ -10,7 +10,6 @@ from rpython.rlib.objectmodel import dont_inline, import_from_mixin
 
 from rpylean._env._analyses import (
     _PROP_MASK_DONE,
-    _PROP_MASK_PLANS,
     init_prop_mask,
 )
 from rpylean._env._inductive import STAGE_IND_ONLY, STAGE_PRE_BLOCK
@@ -105,6 +104,7 @@ from rpylean._kernel._arena import ExprArena
 from rpylean._kernel._decl import check_declaration
 from rpylean._kernel._defeq import _DefEqMixin, _install_def_eq_slow
 from rpylean._kernel._infer import _InferMixin
+from rpylean._kernel._infer_app import _InferAppMixin
 from rpylean._kernel._infer_pat import (
     _InferPatMixin,
     _install_infer_lambda_expected,
@@ -168,6 +168,7 @@ class KernelChecker(object):
     import_from_mixin(_WhnfMixin)
     import_from_mixin(_ProjMixin)
     import_from_mixin(_InferMixin)
+    import_from_mixin(_InferAppMixin)
     import_from_mixin(_InferPatMixin)
     import_from_mixin(_DefEqMixin)
 
@@ -487,13 +488,16 @@ class KernelChecker(object):
             if decl is None or len(e.levels) != len(decl.levels):
                 return _PROP_MASK_DONE
             dm = decl._prop_mask
+            prop_masks = self.env.prop_masks
             if dm == 0:
-                dm = init_prop_mask(decl, self.declarations, self.env.dag)
+                dm = init_prop_mask(
+                    decl, self.declarations, self.env.dag, prop_masks,
+                )
             if dm > 0:
                 arena.leaf_prop_mask[j] = dm
                 return dm
             if dm <= -2:
-                res = _PROP_MASK_PLANS.get((-dm) - 2).eval(
+                res = prop_masks.get((-dm) - 2).eval(
                     decl.levels, e.levels,
                 )
                 arena.leaf_prop_mask[j] = res

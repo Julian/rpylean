@@ -20,8 +20,8 @@ from rpylean._env._ctor_body import (  # noqa: F401
 )
 from rpylean._env._lookup import find_decl
 from rpylean._env._prop_mask import (  # noqa: F401
+    PropMaskStore,
     _PROP_MASK_DONE,
-    _PROP_MASK_PLANS,
     _pm_decl_ret_sort,
     init_prop_mask,
 )
@@ -36,7 +36,7 @@ from rpylean._env._recursor import (  # noqa: F401
 from rpylean.objects import Inductive, Opaque, Recursor, Theorem
 
 
-def prewarm_decl_batch(batch, declarations, dag=None):
+def prewarm_decl_batch(batch, declarations, dag, prop_masks):
     """Pre-populate static per-declaration caches (`_prop_mask`, recursor
     rule maps + `simple_minor`, structure projection caches) in the parent
     before ``fork()`` so worker children share them read-only over COW."""
@@ -45,7 +45,7 @@ def prewarm_decl_batch(batch, declarations, dag=None):
         if isinstance(k, Theorem) or isinstance(k, Opaque):
             continue
         if decl._prop_mask == 0:
-            init_prop_mask(decl, declarations, dag)
+            init_prop_mask(decl, declarations, dag, prop_masks)
         if isinstance(k, Recursor):
             if k._rules_by_ctor is None and k.rules:
                 k.rule_for_ctor(k.rules[0].ctor_name)
