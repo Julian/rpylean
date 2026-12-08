@@ -169,6 +169,9 @@ class StreamingRunner(BaseRunner):
         self.n_seen += 1
         self._poll_progress(decl)
         if self.should_skip(decl):
+            dag = self.env.dag
+            if dag is not None and dag.compacting:
+                decl.drop_checked_value()
             return False
         self.n_checked += 1
         if self.break_at is not None and self.break_at in decl.name.str():
@@ -183,6 +186,9 @@ class StreamingRunner(BaseRunner):
         if result.error is not None:
             result.error.write_to(self.stderrw)
             self.failures += 1
+            dag = self.env.dag
+            if dag is not None and dag.compacting:
+                decl.drop_checked_value()
             if 0 < self.abort_at <= self.failures:
                 return True
         else:
@@ -305,6 +311,9 @@ class ParallelRunner(BaseRunner):
         self.n_seen += 1
         self._poll_progress(decl)
         if self.should_skip(decl):
+            dag = self.env.dag
+            if dag is not None and dag.compacting:
+                decl.drop_checked_value()
             return False
         batch = self._batch
         batch.append(decl)

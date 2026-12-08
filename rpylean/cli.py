@@ -379,7 +379,7 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
             try:
                 parser.validate_export_metadata(file)
                 if res.preparse is not None:
-                    if abort_at == 0 and run.max_memory == 0:
+                    if abort_at == 0:
                         runner.set_preparsed_batching()
                     builder.consume_preparsed_dag(res.preparse, hook=runner)
                     res.release_preparse()

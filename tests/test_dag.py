@@ -447,10 +447,13 @@ class TestFlatDAG(object):
             '{"forallE":{"binderInfo":"default","body":2,"name":2,"type":1},"ie":3}',
             '{"ie":4,"lam":{"binderInfo":"default","body":1,"name":2,"type":1}}',
             '{"forallE":{"binderInfo":"default","body":3,"name":1,"type":0},"ie":5}',
-            # Shared proof body (ie=6) used across multiple waves:
+            # Shared proof body (ie=6) used across multiple waves, plus a
+            # persistent definition promoted to the live slab:
             '{"ie":6,"lam":{"binderInfo":"default","body":4,"name":1,"type":0}}',
+            '{"in":3,"str":{"pre":0,"str":"id_def"}}',
+            '{"def":{"all":[3],"hints":{"regular":1},"levelParams":[],"name":3,"safety":"safe","type":5,"value":6}}',
         ]
-        nidx = 3
+        nidx = 4
         eidx = 7
         # Pad with enough theorems (each with its own proof wrapper) to span
         # multiple 256 KB stream chunks so `on_chunk_end()` triggers wave
@@ -515,12 +518,15 @@ class TestFlatDAG(object):
             builder.consume(f2, hook=runner)
             runner.finish()
             builder.release_pools()
-            assert runner.n_checked == n_thms
+            assert runner.n_checked == n_thms + 1
             assert runner.failures == 1
             # Scratch must have been reset between parallel waves!
             assert dag.scratch_ie_base > 0
-            # Proof-only nodes stayed out of the live slab.
+            # Proof-only nodes stayed out of the live slab, while id_def stayed live.
             assert 0 < dag.live_len < 100
+            env = builder.env
+            assert 0 <= env["id_def"].kind.value_id < dag.scratch_base
+            assert env.type_check_one(env["id_def"], measure=False).error is None
         finally:
             runner.abort()
             rc.free()
