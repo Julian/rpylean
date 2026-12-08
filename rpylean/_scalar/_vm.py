@@ -21,7 +21,8 @@ from rpython.rlib import jit
 from rpython.rlib.objectmodel import always_inline, dont_inline
 from rpython.rlib.rbigint import rbigint
 
-from rpylean._scalar._code import (
+from rpylean._scalar._code import CodeCache
+from rpylean._scalar._nodes import (
     CTOR_BOOL_FALSE,
     CTOR_BOOL_TRUE,
     CTOR_NAT_SUCC,
@@ -52,7 +53,6 @@ from rpylean._scalar._code import (
     CRec,
     CThunk,
     CVal,
-    CodeCache,
     KNatOp1,
     KNatOp2,
     KNatSucc,
@@ -73,8 +73,6 @@ from rpylean._scalar._code import (
     VPartialCtor,
     VSmallNat,
     Val,
-    _BIG_ONE,
-    _BIG_ZERO,
     _EvalBail,
     _V_ATOM,
     _add_small_int,
@@ -86,6 +84,8 @@ from rpylean._scalar._code import (
 )
 from rpylean.objects import (
     NAT_OP_NONE as OP_NONE,
+    _BIG_ONE,
+    _BIG_ZERO,
     _mk_litnat,
 )
 

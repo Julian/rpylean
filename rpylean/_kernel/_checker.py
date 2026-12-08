@@ -106,9 +106,9 @@ from rpylean._kernel._infer_pat import (
     _install_infer_lambda_expected,
 )
 from rpylean._kernel._proj import _ProjMixin
+from rpylean._kernel._reduce import _ReduceMixin, _install_nat_reducers
 from rpylean._kernel._whnf import (
     _WhnfMixin,
-    _install_nat_reducers,
     _install_unfold_fast,
 )
 
@@ -162,6 +162,7 @@ class KernelChecker(object):
     _WALL_TIME_SAMPLE_MASK = 1023
 
     import_from_mixin(_WhnfMixin)
+    import_from_mixin(_ReduceMixin)
     import_from_mixin(_ProjMixin)
     import_from_mixin(_InferMixin)
     import_from_mixin(_InferAppMixin)
