@@ -18,11 +18,7 @@ from rpylean._env._lookup import _decl_visible, find_decl, get_decl
 from rpylean._kernel._recursor_gen import (  # noqa: F401
     RecursorSpec,
     _decl_type,
-    _instantiate_dag,
-    _instantiate_multi_dag,
-    _mk_pi,
     _names_eq,
-    alpha_eq,
 )
 from rpylean.exceptions import (
     InvalidConstructorResult,
@@ -288,9 +284,17 @@ def check_recursor(kind, type, checker):
         return InvalidRecursorRule(
             decls, "recursor is wrong about supporting K-like reduction",
         )
-    if not alpha_eq(type, expected_type):
-        if checker.infer_sort_expr(type) is None or not checker.def_eq_expr(
-            type, expected_type,
+    arena = checker.arena
+    dag = checker.env.dag
+    if type is not None:
+        type_h = arena.import_expr(type)
+    else:
+        assert dag is not None and checker.decl.type_id >= 0
+        type_h = arena.import_dag(dag, checker.decl.type_id)
+    expected_h = arena.import_expr(expected_type)
+    if type_h != expected_h:
+        if checker.infer_sort(type_h) is None or not checker.def_eq(
+            type_h, expected_h,
         ):
             return InvalidRecursorRule(
                 decls,
@@ -326,15 +330,16 @@ def check_recursor(kind, type, checker):
         rhs = expected.rhs
         if substs is not None:
             rhs = rhs.subst_levels(substs)
-        rule_rhs = rule.rhs
-        if rule_rhs is None:
-            dag = checker.env.dag
+        rhs_h = arena.import_expr(rhs)
+        if rule.rhs is not None:
+            rule_rhs_h = arena.import_expr(rule.rhs)
+        else:
             assert dag is not None and rule.rhs_id >= 0
-            rule_rhs = dag.materialize(rule.rhs_id)
-        if not alpha_eq(rule_rhs, rhs):
-            rhs_type = checker.infer_expr(rule_rhs)
-            if (not checker.def_eq_expr(rhs_type, checker.infer_expr(rhs))
-                    or not checker.def_eq_expr(rule_rhs, rhs)):
+            rule_rhs_h = arena.import_dag(dag, rule.rhs_id)
+        if rule_rhs_h != rhs_h:
+            rhs_type = checker.infer(rule_rhs_h, True)
+            if (not checker.def_eq(rhs_type, checker.infer(rhs_h, True))
+                    or not checker.def_eq(rule_rhs_h, rhs_h)):
                 return InvalidRecursorRule(
                     decls,
                     "rule for %s is not the one its inductive gives "

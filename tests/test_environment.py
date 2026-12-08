@@ -2357,54 +2357,61 @@ class TestEnvironmentAPI(object):
 
 
 class TestInductiveDagMemos(object):
-    """Intrusive `_cache` DAG memos in `rpylean._env._inductive`: simultaneous
-    multi-instantiation, multi-depth sharing, and multi-partner `alpha_eq`."""
+    """`ExprId`-level inductive helpers in `rpylean._kernel._recursor_gen`:
+    simultaneous multi-instantiation, multi-depth binder abstraction, and
+    hash-consed alpha-equality in `ExprArena`."""
 
-    def test_instantiate_multi_dag_and_multi_depth_collision(self):
-        from rpylean._kernel._inductive import (
-            _instantiate_dag,
-            _instantiate_multi_dag,
-            _mk_pi,
-            alpha_eq,
+    def test_instantiate_multi_id_and_mk_binders_id(self):
+        from rpylean._kernel._recursor_gen import (
+            _inst_multi_id,
+            _local_id,
+            _mk_binders_id,
         )
 
+        env = Environment.having([])
         f = Name.simple("f").const()
         p = Name.simple("p").const()
         q = Name.simple("q").const()
         b0, b1 = BVar(0), BVar(1)
-        # Same shared sub-DAG visited at depth 0 AND depth 1.
         shared = f.app(b0, b1)
         term = f.app(shared, forall(x.binder(type=NAT))(shared))
-        got = _instantiate_multi_dag(term, [p, q])
-        # Outermost-first [p, q] matches peeling `forall x, forall y, term`
-        # with `x := p`, then `y := q` (i.e. BVar(1) -> p, BVar(0) -> q).
-        t1 = _instantiate_dag(forall(y.binder(type=NAT))(term), p)
-        expected = _instantiate_dag(t1.body, q)
-        assert alpha_eq(got, expected)
+        with env.checker() as checker:
+            arena = checker.arena
+            term_h = arena.import_expr(term)
+            p_h = arena.import_expr(p)
+            q_h = arena.import_expr(q)
+            got = _inst_multi_id(arena, term_h, [p_h, q_h])
+            t1 = arena.instantiate(
+                arena.import_expr(forall(y.binder(type=NAT))(term)), p_h,
+            )
+            expected = arena.instantiate(arena.field_b(t1), q_h)
+            assert got == expected
 
-        # Multi-depth collision in `_mk_pi` binding two fvars.
-        fv0 = x.binder(type=NAT).fvar()
-        fv1 = y.binder(type=f.app(fv0)).fvar()
-        shared_fv = f.app(fv0, fv1)
-        body = f.app(shared_fv, forall(x.binder(type=NAT))(shared_fv))
-        pi_combined = _mk_pi([fv0, fv1], body)
-        pi_nested = _mk_pi([fv0], _mk_pi([fv1], body))
-        assert alpha_eq(pi_combined, pi_nested)
+            # Multi-depth abstraction in `_mk_binders_id` binding two fvars.
+            nat_h = arena.import_expr(NAT)
+            f_h = arena.import_expr(f)
+            fv0 = _local_id(checker, nat_h)
+            fv1 = _local_id(checker, arena.cons_app(f_h, fv0))
+            shared_fv = arena.cons_app(arena.cons_app(f_h, fv0), fv1)
+            body = arena.cons_app(
+                arena.cons_app(f_h, shared_fv),
+                arena.forall(x.binder(type=NAT), nat_h, shared_fv),
+            )
+            pi_combined = _mk_binders_id(arena, [fv0, fv1], body, True)
+            pi_nested = _mk_binders_id(
+                arena, [fv0], _mk_binders_id(arena, [fv1], body, True), True,
+            )
+            assert pi_combined == pi_nested
 
-    def test_alpha_eq_multi_partner_overflow(self):
-        from rpylean._kernel._inductive import alpha_eq
-
-        f = Name.simple("f").const()
-        lam_a = fun(x.binder(type=NAT))(BVar(0))
-        lam_b1 = fun(y.binder(type=NAT))(BVar(0))
-        lam_b2 = fun(Name.simple("z").binder(type=NAT))(BVar(0))
-        # Same left node `lam_a` paired against two distinct right nodes.
-        lhs = f.app(lam_a, lam_a)
-        rhs = f.app(lam_b1, lam_b2)
-        assert alpha_eq(lhs, rhs)
-        # And mismatching second partner must still return False.
-        lam_bad = fun(y.binder(type=PROP))(BVar(0))
-        assert not alpha_eq(lhs, f.app(lam_b1, lam_bad))
+            # Hash-consed alpha-equality ignores binder names.
+            lam_a = fun(x.binder(type=NAT))(BVar(0))
+            lam_b1 = fun(y.binder(type=NAT))(BVar(0))
+            lam_b2 = fun(Name.simple("z").binder(type=NAT))(BVar(0))
+            lhs_h = arena.import_expr(f.app(lam_a, lam_a))
+            rhs_h = arena.import_expr(f.app(lam_b1, lam_b2))
+            assert lhs_h == rhs_h
+            lam_bad = fun(y.binder(type=PROP))(BVar(0))
+            assert lhs_h != arena.import_expr(f.app(lam_b1, lam_bad))
 
 
 class TestIssue38UniverseLevelArity(object):

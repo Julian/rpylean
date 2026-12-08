@@ -620,15 +620,19 @@ class KernelChecker(object):
             self.infer(self.arena.import_expr(expr), True),
         )
 
-    def infer_sort_expr(self, expr):
-        """Infer the type of ``expr`` and WHNF it inside the arena without an
-        intermediate export/import round-trip, returning its `Sort` or ``None``."""
+    def infer_sort(self, h):
+        """Infer the type of ``h`` and WHNF it, returning its `Sort` or ``None``."""
         arena = self.arena
-        t = self.infer(arena.import_expr(expr), True)
+        t = self.infer(h, True)
         s = arena.sort_leaf(t)
         if s is not None:
             return s
         return arena.sort_leaf(self.whnf(t))
+
+    def infer_sort_expr(self, expr):
+        """Infer the type of ``expr`` and WHNF it inside the arena without an
+        intermediate export/import round-trip, returning its `Sort` or ``None``."""
+        return self.infer_sort(self.arena.import_expr(expr))
 
     def ensure_sort_expr(self, expr):
         """Verify ``expr`` has a `Sort` type, returning ``None`` on success

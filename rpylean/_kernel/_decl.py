@@ -294,12 +294,7 @@ def check_declaration(decl, checker):
         elif isinstance(wk, Constructor):
             error = check_constructor(wk, decl.type, checker)
         elif isinstance(wk, Recursor):
-            rec_type = decl.type
-            if rec_type is None:
-                dag = checker.env.dag
-                assert dag is not None
-                rec_type = dag.materialize(decl.type_id)
-            error = check_recursor(wk, rec_type, checker)
+            error = check_recursor(wk, decl.type, checker)
         else:
             error = None
     except CheckError as error:
