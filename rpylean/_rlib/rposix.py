@@ -45,6 +45,8 @@ if HAVE_MMAP_SHARED:
         post_include_bits=[
             "RPY_EXTERN intptr_t rlib_pread(int fd, void *buf, intptr_t count, intptr_t offset);",
             "RPY_EXTERN void *rlib_mmap_shared_anon(intptr_t size);",
+            "RPY_EXTERN void *rlib_mmap_private_anon(intptr_t size);",
+            "RPY_EXTERN int rlib_release_anon_pages(void *ptr, intptr_t size);",
             "RPY_EXTERN int rlib_munmap(void *ptr, intptr_t size);",
         ],
         separate_module_sources=["""
@@ -78,6 +80,34 @@ RPY_EXTERN void *rlib_mmap_shared_anon(intptr_t size) {
     return p;
 }
 
+RPY_EXTERN void *rlib_mmap_private_anon(intptr_t size) {
+    void *p;
+    if (size <= 0) {
+        return NULL;
+    }
+    p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (p == MAP_FAILED) {
+        return NULL;
+    }
+    return p;
+}
+
+RPY_EXTERN int rlib_release_anon_pages(void *ptr, intptr_t size) {
+    if (!ptr || size <= 0) {
+        return 0;
+    }
+#ifdef __APPLE__
+    {
+        void *p = mmap(ptr, (size_t)size, PROT_READ | PROT_WRITE,
+                       MAP_FIXED | MAP_PRIVATE | MAP_ANON, -1, 0);
+        return (p == MAP_FAILED) ? -1 : 0;
+    }
+#else
+    return madvise(ptr, (size_t)size, MADV_DONTNEED);
+#endif
+}
+
 RPY_EXTERN int rlib_munmap(void *ptr, intptr_t size) {
     if (!ptr || size <= 0) {
         return 0;
@@ -98,6 +128,19 @@ RPY_EXTERN int rlib_munmap(void *ptr, intptr_t size) {
         [lltype.Signed],
         rffi.VOIDP,
         compilation_info=_mmap_pread_eci,
+    )
+    _c_mmap_private_anon = rffi.llexternal(
+        "rlib_mmap_private_anon",
+        [lltype.Signed],
+        rffi.VOIDP,
+        compilation_info=_mmap_pread_eci,
+    )
+    _c_release_anon_pages = rffi.llexternal(
+        "rlib_release_anon_pages",
+        [rffi.VOIDP, lltype.Signed],
+        rffi.INT,
+        compilation_info=_mmap_pread_eci,
+        releasegil=False,
     )
     _c_munmap = rffi.llexternal(
         "rlib_munmap",
@@ -312,6 +355,25 @@ def mmap_shared_anon(size):
     if not HAVE_MMAP_SHARED or size <= 0:
         return lltype.nullptr(rffi.VOIDP.TO)
     return _c_mmap_shared_anon(size)
+
+
+def mmap_private_anon(size):
+    """Map ``size`` demand-paged zero-filled bytes with ``MAP_PRIVATE | MAP_ANON``,
+    or return a null ``VOIDP`` on failure / unsupported platforms."""
+    if not HAVE_MMAP_SHARED or size <= 0:
+        return lltype.nullptr(rffi.VOIDP.TO)
+    return _c_mmap_private_anon(size)
+
+
+@specialize.argtype(0)
+def release_anon_pages(ptr, size):
+    """Release physical pages for a page-aligned anonymous ``MAP_PRIVATE``
+    region ``[ptr, ptr + size)``, returning it to fresh demand-paged zeros."""
+    if not HAVE_MMAP_SHARED or size <= 0:
+        return
+    vptr = rffi.cast(rffi.VOIDP, ptr)
+    if vptr:
+        _c_release_anon_pages(vptr, size)
 
 
 @specialize.argtype(0)

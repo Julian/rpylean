@@ -232,7 +232,8 @@ def _parse_compact_ie_leaf(line, q, end, dw, eidx, builder):
                     if builder.dag is not None:
                         sbit = builder._dag_sbit(eidx)
                         if sbit >= 0:
-                            builder.dag.set_lit(eidx, lit, sbit)
+                            dag = builder.dag
+                            dag.set_lit(dag.slot_for_ie(eidx), lit, sbit)
                     else:
                         builder.register_expr(eidx, lit)
                     return np << 1
@@ -247,7 +248,10 @@ def _parse_compact_ie_leaf(line, q, end, dw, eidx, builder):
                 if builder.dag is not None:
                     sbit = builder._dag_sbit(eidx)
                     if sbit >= 0:
-                        builder.dag.set_sort(eidx, lidx, lvl.has_param, sbit)
+                        dag = builder.dag
+                        dag.set_sort(
+                            dag.slot_for_ie(eidx), lidx, lvl.has_param, sbit,
+                        )
                 else:
                     builder.register_expr(eidx, lvl.sort())
                 return np << 1
@@ -274,7 +278,8 @@ def _parse_compact_ie_leaf(line, q, end, dw, eidx, builder):
                     if builder.dag is not None:
                         sbit = builder._dag_sbit(eidx)
                         if sbit >= 0:
-                            builder.dag.set_lit(eidx, lit, sbit)
+                            dag = builder.dag
+                            dag.set_lit(dag.slot_for_ie(eidx), lit, sbit)
                     else:
                         builder.register_expr(eidx, lit)
                     return np << 1
@@ -380,19 +385,22 @@ def _make_compact_rare(prescan):
                             sbit = target._dag_sbit(eidx)
                             if nlev == 0:
                                 if sbit >= 0:
-                                    dag.set_const0(eidx, nidx, sbit)
+                                    dag.set_const0(
+                                        dag.slot_for_ie(eidx), nidx, sbit,
+                                    )
                             elif nlev == 1:
                                 lv0 = _get_level(target.levels, l0)
                                 if sbit >= 0:
                                     dag.set_const1(
-                                        eidx, nidx, l0, lv0.has_param, sbit,
+                                        dag.slot_for_ie(eidx), nidx, l0,
+                                        lv0.has_param, sbit,
                                     )
                             elif nlev == 2:
                                 lv0 = _get_level(target.levels, l0)
                                 lv1 = _get_level(target.levels, l1)
                                 if sbit >= 0:
                                     dag.set_const2(
-                                        eidx, nidx, l0, l1,
+                                        dag.slot_for_ie(eidx), nidx, l0, l1,
                                         lv0.has_param or lv1.has_param, sbit,
                                     )
                             else:
@@ -403,7 +411,8 @@ def _make_compact_rare(prescan):
                                         has_lp = True
                                 if sbit >= 0:
                                     dag.set_const_many(
-                                        eidx, nidx, level_idxs, has_lp, sbit,
+                                        dag.slot_for_ie(eidx), nidx,
+                                        level_idxs, has_lp, sbit,
                                     )
                             return np << 1
                         name = target.get_name(nidx)
@@ -453,7 +462,7 @@ def _make_compact_rare(prescan):
                                     type=None,
                                     value=None,
                                     value_id=target.ref_dag_id(value_eidx),
-                                    type_id=target.ref_dag_id(type_eidx),
+                                    type_id=target.ref_live_dag_id(type_eidx),
                                 )
                             else:
                                 decl = target.get_name(name_idx).theorem(
@@ -495,14 +504,15 @@ def _make_compact_rare(prescan):
                                     return np
                                 if target.dag is not None:
                                     target.check_name_exists(name_idx)
-                                    target.ref_dag_id(type_eidx)
-                                    target.ref_dag_id(value_eidx)
-                                    target.ref_dag_id(body_eidx)
+                                    t_nid = target.ref_dag_id(type_eidx)
+                                    v_nid = target.ref_dag_id(value_eidx)
+                                    b_nid = target.ref_dag_id(body_eidx)
                                     sbit = target._dag_sbit(eidx)
                                     if sbit >= 0:
-                                        target.dag.set_let(
-                                            eidx, name_idx, type_eidx,
-                                            value_eidx, body_eidx, sbit,
+                                        dag = target.dag
+                                        dag.set_let(
+                                            dag.slot_for_ie(eidx), name_idx,
+                                            t_nid, v_nid, b_nid, sbit,
                                         )
                                 else:
                                     target.register_expr(
@@ -545,12 +555,13 @@ def _make_compact_rare(prescan):
                                         return np
                                     if target.dag is not None:
                                         target.get_name(tname_idx)
-                                        target.ref_dag_id(struct_eidx)
+                                        s_nid = target.ref_dag_id(struct_eidx)
                                         sbit = target._dag_sbit(eidx)
                                         if sbit >= 0:
-                                            target.dag.set_proj(
-                                                eidx, tname_idx, idx,
-                                                struct_eidx, sbit,
+                                            dag = target.dag
+                                            dag.set_proj(
+                                                dag.slot_for_ie(eidx),
+                                                tname_idx, idx, s_nid, sbit,
                                             )
                                     else:
                                         target.register_expr(
@@ -651,8 +662,8 @@ def _make_compact_rare(prescan):
                     hint=hint,
                     safety=safety,
                     all=all_names,
-                    value_id=target.ref_dag_id(value_eidx),
-                    type_id=target.ref_dag_id(type_eidx),
+                    value_id=target.ref_live_dag_id(value_eidx),
+                    type_id=target.ref_live_dag_id(type_eidx),
                 )
             else:
                 decl = target.get_name(name_idx).definition(
@@ -711,7 +722,7 @@ def _make_compact_rare(prescan):
                                             value=None,
                                             is_unsafe=is_unsafe,
                                             value_id=target.ref_dag_id(value_eidx),
-                                            type_id=target.ref_dag_id(type_eidx),
+                                            type_id=target.ref_live_dag_id(type_eidx),
                                         )
                                     else:
                                         decl = target.get_name(name_idx).opaque(
@@ -741,7 +752,8 @@ def _make_compact_rare(prescan):
                         if target.dag is not None:
                             sbit = target._dag_sbit(eidx)
                             if sbit >= 0:
-                                target.dag.set_bvar(eidx, bidx, sbit)
+                                dag = target.dag
+                                dag.set_bvar(dag.slot_for_ie(eidx), bidx, sbit)
                         else:
                             target.register_expr(eidx, objects._mk_bvar(bidx))
                         return np << 1
@@ -762,11 +774,11 @@ _CHUNK_PLAIN = 1
 _CHUNK_PRESCAN = 2
 _CHUNK_DAG = 3
 _CHUNK_PRESCAN_DAG = 4
+_CHUNK_DAG_COMPACT = 5
 
 
 @always_inline
-@always_inline
-def _dag_record_app(dag_nodes, dag_cap, rc_data, rc_len, eidx, fn_eidx, arg_eidx):
+def _dag_record_app_plain(dag_nodes, dag_cap, rc_data, rc_len, eidx, fn_eidx, arg_eidx):
     if r_uint(fn_eidx) >= r_uint(dag_cap):
         _raise_bad_index("expr", fn_eidx)
     if r_uint(arg_eidx) >= r_uint(dag_cap):
@@ -794,6 +806,61 @@ def _dag_record_app(dag_nodes, dag_cap, rc_data, rc_len, eidx, fn_eidx, arg_eidx
             dag_nodes[base + 2] = rffi.cast(rffi.UINT, arg_eidx)
 
 
+@always_inline
+def _dag_resolve_child(dag, s_base, s_ie, rc_data, rc_len, eidx):
+    if s_base == 0:
+        return eidx
+    if eidx >= s_ie:
+        if r_uint(eidx) < r_uint(rc_len):
+            rc_v = rffi.cast(lltype.Signed, rc_data[eidx])
+            if 0 < rc_v < 255:
+                rc_data[eidx] = rffi.cast(rffi.UCHAR, rc_v - 1)
+        return s_base + (eidx - s_ie)
+    return dag.lookup_old_ie(eidx)
+
+
+@always_inline
+def _dag_record_app(
+    dag, dag_nodes, dag_cap, s_base, s_ie, rc_data, rc_len,
+    eidx, fn_eidx, arg_eidx,
+):
+    fn_nid = _dag_resolve_child(dag, s_base, s_ie, rc_data, rc_len, fn_eidx)
+    arg_nid = _dag_resolve_child(dag, s_base, s_ie, rc_data, rc_len, arg_eidx)
+    if r_uint(fn_nid) >= r_uint(dag_cap):
+        _raise_bad_index("expr", fn_eidx)
+    if r_uint(arg_nid) >= r_uint(dag_cap):
+        _raise_bad_index("expr", arg_eidx)
+    fh = rffi.cast(lltype.Signed, dag_nodes[fn_nid * 3])
+    if (fh & objects.DAG_TAG_MASK) == 0:
+        _raise_bad_index("expr", fn_eidx)
+    ah = rffi.cast(lltype.Signed, dag_nodes[arg_nid * 3])
+    if (ah & objects.DAG_TAG_MASK) == 0:
+        _raise_bad_index("expr", arg_eidx)
+    if r_uint(eidx) < r_uint(rc_len):
+        c = rffi.cast(lltype.Signed, rc_data[eidx])
+        if c != 0:
+            fl = fh >> objects.DAG_LBR_SHIFT
+            al = ah >> objects.DAG_LBR_SHIFT
+            lbr = fl if fl >= al else al
+            sbit = 0 if c == 1 else objects.DAG_SHARED_BIT
+            if s_base == 0:
+                dst_nid = eidx
+            elif eidx >= s_ie:
+                if eidx >= dag.scratch_hi:
+                    dag.scratch_hi = eidx + 1
+                dst_nid = s_base + (eidx - s_ie)
+            else:
+                dst_nid = dag._alloc_live_for_old_ie(eidx)
+            base = dst_nid * 3
+            dag_nodes[base] = rffi.cast(
+                rffi.UINT,
+                objects.DAG_APP | ((fh | ah) & objects.DAG_LP_BIT)
+                | sbit | (lbr << objects.DAG_LBR_SHIFT),
+            )
+            dag_nodes[base + 1] = rffi.cast(rffi.UINT, fn_nid)
+            dag_nodes[base + 2] = rffi.cast(rffi.UINT, arg_nid)
+
+
 @dont_inline
 def _parse_non_app_dag(line, pos, end, target, stop_on_decl):
     """Outlined run handler for non-`App` lines in `_parse_chunk_fast_dag_raw`."""
@@ -805,6 +872,8 @@ def _parse_non_app_dag(line, pos, end, target, stop_on_decl):
     assert dag is not None
     dag_nodes = dag.nodes
     dag_cap = dag.cap
+    s_base = dag.scratch_base
+    s_ie = dag.scratch_ie_base
     names = target.names
     while pos + 8 <= end:
         w0 = _load_u64(line, pos)
@@ -844,14 +913,20 @@ def _parse_non_app_dag(line, pos, end, target, stop_on_decl):
                         eidx, np = _match_close_ie_eol_swar(line, q, end)
                     if np >= 0:
                         target.check_name_exists(name_idx)
-                        if r_uint(type_eidx) >= r_uint(dag_cap):
+                        type_nid = _dag_resolve_child(
+                            dag, s_base, s_ie, rc_data, rc_len, type_eidx,
+                        )
+                        body_nid = _dag_resolve_child(
+                            dag, s_base, s_ie, rc_data, rc_len, body_eidx,
+                        )
+                        if r_uint(type_nid) >= r_uint(dag_cap):
                             _raise_bad_index("expr", type_eidx)
-                        if r_uint(body_eidx) >= r_uint(dag_cap):
+                        if r_uint(body_nid) >= r_uint(dag_cap):
                             _raise_bad_index("expr", body_eidx)
-                        th = rffi.cast(lltype.Signed, dag_nodes[type_eidx * 3])
+                        th = rffi.cast(lltype.Signed, dag_nodes[type_nid * 3])
                         if (th & objects.DAG_TAG_MASK) == 0:
                             _raise_bad_index("expr", type_eidx)
-                        bh = rffi.cast(lltype.Signed, dag_nodes[body_eidx * 3])
+                        bh = rffi.cast(lltype.Signed, dag_nodes[body_nid * 3])
                         if (bh & objects.DAG_TAG_MASK) == 0:
                             _raise_bad_index("expr", body_eidx)
                         if r_uint(eidx) < r_uint(rc_len):
@@ -867,7 +942,8 @@ def _parse_non_app_dag(line, pos, end, target, stop_on_decl):
                                     objects.DAG_LAM
                                     if is_binder == 1 else objects.DAG_FORALL
                                 )
-                                base = eidx * 3
+                                dst_nid = dag.slot_for_ie(eidx)
+                                base = dst_nid * 3
                                 dag_nodes[base] = rffi.cast(
                                     rffi.UINT,
                                     tag | ((th | bh) & objects.DAG_LP_BIT)
@@ -875,8 +951,8 @@ def _parse_non_app_dag(line, pos, end, target, stop_on_decl):
                                               << objects.DAG_SUB_SHIFT)
                                     | (lbr << objects.DAG_LBR_SHIFT),
                                 )
-                                dag_nodes[base + 1] = rffi.cast(rffi.UINT, type_eidx)
-                                dag_nodes[base + 2] = rffi.cast(rffi.UINT, body_eidx)
+                                dag_nodes[base + 1] = rffi.cast(rffi.UINT, type_nid)
+                                dag_nodes[base + 2] = rffi.cast(rffi.UINT, body_nid)
                         pos = np
                         continue
             if is_binder == 2:
@@ -905,6 +981,8 @@ def _parse_chunk_tail_dag(line, pos, end, target, stop_on_decl):
     assert dag is not None
     dag_nodes = dag.nodes
     dag_cap = dag.cap
+    s_base = dag.scratch_base
+    s_ie = dag.scratch_ie_base
     while pos < end:
         if pos + 8 > end:
             break
@@ -919,8 +997,8 @@ def _parse_chunk_tail_dag(line, pos, end, target, stop_on_decl):
                         eidx, np = _match_close_ie_eol_swar(line, q, end)
                         if np >= 0:
                             _dag_record_app(
-                                dag_nodes, dag_cap, rc_data, rc_len,
-                                eidx, fn_eidx, arg_eidx,
+                                dag, dag_nodes, dag_cap, s_base, s_ie,
+                                rc_data, rc_len, eidx, fn_eidx, arg_eidx,
                             )
                             pos = np
                             continue
@@ -1213,6 +1291,7 @@ def _make_chunk_fast(mode):
     is_plain = mode == _CHUNK_PLAIN
     is_prescan = mode == _CHUNK_PRESCAN
     is_dag = mode == _CHUNK_DAG
+    is_dag_compact = mode == _CHUNK_DAG_COMPACT
     is_prescan_dag = mode == _CHUNK_PRESCAN_DAG
 
     def _chunk_fast(line, pos, end, target, stop_on_decl=False):
@@ -1221,6 +1300,10 @@ def _make_chunk_fast(mode):
         if is_plain:
             if target._refcount is not None and not target._scanning:
                 if target.dag is not None:
+                    if target.dag.compacting:
+                        return _parse_chunk_fast_dag_compact_raw(
+                            line, pos, end, target, stop_on_decl,
+                        )
                     return _parse_chunk_fast_dag_raw(
                         line, pos, end, target, stop_on_decl,
                     )
@@ -1233,7 +1316,7 @@ def _make_chunk_fast(mode):
             rc_data = counts.data
             exprs = target.exprs
             exprs_len = len(exprs)
-        if is_dag:
+        if is_dag or is_dag_compact:
             counts = target._refcount
             assert counts is not None
             rc_data = counts.data
@@ -1242,6 +1325,9 @@ def _make_chunk_fast(mode):
             assert dag is not None
             dag_nodes = dag.nodes
             dag_cap = dag.cap
+        if is_dag_compact:
+            s_base = dag.scratch_base
+            s_ie = dag.scratch_ie_base
         if is_prescan or is_prescan_dag:
             rc_data = target.data
             rc_len = target.length
@@ -1249,7 +1335,7 @@ def _make_chunk_fast(mode):
         if is_prescan_dag:
             dag_nodes = target.nodes
             dag_cap = target.nodes_cap
-        if is_rc or is_prescan or is_dag or is_prescan_dag:
+        if is_rc or is_prescan or is_dag or is_dag_compact or is_prescan_dag:
             # Unchecked fast loop: any valid compact LF `App` line with <= 10-digit
             # indices accesses strictly < pos + 59 bytes (< pos + 64 <= end),
             # collapsing 9 bounds checks and 41 EOL instructions into 1+3.
@@ -1281,8 +1367,14 @@ def _make_chunk_fast(mode):
                                             objects.DAG_APP, fn_eidx, arg_eidx,
                                         )
                                     elif is_dag:
-                                        _dag_record_app(
+                                        _dag_record_app_plain(
                                             dag_nodes, dag_cap, rc_data, rc_len,
+                                            eidx, fn_eidx, arg_eidx,
+                                        )
+                                    elif is_dag_compact:
+                                        _dag_record_app(
+                                            dag, dag_nodes, dag_cap, s_base,
+                                            s_ie, rc_data, rc_len,
                                             eidx, fn_eidx, arg_eidx,
                                         )
                                     else:
@@ -1316,7 +1408,7 @@ def _make_chunk_fast(mode):
                         return pos
                     exprs = target.exprs
                     exprs_len = len(exprs)
-                elif is_dag:
+                elif is_dag or is_dag_compact:
                     nr = _parse_non_app_dag(line, pos, end, target, stop_on_decl)
                     if nr < 0:
                         return nr
@@ -1351,7 +1443,7 @@ def _make_chunk_fast(mode):
                 return pos
             if is_rc:
                 return _parse_chunk_tail_rc(line, pos, end, target, stop_on_decl)
-            if is_dag:
+            if is_dag or is_dag_compact:
                 return _parse_chunk_tail_dag(line, pos, end, target, stop_on_decl)
             if is_prescan_dag:
                 return _prescan_dag_chunk_tail_raw(
@@ -1448,6 +1540,8 @@ def _make_chunk_fast(mode):
         _chunk_fast.__name__ = "_parse_chunk_fast_rc_raw"
     elif is_dag:
         _chunk_fast.__name__ = "_parse_chunk_fast_dag_raw"
+    elif is_dag_compact:
+        _chunk_fast.__name__ = "_parse_chunk_fast_dag_compact_raw"
     elif is_plain:
         _chunk_fast.__name__ = "_parse_chunk_fast_raw"
     elif is_prescan_dag:
@@ -1459,6 +1553,7 @@ def _make_chunk_fast(mode):
 
 _parse_chunk_fast_rc_raw = _make_chunk_fast(_CHUNK_RC)
 _parse_chunk_fast_dag_raw = _make_chunk_fast(_CHUNK_DAG)
+_parse_chunk_fast_dag_compact_raw = _make_chunk_fast(_CHUNK_DAG_COMPACT)
 _parse_chunk_fast_raw = _make_chunk_fast(_CHUNK_PLAIN)
 _prescan_chunk_fast_raw = _make_chunk_fast(_CHUNK_PRESCAN)
 _prescan_dag_chunk_fast_raw = _make_chunk_fast(_CHUNK_PRESCAN_DAG)

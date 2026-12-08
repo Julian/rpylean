@@ -37,6 +37,7 @@ def _drain_hook(target, hook, n):
         if hook.on_declaration(decls[n]):
             return n, True
         n += 1
+    target.maybe_reset_dag_scratch()
     return n, False
 
 

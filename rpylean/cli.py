@@ -255,7 +255,11 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
         env, runner, tracer = run.start(abort_at)
         builder = EnvironmentBuilder(env=env)
         if res.preparse is None and res.refcount is not None:
-            builder.set_refcount(res.refcount, use_dag=(run.print_mode is None))
+            builder.set_refcount(
+                res.refcount,
+                use_dag=(run.print_mode is None),
+                compact_proofs=runner.checks_immediately(),
+            )
         bytes_at_start = rgcstats.bytes_allocated()
         try:
             try:

@@ -19,6 +19,7 @@ from StringIO import StringIO
 from textwrap import dedent
 
 from rpython.rlib.objectmodel import newlist_hint, not_rpython
+from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean import objects
@@ -163,6 +164,8 @@ class EnvironmentBuilder(object):
     def release_pools(self):
         """Drop all temporary parse-time index tables (`exprs`, `names`,
         `levels`, `declarations`) and detach any attached `RefCountTable`."""
+        if self.dag is not None:
+            self.dag.finish_compacting()
         self._refcount = None
         self.exprs = []
         self.names = []
@@ -171,12 +174,18 @@ class EnvironmentBuilder(object):
         self.dag = None
         self.flat_names = None
 
-    def set_refcount(self, counts, use_dag=False):
+    def set_refcount(
+        self, counts, use_dag=False, compact_proofs=False,
+        scratch_threshold=objects.DAG_SCRATCH_RESET_THRESHOLD,
+    ):
         """Attach pre-scanned reference counts and pre-size the expr/name pools.
 
         When ``use_dag`` is True, expressions are stored directly in a compact
-        unmanaged `FlatDAG` (16 bytes/node, zero GC `Expr` allocations during
-        parsing) instead of `self.exprs`.
+        unmanaged `FlatDAG` (12 bytes/node, zero GC `Expr` allocations during
+        parsing) instead of `self.exprs`. When ``compact_proofs`` is also True
+        (serial streaming where each declaration is checked immediately),
+        `FlatDAG` uses a two-slab layout that promotes persistent declaration
+        subgraphs into a permanent live slab and reclaims checked proof terms.
         """
         self._refcount = counts
         n = counts.length
@@ -186,8 +195,17 @@ class EnvironmentBuilder(object):
             names.append(objects.Name.ANONYMOUS)
             self.names = names
         if use_dag and len(self.exprs) == 0:
-            dag = objects.FlatDAG(n if n > 0 else 16, self.names, self.levels)
-            fn = objects.FlatNames(n >> 3 if n > 512 else 64)
+            if compact_proofs and (
+                n >= objects.DAG_COMPACT_MIN_NODES
+                or scratch_threshold != objects.DAG_SCRATCH_RESET_THRESHOLD
+            ):
+                dag = objects.FlatDAG.new_compacting(
+                    n, self.names, self.levels,
+                    scratch_threshold=scratch_threshold,
+                )
+            else:
+                dag = objects.FlatDAG(n if n > 0 else 16, self.names, self.levels)
+            fn = objects.FlatNames(n >> 4 if n > 512 else 64)
             dag.flat_names = fn
             self.flat_names = fn
             self.dag = dag
@@ -202,7 +220,8 @@ class EnvironmentBuilder(object):
             counts.ensure(cur_len - 1)
 
     def ref_dag_id(self, eidx):
-        """Validate ``eidx`` in `self.dag` and return it."""
+        """Validate ``eidx`` in `self.dag`, decrement its parse-time refcount
+        when compacting, and return its current `FlatDAG` node ID."""
         dag = self.dag
         assert dag is not None
         if dag.preparsed and eidx >= dag.prop_hi:
@@ -212,9 +231,34 @@ class EnvironmentBuilder(object):
                 dag.propagate_up_to(eidx, counts.data, counts.length)
             except objects.OutOfOrderDAG:
                 raise _bad_index("expr", eidx)
-        if not dag.has_node(eidx):
+        nid = dag.resolve_nid(eidx)
+        if not dag.has_node(nid):
             raise _bad_index("expr", eidx)
-        return eidx
+        if dag.compacting and eidx >= dag.scratch_ie_base:
+            counts = self._refcount
+            if counts is not None and r_uint(eidx) < r_uint(counts.length):
+                c = rffi.cast(lltype.Signed, counts.data[eidx])
+                if 0 < c < 255:
+                    counts.data[eidx] = rffi.cast(rffi.UCHAR, c - 1)
+        return nid
+
+    def ref_live_dag_id(self, eidx):
+        """Validate ``eidx`` in `self.dag` and promote its reachable subgraph
+        into the permanent live slab (no-op when not compacting)."""
+        nid = self.ref_dag_id(eidx)
+        dag = self.dag
+        assert dag is not None
+        return dag.promote(nid)
+
+    def maybe_reset_dag_scratch(self):
+        """Reclaim checked proof-only scratch nodes when the scratch window
+        exceeds its reset threshold."""
+        dag = self.dag
+        if dag is not None and dag.compacting:
+            if dag.scratch_hi - dag.scratch_ie_base >= dag.scratch_threshold:
+                counts = self._refcount
+                assert counts is not None
+                dag.reset_scratch(counts.data, counts.length)
 
     def _dag_sbit(self, eidx):
         counts = self._refcount
@@ -238,16 +282,7 @@ class EnvironmentBuilder(object):
         """
         dag = self.dag
         if dag is not None:
-            if dag.preparsed and eidx >= dag.prop_hi:
-                counts = self._refcount
-                assert counts is not None
-                try:
-                    dag.propagate_up_to(eidx, counts.data, counts.length)
-                except objects.OutOfOrderDAG:
-                    raise _bad_index("expr", eidx)
-            if not dag.has_node(eidx):
-                raise _bad_index("expr", eidx)
-            return dag.materialize(eidx)
+            return dag.materialize(self.ref_dag_id(eidx))
         counts = self._refcount
         if counts is None:
             exprs = self.exprs

@@ -334,3 +334,84 @@ class TestFlatDAG(object):
         assert dag.proj_cap == 0
         assert dag.level_ids_cap == 0
         assert dag._mat_cache == {}
+
+    def test_compacting_flat_dag_reclaims_proofs_across_windows(self):
+        from StringIO import StringIO
+        from rpylean.parser import DeclarationHook, EnvironmentBuilder, prescan_refcounts
+
+        # Window 0: Prop (ie=0), P->P type (ie=5), proof lam (ie=6), thm id_prop1.
+        # Window 1: reuses ie=5 from window 0 (cross-window live ref!), new proof
+        #   lam (ie=7..9) with a letE, thm id_prop2 (proof-only nodes reclaimed!).
+        # Window 2: def id_def reusing ie=5 from window 0 and new body (ie=10..12)
+        #   so its body is promoted to live and survives finish_compacting().
+        ndjson = "\n".join([
+            '{"in":1,"str":{"pre":0,"str":"P"}}',
+            '{"in":2,"str":{"pre":0,"str":"x"}}',
+            '{"in":3,"str":{"pre":0,"str":"id_prop1"}}',
+            '{"in":4,"str":{"pre":0,"str":"id_prop2"}}',
+            '{"in":5,"str":{"pre":0,"str":"id_def"}}',
+            '{"in":6,"str":{"pre":0,"str":"use_def"}}',
+            '{"ie":0,"sort":0}',
+            '{"bvar":0,"ie":1}',
+            '{"bvar":1,"ie":2}',
+            '{"forallE":{"binderInfo":"default","body":2,"name":2,"type":1},"ie":3}',
+            '{"ie":4,"lam":{"binderInfo":"default","body":1,"name":2,"type":1}}',
+            '{"forallE":{"binderInfo":"default","body":3,"name":1,"type":0},"ie":5}',
+            '{"ie":6,"lam":{"binderInfo":"default","body":4,"name":1,"type":0}}',
+            '{"thm":{"all":[3],"levelParams":[],"name":3,"type":5,"value":6}}',
+            # Second theorem with fresh proof nodes (ie=7..10) including letE
+            '{"bvar":0,"ie":7}',
+            '{"ie":8,"letE":{"body":7,"name":2,"nondep":false,"type":2,"value":7}}',
+            '{"ie":9,"lam":{"binderInfo":"default","body":8,"name":2,"type":1}}',
+            '{"ie":10,"lam":{"binderInfo":"default","body":9,"name":1,"type":0}}',
+            '{"thm":{"all":[4],"levelParams":[],"name":4,"type":5,"value":10}}',
+            # Persistent definition reusing ie=5 (type) and building fresh value
+            '{"ie":11,"lam":{"binderInfo":"default","body":1,"name":2,"type":1}}',
+            '{"ie":12,"lam":{"binderInfo":"default","body":11,"name":1,"type":0}}',
+            '{"def":{"all":[5],"hints":"abbrev","levelParams":[],"name":5,"safety":"safe","type":5,"value":12}}',
+            # Final theorem whose proof unfolds id_def (requires id_def's live value!)
+            '{"const":{"name":5,"us":[]},"ie":13}',
+            '{"thm":{"all":[6],"levelParams":[],"name":6,"type":5,"value":13}}',
+            "",
+        ])
+
+        class CheckingHook(DeclarationHook):
+            def __init__(self, env):
+                self.env = env
+                self.checked = 0
+
+            def on_declaration(self, decl):
+                res = self.env.type_check_one(decl, measure=False)
+                assert res.error is None, "failed %s: %r" % (decl.name.str(), res.error)
+                decl.drop_checked_value()
+                self.checked += 1
+                return False
+
+        rc = prescan_refcounts(StringIO(ndjson))
+        builder = EnvironmentBuilder()
+        builder.set_refcount(rc, use_dag=True, compact_proofs=True, scratch_threshold=4)
+        try:
+            dag = builder.dag
+            assert dag is not None
+            assert dag.compacting
+            hook = CheckingHook(builder.env)
+            builder.consume(StringIO(ndjson), hook=hook)
+            assert hook.checked == 4
+            # Scratch reset must have fired at least twice with threshold=4.
+            assert dag.scratch_ie_base > 0
+            # Live slab should hold far fewer nodes than total ie count (14)
+            # because proof-only nodes (6, 7, 8, 9, 10, 13) were never promoted.
+            assert 0 < dag.live_len < 14
+            # All persistent decl type/value IDs live in [0, scratch_base).
+            env = builder.env
+            assert 0 <= env["id_prop1"].type_id < dag.scratch_base
+            assert env["id_prop1"].kind.value_id == -1
+            assert 0 <= env["id_def"].type_id < dag.scratch_base
+            assert 0 <= env["id_def"].kind.value_id < dag.scratch_base
+            # After release_pools() unmaps the scratch tail, live decls remain valid.
+            builder.release_pools()
+            assert not dag.compacting
+            assert env.type_check_one(env["id_def"], measure=False).error is None
+        finally:
+            rc.free()
+            builder.env.close()

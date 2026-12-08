@@ -138,6 +138,7 @@ from rpylean._objects._exprs import (  # noqa: F401
 from rpylean._objects._dag import (  # noqa: F401
     DAG_APP,
     DAG_BVAR,
+    DAG_COMPACT_MIN_NODES,
     DAG_CONST,
     DAG_DEAD,
     DAG_FORALL,
@@ -148,6 +149,7 @@ from rpylean._objects._dag import (  # noqa: F401
     DAG_LIT,
     DAG_LP_BIT,
     DAG_PROJ,
+    DAG_SCRATCH_RESET_THRESHOLD,
     DAG_SHARED_BIT,
     DAG_SORT,
     DAG_SUB_MASK,

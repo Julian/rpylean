@@ -223,7 +223,7 @@ def _parse_expr_to_dag(cursor, builder, disc, eidx, disc_first):
         eidx = _finish_dag_eidx(cursor, eidx, disc_first)
         sbit = builder._dag_sbit(eidx)
         if sbit >= 0:
-            dag.set_bvar(eidx, bidx, sbit)
+            dag.set_bvar(dag.slot_for_ie(eidx), bidx, sbit)
         return
     if disc == "sort":
         lidx = cursor.read_uint()
@@ -231,7 +231,7 @@ def _parse_expr_to_dag(cursor, builder, disc, eidx, disc_first):
         eidx = _finish_dag_eidx(cursor, eidx, disc_first)
         sbit = builder._dag_sbit(eidx)
         if sbit >= 0:
-            dag.set_sort(eidx, lidx, lvl.has_param, sbit)
+            dag.set_sort(dag.slot_for_ie(eidx), lidx, lvl.has_param, sbit)
         return
     if disc == "app":
         cursor.expect('{')
@@ -248,12 +248,12 @@ def _parse_expr_to_dag(cursor, builder, disc, eidx, disc_first):
             if cursor.maybe('}'):
                 break
             cursor.expect(',')
-        builder.ref_dag_id(fn_eidx)
-        builder.ref_dag_id(arg_eidx)
+        fn_nid = builder.ref_dag_id(fn_eidx)
+        arg_nid = builder.ref_dag_id(arg_eidx)
         eidx = _finish_dag_eidx(cursor, eidx, disc_first)
         sbit = builder._dag_sbit(eidx)
         if sbit >= 0:
-            dag.set_app(eidx, fn_eidx, arg_eidx, sbit)
+            dag.set_app(dag.slot_for_ie(eidx), fn_nid, arg_nid, sbit)
         return
     if disc == "const":
         cursor.expect('{')
@@ -279,10 +279,11 @@ def _parse_expr_to_dag(cursor, builder, disc, eidx, disc_first):
         eidx = _finish_dag_eidx(cursor, eidx, disc_first)
         sbit = builder._dag_sbit(eidx)
         if sbit >= 0:
+            dst_nid = dag.slot_for_ie(eidx)
             if level_idxs is None or len(level_idxs) == 0:
-                dag.set_const0(eidx, nidx, sbit)
+                dag.set_const0(dst_nid, nidx, sbit)
             else:
-                dag.set_const_many(eidx, nidx, level_idxs, has_lp, sbit)
+                dag.set_const_many(dst_nid, nidx, level_idxs, has_lp, sbit)
         return
     if disc == "lam" or disc == "forallE":
         cursor.expect('{')
@@ -307,13 +308,16 @@ def _parse_expr_to_dag(cursor, builder, disc, eidx, disc_first):
             cursor.expect(',')
         bcode = _binder_style_code(binder_info)
         builder.check_name_exists(name_idx)
-        builder.ref_dag_id(type_eidx)
-        builder.ref_dag_id(body_eidx)
+        type_nid = builder.ref_dag_id(type_eidx)
+        body_nid = builder.ref_dag_id(body_eidx)
         eidx = _finish_dag_eidx(cursor, eidx, disc_first)
         sbit = builder._dag_sbit(eidx)
         if sbit >= 0:
             tag = objects.DAG_LAM if disc == "lam" else objects.DAG_FORALL
-            dag.set_binder(eidx, tag, bcode, name_idx, type_eidx, body_eidx, sbit)
+            dag.set_binder(
+                dag.slot_for_ie(eidx), tag, bcode, name_idx,
+                type_nid, body_nid, sbit,
+            )
         return
     if disc == "letE":
         cursor.expect('{')
@@ -339,13 +343,16 @@ def _parse_expr_to_dag(cursor, builder, disc, eidx, disc_first):
                 break
             cursor.expect(',')
         builder.check_name_exists(name_idx)
-        builder.ref_dag_id(type_eidx)
-        builder.ref_dag_id(value_eidx)
-        builder.ref_dag_id(body_eidx)
+        type_nid = builder.ref_dag_id(type_eidx)
+        val_nid = builder.ref_dag_id(value_eidx)
+        body_nid = builder.ref_dag_id(body_eidx)
         eidx = _finish_dag_eidx(cursor, eidx, disc_first)
         sbit = builder._dag_sbit(eidx)
         if sbit >= 0:
-            dag.set_let(eidx, name_idx, type_eidx, value_eidx, body_eidx, sbit)
+            dag.set_let(
+                dag.slot_for_ie(eidx), name_idx, type_nid, val_nid, body_nid,
+                sbit,
+            )
         return
     if disc == "natVal":
         raw = cursor.read_string()
@@ -359,14 +366,14 @@ def _parse_expr_to_dag(cursor, builder, disc, eidx, disc_first):
         eidx = _finish_dag_eidx(cursor, eidx, disc_first)
         sbit = builder._dag_sbit(eidx)
         if sbit >= 0:
-            dag.set_lit(eidx, lit, sbit)
+            dag.set_lit(dag.slot_for_ie(eidx), lit, sbit)
         return
     if disc == "strVal":
         lit = objects._mk_litstr(cursor.read_string())
         eidx = _finish_dag_eidx(cursor, eidx, disc_first)
         sbit = builder._dag_sbit(eidx)
         if sbit >= 0:
-            dag.set_lit(eidx, lit, sbit)
+            dag.set_lit(dag.slot_for_ie(eidx), lit, sbit)
         return
     if disc == "proj":
         cursor.expect('{')
@@ -387,11 +394,13 @@ def _parse_expr_to_dag(cursor, builder, disc, eidx, disc_first):
                 break
             cursor.expect(',')
         builder.get_name(type_name_idx)
-        builder.ref_dag_id(struct_eidx)
+        struct_nid = builder.ref_dag_id(struct_eidx)
         eidx = _finish_dag_eidx(cursor, eidx, disc_first)
         sbit = builder._dag_sbit(eidx)
         if sbit >= 0:
-            dag.set_proj(eidx, type_name_idx, idx, struct_eidx, sbit)
+            dag.set_proj(
+                dag.slot_for_ie(eidx), type_name_idx, idx, struct_nid, sbit,
+            )
         return
     if disc == "mdata":
         cursor.expect('{')
@@ -409,11 +418,11 @@ def _parse_expr_to_dag(cursor, builder, disc, eidx, disc_first):
             cursor.expect(',')
         if expr_eidx < 0:
             raise MalformedLine("mdata missing `expr`")
-        builder.ref_dag_id(expr_eidx)
+        src_nid = builder.ref_dag_id(expr_eidx)
         eidx = _finish_dag_eidx(cursor, eidx, disc_first)
         sbit = builder._dag_sbit(eidx)
         if sbit >= 0:
-            dag.copy_node(eidx, expr_eidx, sbit)
+            dag.copy_node(dag.slot_for_ie(eidx), src_nid, sbit)
         return
     raise MalformedLine("unknown expr discriminator: %s" % disc)
 
@@ -665,7 +674,7 @@ def _parse_simple_decl(cursor, builder, decl_kind):
                     type=None,
                     value=None,
                     value_id=builder.ref_dag_id(value_eidx),
-                    type_id=builder.ref_dag_id(type_eidx),
+                    type_id=builder.ref_live_dag_id(type_eidx),
                 )
                 builder.register_declaration(decl)
                 return
@@ -676,7 +685,7 @@ def _parse_simple_decl(cursor, builder, decl_kind):
                     value=None,
                     is_unsafe=is_unsafe,
                     value_id=builder.ref_dag_id(value_eidx),
-                    type_id=builder.ref_dag_id(type_eidx),
+                    type_id=builder.ref_live_dag_id(type_eidx),
                 )
                 builder.register_declaration(decl)
                 return
@@ -691,8 +700,8 @@ def _parse_simple_decl(cursor, builder, decl_kind):
                     hint=hint,
                     safety=safety,
                     all=all_names,
-                    value_id=builder.ref_dag_id(value_eidx),
-                    type_id=builder.ref_dag_id(type_eidx),
+                    value_id=builder.ref_live_dag_id(value_eidx),
+                    type_id=builder.ref_live_dag_id(type_eidx),
                 )
                 builder.register_declaration(decl)
                 return
@@ -701,7 +710,7 @@ def _parse_simple_decl(cursor, builder, decl_kind):
                     levels=level_names,
                     type=None,
                     is_unsafe=is_unsafe,
-                    type_id=builder.ref_dag_id(type_eidx),
+                    type_id=builder.ref_live_dag_id(type_eidx),
                 )
                 builder.register_declaration(decl)
                 return
@@ -1032,7 +1041,7 @@ def _register_inductive_block(
         ctor_names = [builder.get_name(i) for i in type_data.ctor_nidxs]
         if builder.dag is not None:
             ind_type = None
-            ind_type_id = builder.ref_dag_id(type_data.type_idx)
+            ind_type_id = builder.ref_live_dag_id(type_data.type_idx)
         else:
             ind_type = builder.ref_expr(type_data.type_idx)
             ind_type_id = -1
@@ -1070,7 +1079,7 @@ def _names_from_idxs(builder, idxs):
 def _register_constructor(builder, ctor, block):
     if builder.dag is not None:
         ctor_type = None
-        ctor_type_id = builder.ref_dag_id(ctor.type_idx)
+        ctor_type_id = builder.ref_live_dag_id(ctor.type_idx)
     else:
         ctor_type = builder.ref_expr(ctor.type_idx)
         ctor_type_id = -1
@@ -1091,13 +1100,13 @@ def _register_constructor(builder, ctor, block):
 def _register_recursor(builder, rec, block=NO_GROUP):
     if builder.dag is not None:
         rec_type = None
-        rec_type_id = builder.ref_dag_id(rec.type_idx)
+        rec_type_id = builder.ref_live_dag_id(rec.type_idx)
         rules = [
             objects.RecRule(
                 ctor_name=builder.get_name(r.ctor_nidx),
                 num_fields=r.num_fields,
                 rhs=None,
-                rhs_id=builder.ref_dag_id(r.rhs_eidx),
+                rhs_id=builder.ref_live_dag_id(r.rhs_eidx),
             ) for r in rec.rules
         ]
     else:

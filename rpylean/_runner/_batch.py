@@ -217,6 +217,11 @@ class BaseRunner(DeclarationHook):
     def set_preparsed_batching(self):
         """Use larger wave sizes when ``ParallelDagPreparse`` is active."""
 
+    def checks_immediately(self):
+        """Return True if ``on_declaration`` checks each declaration before
+        returning (allowing proof-only `FlatDAG` scratch compaction)."""
+        return False
+
 
 class StreamingRunner(BaseRunner):
     """Per-declaration filter + type-check, accumulating errors and failures."""
@@ -234,6 +239,9 @@ class StreamingRunner(BaseRunner):
         )
         self.printer = printer
         self.break_at = break_at
+
+    def checks_immediately(self):
+        return True
 
     def on_declaration(self, decl):
         self.n_seen += 1
@@ -367,6 +375,9 @@ class ParallelRunner(BaseRunner):
         # persistent worker pool across the entire file (no wave barriers,
         # no per-wave ExprArena / _DefCache / JIT amnesia).
         self._preparsed_single_wave = True
+
+    def checks_immediately(self):
+        return True
 
     def on_declaration(self, decl):
         self.n_seen += 1

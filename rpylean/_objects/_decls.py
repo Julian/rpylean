@@ -551,6 +551,7 @@ class Opaque(DeclarationKind):
 
     def drop_checked_value(self):
         self.value = None
+        self.value_id = -1
 
     def allows_warm_cache(self):
         return True
@@ -583,6 +584,7 @@ class Theorem(DeclarationKind):
         # stand-in expr — so that any read after the drop is a loud crash
         # (or the assertions below), never a silently-wrong expression.
         self.value = None
+        self.value_id = -1
 
     def allows_warm_cache(self):
         return True
