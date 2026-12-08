@@ -642,7 +642,7 @@ class TestU32Map(object):
 
     def test_recursive_rec_rule_simple_minor(self):
         from rpylean._env._analyses import simple_minor
-        from rpylean.objects import RecRule, BVar, Lambda, LEVEL_ZERO
+        from rpylean.objects import FlatDAG, RecRule, BVar, Lambda, LEVEL_ZERO
         u = Name.simple("u")
         v = Name.simple("v")
         rec_name = Name.from_str("MyList.rec")
@@ -664,25 +664,31 @@ class TestU32Map(object):
             .app(BVar(3)).app(BVar(2)).app(BVar(0))
         )
         rhs = wrap_lams(6, BVar(2).app(BVar(1)).app(BVar(0)).app(rec_call))
-        rule = RecRule(Name.from_str("MyList.cons"), 2, rhs)
-        assert simple_minor(rule, rec_decl, 1, 1, 2, 0) == 1
-        assert rule._rec_fields == [1]
+        dag = FlatDAG(64, [Name.ANONYMOUS], [LEVEL_ZERO])
+        try:
+            rhs_id = dag.intern_expr(rhs)
+            rule = RecRule(Name.from_str("MyList.cons"), 2, rhs, rhs_id=rhs_id)
+            assert simple_minor(rule, rec_decl, 1, 1, 2, 0, dag) == 1
+            assert rule._rec_fields == [1]
 
-        # Indexed recursor rejects recursive fast path
-        rule_idx = RecRule(Name.from_str("MyList.cons"), 2, rhs)
-        assert simple_minor(rule_idx, rec_decl, 1, 1, 2, 1) == -1
-        assert rule_idx._rec_fields is None
+            # Indexed recursor rejects recursive fast path
+            rule_idx = RecRule(Name.from_str("MyList.cons"), 2, rhs, rhs_id=rhs_id)
+            assert simple_minor(rule_idx, rec_decl, 1, 1, 2, 1, dag) == -1
+            assert rule_idx._rec_fields is None
 
-        # Wrong universe levels on recursive call rejects fast path
-        bad_rec = rec_name.const([v.as_level_param(), u.as_level_param()])
-        bad_call = (
-            bad_rec.app(BVar(5)).app(BVar(4))
-            .app(BVar(3)).app(BVar(2)).app(BVar(0))
-        )
-        bad_rhs = wrap_lams(6, BVar(2).app(BVar(1)).app(BVar(0)).app(bad_call))
-        rule_bad = RecRule(Name.from_str("MyList.cons"), 2, bad_rhs)
-        assert simple_minor(rule_bad, rec_decl, 1, 1, 2, 0) == -1
-        assert rule_bad._rec_fields is None
+            # Wrong universe levels on recursive call rejects fast path
+            bad_rec = rec_name.const([v.as_level_param(), u.as_level_param()])
+            bad_call = (
+                bad_rec.app(BVar(5)).app(BVar(4))
+                .app(BVar(3)).app(BVar(2)).app(BVar(0))
+            )
+            bad_rhs = wrap_lams(6, BVar(2).app(BVar(1)).app(BVar(0)).app(bad_call))
+            bad_rhs_id = dag.intern_expr(bad_rhs)
+            rule_bad = RecRule(Name.from_str("MyList.cons"), 2, bad_rhs, rhs_id=bad_rhs_id)
+            assert simple_minor(rule_bad, rec_decl, 1, 1, 2, 0, dag) == -1
+            assert rule_bad._rec_fields is None
+        finally:
+            dag.free()
 
 
 class TestJointCheckAndInferExpected(object):
@@ -1955,7 +1961,7 @@ class TestJointCheckAndInferExpected(object):
 
             # 7. Self-recursive cycle terminates cleanly with _NO_CTOR_BODY (m == -1).
             from rpylean._env._analyses import init_ctor_body
-            assert init_ctor_body(cyc.kind, m.declarations).m == -1
+            assert init_ctor_body(cyc.kind, m.declarations, dag=m.env.dag).m == -1
 
     def test_infer_app_const_ast_skips_domain_imports_and_checks_soundly(self):
         from rpylean.environment import Environment

@@ -248,7 +248,7 @@ def check_declaration(decl, checker):
     wk = decl.kind
     try:
         if isinstance(wk, Definition):
-            if wk.value_id >= 0:
+            if wk.value is None and wk.value_id >= 0:
                 dag = checker.env.dag
                 assert dag is not None
                 error = checker.check_value_dag(
@@ -257,7 +257,7 @@ def check_declaration(decl, checker):
             else:
                 error = checker.check_value(decl.type, wk.value, False)
         elif isinstance(wk, Theorem):
-            if wk.value_id >= 0:
+            if wk.value is None and wk.value_id >= 0:
                 dag = checker.env.dag
                 assert dag is not None
                 error = checker.check_value_dag(
@@ -268,7 +268,7 @@ def check_declaration(decl, checker):
                 assert value is not None
                 error = checker.check_value(decl.type, value, True)
         elif isinstance(wk, Opaque):
-            if wk.value_id >= 0:
+            if wk.value is None and wk.value_id >= 0:
                 dag = checker.env.dag
                 assert dag is not None
                 error = checker.check_value_dag(

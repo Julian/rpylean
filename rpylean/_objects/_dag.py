@@ -32,24 +32,32 @@ reconstructs standard `Expr` AST nodes on demand (for diagnostics, analyses,
 and legacy AST paths).
 """
 
-from rpython.rlib.objectmodel import always_inline, dont_inline, instantiate, specialize
+from rpython.rlib.objectmodel import always_inline, dont_inline, instantiate, r_dict, specialize
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean._objects._exprs import (
     App,
+    BVar,
     Const,
+    FVar,
+    ForAll,
+    Lambda,
     Let,
+    LitNat,
+    LitStr,
     Proj,
+    Sort,
     _SHARED_BIT,
     _mk_bvar,
     _mk_const1,
     _mk_const2,
     _mk_forall_flat,
     _mk_lambda_flat,
+    expr_id_dict,
 )
 from rpylean._objects._levels import LEVEL_ZERO
-from rpylean._objects._names import Name, _mk_num_name_int, _mk_str_name
+from rpylean._objects._names import Name, _mk_num_name_int, _mk_str_name, name_dict
 from rpylean._rlib import rposix
 from rpylean._rlib.rraw import (
     U32_ARRAY as _U32_ARRAY,
@@ -97,6 +105,14 @@ DAG_SUB_SHIFT = 6
 DAG_SUB_MASK = 3
 DAG_LBR_SHIFT = 8
 DAG_LBR_MAX = 0xFFFFFF
+
+
+def _lvl_id_eq(a, b):
+    return a is b
+
+
+def _lvl_id_hash(lvl):
+    return lvl.hash()
 
 
 class OutOfOrderDAG(Exception):
@@ -316,6 +332,8 @@ class FlatDAG(object):
         'compacting', 'live_len', 'scratch_base', 'scratch_ie_base',
         'scratch_hi', 'scratch_threshold', 'ie_to_live', 'ie_cache',
         'scratch_fwd', '_scratch_fwd_mmap_bytes', '_promote_stack',
+        '_intern_next', '_intern_mode', '_intern_name_map', '_intern_level_map',
+        '_intern_expr_map',
     ]
 
     def __init__(self, initial_cap, names, levels):
@@ -342,6 +360,9 @@ class FlatDAG(object):
         self.level_ids = _alloc_u32_uninit(self.level_ids_cap)
         self.level_ids_len = 0
         self._mat_cache = {}
+        self._intern_name_map = None
+        self._intern_level_map = None
+        self._intern_expr_map = None
         self._freed = False
         self.prop_hi = 0
         self.preparsed = False
@@ -357,6 +378,15 @@ class FlatDAG(object):
         self.scratch_fwd = lltype.nullptr(_U32_ARRAY)
         self._scratch_fwd_mmap_bytes = 0
         self._promote_stack = None
+        self._intern_next = 1
+        self._intern_mode = False
+
+    @staticmethod
+    def new_interning(initial_cap=256):
+        """Create a small `FlatDAG` for AST interning (FFI, stdin, REPL, tests)."""
+        dag = FlatDAG(initial_cap, [Name.ANONYMOUS], [LEVEL_ZERO])
+        dag._intern_mode = True
+        return dag
 
     @staticmethod
     def new_compacting(
@@ -424,6 +454,11 @@ class FlatDAG(object):
         dag.scratch_fwd = rffi.cast(_U32_PTR, fwd_raw)
         dag._scratch_fwd_mmap_bytes = fwd_bytes
         dag._promote_stack = []
+        dag._intern_next = 1
+        dag._intern_mode = False
+        dag._intern_name_map = None
+        dag._intern_level_map = None
+        dag._intern_expr_map = None
         return dag
 
     @staticmethod
@@ -461,6 +496,11 @@ class FlatDAG(object):
         dag.scratch_fwd = lltype.nullptr(_U32_ARRAY)
         dag._scratch_fwd_mmap_bytes = 0
         dag._promote_stack = None
+        dag._intern_next = 1
+        dag._intern_mode = False
+        dag._intern_name_map = None
+        dag._intern_level_map = None
+        dag._intern_expr_map = None
         return dag
 
     def _free_compacting_tables(self):
@@ -509,6 +549,9 @@ class FlatDAG(object):
         self.proj_cap = 0
         self.level_ids_cap = 0
         self._mat_cache = {}
+        self._intern_name_map = None
+        self._intern_level_map = None
+        self._intern_expr_map = None
 
     @always_inline
     def lookup_old_ie(self, eidx):
@@ -1197,6 +1240,187 @@ class FlatDAG(object):
     def clear_mat_cache(self):
         if self._mat_cache:
             self._mat_cache = {}
+        self._intern_name_map = None
+        self._intern_level_map = None
+        self._intern_expr_map = None
+
+    def _intern_name(self, name):
+        if name is Name.ANONYMOUS:
+            return 0
+        nmap = self._intern_name_map
+        if nmap is None:
+            nmap = name_dict()
+            self._intern_name_map = nmap
+        idx = nmap.get(name, -1)
+        if idx >= 0:
+            return idx
+        idx = len(self.names)
+        self.names.append(name)
+        nmap[name] = idx
+        return idx
+
+    def _intern_level(self, lvl):
+        if lvl is LEVEL_ZERO:
+            return 0
+        lmap = self._intern_level_map
+        if lmap is None:
+            lmap = r_dict(_lvl_id_eq, _lvl_id_hash)
+            self._intern_level_map = lmap
+        idx = lmap.get(lvl, -1)
+        if idx >= 0:
+            return idx
+        idx = len(self.levels)
+        self.levels.append(lvl)
+        lmap[lvl] = idx
+        return idx
+
+    def intern_expr(self, expr):
+        """Intern an `Expr` AST into this `FlatDAG` (preserving sharing) and
+        return its node index, or ``-1`` if the expression cannot be
+        represented (e.g. contains `FVar` or out-of-range indices)."""
+        emap = self._intern_expr_map
+        if emap is None:
+            emap = expr_id_dict()
+            self._intern_expr_map = emap
+        existing = emap.get(expr, -2)
+        if existing != -2:
+            if existing >= 0:
+                base = existing * 3
+                self.nodes[base] = _u32(_s32(self.nodes[base]) | DAG_SHARED_BIT)
+            return existing
+        stack_e = [expr]
+        stack_state = [0]
+        while stack_e:
+            e = stack_e.pop()
+            st = stack_state.pop()
+            if st == 0:
+                got = emap.get(e, -2)
+                if got != -2:
+                    if got >= 0:
+                        base = got * 3
+                        self.nodes[base] = _u32(_s32(self.nodes[base]) | DAG_SHARED_BIT)
+                    continue
+                if isinstance(e, App):
+                    stack_e.append(e)
+                    stack_state.append(1)
+                    stack_e.append(e.arg)
+                    stack_state.append(0)
+                    stack_e.append(e.fn)
+                    stack_state.append(0)
+                elif isinstance(e, Lambda) or isinstance(e, ForAll):
+                    stack_e.append(e)
+                    stack_state.append(1)
+                    stack_e.append(e.body)
+                    stack_state.append(0)
+                    stack_e.append(e.type)
+                    stack_state.append(0)
+                elif isinstance(e, Let):
+                    stack_e.append(e)
+                    stack_state.append(1)
+                    stack_e.append(e.body)
+                    stack_state.append(0)
+                    stack_e.append(e.value)
+                    stack_state.append(0)
+                    stack_e.append(e.type)
+                    stack_state.append(0)
+                elif isinstance(e, Proj):
+                    stack_e.append(e)
+                    stack_state.append(1)
+                    stack_e.append(e.struct_expr)
+                    stack_state.append(0)
+                elif isinstance(e, BVar):
+                    bid = e.id
+                    if bid < 0 or bid >= (1 << 31):
+                        emap[e] = -1
+                    else:
+                        nid = self._intern_next
+                        self._intern_next = nid + 1
+                        self.set_bvar(nid, bid, 0)
+                        emap[e] = nid
+                elif isinstance(e, Sort):
+                    nid = self._intern_next
+                    self._intern_next = nid + 1
+                    lidx = self._intern_level(e.level)
+                    self.set_sort(nid, lidx, e.level.has_param, 0)
+                    emap[e] = nid
+                elif isinstance(e, Const):
+                    nid = self._intern_next
+                    self._intern_next = nid + 1
+                    nidx = self._intern_name(e.name)
+                    lvls = e.levels
+                    nl = len(lvls)
+                    if nl == 0:
+                        self.set_const0(nid, nidx, 0)
+                    elif nl == 1:
+                        l0 = lvls[0]
+                        self.set_const1(nid, nidx, self._intern_level(l0), l0.has_param, 0)
+                    else:
+                        lidxs = [self._intern_level(lv) for lv in lvls]
+                        self.set_const_many(nid, nidx, lidxs, e.has_level_param(), 0)
+                    emap[e] = nid
+                elif isinstance(e, LitNat) or isinstance(e, LitStr):
+                    nid = self._intern_next
+                    self._intern_next = nid + 1
+                    self.set_lit(nid, e, 0)
+                    emap[e] = nid
+                else:
+                    emap[e] = -1
+            else:
+                if e in emap:
+                    continue
+                if isinstance(e, App):
+                    fid = emap[e.fn]
+                    aid = emap[e.arg]
+                    if fid < 0 or aid < 0:
+                        emap[e] = -1
+                    else:
+                        nid = self._intern_next
+                        self._intern_next = nid + 1
+                        self.set_app(nid, fid, aid, 0)
+                        emap[e] = nid
+                elif isinstance(e, Lambda):
+                    tid = emap[e.type]
+                    bid = emap[e.body]
+                    if tid < 0 or bid < 0:
+                        emap[e] = -1
+                    else:
+                        nid = self._intern_next
+                        self._intern_next = nid + 1
+                        self.set_binder(nid, DAG_LAM, e.binder_style(), 0, tid, bid, 0)
+                        emap[e] = nid
+                elif isinstance(e, ForAll):
+                    tid = emap[e.type]
+                    bid = emap[e.body]
+                    if tid < 0 or bid < 0:
+                        emap[e] = -1
+                    else:
+                        nid = self._intern_next
+                        self._intern_next = nid + 1
+                        self.set_binder(nid, DAG_FORALL, e.binder_style(), 0, tid, bid, 0)
+                        emap[e] = nid
+                elif isinstance(e, Let):
+                    tid = emap[e.type]
+                    vid = emap[e.value]
+                    bid = emap[e.body]
+                    if tid < 0 or vid < 0 or bid < 0:
+                        emap[e] = -1
+                    else:
+                        nid = self._intern_next
+                        self._intern_next = nid + 1
+                        self.set_let(nid, 0, tid, vid, bid, 0)
+                        emap[e] = nid
+                elif isinstance(e, Proj):
+                    sid = emap[e.struct_expr]
+                    fidx = e.field_index
+                    if sid < 0 or fidx < 0 or fidx >= (1 << 31):
+                        emap[e] = -1
+                    else:
+                        nid = self._intern_next
+                        self._intern_next = nid + 1
+                        nidx = self._intern_name(e.struct_name)
+                        self.set_proj(nid, nidx, fidx, sid, 0)
+                        emap[e] = nid
+        return emap[expr]
 
     def _materialize_leaf(self, eidx, hdr, base):
         nodes = self.nodes

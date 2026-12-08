@@ -31,8 +31,11 @@ from rpylean.exceptions import (
 from rpylean.exporter import Exporter
 from rpylean.kernel import acquire
 from rpylean.objects import (
+    LEVEL_ZERO,
     NO_GROUP,
     Constructor,
+    Definition,
+    FlatDAG,
     Inductive,
     Name,
     Opaque,
@@ -225,6 +228,10 @@ class Environment(object):
         self._groups = None
         self._inductive_cache_first = None
         self._inductive_cache_specs = None
+        if self._prepopulated:
+            for decl in self.declarations.itervalues():
+                if decl.type is not None:
+                    self._intern_decl(decl)
 
     @not_rpython
     def __getitem__(self, value):
@@ -278,6 +285,33 @@ class Environment(object):
                 env_decls[name].materialize(self.dag),
             )
 
+    def ensure_dag(self):
+        """Return this environment's `FlatDAG`, lazily creating a small one
+        for AST-populated environments (FFI, stdin, REPL, unit tests)."""
+        dag = self.dag
+        if dag is None:
+            dag = FlatDAG.new_interning(256)
+            self.dag = dag
+        return dag
+
+    def _intern_decl(self, decl):
+        """Intern AST ``decl.type``, `Definition.value`, and `RecRule.rhs`
+        into `self.dag` so static analyses always run on `FlatDAG`."""
+        dag = self.ensure_dag()
+        decl.type_id = dag.intern_expr(decl.type)
+        kind = decl.kind
+        if isinstance(kind, Definition):
+            if kind.value is not None:
+                kind.value_id = dag.intern_expr(kind.value)
+                # Clear stale `_DefCache` if a test reused the same `Definition`
+                # object across multiple `Environment` instances.
+                if kind._cache is not None:
+                    kind._cache = None
+        elif isinstance(kind, Recursor):
+            for rule in kind.rules:
+                if rule.rhs is not None:
+                    rule.rhs_id = dag.intern_expr(rule.rhs)
+
     def register_declaration(self, decl, group=-1, ordered=True):
         """
         Validate and register ``decl`` in this environment.
@@ -292,6 +326,8 @@ class Environment(object):
         dname = decl.name
         self.check_name(dname)
         _check_duplicate_levels(dname, decl.levels)
+        if decl.type is not None and (self.dag is None or self.dag._intern_mode):
+            self._intern_decl(decl)
         if ordered:
             self._place(decl, group)
         env_decls[dname] = decl

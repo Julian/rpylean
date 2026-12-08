@@ -19,15 +19,8 @@ from rpylean.objects import (
     DAG_SUB_MASK,
     DAG_SUB_SHIFT,
     DAG_TAG_MASK,
-    App,
-    BVar,
-    Const,
     Definition,
-    ForAll,
-    Lambda,
     Recursor,
-    Sort,
-    expr_has_bvar_lt,
 )
 
 
@@ -38,11 +31,7 @@ def simple_minor(rule, rec_decl, num_params, num_motives, num_minors, num_indice
     m = rule._simple_minor
     if m != -2:
         return m
-    if rule.rhs is not None:
-        m = _compute_simple_minor(
-            rule, rec_decl, num_params, num_motives, num_minors, num_indices,
-        )
-    elif rule.rhs_id >= 0 and dag is not None:
+    if rule.rhs_id >= 0 and dag is not None:
         m = _compute_simple_minor_dag(
             rule, rec_decl, num_params, num_motives, num_minors, num_indices, dag,
         )
@@ -147,87 +136,6 @@ def _compute_simple_minor_dag(
         idx -= 1
     rule._rec_fields = rec_fields
     return sminor
-
-
-@dont_inline
-def _compute_simple_minor(
-    rule, rec_decl, num_params, num_motives, num_minors, num_indices,
-):
-    nf = rule.num_fields
-    total = num_params + num_motives + num_minors
-    expected = total + nf
-    cur = rule.rhs
-    k = 0
-    while k < expected:
-        if not isinstance(cur, Lambda):
-            return -1
-        cur = cur.body
-        k += 1
-    rev_args = []
-    while isinstance(cur, App):
-        rev_args.append(cur.arg)
-        cur = cur.fn
-    if not isinstance(cur, BVar):
-        return -1
-    minor_bvar = cur.id
-    if minor_bvar < nf or minor_bvar >= nf + num_minors:
-        return -1
-    n_app = len(rev_args)
-    if n_app < nf:
-        return -1
-    k = 0
-    while k < nf:
-        arg = rev_args[n_app - 1 - k]
-        if not isinstance(arg, BVar) or arg.id != nf - 1 - k:
-            return -1
-        k += 1
-    sminor = (nf + num_minors - 1) - minor_bvar
-    if n_app == nf:
-        rule._rec_fields = None
-        return sminor
-    if num_indices != 0:
-        return -1
-    dlvls = rec_decl.levels
-    nlvls = len(dlvls)
-    rec_fields = []
-    idx = n_app - nf - 1
-    while idx >= 0:
-        rarg = rev_args[idx]
-        if not isinstance(rarg, App):
-            return -1
-        rfield = rarg.arg
-        if not isinstance(rfield, BVar):
-            return -1
-        fbvar = rfield.id
-        if fbvar < 0 or fbvar >= nf:
-            return -1
-        rcur = rarg.fn
-        t = 0
-        while t < total:
-            if not isinstance(rcur, App):
-                return -1
-            ra = rcur.arg
-            if not isinstance(ra, BVar) or ra.id != nf + t:
-                return -1
-            rcur = rcur.fn
-            t += 1
-        if not isinstance(rcur, Const):
-            return -1
-        if rcur.name is not rec_decl.name:
-            return -1
-        rlvls = rcur.levels
-        if len(rlvls) != nlvls:
-            return -1
-        u = 0
-        while u < nlvls:
-            if rlvls[u] is not dlvls[u].as_level_param():
-                return -1
-            u += 1
-        rec_fields.append(nf - 1 - fbvar)
-        idx -= 1
-    rule._rec_fields = rec_fields
-    return sminor
-
 
 
 # ---- Fused casesOn / recOn / match_1 analysis ------------------------------
@@ -459,32 +367,22 @@ def init_proj_cache(ind, struct_decl, ctor_decl, dag=None):
     ind._proj_ctor = ctor_decl
     np = ind.num_params
     rsort = None
-    if ind.num_indices == 0:
-        if struct_decl.type is not None:
-            rcur = struct_decl.type
-            k = 0
-            while k < np:
-                if not isinstance(rcur, ForAll):
-                    rcur = None
-                    break
-                rcur = rcur.body
-                k += 1
-            if isinstance(rcur, Sort):
-                rsort = rcur
-        elif struct_decl.type_id >= 0 and dag is not None:
-            nodes = dag.nodes
-            rcur_id = struct_decl.type_id
-            k = 0
-            while k < np:
-                if (_s32(nodes[rcur_id * 3]) & DAG_TAG_MASK) != DAG_FORALL:
-                    rcur_id = -1
-                    break
-                rcur_id = _s32(nodes[rcur_id * 3 + 2])
-                k += 1
-            if rcur_id >= 0 and (_s32(nodes[rcur_id * 3]) & DAG_TAG_MASK) == DAG_SORT:
-                rsort = dag.levels[_s32(nodes[rcur_id * 3 + 1])].sort()
+    if ind.num_indices == 0 and struct_decl.type_id >= 0 and dag is not None:
+        nodes = dag.nodes
+        rcur_id = struct_decl.type_id
+        k = 0
+        while k < np:
+            if (_s32(nodes[rcur_id * 3]) & DAG_TAG_MASK) != DAG_FORALL:
+                rcur_id = -1
+                break
+            rcur_id = _s32(nodes[rcur_id * 3 + 2])
+            k += 1
+        if rcur_id >= 0 and (_s32(nodes[rcur_id * 3]) & DAG_TAG_MASK) == DAG_SORT:
+            rsort = dag.levels[_s32(nodes[rcur_id * 3 + 1])].sort()
     ind._proj_result_sort = rsort
-    if ctor_decl.type is None and ctor_decl.type_id >= 0 and dag is not None:
+    field_ids = []
+    uses = []
+    if ctor_decl.type_id >= 0 and dag is not None:
         nodes = dag.nodes
         cur_id = ctor_decl.type_id
         ok = True
@@ -495,8 +393,6 @@ def init_proj_cache(ind, struct_decl, ctor_decl, dag=None):
                 break
             cur_id = _s32(nodes[cur_id * 3 + 2])
             k += 1
-        field_ids = []
-        uses = []
         if ok:
             fi = 0
             while (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_FORALL:
@@ -505,29 +401,6 @@ def init_proj_cache(ind, struct_decl, ctor_decl, dag=None):
                 uses.append(_dag_has_bvar_lt(dag, ft_id, fi, 0))
                 cur_id = _s32(nodes[cur_id * 3 + 2])
                 fi += 1
-        ind._proj_field_ids = field_ids
-        ind._proj_fields = None
-        ind._proj_field_uses_earlier = uses
-        return
-    cur = ctor_decl.type
-    ok = True
-    k = 0
-    while k < np:
-        if not isinstance(cur, ForAll):
-            ok = False
-            break
-        cur = cur.body
-        k += 1
-    fields = []
-    uses = []
-    if ok:
-        fi = 0
-        while isinstance(cur, ForAll):
-            ft = cur.type
-            fields.append(ft)
-            uses.append(expr_has_bvar_lt(ft, fi, 0))
-            cur = cur.body
-            fi += 1
-    ind._proj_fields = fields
-    ind._proj_field_ids = None
+    ind._proj_field_ids = field_ids
+    ind._proj_fields = None
     ind._proj_field_uses_earlier = uses

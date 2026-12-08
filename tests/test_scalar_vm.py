@@ -487,7 +487,7 @@ def test_prop_field_erasure():
     hp_ax = Name.simple("hp").axiom(type=P_ax.const())
 
     env = _bool_nat_env(extra=[box_ind, acc_ind, dec_ind, P_ax, hp_ax])
-    cache = CodeCache(env.declarations)
+    cache = CodeCache(env.declarations, dag=env.dag)
     box_cnode = cache.const_node(box_mk.const())
     acc_cnode = cache.const_node(acc_intro.const())
     dec_cnode = cache.const_node(dec_true.const())
@@ -549,7 +549,7 @@ def test_let_floating_full_laziness():
         ),
     )
     env = _bool_nat_env(extra=[f_def])
-    cache = CodeCache(env.declarations)
+    cache = CodeCache(env.declarations, dag=env.dag)
     f_node = cache.const_node(f_def.const())
     body = cache.ensure_def_body(f_node)
 

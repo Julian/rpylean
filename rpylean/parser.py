@@ -392,7 +392,7 @@ class EnvironmentBuilder(object):
     def register_level(self, uidx, level):
         _register_at(self.levels, uidx, level, objects.LEVEL_ZERO)
 
-    def register_quotient(self, name, type, levels, kind):
+    def register_quotient(self, name, type, levels, kind, type_id=-1):
         # Allowed: Quot, Quot.mk, Quot.ind, Quot.lift (all `Name.str` chains
         # rooted at the anonymous name).
         if not isinstance(name, objects.StrName):
@@ -411,7 +411,7 @@ class EnvironmentBuilder(object):
         else:
             raise UnknownQuotient(name, type)
         self.register_declaration(
-            name.quotient(type=type, kind=kind, levels=levels),
+            name.quotient(type=type, kind=kind, levels=levels, type_id=type_id),
         )
 
     def check_name(self, name):

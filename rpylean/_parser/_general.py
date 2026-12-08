@@ -714,16 +714,24 @@ def _parse_simple_decl(cursor, builder, decl_kind):
                 )
                 builder.register_declaration(decl)
                 return
+            if decl_kind == "quot":
+                if quot_kind < 0:
+                    raise MalformedLine("quot record missing `kind`")
+                if builder.dag is not None:
+                    tid = builder.ref_live_dag_id(type_eidx)
+                    type_expr = builder.dag.materialize(tid)
+                else:
+                    tid = -1
+                    type_expr = builder.ref_expr(type_eidx)
+                builder.register_quotient(
+                    name, type_expr, level_names, quot_kind, type_id=tid,
+                )
+                return
             type_expr = builder.ref_expr(type_eidx)
             if decl_kind == "axiom":
                 decl = name.axiom(
                     levels=level_names, type=type_expr, is_unsafe=is_unsafe,
                 )
-            elif decl_kind == "quot":
-                if quot_kind < 0:
-                    raise MalformedLine("quot record missing `kind`")
-                builder.register_quotient(name, type_expr, level_names, quot_kind)
-                return
             elif decl_kind == "thm":
                 if builder.dag is not None:
                     decl = name.theorem(

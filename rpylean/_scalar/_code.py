@@ -1162,7 +1162,7 @@ class CodeCache(object):
                 or not isinstance(ind_decl.kind, Inductive)
                 or len(ind_decl.levels) != len(const.levels)):
             return 0
-        m, rlvl = _pm_decl_ret_sort(ind_decl)
+        m, rlvl = _pm_decl_ret_sort(ind_decl, self.dag)
         if m < 0 or rlvl is None:
             return 0
         ind_lvl = (

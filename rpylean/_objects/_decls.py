@@ -74,7 +74,7 @@ def _freeze_level_names(levels):
 
 class RecRule(_Item):
     _attrs_ = ['ctor_name', 'num_fields', 'rhs', 'rhs_id', '_simple_minor', '_rec_fields']
-    _immutable_fields_ = ['ctor_name', 'num_fields', 'rhs', 'rhs_id']
+    _immutable_fields_ = ['ctor_name', 'num_fields', 'rhs']
 
     def __init__(self, ctor_name, num_fields, rhs, rhs_id=-1):
         self.ctor_name = ctor_name
@@ -997,14 +997,14 @@ class _NameDeclMethods(object):
         return self.declaration(type=type, kind=_AXIOM, levels=levels,
                                 safety=_safety_of(is_unsafe), type_id=type_id)
 
-    def quotient(self, type, kind, levels=None):
+    def quotient(self, type, kind, levels=None, type_id=-1):
         """
         Make a Quot kernel-axiom declaration with this name.
         ``kind`` is one of the ``Quotient.KIND_*`` constants
         (type/ctor/lift/ind).
         """
         q = _QUOTIENTS[kind] if 0 <= kind < 4 else Quotient(kind=kind)
-        return self.declaration(type=type, kind=q, levels=levels)
+        return self.declaration(type=type, kind=q, levels=levels, type_id=type_id)
 
     def theorem(self, type, value, levels=None, value_id=-1, type_id=-1):
         """

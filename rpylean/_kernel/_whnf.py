@@ -890,7 +890,7 @@ class _WhnfMixin(object):
         if decl is not None:
             dkind = decl.kind
             if isinstance(dkind, Definition):
-                if dkind.value_id >= 0 and self.env.dag is not None:
+                if dkind.value is None and dkind.value_id >= 0 and self.env.dag is not None:
                     dag = self.env.dag
                     if self.tracer.recording and arena.leaf_delta_body[j] == 0:
                         self.tracer.delta(const.name)
