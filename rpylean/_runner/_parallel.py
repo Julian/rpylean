@@ -16,7 +16,6 @@ checked proof terms before launching the next wave.
 from __future__ import print_function
 
 import os
-import signal
 import sys
 
 from rpython.rlib import rgc
@@ -32,8 +31,6 @@ from rpylean._rlib.rraw import (
 
 
 HAVE_FORK = hasattr(os, "fork")
-_HAVE_KILL = hasattr(os, "kill")
-_SIGTERM = getattr(signal, "SIGTERM", 15)
 
 #: Cap chunk count so the entire work queue (4 bytes/chunk <= 4096 B) fits
 #: in a single POSIX pipe buffer write before forking.
@@ -482,25 +479,4 @@ def abort_parallel_batch(inflight):
         inflight.work_r = -1
     if not HAVE_FORK:
         return
-    res_rfds = inflight.res_rfds
-    pids = inflight.pids
-    for i in range(len(res_rfds)):
-        if res_rfds[i] >= 0:
-            rposix.close_quiet(res_rfds[i])
-            res_rfds[i] = -1
-    if _HAVE_KILL:
-        for i in range(len(pids)):
-            pid = pids[i]
-            if pid > 0:
-                try:
-                    os.kill(pid, _SIGTERM)
-                except OSError:
-                    pass
-    for i in range(len(pids)):
-        pid = pids[i]
-        if pid > 0:
-            try:
-                rposix.waitpid(pid)
-            except OSError:
-                pass
-            pids[i] = -1
+    rposix.reap_children(inflight.pids, inflight.res_rfds, send_sigterm=True)

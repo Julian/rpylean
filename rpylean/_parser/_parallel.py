@@ -54,6 +54,21 @@ _PRESCAN_STATUS_EXPORT_ERR = 1
 _PRESCAN_STATUS_FALLBACK = 2
 
 
+def _merge_child_refcounts(counts, child_bufs, child_lens):
+    max_len = counts.length
+    for clen in child_lens:
+        if clen > max_len:
+            max_len = clen
+    if max_len > counts.cap:
+        counts._grow(max_len)
+    counts.length = max_len
+    dst = counts.data
+    for i in range(len(child_lens)):
+        clen = child_lens[i]
+        if clen > 0:
+            _sat_add_u8(dst, child_bufs[i], clen)
+
+
 def _pack_u64(v):
     lo = intmask(v & 0xFFFFFFFF)
     hi = intmask((v >> 32) & 0xFFFFFFFF) if _IS_64BIT else 0
@@ -321,31 +336,12 @@ def _prescan_parallel(fd, body_start, total_end, size_hint, jobs):
             counts = None
             return None
 
-        max_len = counts.length
-        for clen in child_lens:
-            if clen > max_len:
-                max_len = clen
-        if max_len > counts.cap:
-            counts._grow(max_len)
-        counts.length = max_len
-        dst = counts.data
-        for i in range(len(child_lens)):
-            clen = child_lens[i]
-            if clen > 0:
-                _sat_add_u8(dst, child_bufs[i], clen)
+        _merge_child_refcounts(counts, child_bufs, child_lens)
         result = counts
         counts = None
         return result
     finally:
-        for i in range(len(res_rfds)):
-            if res_rfds[i] >= 0:
-                rposix.close_quiet(res_rfds[i])
-        for i in range(len(pids)):
-            if pids[i] > 0:
-                try:
-                    rposix.waitpid(pids[i])
-                except OSError:
-                    pass
+        rposix.reap_children(pids, res_rfds)
         for ptr in child_bufs:
             rposix.munmap_raw(rffi.cast(rffi.VOIDP, ptr), cap)
         if counts is not None:
@@ -774,18 +770,7 @@ def _prescan_dag_parallel(fd, body_start, total_end, size_hint, dag_cap, jobs):
         if any_fallback:
             return None
 
-        max_len = counts.length
-        for clen in child_lens:
-            if clen > max_len:
-                max_len = clen
-        if max_len > counts.cap:
-            counts._grow(max_len)
-        counts.length = max_len
-        dst = counts.data
-        for i in range(len(child_lens)):
-            clen = child_lens[i]
-            if clen > 0:
-                _sat_add_u8(dst, child_rc_bufs[i], clen)
+        _merge_child_refcounts(counts, child_rc_bufs, child_lens)
 
         ok_result = ParallelDagPreparse(
             counts, nodes_ptr, dag_cap, nodes_mmap_bytes,
@@ -804,15 +789,7 @@ def _prescan_dag_parallel(fd, body_start, total_end, size_hint, dag_cap, jobs):
         str_caps = []
         return ok_result
     finally:
-        for i in range(len(res_rfds)):
-            if res_rfds[i] >= 0:
-                rposix.close_quiet(res_rfds[i])
-        for i in range(len(pids)):
-            if pids[i] > 0:
-                try:
-                    rposix.waitpid(pids[i])
-                except OSError:
-                    pass
+        rposix.reap_children(pids, res_rfds)
         for ptr in child_rc_bufs:
             rposix.munmap_raw(rffi.cast(rffi.VOIDP, ptr), cap)
         for i in range(len(rem_bufs)):

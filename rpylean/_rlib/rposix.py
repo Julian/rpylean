@@ -397,6 +397,33 @@ def waitpid(pid, options=0):
             raise
 
 
+_HAVE_KILL = hasattr(os, "kill")
+
+
+def reap_children(pids, rfds, send_sigterm=False):
+    """Best-effort close of open pipe fds and reaping of child pids."""
+    for i in range(len(rfds)):
+        if rfds[i] >= 0:
+            close_quiet(rfds[i])
+            rfds[i] = -1
+    if send_sigterm and _HAVE_KILL:
+        for i in range(len(pids)):
+            pid = pids[i]
+            if pid > 0:
+                try:
+                    os.kill(pid, 15)
+                except OSError:
+                    pass
+    for i in range(len(pids)):
+        pid = pids[i]
+        if pid > 0:
+            try:
+                waitpid(pid)
+            except OSError:
+                pass
+            pids[i] = -1
+
+
 def flush_stdio():
     """Flush all open C stdio streams (``fflush(NULL)``)."""
     _c_flush_stdio()
