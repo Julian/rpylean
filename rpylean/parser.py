@@ -231,7 +231,7 @@ class EnvironmentBuilder(object):
         assert dag is not None
         return dag.promote(nid)
 
-    def maybe_reset_dag_scratch(self):
+    def maybe_reset_dag_scratch(self, release_all=False):
         """Reclaim checked proof-only scratch nodes when the scratch window
         exceeds its reset threshold."""
         dag = self.dag
@@ -239,7 +239,7 @@ class EnvironmentBuilder(object):
             if dag.scratch_hi - dag.scratch_ie_base >= dag.scratch_threshold:
                 counts = self._refcount
                 assert counts is not None
-                dag.reset_scratch(counts.data, counts.length)
+                dag.reset_scratch(counts.data, counts.length, release_all=release_all)
 
     def _dag_sbit(self, eidx):
         counts = self._refcount

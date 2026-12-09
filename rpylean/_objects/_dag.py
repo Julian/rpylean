@@ -773,7 +773,7 @@ class FlatDAG(object):
         return res
 
     @dont_inline
-    def reset_scratch(self, rc_data, rc_len):
+    def reset_scratch(self, rc_data, rc_len, release_all=False):
         """Promote any still-referenced nodes in the current scratch window
         (``rc > 0``) into the live slab, then reclaim the scratch slab for the
         next window of expressions."""
@@ -804,7 +804,21 @@ class FlatDAG(object):
             u += 1
         used = s_hi - s_ie
         keep = self.scratch_threshold
-        if used > keep:
+        if release_all and used > 0:
+            align = _DAG_PAGE_ALIGN_NODES
+            aligned_used = ((used + align - 1) // align) * align
+            if s_base + aligned_used > self.cap:
+                aligned_used = self.cap - s_base
+            if aligned_used > 0:
+                rposix.release_anon_pages(
+                    rffi.ptradd(nodes, s_base * 3),
+                    aligned_used * 3 * rffi.sizeof(rffi.UINT),
+                )
+                rposix.release_anon_pages(
+                    fwd,
+                    aligned_used * rffi.sizeof(rffi.UINT),
+                )
+        elif used > keep:
             align = _DAG_PAGE_ALIGN_NODES
             aligned_keep = ((keep + align - 1) // align) * align
             if used > aligned_keep:

@@ -155,10 +155,13 @@ class InFlightBatch(object):
 
     _attrs_ = [
         'n', 'chunk_starts', 'chunk_ends', 'runner',
-        'work_r', 'pids', 'res_rfds',
+        'work_r', 'pids', 'res_rfds', 'parent_participates',
     ]
 
-    def __init__(self, n, chunk_starts, chunk_ends, runner, work_r, pids, res_rfds):
+    def __init__(
+        self, n, chunk_starts, chunk_ends, runner, work_r, pids, res_rfds,
+        parent_participates=True,
+    ):
         self.n = n
         self.chunk_starts = chunk_starts
         self.chunk_ends = chunk_ends
@@ -166,6 +169,7 @@ class InFlightBatch(object):
         self.work_r = work_r
         self.pids = pids
         self.res_rfds = res_rfds
+        self.parent_participates = parent_participates
 
 
 def build_chunks(batch, jobs):
@@ -251,6 +255,7 @@ def _merge_child_payload(data, sink, batch_len):
 
 def start_parallel_batch(
     batch, jobs, runner, disable_major_gc_in_child=True, min_fork_decls=0,
+    parent_participates=True,
 ):
     """Fork up to ``jobs - 1`` worker children for ``batch`` and return an
     ``InFlightBatch`` handle immediately so the parent may overlap parsing the
@@ -269,12 +274,13 @@ def start_parallel_batch(
 
     return _start_fork_pool(
         n, nworkers, chunk_starts, chunk_ends, runner,
-        disable_major_gc_in_child,
+        disable_major_gc_in_child, parent_participates,
     )
 
 
 def _start_fork_pool(
     n, nworkers, chunk_starts, chunk_ends, runner, disable_major_gc_in_child,
+    parent_participates=True,
 ):
     nchunks = len(chunk_starts)
     try:
@@ -370,6 +376,7 @@ def _start_fork_pool(
 
     return InFlightBatch(
         n, chunk_starts, chunk_ends, runner, work_r, pids, res_rfds,
+        parent_participates=(parent_participates or len(pids) == 0),
     )
 
 
@@ -405,16 +412,17 @@ def _finish_fork_pool(inflight):
     inflight.work_r = -1
 
     parent_sink = WorkerSink(False, n)
-    try:
-        while True:
-            cid = _read_u32_fd(work_r)
-            if cid < 0:
-                break
-            runner.run_chunk(chunk_starts[cid], chunk_ends[cid], parent_sink)
-    except:
-        rposix.close_quiet(work_r)
-        abort_parallel_batch(inflight)
-        raise
+    if inflight.parent_participates:
+        try:
+            while True:
+                cid = _read_u32_fd(work_r)
+                if cid < 0:
+                    break
+                runner.run_chunk(chunk_starts[cid], chunk_ends[cid], parent_sink)
+        except:
+            rposix.close_quiet(work_r)
+            abort_parallel_batch(inflight)
+            raise
     rposix.close_quiet(work_r)
 
     total_checked = parent_sink.n_checked

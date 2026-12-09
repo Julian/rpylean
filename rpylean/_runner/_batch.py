@@ -305,7 +305,14 @@ class ParallelRunner(BaseRunner):
         self._preparsed_single_wave = True
 
     def can_reset_dag_scratch(self):
-        return len(self._batch) == 0 and self._inflight is None
+        if len(self._batch) != 0:
+            return False
+        inflight = self._inflight
+        return inflight is None or not inflight.parent_participates
+
+    def has_inflight_children(self):
+        inflight = self._inflight
+        return inflight is not None and len(inflight.pids) > 0
 
     def on_declaration(self, decl):
         self.n_seen += 1
@@ -375,11 +382,12 @@ class ParallelRunner(BaseRunner):
         if next_size > self._max_batch_size:
             next_size = self._max_batch_size
         self._batch_size = next_size
-        # When --max-fail is active or FlatDAG is compacting, finish
-        # synchronously so we stop promptly on failures and so all forked
-        # children exit before `_drain_hook` resets the scratch slab.
-        dag = self.env.dag
-        if self.abort_at > 0 or (dag is not None and dag.compacting):
+        # When --max-fail is active, finish synchronously so we stop promptly
+        # on failures. In compacting FlatDAG mode without --max-fail, children
+        # hold a private COW snapshot of the scratch slab and the parent does
+        # not participate in checking, so it can release its scratch PTEs and
+        # immediately overlap parsing the next wave.
+        if self.abort_at > 0:
             return self._finish_inflight()
         return False
 
@@ -396,7 +404,7 @@ class ParallelRunner(BaseRunner):
                     self._batch = []
                     return True
             if self._batch:
-                self._start_batch()
+                self._start_batch(is_final=True)
                 return self._finish_inflight(is_final=True)
             return False
         finally:
@@ -419,7 +427,7 @@ class ParallelRunner(BaseRunner):
             self._resume_parent_gc()
             self._restore_cow()
 
-    def _start_batch(self):
+    def _start_batch(self, is_final=False):
         batch = self._batch
         self._batch = []
         self.stdoutw.flush()
@@ -429,6 +437,13 @@ class ParallelRunner(BaseRunner):
             and self.jobs > 1
             and len(batch) >= self.min_fork_decls
             and len(batch) > 0
+        )
+        dag = self.env.dag
+        parent_participates = (
+            is_final
+            or self.abort_at > 0
+            or dag is None
+            or not dag.compacting
         )
         if will_fork:
             if self._prev_cow_state < 0:
@@ -456,6 +471,7 @@ class ParallelRunner(BaseRunner):
             runner,
             disable_major_gc_in_child=pause_gc,
             min_fork_decls=self.min_fork_decls,
+            parent_participates=parent_participates,
         )
         self._inflight = inflight
         if inflight.work_r < 0:

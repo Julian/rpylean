@@ -40,7 +40,7 @@ def _drain_hook(target, hook, n):
     if hook.on_chunk_end():
         return n, True
     if hook.can_reset_dag_scratch():
-        target.maybe_reset_dag_scratch()
+        target.maybe_reset_dag_scratch(release_all=hook.has_inflight_children())
     return n, False
 
 

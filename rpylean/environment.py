@@ -71,6 +71,11 @@ class DeclarationHook(object):
         compacting `FlatDAG` scratch slab."""
         return True
 
+    def has_inflight_children(self):
+        """Return True when forked worker children are concurrently reading
+        the current `FlatDAG` scratch snapshot."""
+        return False
+
     def should_skip(self, decl):
         """Whether ``decl`` is filtered out before type-checking."""
         return False
