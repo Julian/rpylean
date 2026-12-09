@@ -909,12 +909,13 @@ class FlatDAG(object):
         fn = self.flat_names
         levels = self.levels
         levels_len = r_uint(len(levels))
+        base = i * 3
         while i <= limit:
-            base = i * 3
             w0 = _s32(nodes[base])
             tag = w0 & DAG_TAG_MASK
             if tag == DAG_DEAD:
                 i += 1
+                base += 3
                 continue
             sbit = (
                 DAG_SHARED_BIT
@@ -983,6 +984,7 @@ class FlatDAG(object):
                 nodes[base] = _u32(DAG_SORT | lp | sbit)
             # DAG_LET, DAG_PROJ, DAG_LIT: already finalized by parent
             i += 1
+            base += 3
         self.prop_hi = i
 
     @dont_inline

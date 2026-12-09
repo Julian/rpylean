@@ -532,3 +532,43 @@ class TestFlatDAG(object):
             rc.free()
             builder.env.close()
             f2.close()
+
+    def test_check_definition_after_lazy_value_materialization(self):
+        from StringIO import StringIO
+        from rpylean.parser import EnvironmentBuilder, prescan_refcounts
+
+        # A Definition checked AFTER another declaration lazily materialized
+        # its `wk.value` via `get_delta_reduce_target(dag)` (while `decl.type`
+        # is still None with `decl.type_id >= 0`) must still dispatch to
+        # `check_value_dag` instead of calling `check_value(None, wk.value)`.
+        ndjson = "\n".join([
+            '{"in":1,"str":{"pre":0,"str":"P"}}',
+            '{"in":2,"str":{"pre":0,"str":"x"}}',
+            '{"in":3,"str":{"pre":0,"str":"id_def"}}',
+            '{"ie":0,"sort":0}',
+            '{"bvar":0,"ie":1}',
+            '{"bvar":1,"ie":2}',
+            '{"forallE":{"binderInfo":"default","body":2,"name":2,"type":1},"ie":3}',
+            '{"ie":4,"lam":{"binderInfo":"default","body":1,"name":2,"type":1}}',
+            '{"forallE":{"binderInfo":"default","body":3,"name":1,"type":0},"ie":5}',
+            '{"ie":6,"lam":{"binderInfo":"default","body":4,"name":1,"type":0}}',
+            '{"def":{"all":[3],"hints":{"regular":1},"levelParams":[],"name":3,"safety":"safe","type":5,"value":6}}',
+            "",
+        ])
+        rc = prescan_refcounts(StringIO(ndjson))
+        builder = EnvironmentBuilder()
+        builder.set_refcount(rc, use_dag=True)
+        try:
+            builder.consume(StringIO(ndjson))
+            env = builder.env
+            decl = env["id_def"]
+            assert decl.type is None and decl.type_id == 5
+            assert decl.kind.value is None and decl.kind.value_id == 6
+            # Simulate a later declaration unfolding `id_def` first.
+            val = decl.kind.get_delta_reduce_target(env.dag)
+            assert val is not None
+            assert decl.type is None
+            assert env.type_check_one(decl, measure=False).error is None
+        finally:
+            rc.free()
+            builder.env.close()
