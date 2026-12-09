@@ -19,7 +19,7 @@ from rpylean.kernel import reset_spare
 #: Ramp-up batch sizes: start small so workers launch immediately during
 #: pipelined parsing, then grow to amortize fork and COW overhead.
 INITIAL_BATCH_SIZE = 8192
-DEFAULT_BATCH_SIZE = 98304
+DEFAULT_BATCH_SIZE = 131072
 #: Minimum declarations in a batch before auto-parallel mode forks workers
 #: (avoids paying ``fork()`` startup overhead on tiny export files).
 MIN_FORK_DECLS = 256

@@ -456,15 +456,15 @@ if orig_il is not None:
     KernelChecker._infer_leaf = wrap_il
 
 # Hook _try_unfold_app_miss
-def shape_of_def(d, declarations):
+def shape_of_def(d, store):
     if d is None or not isinstance(d.kind, Definition):
         return "other"
     dc = d.kind._cache
     cb = dc.ctor_body if dc is not None else None
     if cb is None:
-        cb = init_ctor_body(d.kind, declarations)
+        cb = init_ctor_body(d.kind, store)
     if cb.m >= 0:
-        return "DelegateCB" if cb.delegate_const is not None else "DirectCB"
+        return "DelegateCB" if getattr(cb, "delegate_const", None) is not None else "DirectCB"
     cur = d.kind.value
     while isinstance(cur, Lambda):
         cur = cur.body
@@ -477,7 +477,7 @@ def shape_of_def(d, declarations):
         while isinstance(fn, App):
             fn = fn.fn
         if isinstance(fn, Const):
-            fd = find_decl(declarations, fn.name)
+            fd = find_decl(store.declarations, fn.name)
             if fd is not None:
                 if isinstance(fd.kind, Recursor):
                     return "Rec"
@@ -508,7 +508,7 @@ if orig_unf is not None:
                 e = self.arena.leaves[leaf_index(hd)]
                 if isinstance(e, Const):
                     nm = e.name.str()
-                    sh = shape_of_def(find_decl(self.declarations, e.name), self.declarations)
+                    sh = shape_of_def(find_decl(self.declarations, e.name), self.env.store)
             ck = caller + "|" + sh
             v = unfold_by_caller.get(ck)
             if v is None: unfold_by_caller[ck] = [1, da, dr]
@@ -560,10 +560,10 @@ if orig_tf is not None:
 
 orig_ipf = getattr(KernelChecker, "_import_proj_field", None)
 if orig_ipf is not None:
-    def wrap_ipf(self, j, popped, fidxs, ptop, const, decl, raw_field):
+    def wrap_ipf(self, *args):
         s0 = self._proj_field_cache.size
         r0 = self.arena.nrecs
-        r = orig_ipf(self, j, popped, fidxs, ptop, const, decl, raw_field)
+        r = orig_ipf(self, *args)
         if self._proj_field_cache.size == s0 and self.arena.nrecs == r0:
             caches["proj_cache_hit"] += 1
         else:
