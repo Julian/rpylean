@@ -58,6 +58,10 @@ export-simple path:
 translate *ARGS:
     "{{ pypy }}" "{{ rpython }}" --opt=jit --output="{{ translated }}" {{ ARGS }} "{{ target }}"
 
+# Translate rpylean into an rpylean-c binary with PGO + ThinLTO.
+translate-pgo *ARGS:
+    python3 "{{ justfile_directory() }}/scripts/translate_pgo.py" --pypy "{{ pypy }}" --pypy-checkout "{{ pypy_checkout }}" --output "{{ translated }}" {{ ARGS }}
+
 # Run rpylean's (untranslated) tests.
 test *ARGS=tests:
     "{{ pypy }}" "{{ pypy_checkout }}/pytest.py" {{ ARGS }}
