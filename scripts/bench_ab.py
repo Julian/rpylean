@@ -1515,6 +1515,11 @@ def _caffeinate_guard(enabled: bool) -> Iterator[None]:
     help="Also run an interleaved `-j auto` A/B checking wall, user CPU, COW page reclaims, and footprint.",
 )
 @click.option(
+    "--with-mathlib",
+    is_flag=True,
+    help="Also include `mathlib` in the `-j auto` parallel & COW regression check.",
+)
+@click.option(
     "--refactor-gate",
     is_flag=True,
     help=(
@@ -1626,6 +1631,7 @@ def main(
     translated_k: str | None,
     only_bench: bool,
     parallel_check: bool,
+    with_mathlib: bool,
     refactor_gate: bool,
     jit_ab: bool,
     stats: bool,
@@ -1807,11 +1813,13 @@ def main(
         )
 
         parallel_results: dict[str, tuple[AggregateMetrics, AggregateMetrics]] = {}
-        if parallel_check and not primary_parallel:
+        if (parallel_check or with_mathlib) and not primary_parallel:
             if not (old_has_jobs and new_has_jobs):
                 console.print("[yellow]NOTE:[/yellow] skipping parallel check (baseline or candidate lacks --jobs).")
             else:
-                par_specs = corpora if corpora else DEFAULT_PARALLEL_CORPORA
+                par_specs = list(corpora if corpora else DEFAULT_PARALLEL_CORPORA)
+                if with_mathlib and "mathlib" not in par_specs:
+                    par_specs.append("mathlib")
                 par_corpora = [resolve_corpus(spec, resolved_tests_dir) for spec in par_specs]
                 console.print("\n[bold]Parallel & COW Regression Check (`-j auto`):[/bold]")
                 par_extra = ("-j", "auto")
