@@ -15,7 +15,6 @@ from rpylean._objects import _dag, _exprs
 from rpylean import objects
 from rpylean._parser._refcount import (
     _PrescanOverflow,
-    _RC_SAT,
     _get_level,
     _get_name,
     _raise_bad_index,
@@ -28,45 +27,6 @@ from rpylean._rlib.rraw import (
     load_u64 as _load_u64,
     slice_buf as _slice_buf,
 )
-
-@always_inline
-def _ref_expr_rc(exprs, exprs_len, rc_data, eidx):
-    # Caller invariant (maintained by `set_refcount` and `register_expr`):
-    # `exprs_len == len(exprs) <= counts.length` and `eidx >= 0`.
-    if r_uint(eidx) >= r_uint(exprs_len):
-        _raise_bad_index("expr", eidx)
-    assert eidx >= 0
-    e = exprs[eidx]
-    if e is None:
-        _raise_bad_index("expr", eidx)
-    c = rffi.cast(lltype.Signed, rc_data[eidx]) - 1
-    if r_uint(c) < r_uint(_RC_SAT - 1):
-        rc_data[eidx] = rffi.cast(rffi.UCHAR, c)
-        if c == 0:
-            exprs[eidx] = None
-    elif c < 0:
-        _raise_bad_index("expr", eidx)
-    return e
-
-
-@dont_inline
-def _reg_app_slow(builder, eidx, fn_expr, arg_expr):
-    builder.register_expr(eidx, objects.App(fn_expr, arg_expr))
-
-
-@dont_inline
-def _reg_lam_slow(builder, eidx, bname, bcode, type_expr, body_expr):
-    builder.register_expr(
-        eidx, _exprs._mk_lambda_flat(bname, bcode, type_expr, body_expr),
-    )
-
-
-@dont_inline
-def _reg_forall_slow(builder, eidx, bname, bcode, type_expr, body_expr):
-    builder.register_expr(
-        eidx, _exprs._mk_forall_flat(bname, bcode, type_expr, body_expr),
-    )
-
 
 @always_inline
 def _scan_plain_str(line, start, end):

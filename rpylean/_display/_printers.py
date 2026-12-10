@@ -58,6 +58,12 @@ class Printer(object):
         """Run just after ``decl`` is type-checked, with its ``CheckResult``."""
 
     @staticmethod
+    def needs_expr_ast(pp_str):
+        """Return True if ``pp_str`` pretty-prints declaration `Expr` ASTs
+        (requiring binder-name-preserving `Expr` parsing instead of `FlatDAG`)."""
+        return pp_str == "all" or pp_str == "decls" or pp_str == "declarations"
+
+    @staticmethod
     def from_str(pp_str, writer):
         """Construct a Printer from a CLI string, or return None for 'none'."""
         if pp_str == "all" or pp_str == "decls" or pp_str == "declarations":
