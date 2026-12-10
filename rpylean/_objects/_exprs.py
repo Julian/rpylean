@@ -195,7 +195,6 @@ def _mk_const1(name, l0):
     lp = _LP_BIT if l0.has_param else 0
     canon = _CANON_BIT if l0._normal is l0 else 0
     e._packed = (((h * 1000003) ^ 0xC057) & 0xFFFFFFFF) | lp | canon
-    e._cache = 0
     _CONST_CACHE[slot] = e
     return e
 
@@ -217,7 +216,6 @@ def _mk_const2(name, l0, l1):
     lp = _LP_BIT if (l0.has_param or l1.has_param) else 0
     canon = _CANON_BIT if (l0._normal is l0 and l1._normal is l1) else 0
     e._packed = (((h * 1000003) ^ 0xC057) & 0xFFFFFFFF) | lp | canon
-    e._cache = 0
     _CONST_CACHE[slot] = e
     return e
 
@@ -524,11 +522,8 @@ class Expr(_Item):
     # bvar depth is tiny and the hash is 32-bit — so one word holds them
     # with bit 62 tracking universe-parameter presence for O(1) skips
     # during polymorphic constant import.
-    _attrs_ = ['_packed', '_cache']
+    _attrs_ = ['_packed']
     _immutable_fields_ = ['_packed']
-    #: Intrusive generation-stamped handle cache `(gen << 32) | handle` for
-    #: `ExprArena.import_expr`, `leaf_for`, and `_import_with_levels` (0 = empty).
-    _cache = 0
 
     @always_inline
     def hash(self):
@@ -1175,7 +1170,6 @@ class FunBase(Expr):
 
     @always_inline
     def _init_flat(self, name, btype, body, style, shared_bit=_SHARED_BIT):
-        self._cache = 0
         self.name = name
         self.type = btype
         self.body = body

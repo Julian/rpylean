@@ -173,12 +173,12 @@ class _ImportDagMixin(object):
             return self.bvar(_s32(nodes[base + 1]))
         sgen = self._arena_gen
         if tag == DAG_SORT:
-            h = self.leaf_for(dag.levels[_s32(nodes[base + 1])].sort())
+            h = self.sort_for(dag.levels[_s32(nodes[base + 1])])
         elif tag == DAG_CONST:
             name = dag.get_name(_s32(nodes[base + 1]))
             sub = (hdr >> DAG_SUB_SHIFT) & DAG_SUB_MASK
             if sub == 0:
-                h = self.leaf_for(name.const_empty())
+                h = self.const0_for(name)
             elif sub == 1:
                 h = self._const_leaf1(name, dag.levels[_s32(nodes[base + 2])])
             else:
@@ -196,7 +196,7 @@ class _ImportDagMixin(object):
                     lvls = [levels[_s32(lids[start + 1 + i])] for i in range(cnt)]
                     h = self.leaf_for(Const(name, lvls))
         elif tag == DAG_LIT:
-            h = self.leaf_for(dag.lits[_s32(nodes[base + 1])])
+            h = self.lit_for(dag.lits[_s32(nodes[base + 1])])
         else:
             raise AssertionError("invalid FlatDAG leaf tag %d" % tag)
         if (hdr & DAG_SHARED_BIT) != 0:
@@ -363,7 +363,7 @@ class _ImportDagMixin(object):
             lvl = _subst_lvl_inline(
                 dag.levels[_s32(nodes[base + 1])], params, clevels, np,
             )
-            h = self.leaf_for(lvl.sort())
+            h = self.sort_for(lvl)
         elif tag == DAG_LAM or tag == DAG_FORALL:
             ty_h = self._import_dag_with_levels(
                 dag, _s32(nodes[base + 1]), params, clevels, lgen,

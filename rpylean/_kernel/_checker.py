@@ -174,7 +174,7 @@ class KernelChecker(object):
     import_from_mixin(_DefEqMixin)
 
     def __init__(self, env, decl=None, allow_warm=False):
-        self.arena = ExprArena(cow_mode=env.cow_mode)
+        self.arena = ExprArena()
         #: (heavy open record, context chain and mode) -> its type there
         self._open_memo = PairMap(1 << 8)
         self._open_memo.limit = _MEMO_LIMIT
@@ -949,10 +949,6 @@ def acquire(env, decl=None, allow_warm=False):
         return KernelChecker(env, decl, allow_warm)
     _SPARE.checker = None
     checker._rebind_session(env, decl, allow_warm)
-    want_cow = env.cow_mode
-    if checker.arena._cow_mode != want_cow:
-        checker.arena.set_cow_mode(want_cow)
-        checker.reset()
     if (allow_warm
             and decl is not None
             and decl.index >= checker._warm_max_index

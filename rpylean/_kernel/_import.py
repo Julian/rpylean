@@ -29,6 +29,7 @@ from rpylean.objects import (
     Name,
     Proj,
     Sort,
+    expr_id_dict,
     name_dict,
     syntactic_eq,
 )
@@ -42,7 +43,6 @@ from rpylean._kernel._ll import (
     _ANON_BINDER,
     _ANON_FVAR,
     _LGEN_MASK,
-    _TABLE_SLOT_MASK,
     _alloc_u32,
     _canonical_const,
     _canonical_sort,
@@ -144,24 +144,18 @@ class _ImportMixin(object):
         self._import_spine_len = mark
 
     def import_expr(self, e):
-        """The handle for the term ``e``, memoised intrusively on `Expr._cache`
-        (or in `self._cow_p` when COW mode is active)."""
-        gen = self._arena_gen
-        if self._cow_mode:
-            if isinstance(e, BVar):
-                return self._bvar_leaf_fast(e)
-            cow_p = self._cow_p
-            assert cow_p is not None
-            h = cow_p.get(e, gen, gen)
+        """The handle for the term ``e``, memoised per arena epoch in
+        `self._expr_cache` without mutating `Expr`."""
+        if isinstance(e, BVar):
+            return self._bvar_leaf_fast(e)
+        ec = self._expr_cache
+        if ec is not None:
+            h = ec.get(e, 0)
             if h != 0:
                 return h
-        else:
-            c = e._cache
-            if (c >> 32) == gen:
-                return c & _TABLE_SLOT_MASK
         mark = self._import_spine_len
         try:
-            return self._import_rec(e, gen)
+            return self._import_rec(e)
         finally:
             if self._import_spine_len > mark:
                 self._clear_import_spine(mark)
@@ -381,55 +375,35 @@ class _ImportMixin(object):
         self.set_node(h, e)
         return e
 
-    # ---- AST import family (unified intrusive / COW-safe) ------------------
+    # ---- AST import (cold path for programmatic Expr trees) ----------------
 
     @always_inline
-    def _p_get(self, e, gen, sgen):
-        if self._cow_mode:
-            cow_p = self._cow_p
-            assert cow_p is not None
-            return cow_p.get(e, gen, sgen)
-        c = e._cache
-        if (c >> 32) == gen:
-            return c & _TABLE_SLOT_MASK
+    def _ec_get(self, e):
+        ec = self._expr_cache
+        if ec is not None:
+            return ec.get(e, 0)
         return 0
 
     @always_inline
-    def _p_put(self, e, gen, sgen, h):
-        if self._cow_mode:
-            cow_p = self._cow_p
-            assert cow_p is not None
-            cow_p.put(e, gen, sgen, h)
-        elif gen > 0:
-            e._cache = (gen << 32) | h
+    def _ec_put(self, e, h):
+        ec = self._expr_cache
+        if ec is None:
+            ec = self._expr_cache = expr_id_dict()
+        ec[e] = h
 
     @dont_inline
     def _leaf_for_miss(self, e):
-        gen = self._arena_gen
-        if self._cow_mode:
-            cow_p = self._cow_p
-            assert cow_p is not None
-            h = cow_p.get(e, gen, gen)
-            if h != 0:
-                return h
         if isinstance(e, FVar):
             uid_key = e._uid
             h = self._fvar_uid.get(uid_key, 0)
             if h == 0:
                 h = self._new_leaf(e)
                 self._fvar_uid.set(uid_key, h)
-            self._p_put(e, gen, gen, h)
             return h
-        orig = e
         if isinstance(e, Const):
             e = _canonical_const(e)
         elif isinstance(e, Sort):
             e = _canonical_sort(e)
-        if e is not orig:
-            h = self._p_get(e, gen, gen)
-            if h != 0:
-                self._p_put(orig, gen, gen, h)
-                return h
         h31 = e.hash() & 0x7FFFFFFF
         key = h31 if h31 != 0 else 1
         head = self._content_head.get(key, 0)
@@ -437,86 +411,80 @@ class _ImportMixin(object):
         while cur != 0:
             j = leaf_index(cur)
             if syntactic_eq(self.leaves[j], e):
-                self._p_put(orig, gen, gen, cur)
-                if e is not orig:
-                    self._p_put(e, gen, gen, cur)
                 return cur
             cur = _s32(self.leaf_next[j])
         h = self._new_leaf(e)
         self.leaf_next[leaf_index(h)] = _u32(head)
         self._content_head.set(key, h)
-        self._p_put(orig, gen, gen, h)
-        if e is not orig:
-            self._p_put(e, gen, gen, h)
         return h
 
     @dont_inline
-    def _import_closed_miss(self, ch, sgen, save_top):
+    def _import_closed_miss(self, ch, save_top):
         """Cold miss path for a closed child (handles `BVar` and `Const`)."""
         if isinstance(ch, BVar):
             return self._bvar_leaf_fast(ch)
         if isinstance(ch, Const):
-            return self._leaf_for_miss(ch)
+            return self.leaf_for(ch)
         if save_top >= 0:
             self._import_spine_len = save_top
-        return self._import_rec(ch, sgen)
+        return self._import_rec(ch)
 
     @always_inline
-    def _import_closed_child(self, ch, sgen, save_top):
+    def _import_closed_child(self, ch, save_top):
         """Fast inline cache-hit for a closed child."""
-        if self._cow_mode and isinstance(ch, BVar):
+        if isinstance(ch, BVar):
             return self._bvar_leaf_fast(ch)
-        h = self._p_get(ch, sgen, sgen)
+        h = self._ec_get(ch)
         if h != 0:
             return h
         if not we_are_translated() and isinstance(ch, App):
             if save_top >= 0:
                 self._import_spine_len = save_top
-            return self._import_rec(ch, sgen)
-        return self._import_closed_miss(ch, sgen, save_top)
+            return self._import_rec(ch)
+        return self._import_closed_miss(ch, save_top)
 
     @dont_inline
-    def _import_rec_non_app(self, e, gen):
+    def _import_rec_non_app(self, e):
         if isinstance(e, BVar):
             return self._bvar_leaf_fast(e)
         if isinstance(e, Const):
-            return self._leaf_for_miss(e)
+            return self.leaf_for(e)
         if isinstance(e, FunBase):
-            type_h = self._import_closed_child(e.type, gen, -1)
-            body_h = self._import_rec(e.body, gen)
+            type_h = self._import_closed_child(e.type, -1)
+            body_h = self._import_rec(e.body)
             if isinstance(e, Lambda):
                 h = self.lam(e, type_h, body_h)
             else:
                 h = self.forall(e, type_h, body_h)
         elif isinstance(e, Proj):
             h = self.proj(
-                e.struct_name, e.field_index, self._import_rec(e.struct_expr, gen),
+                e.struct_name, e.field_index, self._import_rec(e.struct_expr),
             )
         elif isinstance(e, Let):
             h = self.let(
                 e.name,
-                self._import_rec(e.type, gen),
-                self._import_rec(e.value, gen),
-                self._import_rec(e.body, gen),
+                self._import_rec(e.type),
+                self._import_rec(e.value),
+                self._import_rec(e.body),
             )
         else:
-            return self._leaf_for_miss(e)
-        self._p_put(e, gen, gen, h)
+            return self.leaf_for(e)
+        self._ec_put(e, h)
         if self.record_nodes:
             self.set_node(h, e)
         return h
 
-    def _import_rec(self, e, gen):
-        if self._cow_mode and isinstance(e, BVar):
+    def _import_rec(self, e):
+        if isinstance(e, BVar):
             return self._bvar_leaf_fast(e)
-        h = self._p_get(e, gen, gen)
+        h = self._ec_get(e)
         if h != 0:
             return h
         if not isinstance(e, App):
-            return self._import_rec_non_app(e, gen)
+            return self._import_rec_non_app(e)
         fn = e.fn
         if isinstance(fn, App):
-            fn_h = self._p_get(fn, gen, gen)
+            fn_h = self._ec_get(fn)
             if fn_h == 0:
                 spine = self._import_spine
                 mark = self._import_spine_len
@@ -532,9 +500,9 @@ class _ImportMixin(object):
                 head = 0
                 while True:
                     if not isinstance(cur, App):
-                        head = self._import_closed_child(cur, gen, top)
+                        head = self._import_closed_child(cur, top)
                         break
-                    head = self._p_get(cur, gen, gen)
+                    head = self._ec_get(cur)
                     if head != 0:
                         break
                     assert top >= 0
@@ -550,27 +518,27 @@ class _ImportMixin(object):
                     spine = self._import_spine
                     app = spine[top]
                     spine[top] = None
-                    arg_h = self._import_closed_child(app.arg, gen, top)
+                    arg_h = self._import_closed_child(app.arg, top)
                     head = self._cons_app_fast(head, arg_h)
-                    self._p_put(app, gen, gen, head)
+                    self._ec_put(app, head)
                     if self.record_nodes:
                         self.set_node(head, app)
                 self._import_spine_len = mark
                 return head
         else:
-            if self._cow_mode and isinstance(fn, BVar):
+            if isinstance(fn, BVar):
                 fn_h = self._bvar_leaf_fast(fn)
             else:
-                fn_h = self._p_get(fn, gen, gen)
+                fn_h = self._ec_get(fn)
                 if fn_h == 0:
                     fn_h = (
-                        self._leaf_for_miss(fn)
+                        self.leaf_for(fn)
                         if isinstance(fn, Const)
-                        else self._import_rec_non_app(fn, gen)
+                        else self._import_rec_non_app(fn)
                     )
-        arg_h = self._import_closed_child(e.arg, gen, -1)
+        arg_h = self._import_closed_child(e.arg, -1)
         head = self._cons_app_fast(fn_h, arg_h)
-        self._p_put(e, gen, gen, head)
+        self._ec_put(e, head)
         if self.record_nodes:
             self.set_node(head, e)
         return head

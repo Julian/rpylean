@@ -18,8 +18,6 @@ from rpylean._objects._exprs import (
 )
 from rpylean._objects._names import (
     Name,
-    _COW_FLAG,
-    _next_cache_gen,
 )
 
 
@@ -32,71 +30,34 @@ def _expr_depth_hash(a):
 
 
 class _DepthMemo(object):
-    """Intrusive `Expr._cache` memo keyed by `(expr, depth)`: avoids `r_dict`,
-    2-tuple keys, and GC identity-hash shadow allocations on the common
-    single-depth path, falling back to `r_dict` only on multi-depth DAG
-    collisions or cache-generation exhaustion."""
+    """Per-call memo keyed by `(expr, depth)` using `r_dict` (never mutates
+    `Expr` instances)."""
 
-    _attrs_ = ['base_gen', 'gens', 'results', 'overflow']
+    _attrs_ = ['overflow']
+    base_gen = -1
 
     def __init__(self):
-        self.base_gen = 0
-        self.gens = []
-        self.results = []
         self.overflow = None
-        self.reset()
 
     def reset(self):
-        g0 = 0 if _COW_FLAG.enabled else _next_cache_gen()
-        self.base_gen = g0
-        del self.gens[:]
-        self.gens.append(g0)
-        del self.results[:]
         self.overflow = None
 
     def gen(self, depth):
-        if self.base_gen <= 0:
-            return -1
-        gens = self.gens
-        while depth >= len(gens):
-            gens.append(0)
-        g = gens[depth]
-        if g == 0:
-            g = _next_cache_gen()
-            gens[depth] = g
-        return g
-
-    def put_overflow(self, expr, depth, res):
-        ov = self.overflow
-        if ov is None:
-            ov = self.overflow = r_dict(_expr_depth_eq, _expr_depth_hash)
-        ov[(expr, depth)] = res
+        return -1
 
     @always_inline
     def get(self, expr, depth, dgen):
-        if dgen > 0:
-            c = expr._cache
-            cg = c >> 32
-            if cg == dgen:
-                return self.results[c & 0xFFFFFFFF]
-            if cg >= self.base_gen and self.overflow is not None:
-                return self.overflow.get((expr, depth), None)
-        elif self.overflow is not None:
-            return self.overflow.get((expr, depth), None)
+        ov = self.overflow
+        if ov is not None:
+            return ov.get((expr, depth), None)
         return None
 
     @always_inline
     def put(self, expr, depth, dgen, res):
-        if dgen > 0:
-            cg = expr._cache >> 32
-            if cg < self.base_gen:
-                idx = len(self.results)
-                self.results.append(res)
-                expr._cache = (dgen << 32) | idx
-            elif cg != dgen:
-                self.put_overflow(expr, depth, res)
-        else:
-            self.put_overflow(expr, depth, res)
+        ov = self.overflow
+        if ov is None:
+            ov = self.overflow = r_dict(_expr_depth_eq, _expr_depth_hash)
+        ov[(expr, depth)] = res
 
 
 def _bind_fvars_prefix(expr, fvar_idx, limit, depth, dgen, memo):

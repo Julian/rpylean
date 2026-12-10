@@ -32,7 +32,6 @@ from rpylean.exporter import Exporter
 from rpylean.kernel import acquire, recursors_of
 from rpylean._objects._dag import FlatDAG
 from rpylean._objects._decls import NO_GROUP
-from rpylean._objects._names import _COW_FLAG
 from rpylean.objects import (
     LEVEL_ZERO,
     Constructor,
@@ -207,7 +206,7 @@ class Environment(object):
     _attrs_ = [
         'declarations', 'tracer',
         'max_wall_time', 'max_memory',
-        'cow_mode', '_prepopulated', 'dag', 'prop_masks', 'store',
+        '_prepopulated', 'dag', 'prop_masks', 'store',
         '_scalar_vm', '_groups',
         '_inductive_cache_first', '_inductive_cache_specs',
     ]
@@ -223,7 +222,6 @@ class Environment(object):
         'tracer?',
         'max_wall_time?',
         'max_memory?',
-        'cow_mode?',
         '_scalar_vm?',
     ]
 
@@ -237,7 +235,6 @@ class Environment(object):
         self.tracer = _DEFAULT_TRACER if tracer is None else tracer
         self.max_wall_time = 0.0
         self.max_memory = 0
-        self.cow_mode = False
         self.dag = None
         self.prop_masks = PropMaskStore()
         self.store = DeclStore(self.declarations, None, self.prop_masks)
@@ -422,19 +419,6 @@ class Environment(object):
         """Return the declaration named ``name`` (consulting any active
         `Resolver`), or ``None`` if absent."""
         return find_decl(self.declarations, name)
-
-    def set_cow_mode(self, enabled):
-        """Enable or disable COW-safe checking on this environment and process
-        AST caches, returning a saved state token for `restore_cow_mode`."""
-        prev = (1 if self.cow_mode else 0) | (2 if _COW_FLAG.enabled else 0)
-        self.cow_mode = enabled
-        _COW_FLAG.enabled = enabled
-        return prev
-
-    def restore_cow_mode(self, prev):
-        """Restore the COW state saved by `set_cow_mode`."""
-        self.cow_mode = (prev & 1) != 0
-        _COW_FLAG.enabled = (prev & 2) != 0
 
     def prewarm_batch(self, batch):
         """Pre-populate static per-declaration caches in the parent before

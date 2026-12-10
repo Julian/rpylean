@@ -430,7 +430,7 @@ class _InferMixin(object):
         while i >= 0:
             level = levels[i].imax(level)
             i -= 1
-        return arena.leaf_for(level.sort())
+        return arena.sort_for(level)
 
     def _infer_open_let(self, h, ctx, chain, check):
         arena = self.arena
@@ -541,7 +541,7 @@ class _InferMixin(object):
                     self._saw_nonperm = True
                 else:
                     arena.leaf_checked[j] = _u32(_CHECKED_PERM)
-            t = arena.leaf_for(e.level.succ().sort())
+            t = arena.sort_for(e.level.succ())
         elif isinstance(e, LitNat):
             if check:
                 self._check_lit_leaf(j, self.h_nat, NAT)
@@ -641,7 +641,7 @@ class _InferMixin(object):
             l2 = self._ensure_sort(body, check)
             if fvar != 0:
                 self._close_fvar(fvar)
-            return arena.leaf_for(l1.imax(l2).sort())
+            return arena.sort_for(l1.imax(l2))
         levels = []
         fvars = []
         e = h
@@ -675,7 +675,7 @@ class _InferMixin(object):
         while i >= 0:
             level = levels[i].imax(level)
             i -= 1
-        return arena.leaf_for(level.sort())
+        return arena.sort_for(level)
 
     def _cheap_beta(self, h):
         """

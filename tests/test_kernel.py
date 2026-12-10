@@ -2532,7 +2532,6 @@ class TestJointCheckAndInferExpected(object):
         decl = Name.simple("PolyId").axiom(levels=[u], type=u_param.sort())
         const = decl.const([u_param])
         with ExprArena(capacity=16) as store:
-            store.cow_mode = True
             h = store.import_const_expr(const, decl, decl.type)
             assert store.export_expr(h).syntactic_eq(u_param.sort())
             assert u not in _LEVEL_PARAM_CACHE
@@ -2552,12 +2551,10 @@ class TestJointCheckAndInferExpected(object):
             store.reset()
             assert store._spine_cap == 4096
 
-    def test_shared_bit_and_cow_cache_split_in_fvars_and_const_subst(self):
+    def test_shared_bit_in_const_subst(self):
         from StringIO import StringIO
         from rpylean import parser
-        from rpylean._kernel._ll import _CowPCache, _u32
-        from rpylean._objects._names import _next_cache_gen
-        from rpylean.objects import App
+        from rpylean._kernel._ll import _u32
 
         # Stream with a multi-depth shared subterm (ie 3 appears at depth 0 and
         # under a Lambda at depth 1) inside an unshared App spine (ie 4, 5, 7, 8).
@@ -2595,55 +2592,21 @@ class TestJointCheckAndInferExpected(object):
         assert ast_rc.arg.body.is_shared() is True  # ie 3 shared across depths
         assert ast_plain.is_shared() is True
 
-        for cow in (False, True):
-            with ExprArena(capacity=32) as store:
-                if cow:
-                    store._enable_cow_mode()
-                h_arg = store.import_expr(NAT_ZERO)
-                # 1. import_const_subst_buf: RC vs plain
-                decl = Name.simple("D").axiom(type=PROP)
-                const = decl.const()
-                mark = store._spine_top
-                store.ensure_spine_room(1)
-                store._spine_buf[mark] = _u32(h_arg)
-                store._spine_top = mark + 1
-                try:
-                    c_rc = store.import_const_subst_buf(const, decl, ast_rc, mark, 1)
-                    c_plain = store.import_const_subst_buf(const, decl, ast_plain, mark, 1)
-                finally:
-                    store.unapp_pop(mark)
-                assert c_rc == c_plain
-
-        # 3. Exercise _CowPCache ways 0..3 + overflow (_get_slow, _put_slow, _ovf_put/get)
-        cache = _CowPCache()
-        try:
-            # First verify way-0 overwrite while way-1 is still empty does not duplicate
-            n0 = App(PROP, PROP)
-            cache.put(n0, 5, 5, 11)
-            cache.put(n0, 5, 5, 22)
-            assert cache.get(n0, 5, 5) == 22
-            # 6 distinct App instances with the same content hash collide into one set!
-            nodes = [App(PROP, PROP) for _ in range(6)]
-            gen = 10
-            for idx, node in enumerate(nodes):
-                cache.put(node, gen, gen, idx + 1)
-            for idx, node in enumerate(nodes):
-                assert cache.get(node, gen, gen) == idx + 1
-            # Overwrite way 0, way 1, and way 2; verify update preserves overflow bit
-            cache.put(nodes[0], gen, gen, 100)
-            cache.put(nodes[1], gen, gen, 150)
-            cache.put(nodes[2], gen, gen, 200)
-            assert cache.get(nodes[0], gen, gen) == 100
-            assert cache.get(nodes[1], gen, gen) == 150
-            assert cache.get(nodes[2], gen, gen) == 200
-            assert cache.get(nodes[5], gen, gen) == 6
-            assert cache.get(App(PROP, PROP), gen, gen) == 0
-            # Floor advance invalidates without clearing
-            assert cache.get(nodes[0], gen + 1, gen + 1) == 0
-            cache.clear()
-            assert cache.ovf is None
-        finally:
-            cache.free()
+        with ExprArena(capacity=32) as store:
+            h_arg = store.import_expr(NAT_ZERO)
+            # 1. import_const_subst_buf: RC vs plain
+            decl = Name.simple("D").axiom(type=PROP)
+            const = decl.const()
+            mark = store._spine_top
+            store.ensure_spine_room(1)
+            store._spine_buf[mark] = _u32(h_arg)
+            store._spine_top = mark + 1
+            try:
+                c_rc = store.import_const_subst_buf(const, decl, ast_rc, mark, 1)
+                c_plain = store.import_const_subst_buf(const, decl, ast_plain, mark, 1)
+            finally:
+                store.unapp_pop(mark)
+            assert c_rc == c_plain
 
     def test_store_reset_shrinks_oversized_tables(self):
         from rpylean._kernel._ll import _ARENA_KEEP_CAP, _WARM_MAX_LEAVES
@@ -2749,16 +2712,6 @@ class TestKernelCheckerLifecycle(object):
         assert c2.env is None
         assert c2.allowed_levels is None
 
-        # Switching cow_mode on a clean spare checker resets under the new mode
-        gen_before_cow = c2.arena._arena_gen
-        env2.cow_mode = True
-        with env2.checker(d2) as c3:
-            assert c3 is c2
-            assert c3.arena._cow_mode is True
-            assert c3.arena._cow_p is not None
-            assert c3.arena._arena_gen != gen_before_cow
-            assert c3.arena.cached_id(PROP) == c3.h_prop
-
     def test_nested_checker_overflow_frees_raw_memory(self):
         from rpylean.environment import Environment
         from rpylean._kernel._checker import _SPARE
@@ -2782,21 +2735,26 @@ class TestKernelCheckerLifecycle(object):
         outer.free()
         assert outer._freed is True
 
-    def test_standalone_arena_and_cow_mode_toggle(self):
-        from rpylean.objects import App
+    def test_standalone_arena_leaf_caches(self):
+        from rpython.rlib.rbigint import rbigint
+        from rpylean.objects import App, LEVEL_ONE, LitNat, LitStr
 
-        with ExprArena(capacity=64, cow_mode=False) as arena:
-            assert arena._cow_mode is False
-            assert arena._cow_p is None
+        with ExprArena(capacity=64) as arena:
             h1 = arena.import_expr(App(PROP, PROP))
             assert syntactic_eq(arena.export_expr(h1), App(PROP, PROP))
-            arena.set_cow_mode(True)
-            assert arena._cow_mode is True
-            assert arena._cow_p is not None
             h2 = arena.import_expr(App(PROP, PROP))
             assert h2 == h1
-            arena.set_cow_mode(False)
-            assert arena._cow_mode is False
+            # Direct arena leaf caches match leaf_for and survive repeated hits
+            hs = arena.sort_for(LEVEL_ONE)
+            assert hs == arena.leaf_for(LEVEL_ONE.sort())
+            assert hs == arena.sort_for(LEVEL_ONE)
+            hc = arena.const0_for(NAT.name)
+            assert hc == arena.leaf_for(NAT)
+            assert hc == arena.const0_for(NAT.name)
+            ln = LitNat(rbigint.fromint(42))
+            ls = LitStr("hi")
+            assert arena.lit_for(ln) == arena.leaf_for(ln)
+            assert arena.lit_for(ls) == arena.leaf_for(ls)
 
     def test_scalar_vm_lazy_init_and_boundary_methods(self):
         from rpylean._scalar._vm import ScalarVM
@@ -2896,58 +2854,57 @@ class TestKernelCheckerLifecycle(object):
         decl_poly = Name.simple("DPoly").axiom(levels=[u], type=pat_poly)
         const_poly = decl_poly.const([LEVEL_ONE])
 
-        for cow in (False, True):
-            with ExprArena(capacity=64, cow_mode=cow) as arena:
-                h_a = arena.import_expr(Name.simple("va").const())
-                h_b = arena.import_expr(Name.simple("vb").const())
-                # Pre-warm c_closed in arena cache so inline closed-arg cache hits fire.
-                h_c = arena.import_expr(c_closed)
-                assert h_c != 0
+        with ExprArena(capacity=64) as arena:
+            h_a = arena.import_expr(Name.simple("va").const())
+            h_b = arena.import_expr(Name.simple("vb").const())
+            # Pre-warm c_closed in arena cache so inline closed-arg cache hits fire.
+            h_c = arena.import_expr(c_closed)
+            assert h_c != 0
 
-                mark = arena._spine_top
-                arena.ensure_spine_room(4)
-                arena._spine_buf[mark] = _u32(h_a)
-                arena._spine_buf[mark + 1] = _u32(h_b)
-                arena._spine_buf[mark + 2] = _u32(h_a)
+            mark = arena._spine_top
+            arena.ensure_spine_room(4)
+            arena._spine_buf[mark] = _u32(h_a)
+            arena._spine_buf[mark + 1] = _u32(h_b)
+            arena._spine_buf[mark + 2] = _u32(h_a)
+            arena._spine_buf[mark + 3] = _u32(h_b)
+            arena._spine_top = mark + 4
+            try:
+                # 1. inst_eq_buf & inst_eq_inst_buf (mono, match + mismatch)
+                h_pat_mono = arena.import_expr(pat_mono)
+                h_inst_mono = arena.instantiate_multi_buf(h_pat_mono, mark, 2, 0)
+                assert arena.inst_eq_buf(h_pat_mono, mark, 2, h_inst_mono)
+                assert not arena.inst_eq_buf(h_pat_mono, mark, 2, h_c)
+                assert arena.inst_eq_inst_buf(h_pat_mono, mark, 2, h_pat_mono, mark + 2, 2)
+                assert arena._pe_params is None
+                assert arena._pe_clevels is None
+
+                # 2. import_const_subst_buf (poly, d0 + depth>0) vs import_const_expr + instantiate_multi_buf
+                h_poly_raw = arena.import_const_expr(const_poly, decl_poly, pat_poly)
+                h_poly_ref = arena.instantiate_multi_buf(h_poly_raw, mark, 2, 0)
+                h_poly_cs = arena.import_const_subst_buf(const_poly, decl_poly, pat_poly, mark, 2)
+                assert h_poly_cs == h_poly_ref
+                assert arena.inst_eq_buf(h_poly_raw, mark, 2, h_poly_ref)
+                assert not arena.inst_eq_buf(h_poly_raw, mark, 2, h_c)
+
+                # 4. instantiate_multi_buf at depth > 0 with both closed and open substitutes
+                #    (compare against independent instantiate_multi_rev walker)
+                h_open_sub = arena.cons_app(arena.import_expr(f_mono), arena.bvar(0))
+                arena._spine_buf[mark + 2] = _u32(h_open_sub)
                 arena._spine_buf[mark + 3] = _u32(h_b)
-                arena._spine_top = mark + 4
-                try:
-                    # 1. inst_eq_buf & inst_eq_inst_buf (mono, match + mismatch)
-                    h_pat_mono = arena.import_expr(pat_mono)
-                    h_inst_mono = arena.instantiate_multi_buf(h_pat_mono, mark, 2, 0)
-                    assert arena.inst_eq_buf(h_pat_mono, mark, 2, h_inst_mono)
-                    assert not arena.inst_eq_buf(h_pat_mono, mark, 2, h_c)
-                    assert arena.inst_eq_inst_buf(h_pat_mono, mark, 2, h_pat_mono, mark + 2, 2)
-                    assert arena._pe_params is None
-                    assert arena._pe_clevels is None
-
-                    # 2. import_const_subst_buf (poly, d0 + depth>0) vs import_const_expr + instantiate_multi_buf
-                    h_poly_raw = arena.import_const_expr(const_poly, decl_poly, pat_poly)
-                    h_poly_ref = arena.instantiate_multi_buf(h_poly_raw, mark, 2, 0)
-                    h_poly_cs = arena.import_const_subst_buf(const_poly, decl_poly, pat_poly, mark, 2)
-                    assert h_poly_cs == h_poly_ref
-                    assert arena.inst_eq_buf(h_poly_raw, mark, 2, h_poly_ref)
-                    assert not arena.inst_eq_buf(h_poly_raw, mark, 2, h_c)
-
-                    # 4. instantiate_multi_buf at depth > 0 with both closed and open substitutes
-                    #    (compare against independent instantiate_multi_rev walker)
-                    h_open_sub = arena.cons_app(arena.import_expr(f_mono), arena.bvar(0))
-                    arena._spine_buf[mark + 2] = _u32(h_open_sub)
-                    arena._spine_buf[mark + 3] = _u32(h_b)
-                    # Closed subs at depth=1 (_inst_multi_buf_closed)
-                    h_closed_d1 = arena.instantiate_multi_buf(h_pat_mono, mark, 2, 1)
-                    h_closed_d1_ref = arena.instantiate_multi_rev(h_pat_mono, [h_b, h_a], 2, 1)
-                    assert h_closed_d1 == h_closed_d1_ref
-                    # Open subs at depth=1 (_inst_multi_buf_oneshot, exercises shift)
-                    h_open_d1 = arena.instantiate_multi_buf(h_pat_mono, mark + 2, 2, 1)
-                    h_open_d1_ref = arena.instantiate_multi_rev(h_pat_mono, [h_b, h_open_sub], 2, 1)
-                    assert h_open_d1 == h_open_d1_ref
-                    # Open subs at depth=0 with nested Lambda/Let (d0 -> oneshot transition)
-                    h_open_d0 = arena.instantiate_multi_buf(h_pat_mono, mark + 2, 2, 0)
-                    h_open_d0_ref = arena.instantiate_multi_rev(h_pat_mono, [h_b, h_open_sub], 2, 0)
-                    assert h_open_d0 == h_open_d0_ref
-                finally:
-                    arena.unapp_pop(mark)
+                # Closed subs at depth=1 (_inst_multi_buf_closed)
+                h_closed_d1 = arena.instantiate_multi_buf(h_pat_mono, mark, 2, 1)
+                h_closed_d1_ref = arena.instantiate_multi_rev(h_pat_mono, [h_b, h_a], 2, 1)
+                assert h_closed_d1 == h_closed_d1_ref
+                # Open subs at depth=1 (_inst_multi_buf_oneshot, exercises shift)
+                h_open_d1 = arena.instantiate_multi_buf(h_pat_mono, mark + 2, 2, 1)
+                h_open_d1_ref = arena.instantiate_multi_rev(h_pat_mono, [h_b, h_open_sub], 2, 1)
+                assert h_open_d1 == h_open_d1_ref
+                # Open subs at depth=0 with nested Lambda/Let (d0 -> oneshot transition)
+                h_open_d0 = arena.instantiate_multi_buf(h_pat_mono, mark + 2, 2, 0)
+                h_open_d0_ref = arena.instantiate_multi_rev(h_pat_mono, [h_b, h_open_sub], 2, 0)
+                assert h_open_d0 == h_open_d0_ref
+            finally:
+                arena.unapp_pop(mark)
 
     def test_cons_general_miss_leaf_and_rehash_and_const_levels_many(self):
         from rpylean.objects import LEVEL_ONE, LEVEL_ZERO, LevelParam
@@ -2980,9 +2937,8 @@ class TestKernelCheckerLifecycle(object):
             decl = Name.simple("D%d" % k).axiom(levels=us[:k], type=c_ast)
             inst_c = decl.const(ls[:k])
             expected_ast = Name.simple("Poly%d" % k).const(ls[:k])
-            for cow in (False, True):
-                with ExprArena(capacity=32, cow_mode=cow) as arena:
-                    h = arena.import_const_expr(inst_c, decl, c_ast)
-                    assert syntactic_eq(arena.export_expr(h), expected_ast)
-                    # Second call hits lgen cache
-                    assert arena.import_const_expr(inst_c, decl, c_ast) == h
+            with ExprArena(capacity=32) as arena:
+                h = arena.import_const_expr(inst_c, decl, c_ast)
+                assert syntactic_eq(arena.export_expr(h), expected_ast)
+                # Second call hits lgen cache
+                assert arena.import_const_expr(inst_c, decl, c_ast) == h

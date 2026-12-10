@@ -26,6 +26,8 @@ from rpylean.objects import (
     Const,
     FVar,
     LitNat,
+    LitStr,
+    Sort,
     name_dict,
 )
 
@@ -54,7 +56,6 @@ from rpylean._kernel._ll import (
     _APP_PACK_LIMIT,
     _APP_SLOT_MASK,
     _BVAR_ARR_LEN,
-    _CowPCache,
     _HEAVY_ENC,
     _I32_ARRAY,
     _INFO_MASK,
@@ -110,6 +111,14 @@ from rpylean._kernel._subst import (
 )
 
 
+_SORT_CACHE_SIZE = 128
+_SORT_CACHE_MASK = _SORT_CACHE_SIZE - 1
+_C0_CACHE_SIZE = 2048
+_C0_CACHE_MASK = _C0_CACHE_SIZE - 1
+_LIT_CACHE_SIZE = 64
+_LIT_CACHE_MASK = _LIT_CACHE_SIZE - 1
+
+
 @always_inline
 def _spread_app(k):
     """Single-multiply hash for 42-bit packed `(fn << 21) | arg` keys."""
@@ -137,6 +146,7 @@ class ExprArena(object):
         'nleaves', 'leaf_cap',
         'infos', 'ninfos', 'names', 'nnames', '_name_ids', '_proj_overflow',
         '_bvar_arr', '_bvar_max', '_bvar_leaves', '_fvar_uid', '_content_head',
+        '_sort_lvl', '_sort_val', '_c0_name', '_c0_val', '_lit_obj', '_lit_val',
         '_arena_gen', '_freed', 'initial_cap',
         # Substitution & binder shifting (_SubstMixin)
         '_subst_stack', '_subst_cap', '_subst_top',
@@ -155,7 +165,7 @@ class ExprArena(object):
         '_lgen2_p0', '_lgen2_p1', '_lgen2_l0', '_lgen2_l1', '_lgen2_g', '_lgen2_dirty',
         '_lgenN_p', '_lgenN_l', '_lgenN_g', '_lgenN_dirty',
         'rec_node', '_rec_node_dirty', 'nodes', 'record_nodes',
-        '_cow_mode', '_cow_p',
+        '_expr_cache',
         # Direct FlatDAG import caches & spine (_ImportDagMixin)
         '_dag_p', '_dag_t',
         '_dag_spine', '_dag_spine_cap', '_dag_spine_len',
@@ -166,7 +176,7 @@ class ExprArena(object):
     import_from_mixin(_ImportMixin)
     import_from_mixin(_ImportDagMixin)
 
-    def __init__(self, capacity=1 << 14, cow_mode=False):
+    def __init__(self, capacity=1 << 14):
         cap = 1
         while cap < capacity:
             cap <<= 1
@@ -292,32 +302,24 @@ class ExprArena(object):
         self._proj_overflow = []
         self._bvar_leaves = {}
         self.nodes = []
-        self._cow_mode = False
-        self._cow_p = None
+        self._expr_cache = None
+        sort_lvl = [None] * _SORT_CACHE_SIZE
+        make_sure_not_resized(sort_lvl)
+        self._sort_lvl = sort_lvl
+        self._sort_val = _alloc_words(_SORT_CACHE_SIZE)
+        c0_name = [None] * _C0_CACHE_SIZE
+        make_sure_not_resized(c0_name)
+        self._c0_name = c0_name
+        self._c0_val = _alloc_words(_C0_CACHE_SIZE)
+        lit_obj = [None] * _LIT_CACHE_SIZE
+        make_sure_not_resized(lit_obj)
+        self._lit_obj = lit_obj
+        self._lit_val = _alloc_words(_LIT_CACHE_SIZE)
         self._dag_p = lltype.nullptr(_SIGNED_ARRAY)
         self._dag_t = lltype.nullptr(_SIGNED_ARRAY)
         self._dag_spine = lltype.nullptr(_U32_ARRAY)
         self._dag_spine_cap = 0
         self._dag_spine_len = 0
-        if cow_mode:
-            self._enable_cow_mode()
-
-    def set_cow_mode(self, enabled):
-        if enabled:
-            self._enable_cow_mode()
-        else:
-            self._cow_mode = False
-
-    @dont_inline
-    def _enable_cow_mode(self):
-        self._cow_mode = True
-        if self._cow_p is None:
-            self._cow_p = _CowPCache()
-
-    @dont_inline
-    def _clear_cow_caches(self):
-        if self._cow_p is not None:
-            self._cow_p.clear()
 
     def _alloc_records(self, cap):
         self.cap = cap
@@ -578,8 +580,8 @@ class ExprArena(object):
         self._bind_memo.clear()
         self._multi_memo.clear()
         self._call_memo.clear()
-        if self._cow_p is not None:
-            self._clear_cow_caches()
+        if self._expr_cache is not None:
+            self._expr_cache.clear()
         self._forget()
 
     def _clear_app_table(self, n):
@@ -653,8 +655,9 @@ class ExprArena(object):
         self._bind_memo.free()
         self._multi_memo.free()
         self._call_memo.free()
-        if self._cow_p is not None:
-            self._cow_p.free()
+        _free_words(self._sort_val)
+        _free_words(self._c0_val)
+        _free_words(self._lit_val)
         if self._dag_p:
             _free_words(self._dag_p)
             self._dag_p = lltype.nullptr(_SIGNED_ARRAY)
@@ -1428,28 +1431,10 @@ class ExprArena(object):
                 return h
         return self._bvar_leaf_slow(e)
 
-    @dont_inline
-    def _cached_id_cow(self, e):
-        gen = self._arena_gen
-        cow_p = self._cow_p
-        assert cow_p is not None
-        return cow_p.get(e, gen, gen)
-
-    def cached_id(self, e):
-        """Return the cached handle for ``e`` at `_arena_gen`, or 0."""
-        if self._cow_mode:
-            return self._cached_id_cow(e)
-        c = e._cache
-        if (c >> 32) == self._arena_gen:
-            return c & _TABLE_SLOT_MASK
-        return 0
-
     @always_inline
     def has_fvar_leaf(self, fvar):
         """Whether the free variable ``fvar`` already has a leaf."""
         assert isinstance(fvar, FVar)
-        if not self._cow_mode and (fvar._cache >> 32) == self._arena_gen:
-            return True
         return self._fvar_uid.get(fvar._uid, 0) != 0
 
     def _new_fvar_leaf(self, fvar):
@@ -1457,9 +1442,6 @@ class ExprArena(object):
         assert isinstance(fvar, FVar)
         h = self._new_leaf(fvar)
         self._fvar_uid.set(fvar._uid, h)
-        gen = self._arena_gen
-        if gen > 0 and not self._cow_mode:
-            fvar._cache = (gen << 32) | h
         return h
 
     def _new_anon_fvar_leaf(self):
@@ -1476,6 +1458,96 @@ class ExprArena(object):
         self.nleaves = j + 1
         return leaf_id(j)
 
+    @dont_inline
+    def _sort_leaf_miss(self, nl):
+        h31 = ((nl.hash() * 1000003) ^ 0x5071) & 0x7FFFFFFF
+        key = h31 if h31 != 0 else 1
+        head = self._content_head.get(key, 0)
+        cur = head
+        while cur != 0:
+            j = leaf_index(cur)
+            le = self.leaves[j]
+            if isinstance(le, Sort) and le.level is nl:
+                idx = nl.hash() & _SORT_CACHE_MASK
+                self._sort_lvl[idx] = nl
+                self._sort_val[idx] = (self._arena_gen << 32) | cur
+                return cur
+            cur = _s32(self.leaf_next[j])
+        h = self._new_leaf(nl.sort())
+        self.leaf_next[leaf_index(h)] = _u32(head)
+        self._content_head.set(key, h)
+        idx = nl.hash() & _SORT_CACHE_MASK
+        self._sort_lvl[idx] = nl
+        self._sort_val[idx] = (self._arena_gen << 32) | h
+        return h
+
+    @always_inline
+    def sort_for(self, lvl):
+        """Canonical leaf handle for `Sort(lvl)`, cached in an arena-local
+        direct-mapped table without mutating `Expr`."""
+        nl = lvl._normal
+        if nl is None:
+            nl = lvl.normalize()
+        idx = nl.hash() & _SORT_CACHE_MASK
+        if self._sort_lvl[idx] is nl:
+            v = self._sort_val[idx]
+            if (v >> 32) == self._arena_gen:
+                return v & _TABLE_SLOT_MASK
+        return self._sort_leaf_miss(nl)
+
+    @dont_inline
+    def _const_leaf0_miss(self, name):
+        h31 = ((name.hash() * 1000003) ^ 0xC057) & 0x7FFFFFFF
+        key = h31 if h31 != 0 else 1
+        head = self._content_head.get(key, 0)
+        cur = head
+        while cur != 0:
+            j = leaf_index(cur)
+            le = self.leaves[j]
+            if isinstance(le, Const) and le.name is name and len(le.levels) == 0:
+                idx = name.hash() & _C0_CACHE_MASK
+                self._c0_name[idx] = name
+                self._c0_val[idx] = (self._arena_gen << 32) | cur
+                return cur
+            cur = _s32(self.leaf_next[j])
+        h = self._new_leaf(name.const_empty())
+        self.leaf_next[leaf_index(h)] = _u32(head)
+        self._content_head.set(key, h)
+        idx = name.hash() & _C0_CACHE_MASK
+        self._c0_name[idx] = name
+        self._c0_val[idx] = (self._arena_gen << 32) | h
+        return h
+
+    @always_inline
+    def const0_for(self, name):
+        """Canonical leaf handle for `Const(name, [])`, cached in an
+        arena-local direct-mapped table without mutating `Expr`."""
+        idx = name.hash() & _C0_CACHE_MASK
+        if self._c0_name[idx] is name:
+            v = self._c0_val[idx]
+            if (v >> 32) == self._arena_gen:
+                return v & _TABLE_SLOT_MASK
+        return self._const_leaf0_miss(name)
+
+    @dont_inline
+    def _lit_leaf_miss(self, lit):
+        h = self._leaf_for_miss(lit)
+        idx = lit.hash() & _LIT_CACHE_MASK
+        self._lit_obj[idx] = lit
+        self._lit_val[idx] = (self._arena_gen << 32) | h
+        return h
+
+    @always_inline
+    def lit_for(self, lit):
+        """Canonical leaf handle for a `LitNat` or `LitStr`, cached in an
+        arena-local direct-mapped table."""
+        idx = lit.hash() & _LIT_CACHE_MASK
+        if self._lit_obj[idx] is lit:
+            v = self._lit_val[idx]
+            if (v >> 32) == self._arena_gen:
+                return v & _TABLE_SLOT_MASK
+        return self._lit_leaf_miss(lit)
+
     def leaf_for(self, e):
         """
         The canonical leaf handle for the leaf ``e``: bound
@@ -1484,10 +1556,12 @@ class ExprArena(object):
         """
         if isinstance(e, BVar):
             return self._bvar_leaf_fast(e)
-        gen = self._arena_gen
-        c = e._cache
-        if (c >> 32) == gen:
-            return c & _TABLE_SLOT_MASK
+        if isinstance(e, Const) and len(e.levels) == 0:
+            return self.const0_for(e.name)
+        if isinstance(e, Sort):
+            return self.sort_for(e.level)
+        if isinstance(e, LitNat) or isinstance(e, LitStr):
+            return self.lit_for(e)
         return self._leaf_for_miss(e)
 
     @dont_inline

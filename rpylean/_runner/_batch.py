@@ -264,7 +264,7 @@ class ParallelRunner(BaseRunner):
     _attrs_ = [
         'jobs', 'min_fork_decls', 'print_mode', '_batch', '_batch_size',
         '_max_batch_size', '_batch_start_live', '_inflight', '_inflight_batch',
-        '_gc_paused', '_gc_next_collect', '_prev_cow_state',
+        '_gc_paused', '_gc_next_collect',
         '_preparsed_single_wave',
     ]
 
@@ -294,7 +294,6 @@ class ParallelRunner(BaseRunner):
         self._inflight_batch = None
         self._gc_paused = False
         self._gc_next_collect = GC_INITIAL_COLLECT_THRESHOLD
-        self._prev_cow_state = -1
         self._preparsed_single_wave = False
 
     def set_preparsed_batching(self):
@@ -391,11 +390,6 @@ class ParallelRunner(BaseRunner):
             return self._finish_inflight()
         return False
 
-    def _restore_cow(self):
-        if self._prev_cow_state >= 0:
-            self.env.restore_cow_mode(self._prev_cow_state)
-            self._prev_cow_state = -1
-
     def finish(self):
         try:
             if self._inflight is not None:
@@ -409,7 +403,6 @@ class ParallelRunner(BaseRunner):
             return False
         finally:
             self._resume_parent_gc()
-            self._restore_cow()
 
     def _resume_parent_gc(self):
         if self._gc_paused:
@@ -425,7 +418,6 @@ class ParallelRunner(BaseRunner):
             self._batch = []
         finally:
             self._resume_parent_gc()
-            self._restore_cow()
 
     def _start_batch(self, is_final=False):
         batch = self._batch
@@ -446,8 +438,6 @@ class ParallelRunner(BaseRunner):
             or not dag.compacting
         )
         if will_fork:
-            if self._prev_cow_state < 0:
-                self._prev_cow_state = self.env.set_cow_mode(True)
             self.env.prewarm_batch(batch)
         # Pause incremental major GC in the parent while forked children share
         # COW pages (minor nursery collections remain active), avoiding

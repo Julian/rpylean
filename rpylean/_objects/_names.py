@@ -185,20 +185,6 @@ def _mix2(a, b):
     return ((a * 1000003) ^ b) & _HASH_MASK
 
 
-
-class _CowFlag(object):
-    """Process-wide toggle disabling intrusive `Expr._cache` writes during
-    multi-process fork checking so workers never dirty shared parent pages."""
-
-    _attrs_ = ['enabled']
-
-    def __init__(self):
-        self.enabled = False
-
-
-_COW_FLAG = _CowFlag()
-
-
 def syntactic_eq(expr1, expr2):
     """
     Check if two expressions are syntactically equal.

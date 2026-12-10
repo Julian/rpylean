@@ -1260,7 +1260,6 @@ class TestShortOptionsAndJobs(object):
             stream.close()
         assert runner.failures == 0, stderrw.getvalue()
         assert runner.n_checked == 7
-        assert not env.cow_mode
         for tname in ["T1", "T2", "T3", "T4"]:
             wk = env.declarations[Name.simple(tname)].kind
             assert isinstance(wk, Theorem)
@@ -1300,54 +1299,3 @@ class TestShortOptionsAndJobs(object):
         )
         assert "already declared" not in err_mf1
         assert "already declared" not in err_mf4
-
-    def test_cow_mode_never_mutates_expr_cache(self):
-        from rpylean.objects import App, BVar
-        from rpylean.kernel import reset_spare
-
-        reset_spare()
-        u = Name.simple("u")
-        sort_u = u.level().sort()
-        # Polymorphic identity: id.{u} : (A : Sort u) -> (a : A) -> A := fun A a => a
-        id_name = Name.simple("id")
-        A_fv = Name.simple("A").binder(type=sort_u).fvar()
-        a_fv = Name.simple("a").binder(type=A_fv).fvar()
-        id_type = forall(A_fv, a_fv)(A_fv)
-        id_val = fun(A_fv, a_fv)(a_fv)
-        id_decl = id_name.definition(
-            levels=[u], type=id_type, value=id_val, hint=HINT_ABBREV,
-        )
-        # Consumer with shared DAG subterms, let, and polymorphic constant app
-        id_prop = id_name.const([LEVEL_ONE])
-        shared = id_prop.app(PROP)
-        body = Name.simple("z").let(
-            type=arrow(PROP, PROP),
-            value=shared,
-            body=App(BVar(0), App(shared, BVar(1))),
-        )
-        use_type = arrow(PROP, PROP)
-        use_val = fun(Name.simple("p").binder(type=PROP))(body)
-        use_decl = Name.simple("use").definition(
-            type=use_type, value=use_val, hint=HINT_ABBREV,
-        )
-        env = Environment.having([id_decl, use_decl])
-        prev_cow = env.set_cow_mode(True)
-        try:
-            # Ensure every Expr starts with _cache == 0
-            all_exprs = [
-                sort_u, id_type, id_type.body, id_val, id_val.body,
-                id_prop, PROP, shared, body, body.type, body.body,
-                use_type, use_val,
-            ]
-            for e in all_exprs:
-                e._cache = 0
-
-            res1 = env.type_check_one(id_decl)
-            res2 = env.type_check_one(use_decl)
-            assert res1.error is None
-            assert res2.error is None
-            for e in all_exprs:
-                assert e._cache == 0, "cow_mode wrote _cache on %r" % (e,)
-        finally:
-            env.restore_cow_mode(prev_cow)
-            reset_spare()
