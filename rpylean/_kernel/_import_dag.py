@@ -60,7 +60,7 @@ def _import_dag_closed_child(self, dag, nodes, nid, nhdr, sgen, save_top):
         self._dag_spine_len = save_top
     if (nhdr & DAG_TAG_MASK) != DAG_APP:
         return self._import_dag_non_app(dag, nid, nhdr, sgen)
-    return self._import_dag_rec(dag, nid, sgen)
+    return self._import_dag_app(dag, nid, nhdr, sgen)
 
 
 @always_inline
@@ -75,7 +75,7 @@ def _import_dag_lvl_child(self, dag, nodes, nid, nhdr, params, clevels, lgen, sa
         return self._import_dag_with_levels_non_app(
             dag, nid, nhdr, params, clevels, lgen,
         )
-    return self._import_dag_with_levels(dag, nid, params, clevels, lgen)
+    return self._import_dag_with_levels_app(dag, nid, nhdr, params, clevels, lgen)
 
 
 class _ImportDagMixin(object):
@@ -238,16 +238,9 @@ class _ImportDagMixin(object):
             self._dag_p_put(eidx, sgen, h)
         return h
 
-    def _import_dag_rec(self, dag, eidx, sgen):
+    def _import_dag_app(self, dag, eidx, hdr, sgen):
         nodes = dag.nodes
         ebase = eidx * 3
-        hdr = _s32(nodes[ebase])
-        if (hdr & DAG_SHARED_BIT) != 0:
-            h = self._dag_p_get(eidx, sgen)
-            if h != 0:
-                return h
-        if (hdr & DAG_TAG_MASK) != DAG_APP:
-            return self._import_dag_non_app(dag, eidx, hdr, sgen)
         fn_id = _s32(nodes[ebase + 1])
         fbase = fn_id * 3
         fn_hdr = _s32(nodes[fbase])
@@ -312,6 +305,16 @@ class _ImportDagMixin(object):
         if (hdr & DAG_SHARED_BIT) != 0:
             self._dag_p_put(eidx, sgen, head)
         return head
+
+    def _import_dag_rec(self, dag, eidx, sgen):
+        hdr = _s32(dag.nodes[eidx * 3])
+        if (hdr & DAG_SHARED_BIT) != 0:
+            h = self._dag_p_get(eidx, sgen)
+            if h != 0:
+                return h
+        if (hdr & DAG_TAG_MASK) != DAG_APP:
+            return self._import_dag_non_app(dag, eidx, hdr, sgen)
+        return self._import_dag_app(dag, eidx, hdr, sgen)
 
     def import_dag(self, dag, eidx):
         """Import closed `FlatDAG` node ``eidx`` directly into this arena."""
@@ -404,21 +407,10 @@ class _ImportDagMixin(object):
             self._dag_p_put(eidx, lgen, h)
         return h
 
-    def _import_dag_with_levels(self, dag, eidx, params, clevels, lgen):
+    def _import_dag_with_levels_app(self, dag, eidx, hdr, params, clevels, lgen):
         nodes = dag.nodes
         ebase = eidx * 3
-        hdr = _s32(nodes[ebase])
         sgen = self._arena_gen
-        if (hdr & DAG_LP_BIT) == 0:
-            return self._import_dag_rec(dag, eidx, sgen)
-        if (hdr & DAG_SHARED_BIT) != 0:
-            h = self._dag_p_get(eidx, lgen)
-            if h != 0:
-                return h
-        if (hdr & DAG_TAG_MASK) != DAG_APP:
-            return self._import_dag_with_levels_non_app(
-                dag, eidx, hdr, params, clevels, lgen,
-            )
         fn_id = _s32(nodes[ebase + 1])
         fbase = fn_id * 3
         fn_hdr = _s32(nodes[fbase])
@@ -501,6 +493,20 @@ class _ImportDagMixin(object):
         if (hdr & DAG_SHARED_BIT) != 0:
             self._dag_p_put(eidx, lgen, head)
         return head
+
+    def _import_dag_with_levels(self, dag, eidx, params, clevels, lgen):
+        hdr = _s32(dag.nodes[eidx * 3])
+        if (hdr & DAG_LP_BIT) == 0:
+            return self._import_dag_rec(dag, eidx, self._arena_gen)
+        if (hdr & DAG_SHARED_BIT) != 0:
+            h = self._dag_p_get(eidx, lgen)
+            if h != 0:
+                return h
+        if (hdr & DAG_TAG_MASK) != DAG_APP:
+            return self._import_dag_with_levels_non_app(
+                dag, eidx, hdr, params, clevels, lgen,
+            )
+        return self._import_dag_with_levels_app(dag, eidx, hdr, params, clevels, lgen)
 
     def import_const_dag(self, const, decl, dag, root_id):
         """Import ``root_id`` from `FlatDAG`, substituting ``decl.levels`` ->
@@ -702,23 +708,10 @@ def _install_import_dag_subst(arena_cls):
                 self._dag_t_put(eidx, dgen, h)
             return h
 
-        def _rec(self, dag, eidx, depth, dgen, lgen):
+        def _app(self, dag, eidx, hdr, depth, dgen, lgen):
             nodes = dag.nodes
             sgen = self._arena_gen
             ebase = eidx * 3
-            hdr = _s32(nodes[ebase])
-            if (hdr >> DAG_LBR_SHIFT) <= depth:
-                if not is_fvars and lgen != 0 and (hdr & DAG_LP_BIT) != 0:
-                    return self._import_dag_with_levels(
-                        dag, eidx, self._cs_params, self._cs_clevels, lgen,
-                    )
-                return self._import_dag_rec(dag, eidx, sgen)
-            if dgen > 0 and (hdr & DAG_SHARED_BIT) != 0:
-                th = self._dag_t_get(eidx, dgen)
-                if th != 0:
-                    return th
-            if (hdr & DAG_TAG_MASK) != DAG_APP:
-                return _non_app(self, dag, eidx, hdr, depth, dgen, lgen)
             fn_id = _s32(nodes[ebase + 1])
             fbase = fn_id * 3
             fn_hdr = _s32(nodes[fbase])
@@ -793,8 +786,8 @@ def _install_import_dag_subst(arena_cls):
                                         self, dag, arg_id, arghdr, depth, dgen, lgen,
                                     )
                                 else:
-                                    arg_h = _rec(
-                                        self, dag, arg_id, depth, dgen, lgen,
+                                    arg_h = _app(
+                                        self, dag, arg_id, arghdr, depth, dgen, lgen,
                                     )
                         head = self._cons_app_fast(head, arg_h)
                         if dgen > 0 and (_s32(nodes[app_base]) & DAG_SHARED_BIT) != 0:
@@ -820,14 +813,31 @@ def _install_import_dag_subst(arena_cls):
                     if (arghdr & DAG_TAG_MASK) != DAG_APP:
                         arg_h = _non_app(self, dag, arg_id, arghdr, depth, dgen, lgen)
                     else:
-                        arg_h = _rec(self, dag, arg_id, depth, dgen, lgen)
+                        arg_h = _app(self, dag, arg_id, arghdr, depth, dgen, lgen)
             head = self._cons_app_fast(fn_h, arg_h)
             if dgen > 0 and (hdr & DAG_SHARED_BIT) != 0:
                 self._dag_t_put(eidx, dgen, head)
             return head
 
+        def _rec(self, dag, eidx, depth, dgen, lgen):
+            hdr = _s32(dag.nodes[eidx * 3])
+            if (hdr >> DAG_LBR_SHIFT) <= depth:
+                if not is_fvars and lgen != 0 and (hdr & DAG_LP_BIT) != 0:
+                    return self._import_dag_with_levels(
+                        dag, eidx, self._cs_params, self._cs_clevels, lgen,
+                    )
+                return self._import_dag_rec(dag, eidx, self._arena_gen)
+            if dgen > 0 and (hdr & DAG_SHARED_BIT) != 0:
+                th = self._dag_t_get(eidx, dgen)
+                if th != 0:
+                    return th
+            if (hdr & DAG_TAG_MASK) != DAG_APP:
+                return _non_app(self, dag, eidx, hdr, depth, dgen, lgen)
+            return _app(self, dag, eidx, hdr, depth, dgen, lgen)
+
         tag = "fvars" if is_fvars else "const_subst"
         _non_app.__name__ = "_import_dag_%s_non_app" % tag
+        _app.__name__ = "_import_dag_%s_app" % tag
         _rec.__name__ = "_import_dag_%s_rec" % tag
         return _non_app, _rec
 
