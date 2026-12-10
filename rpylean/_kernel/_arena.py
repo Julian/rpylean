@@ -102,6 +102,8 @@ from rpylean._kernel._ll import (
 )
 from rpylean._kernel._leaves import (
     _C0_CACHE_SIZE,
+    _C1_CACHE_SIZE,
+    _C2_CACHE_SIZE,
     _LIT_CACHE_SIZE,
     _SORT_CACHE_SIZE,
     _LeavesMixin,
@@ -145,7 +147,10 @@ class ExprArena(object):
         'nleaves', 'leaf_cap',
         'infos', 'ninfos', 'names', 'nnames', '_name_ids', '_proj_overflow',
         '_bvar_arr', '_bvar_max', '_bvar_leaves', '_fvar_uid', '_content_head',
-        '_sort_lvl', '_sort_val', '_c0_name', '_c0_val', '_lit_obj', '_lit_val',
+        '_sort_lvl', '_sort_val', '_c0_name', '_c0_val',
+        '_c1_name', '_c1_l0', '_c1_val',
+        '_c2_name', '_c2_l0', '_c2_l1', '_c2_val',
+        '_lit_obj', '_lit_val',
         '_arena_gen', '_freed', 'initial_cap',
         # Substitution & binder shifting (_SubstMixin)
         '_subst_stack', '_subst_cap', '_subst_top',
@@ -311,6 +316,23 @@ class ExprArena(object):
         make_sure_not_resized(c0_name)
         self._c0_name = c0_name
         self._c0_val = _alloc_words(_C0_CACHE_SIZE)
+        c1_name = [None] * _C1_CACHE_SIZE
+        c1_l0 = [None] * _C1_CACHE_SIZE
+        make_sure_not_resized(c1_name)
+        make_sure_not_resized(c1_l0)
+        self._c1_name = c1_name
+        self._c1_l0 = c1_l0
+        self._c1_val = _alloc_words(_C1_CACHE_SIZE)
+        c2_name = [None] * _C2_CACHE_SIZE
+        c2_l0 = [None] * _C2_CACHE_SIZE
+        c2_l1 = [None] * _C2_CACHE_SIZE
+        make_sure_not_resized(c2_name)
+        make_sure_not_resized(c2_l0)
+        make_sure_not_resized(c2_l1)
+        self._c2_name = c2_name
+        self._c2_l0 = c2_l0
+        self._c2_l1 = c2_l1
+        self._c2_val = _alloc_words(_C2_CACHE_SIZE)
         lit_obj = [None] * _LIT_CACHE_SIZE
         make_sure_not_resized(lit_obj)
         self._lit_obj = lit_obj
@@ -657,6 +679,8 @@ class ExprArena(object):
         self._call_memo.free()
         _free_words(self._sort_val)
         _free_words(self._c0_val)
+        _free_words(self._c1_val)
+        _free_words(self._c2_val)
         _free_words(self._lit_val)
         if self._dag_p:
             _free_words(self._dag_p)

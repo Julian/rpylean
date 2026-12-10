@@ -51,6 +51,10 @@ _SORT_CACHE_SIZE = 128
 _SORT_CACHE_MASK = _SORT_CACHE_SIZE - 1
 _C0_CACHE_SIZE = 2048
 _C0_CACHE_MASK = _C0_CACHE_SIZE - 1
+_C1_CACHE_SIZE = 1024
+_C1_CACHE_MASK = _C1_CACHE_SIZE - 1
+_C2_CACHE_SIZE = 512
+_C2_CACHE_MASK = _C2_CACHE_SIZE - 1
 _LIT_CACHE_SIZE = 64
 _LIT_CACHE_MASK = _LIT_CACHE_SIZE - 1
 
@@ -276,21 +280,20 @@ class _LeavesMixin(object):
         """
         if isinstance(e, BVar):
             return self._bvar_leaf_fast(e)
-        if isinstance(e, Const) and len(e.levels) == 0:
-            return self.const0_for(e.name)
+        if isinstance(e, Const):
+            lvls = e.levels
+            n = len(lvls)
+            if n == 0:
+                return self.const0_for(e.name)
+            if n == 1:
+                return self._const_leaf1(e.name, lvls[0])
+            if n == 2:
+                return self._const_leaf2(e.name, lvls[0], lvls[1])
         if isinstance(e, Sort):
             return self.sort_for(e.level)
         if isinstance(e, LitNat) or isinstance(e, LitStr):
             return self.lit_for(e)
         return self._leaf_for_miss(e)
-
-    @dont_inline
-    def _const_leaf1_miss(self, name, nl0):
-        return self.leaf_for(_mk_const1(name, nl0))
-
-    @dont_inline
-    def _const_leaf2_miss(self, name, nl0, nl1):
-        return self.leaf_for(_mk_const2(name, nl0, nl1))
 
     # ---- spines ----------------------------------------------------------
 
@@ -452,20 +455,51 @@ def _install_const_leaf_probes(arena_cls):
     _probe1 = _make_probe(1)
     _probe2 = _make_probe(2)
 
+    @dont_inline
+    def _const_leaf1_miss(self, name, nl0, idx):
+        cur = _probe1(self, name, nl0, nl0)
+        if cur == 0:
+            cur = self._leaf_for_miss(_mk_const1(name, nl0))
+        self._c1_name[idx] = name
+        self._c1_l0[idx] = nl0
+        self._c1_val[idx] = (self._arena_gen << 32) | cur
+        return cur
+
+    @dont_inline
+    def _const_leaf2_miss(self, name, nl0, nl1, idx):
+        cur = _probe2(self, name, nl0, nl1)
+        if cur == 0:
+            cur = self._leaf_for_miss(_mk_const2(name, nl0, nl1))
+        self._c2_name[idx] = name
+        self._c2_l0[idx] = nl0
+        self._c2_l1[idx] = nl1
+        self._c2_val[idx] = (self._arena_gen << 32) | cur
+        return cur
+
+    @always_inline
     def _const_leaf1(self, name, l0):
         nl0 = _norm_lvl(l0)
-        cur = _probe1(self, name, nl0, nl0)
-        if cur != 0:
-            return cur
-        return self._const_leaf1_miss(name, nl0)
+        idx = ((name.hash() * 1000003) ^ nl0.hash()) & _C1_CACHE_MASK
+        if self._c1_name[idx] is name and self._c1_l0[idx] is nl0:
+            v = self._c1_val[idx]
+            if (v >> 32) == self._arena_gen:
+                return v & _TABLE_SLOT_MASK
+        return self._const_leaf1_miss(name, nl0, idx)
 
+    @always_inline
     def _const_leaf2(self, name, l0, l1):
         nl0 = _norm_lvl(l0)
         nl1 = _norm_lvl(l1)
-        cur = _probe2(self, name, nl0, nl1)
-        if cur != 0:
-            return cur
-        return self._const_leaf2_miss(name, nl0, nl1)
+        idx = ((((name.hash() * 1000003) ^ nl0.hash()) * 1000003) ^ nl1.hash()) & _C2_CACHE_MASK
+        if (self._c2_name[idx] is name
+                and self._c2_l0[idx] is nl0
+                and self._c2_l1[idx] is nl1):
+            v = self._c2_val[idx]
+            if (v >> 32) == self._arena_gen:
+                return v & _TABLE_SLOT_MASK
+        return self._const_leaf2_miss(name, nl0, nl1, idx)
 
+    arena_cls._const_leaf1_miss = _const_leaf1_miss
+    arena_cls._const_leaf2_miss = _const_leaf2_miss
     arena_cls._const_leaf1 = _const_leaf1
     arena_cls._const_leaf2 = _const_leaf2
