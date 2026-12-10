@@ -71,7 +71,6 @@ from rpylean._objects._exprs import (  # noqa: F401
     LitStr,
     Proj,
     Sort,
-    expr_has_bvar_lt,
     expr_id_dict,
 )
 from rpylean._objects._nat import (  # noqa: F401
@@ -207,7 +206,6 @@ __all__ = [
     "Telescope",
     "Theorem",
     "arrow",
-    "expr_has_bvar_lt",
     "expr_id_dict",
     "forall",
     "forall_fvars",

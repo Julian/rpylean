@@ -1139,8 +1139,7 @@ class TestWaveB2PrettyFixes(object):
         assert "fun x ↦ x" in FORMAT_PLAIN(toks_l[sh_lam[0][0]:sh_lam[0][1]])
 
     def test_dag_bvar_and_shifted_eq_terminate(self):
-        from rpylean._display._pretty import _shifted_syntactic_eq
-        from rpylean.objects import expr_has_bvar_lt
+        from rpylean._display._pretty import _shifted_syntactic_eq, expr_has_bvar_lt
 
         e = BVar(1)
         for _ in range(50):

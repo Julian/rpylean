@@ -38,7 +38,6 @@ from rpylean.objects import (
     Let,
     Name,
     Proj,
-    expr_has_bvar_lt,
     name_dict,
     syntactic_eq,
 )
@@ -225,6 +224,76 @@ def name_with_levels_format(name, levels):
 def format_name(name):
     """A ``Format`` for ``name`` (displaying the user-facing prefix)."""
     return _format.text(DECL_NAME, name.user_name().str())
+
+
+def _bvar_key_eq(a, b):
+    return a[0] is b[0] and a[1] == b[1]
+
+
+def _bvar_key_hash(k):
+    return k[0].hash() ^ (k[1] * 1000003)
+
+
+def _expr_has_bvar_lt_iter(e, k, depth):
+    stack = [(e, depth)]
+    seen = None
+    steps = 0
+    while stack:
+        cur, d = stack.pop()
+        if cur.loose_bvar_range() <= d:
+            continue
+        if d > 256:
+            return True
+        if isinstance(cur, BVar):
+            if d <= cur.id < d + k:
+                return True
+            continue
+        steps += 1
+        if steps > 8:
+            if seen is None:
+                seen = r_dict(_bvar_key_eq, _bvar_key_hash)
+            key = (cur, d)
+            if key in seen:
+                continue
+            if len(seen) >= 8192:
+                return True
+            seen[key] = True
+        if isinstance(cur, App):
+            stack.append((cur.arg, d))
+            stack.append((cur.fn, d))
+        elif isinstance(cur, FunBase):
+            stack.append((cur.body, d + 1))
+            stack.append((cur.type, d))
+        elif isinstance(cur, Let):
+            stack.append((cur.body, d + 1))
+            stack.append((cur.value, d))
+            stack.append((cur.type, d))
+        elif isinstance(cur, Proj):
+            stack.append((cur.struct_expr, d))
+    return False
+
+
+def expr_has_bvar_lt(e, k, depth):
+    """Whether ``e`` contains a bound variable referring to indices
+    ``[depth, depth + k)``."""
+    if k <= 0 or e.loose_bvar_range() <= depth:
+        return False
+    while isinstance(e, Proj):
+        e = e.struct_expr
+        if e.loose_bvar_range() <= depth:
+            return False
+    if isinstance(e, BVar):
+        return depth <= e.id < depth + k
+    if isinstance(e, App):
+        fn = e.fn
+        arg = e.arg
+        if fn.loose_bvar_range() <= depth:
+            if isinstance(arg, BVar):
+                return depth <= arg.id < depth + k
+        elif arg.loose_bvar_range() <= depth:
+            if isinstance(fn, BVar):
+                return depth <= fn.id < depth + k
+    return _expr_has_bvar_lt_iter(e, k, depth)
 
 
 def _uses_bvar0(expr, depth):

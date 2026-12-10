@@ -1,0 +1,471 @@
+"""
+Leaf table, direct-mapped leaf caches (`sort_for`, `const0_for`, `lit_for`),
+application spine helpers, and `_install_const_leaf_probes` mixin for
+`ExprArena`.
+"""
+
+from rpython.rlib.debug import make_sure_not_resized
+from rpython.rlib.objectmodel import (
+    always_inline,
+    dont_inline,
+    newlist_hint,
+    try_inline,
+)
+
+from rpylean._objects._exprs import (
+    _mk_const1,
+    _mk_const2,
+)
+from rpylean.objects import (
+    PROP,
+    BVar,
+    Const,
+    FVar,
+    LitNat,
+    LitStr,
+    Sort,
+)
+
+from rpylean._kernel._ll import (
+    F_A,
+    F_B,
+    KIND_APP,
+    _ANON_FVAR,
+    _BVAR_ARR_LEN,
+    _KIND_MASK,
+    _LF_CLASSIFIED,
+    _TABLE_SLOT_MASK,
+    _grow_i32,
+    _grow_u32,
+    _grow_u32_uninit,
+    _grow_words,
+    _s32,
+    _u32,
+    is_leaf,
+    leaf_id,
+    leaf_index,
+    rec_index,
+)
+
+_SORT_CACHE_SIZE = 128
+_SORT_CACHE_MASK = _SORT_CACHE_SIZE - 1
+_C0_CACHE_SIZE = 2048
+_C0_CACHE_MASK = _C0_CACHE_SIZE - 1
+_LIT_CACHE_SIZE = 64
+_LIT_CACHE_MASK = _LIT_CACHE_SIZE - 1
+
+
+class _LeavesMixin(object):
+    """Leaf table, arena-local leaf caches, and spine buffer helpers for `ExprArena`."""
+
+    # ---- leaves ----------------------------------------------------------
+
+    @dont_inline
+    def _grow_leaves(self):
+        j = self.leaf_cap
+        cap = j * 2
+        self.leaf_meta = _grow_u32_uninit(self.leaf_meta, j, cap)
+        self.leaf_whnf = _grow_u32(self.leaf_whnf, j, cap)
+        self.leaf_infer = _grow_u32(self.leaf_infer, j, cap)
+        self.leaf_checked = _grow_u32(self.leaf_checked, j, cap)
+        self.leaf_delta = _grow_i32(self.leaf_delta, j, cap)
+        self.leaf_delta_body = _grow_words(self.leaf_delta_body, j, cap)
+        self.leaf_next = _grow_u32(self.leaf_next, j, cap)
+        self.leaf_eqv = _grow_u32(self.leaf_eqv, j, cap)
+        self.leaf_head_kind = _grow_u32(self.leaf_head_kind, j, cap)
+        self.leaf_prop_mask = _grow_words(self.leaf_prop_mask, j, cap)
+        old_leaves = self.leaves
+        old_decl = self.leaf_decl
+        new_leaves = [PROP] * cap
+        new_decl = [None] * cap
+        make_sure_not_resized(new_leaves)
+        make_sure_not_resized(new_decl)
+        k = 0
+        while k < j:
+            new_leaves[k] = old_leaves[k]
+            new_decl[k] = old_decl[k]
+            k += 1
+        self.leaves = new_leaves
+        self.leaf_decl = new_decl
+        self.leaf_cap = cap
+
+    def _new_leaf(self, e):
+        j = self.nleaves
+        if j == self.leaf_cap:
+            self._grow_leaves()
+        self.leaves[j] = e
+        self.leaf_meta[j] = _u32((e._packed >> 32) & 0x07FFFFFF)
+        self.leaf_head_kind[j] = _u32(
+            0 if e.__class__ is Const else _LF_CLASSIFIED,
+        )
+        self.nleaves = j + 1
+        return leaf_id(j)
+
+    @dont_inline
+    def _bvar_miss(self, id):
+        if 0 <= id < _BVAR_ARR_LEN:
+            h = self._new_leaf(BVar(id))
+            self._bvar_arr[id] = h
+            if id + 1 > self._bvar_max:
+                self._bvar_max = id + 1
+            return h
+        h = self._bvar_leaves.get(id, 0)
+        if h != 0:
+            return h
+        h = self._new_leaf(BVar(id))
+        self._bvar_leaves[id] = h
+        return h
+
+    @dont_inline
+    def bvar(self, id):
+        if 0 <= id < _BVAR_ARR_LEN:
+            h = self._bvar_arr[id]
+            if h != 0:
+                return h
+        return self._bvar_miss(id)
+
+    @dont_inline
+    def _bvar_leaf_slow(self, e):
+        assert isinstance(e, BVar)
+        id = e.id
+        if 0 <= id < _BVAR_ARR_LEN:
+            h = self._new_leaf(e)
+            self._bvar_arr[id] = h
+            if id + 1 > self._bvar_max:
+                self._bvar_max = id + 1
+            return h
+        h = self._bvar_leaves.get(id, 0)
+        if h != 0:
+            return h
+        h = self._new_leaf(e)
+        self._bvar_leaves[id] = h
+        return h
+
+    @always_inline
+    def _bvar_leaf_fast(self, e):
+        assert isinstance(e, BVar)
+        bid = e.id
+        if 0 <= bid < _BVAR_ARR_LEN:
+            h = self._bvar_arr[bid]
+            if h != 0:
+                return h
+        return self._bvar_leaf_slow(e)
+
+    @always_inline
+    def has_fvar_leaf(self, fvar):
+        """Whether the free variable ``fvar`` already has a leaf."""
+        assert isinstance(fvar, FVar)
+        return self._fvar_uid.get(fvar._uid, 0) != 0
+
+    def _new_fvar_leaf(self, fvar):
+        """Register a free variable known not to have a leaf in this arena yet."""
+        assert isinstance(fvar, FVar)
+        h = self._new_leaf(fvar)
+        self._fvar_uid.set(fvar._uid, h)
+        return h
+
+    def _new_anon_fvar_leaf(self):
+        """Allocate a fresh anonymous free-variable leaf handle when
+        `record_nodes` is false, avoiding GC allocation of `FVar` and
+        `_fvar_uid` hash insertion since no external caller holds a
+        reference to it."""
+        j = self.nleaves
+        if j == self.leaf_cap:
+            self._grow_leaves()
+        self.leaves[j] = _ANON_FVAR
+        self.leaf_meta[j] = _u32(1)
+        self.leaf_head_kind[j] = _u32(_LF_CLASSIFIED)
+        self.nleaves = j + 1
+        return leaf_id(j)
+
+    @dont_inline
+    def _sort_leaf_miss(self, nl):
+        h31 = ((nl.hash() * 1000003) ^ 0x5071) & 0x7FFFFFFF
+        key = h31 if h31 != 0 else 1
+        head = self._content_head.get(key, 0)
+        cur = head
+        while cur != 0:
+            j = leaf_index(cur)
+            le = self.leaves[j]
+            if isinstance(le, Sort) and le.level is nl:
+                idx = nl.hash() & _SORT_CACHE_MASK
+                self._sort_lvl[idx] = nl
+                self._sort_val[idx] = (self._arena_gen << 32) | cur
+                return cur
+            cur = _s32(self.leaf_next[j])
+        h = self._new_leaf(nl.sort())
+        self.leaf_next[leaf_index(h)] = _u32(head)
+        self._content_head.set(key, h)
+        idx = nl.hash() & _SORT_CACHE_MASK
+        self._sort_lvl[idx] = nl
+        self._sort_val[idx] = (self._arena_gen << 32) | h
+        return h
+
+    @always_inline
+    def sort_for(self, lvl):
+        """Canonical leaf handle for `Sort(lvl)`, cached in an arena-local
+        direct-mapped table without mutating `Expr`."""
+        nl = lvl._normal
+        if nl is None:
+            nl = lvl.normalize()
+        idx = nl.hash() & _SORT_CACHE_MASK
+        if self._sort_lvl[idx] is nl:
+            v = self._sort_val[idx]
+            if (v >> 32) == self._arena_gen:
+                return v & _TABLE_SLOT_MASK
+        return self._sort_leaf_miss(nl)
+
+    @dont_inline
+    def _const_leaf0_miss(self, name):
+        h31 = ((name.hash() * 1000003) ^ 0xC057) & 0x7FFFFFFF
+        key = h31 if h31 != 0 else 1
+        head = self._content_head.get(key, 0)
+        cur = head
+        while cur != 0:
+            j = leaf_index(cur)
+            le = self.leaves[j]
+            if isinstance(le, Const) and le.name is name and len(le.levels) == 0:
+                idx = name.hash() & _C0_CACHE_MASK
+                self._c0_name[idx] = name
+                self._c0_val[idx] = (self._arena_gen << 32) | cur
+                return cur
+            cur = _s32(self.leaf_next[j])
+        h = self._new_leaf(name.const_empty())
+        self.leaf_next[leaf_index(h)] = _u32(head)
+        self._content_head.set(key, h)
+        idx = name.hash() & _C0_CACHE_MASK
+        self._c0_name[idx] = name
+        self._c0_val[idx] = (self._arena_gen << 32) | h
+        return h
+
+    @always_inline
+    def const0_for(self, name):
+        """Canonical leaf handle for `Const(name, [])`, cached in an
+        arena-local direct-mapped table without mutating `Expr`."""
+        idx = name.hash() & _C0_CACHE_MASK
+        if self._c0_name[idx] is name:
+            v = self._c0_val[idx]
+            if (v >> 32) == self._arena_gen:
+                return v & _TABLE_SLOT_MASK
+        return self._const_leaf0_miss(name)
+
+    @dont_inline
+    def _lit_leaf_miss(self, lit):
+        h = self._leaf_for_miss(lit)
+        idx = lit.hash() & _LIT_CACHE_MASK
+        self._lit_obj[idx] = lit
+        self._lit_val[idx] = (self._arena_gen << 32) | h
+        return h
+
+    @always_inline
+    def lit_for(self, lit):
+        """Canonical leaf handle for a `LitNat` or `LitStr`, cached in an
+        arena-local direct-mapped table."""
+        idx = lit.hash() & _LIT_CACHE_MASK
+        if self._lit_obj[idx] is lit:
+            v = self._lit_val[idx]
+            if (v >> 32) == self._arena_gen:
+                return v & _TABLE_SLOT_MASK
+        return self._lit_leaf_miss(lit)
+
+    def leaf_for(self, e):
+        """
+        The canonical leaf handle for the leaf ``e``: bound
+        variables by index, free variables by identity, everything else
+        by content.
+        """
+        if isinstance(e, BVar):
+            return self._bvar_leaf_fast(e)
+        if isinstance(e, Const) and len(e.levels) == 0:
+            return self.const0_for(e.name)
+        if isinstance(e, Sort):
+            return self.sort_for(e.level)
+        if isinstance(e, LitNat) or isinstance(e, LitStr):
+            return self.lit_for(e)
+        return self._leaf_for_miss(e)
+
+    @dont_inline
+    def _const_leaf1_miss(self, name, nl0):
+        return self.leaf_for(_mk_const1(name, nl0))
+
+    @dont_inline
+    def _const_leaf2_miss(self, name, nl0, nl1):
+        return self.leaf_for(_mk_const2(name, nl0, nl1))
+
+    # ---- spines ----------------------------------------------------------
+
+    @always_inline
+    def head(self, h):
+        """The head of the application spine ``h``."""
+        recs = self.recs
+        while (h & 1) == 0:
+            base = rec_index(h) << 2
+            if (_s32(recs[base]) & _KIND_MASK) != KIND_APP:
+                break
+            h = _s32(recs[base + F_A])
+        return h
+
+    def unapp(self, h):
+        """
+        ``(head, args)`` for the spine ``h``, args outermost-first (the
+        last argument first), as `Expr.unapp` returns them.
+        """
+        args = newlist_hint(4)
+        recs = self.recs
+        while (h & 1) == 0:
+            base = rec_index(h) << 2
+            if (_s32(recs[base]) & _KIND_MASK) != KIND_APP:
+                break
+            args.append(_s32(recs[base + F_B]))
+            h = _s32(recs[base + F_A])
+        return h, args
+
+    @dont_inline
+    def _grow_spine(self, top):
+        new_cap = self._spine_cap * 2
+        buf = _grow_u32_uninit(self._spine_buf, top, new_cap)
+        self._spine_buf = buf
+        self._spine_cap = new_cap
+        return buf
+
+    @dont_inline
+    def _unapp_push_grow(self, h, top):
+        recs = self.recs
+        buf = self._grow_spine(top)
+        cap = self._spine_cap
+        while (h & 1) == 0:
+            base = rec_index(h) << 2
+            if (_s32(recs[base]) & _KIND_MASK) != KIND_APP:
+                break
+            if top == cap:
+                buf = self._grow_spine(top)
+                cap = self._spine_cap
+            buf[top] = recs[base + F_B]
+            top += 1
+            h = _s32(recs[base + F_A])
+        self._spine_top = top
+        return h
+
+    @try_inline
+    def unapp_push(self, h):
+        """Push the application spine of ``h`` onto `_spine_buf` outermost-first
+        and return the head handle. Caller captures ``mark = arena._spine_top``
+        before calling, reads ``count = arena._spine_top - mark``, and restores
+        via ``unapp_pop(mark)``."""
+        recs = self.recs
+        top = self._spine_top
+        buf = self._spine_buf
+        cap = self._spine_cap
+        while (h & 1) == 0:
+            base = rec_index(h) << 2
+            if (_s32(recs[base]) & _KIND_MASK) != KIND_APP:
+                break
+            if top == cap:
+                return self._unapp_push_grow(h, top)
+            buf[top] = recs[base + F_B]
+            top += 1
+            h = _s32(recs[base + F_A])
+        self._spine_top = top
+        return h
+
+    @always_inline
+    def unapp_pop(self, mark):
+        self._spine_top = mark
+
+    def ensure_spine_room(self, count):
+        top = self._spine_top
+        while top + count > self._spine_cap:
+            self._grow_spine(top)
+
+    @always_inline
+    def spine_arg(self, idx):
+        return _s32(self._spine_buf[idx])
+
+    def spine_push(self, h):
+        top = self._spine_top
+        if top == self._spine_cap:
+            buf = self._grow_spine(top)
+        else:
+            buf = self._spine_buf
+        buf[top] = _u32(h)
+        self._spine_top = top + 1
+
+    def apply_buf_rev(self, fn, mark, hi):
+        """``fn`` applied to `_spine_buf[mark + hi]`, …, `_spine_buf[mark]`."""
+        buf = self._spine_buf
+        i = hi
+        while i >= 0:
+            fn = self._cons_app_fast(fn, _s32(buf[mark + i]))
+            i -= 1
+        return fn
+
+    def const_leaf(self, h):
+        """The `Const` a leaf handle names, or ``None``."""
+        if not is_leaf(h):
+            return None
+        e = self.leaves[leaf_index(h)]
+        if isinstance(e, Const):
+            return e
+        return None
+
+    def litnat_leaf(self, h):
+        """The `LitNat` a leaf handle names, or ``None``."""
+        if not is_leaf(h):
+            return None
+        e = self.leaves[leaf_index(h)]
+        if isinstance(e, LitNat):
+            return e
+        return None
+
+
+def _install_const_leaf_probes(arena_cls):
+    """Import-time factory installing `_const_leaf1..2` onto `ExprArena`."""
+    @always_inline
+    def _norm_lvl(l):
+        nl = l._normal
+        if nl is None:
+            nl = l.normalize()
+        return nl
+
+    def _make_probe(k):
+        @always_inline
+        def _probe(self, name, nl0, nl1):
+            h = (name.hash() * 1000003) ^ nl0.hash()
+            if k >= 2:
+                h = (h * 1000003) ^ nl1.hash()
+            h31 = (((h * 1000003) ^ 0xC057) & 0x7FFFFFFF)
+            key = h31 if h31 != 0 else 1
+            cur = self._content_head.get(key, 0)
+            while cur != 0:
+                j = leaf_index(cur)
+                le = self.leaves[j]
+                if isinstance(le, Const):
+                    if le.name is name:
+                        el = le.levels
+                        if (len(el) == k and el[0] is nl0
+                                and (k < 2 or el[1] is nl1)):
+                            return cur
+                cur = _s32(self.leaf_next[j])
+            return 0
+        return _probe
+
+    _probe1 = _make_probe(1)
+    _probe2 = _make_probe(2)
+
+    def _const_leaf1(self, name, l0):
+        nl0 = _norm_lvl(l0)
+        cur = _probe1(self, name, nl0, nl0)
+        if cur != 0:
+            return cur
+        return self._const_leaf1_miss(name, nl0)
+
+    def _const_leaf2(self, name, l0, l1):
+        nl0 = _norm_lvl(l0)
+        nl1 = _norm_lvl(l1)
+        cur = _probe2(self, name, nl0, nl1)
+        if cur != 0:
+            return cur
+        return self._const_leaf2_miss(name, nl0, nl1)
+
+    arena_cls._const_leaf1 = _const_leaf1
+    arena_cls._const_leaf2 = _const_leaf2
