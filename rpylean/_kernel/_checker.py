@@ -764,6 +764,7 @@ class KernelChecker(object):
                     if vdom != dom:
                         break
                 levels.append(self._ensure_sort(dom, True))
+                nodes = dag.nodes
                 tnxt_id = _s32(nodes[tcur_id * 3 + 2])
                 vnxt_id = _s32(nodes[vcur_id * 3 + 2])
                 if ((_s32(nodes[tnxt_id * 3]) >> DAG_LBR_SHIFT) == 0

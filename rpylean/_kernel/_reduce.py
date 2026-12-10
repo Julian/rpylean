@@ -495,12 +495,9 @@ class _ReduceMixin(object):
             decl = self._leaf_decl(target, const)
             if decl is None:
                 decl = get_decl(self.declarations, const.name)
-            if rule.rhs is not None:
-                rhs = arena.import_const_expr(const, decl, rule.rhs)
-            else:
-                dag = self.env.dag
-                assert dag is not None
-                rhs = arena.import_const_dag(const, decl, dag, rule.rhs_id)
+            dag = self.env.dag
+            assert dag is not None and rule.rhs_id >= 0
+            rhs = arena.import_const_dag(const, decl, dag, rule.rhs_id)
             return self._beta_spine_buf(rhs, rmark, m)
         finally:
             arena.unapp_pop(cmark)
@@ -515,17 +512,13 @@ class _ReduceMixin(object):
             decl = get_decl(self.declarations, const.name)
         k = 0
         dag = self.env.dag
-        if rule.rhs_id >= 0 and dag is not None:
-            nodes = dag.nodes
-            cur_id = rule.rhs_id
-            while k < max_strip and (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_LAM:
-                cur_id = _s32(nodes[cur_id * 3 + 2])
-                k += 1
-            body_h = self.arena.import_const_dag(const, decl, dag, cur_id)
-        else:
-            cur = rule.rhs
-            assert cur is not None
-            body_h = self.arena.import_const_expr(const, decl, cur)
+        assert dag is not None and rule.rhs_id >= 0
+        nodes = dag.nodes
+        cur_id = rule.rhs_id
+        while k < max_strip and (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_LAM:
+            cur_id = _s32(nodes[cur_id * 3 + 2])
+            k += 1
+        body_h = self.arena.import_const_dag(const, decl, dag, cur_id)
         packed = (k << 32) | body_h
         self._rule_memo.set(key, packed)
         return packed

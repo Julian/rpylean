@@ -611,7 +611,10 @@ def _install_import_dag_subst(arena_cls):
                 return self.bvar(bid - nf)
             m = self._cs_m
             if rel < m:
-                return _s32(self._spine_buf[self._cs_base + rel])
+                sub = _s32(self._spine_buf[self._cs_base + rel])
+                if depth > 0 and self.loose_bvar_range(sub) > 0:
+                    return self.shift(sub, depth, 0)
+                return sub
             return self.bvar(bid - m)
 
         @always_inline

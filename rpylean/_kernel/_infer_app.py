@@ -298,12 +298,9 @@ class _InferAppMixin(object):
     def _infer_app1_const_ast_nonforall(self, fn, j, e, decl, arg):
         arena = self.arena
         tracer = self.tracer
-        if decl.type is not None:
-            fn_type = arena.import_const_expr(e, decl, decl.type)
-        else:
-            dag = self.env.dag
-            assert dag is not None
-            fn_type = arena.import_const_dag(e, decl, dag, decl.type_id)
+        dag = self.env.dag
+        assert dag is not None and decl.type_id >= 0
+        fn_type = arena.import_const_dag(e, decl, dag, decl.type_id)
         arena.leaf_infer[j] = _u32(fn_type)
         fn_type = self.whnf(fn_type)
         if arena.kind(fn_type) != KIND_FORALL:
@@ -388,6 +385,7 @@ class _InferAppMixin(object):
                 ok = self.def_eq(domain, arg_type)
             if not ok:
                 self._raise_type_mismatch(arg, domain, arg_type)
+        nodes = dag.nodes
         bhdr = _s32(nodes[body_id * 3])
         if (bhdr >> DAG_LBR_SHIFT) == 0:
             if expected != 0 and exp_n == 0:
@@ -454,6 +452,7 @@ class _InferAppMixin(object):
                         or arena.dag_inst_eq_buf(
                             dag, dom_id, params, clevels, mark + i + 1, dom_n,
                             arg_type)):
+                    nodes = dag.nodes
                     cur_id = _s32(nodes[cbase + 2])
                     if (_s32(nodes[cur_id * 3]) >> DAG_LBR_SHIFT) == 0:
                         plen = 0
@@ -472,6 +471,7 @@ class _InferAppMixin(object):
                 arg_type = self.infer(arg, True)
                 if arena.dag_inst_eq_buf(
                         dag, dom_id, params, clevels, mark + i + 1, dom_n, arg_type):
+                    nodes = dag.nodes
                     cur_id = _s32(nodes[cbase + 2])
                     if (_s32(nodes[cur_id * 3]) >> DAG_LBR_SHIFT) == 0:
                         plen = 0
@@ -491,6 +491,7 @@ class _InferAppMixin(object):
                 ok = self.def_eq(domain, arg_type)
             if not ok:
                 self._raise_type_mismatch(arg, domain, arg_type)
+            nodes = dag.nodes
             cur_id = _s32(nodes[cbase + 2])
             if (_s32(nodes[cur_id * 3]) >> DAG_LBR_SHIFT) == 0:
                 plen = 0
@@ -524,19 +525,16 @@ class _InferAppMixin(object):
             self._check_const_leaf(j, e, decl)
         elif cg != _CHECKED_PERM:
             self._saw_nonperm = True
-        cur = decl.type
-        if cur is None:
-            dag = self.env.dag
-            assert dag is not None
-            tid = decl.type_id
-            if dag.tag(tid) == DAG_FORALL:
-                return self._infer_app_const_dag_buf(
-                    head, e, decl, dag, tid, mark, n,
-                    expected, exp_start, exp_n,
-                )
-            fn_type = arena.import_const_dag(e, decl, dag, tid)
-        else:
-            fn_type = arena.import_const_expr(e, decl, cur)
+        dag = self.env.dag
+        assert dag is not None
+        tid = decl.type_id
+        assert tid >= 0
+        if dag.tag(tid) == DAG_FORALL:
+            return self._infer_app_const_dag_buf(
+                head, e, decl, dag, tid, mark, n,
+                expected, exp_start, exp_n,
+            )
+        fn_type = arena.import_const_dag(e, decl, dag, tid)
         arena.leaf_infer[j] = _u32(fn_type)
         fn_type = self._infer_app_rem_buf(head, mark, n, n - 1, 0, fn_type)
         rem_plen = self._rem_plen
@@ -558,25 +556,25 @@ class _InferAppMixin(object):
             if decl is None:
                 decl = get_decl(self.declarations, e.name)
             dag = self.env.dag
-            if decl.type_id >= 0 and dag is not None:
-                tid = decl.type_id
-                if dag.tag(tid) == DAG_FORALL:
-                    nodes = dag.nodes
-                    cur_id = _s32(nodes[tid * 3 + 2])
-                    chdr = _s32(nodes[cur_id * 3])
-                    if (chdr & DAG_TAG_MASK) == DAG_BVAR:
-                        bid = _s32(nodes[cur_id * 3 + 1])
-                        return arg if bid == 0 else arena.bvar(bid - 1)
-                    if (chdr >> DAG_LBR_SHIFT) == 0:
-                        return arena.import_const_dag(e, decl, dag, cur_id)
-                    sm = arena._spine_top
-                    arena.spine_push(arg)
-                    try:
-                        return arena.import_const_dag_subst_buf(
-                            e, decl, dag, cur_id, sm, 1,
-                        )
-                    finally:
-                        arena.unapp_pop(sm)
+            assert dag is not None
+            tid = decl.type_id
+            if tid >= 0 and dag.tag(tid) == DAG_FORALL:
+                nodes = dag.nodes
+                cur_id = _s32(nodes[tid * 3 + 2])
+                chdr = _s32(nodes[cur_id * 3])
+                if (chdr & DAG_TAG_MASK) == DAG_BVAR:
+                    bid = _s32(nodes[cur_id * 3 + 1])
+                    return arg if bid == 0 else arena.bvar(bid - 1)
+                if (chdr >> DAG_LBR_SHIFT) == 0:
+                    return arena.import_const_dag(e, decl, dag, cur_id)
+                sm = arena._spine_top
+                arena.spine_push(arg)
+                try:
+                    return arena.import_const_dag_subst_buf(
+                        e, decl, dag, cur_id, sm, 1,
+                    )
+                finally:
+                    arena.unapp_pop(sm)
         fn_type = self._infer_leaf(fn, False)
         if arena.kind(fn_type) != KIND_FORALL:
             fn_type = self.whnf(fn_type)
@@ -604,7 +602,8 @@ class _InferAppMixin(object):
             if decl is None:
                 decl = get_decl(self.declarations, e.name)
             dag = self.env.dag
-            if decl.type_id >= 0 and dag is not None:
+            assert dag is not None
+            if decl.type_id >= 0:
                 nodes = dag.nodes
                 cur_id = decl.type_id
                 k = 0

@@ -606,11 +606,13 @@ class _WhnfMixin(object):
             if not isinstance(dkind, Definition):
                 arena.leaf_delta_body[j] = -1
                 return 0
-            if dkind.value_id >= 0 and self.env.dag is not None:
+            dag = self.env.dag
+            if dkind.value_id >= 0 and dag is not None:
                 return self._try_unfold_first_use_dag(
-                    h, head, const, j, decl, dkind, self.env.dag,
+                    h, head, const, j, decl, dkind, dag,
                 )
-            packed = self._delta_body(head, const, j)
+            arena.leaf_delta_body[j] = -1
+            return 0
         if packed < 0:
             return 0
         tag = packed >> _DB_TAG_SHIFT
@@ -668,38 +670,28 @@ class _WhnfMixin(object):
         if not isinstance(dkind, Definition):
             arena.leaf_delta_body[j] = -1
             return -1
-        if dkind.value_id >= 0 and self.env.dag is not None:
-            dag = self.env.dag
-            if self.tracer.recording and arena.leaf_delta_body[j] == 0:
-                self.tracer.delta(const.name)
-            nodes = dag.nodes
-            cur_id = dkind.value_id
-            m = 0
-            while (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_LAM:
-                cur_id = _s32(nodes[cur_id * 3 + 2])
-                m += 1
-            fast_packed = self._encode_fast_delta_dag(dag, m, cur_id)
-            if fast_packed != 0:
-                arena.leaf_delta_body[j] = fast_packed
-                return fast_packed
-            body_h = arena.import_const_dag(const, decl, dag, cur_id)
-            if m == 0:
-                arena.leaf_delta[j] = _i32(body_h)
-            packed = (m << 32) | body_h
-            arena.leaf_delta_body[j] = packed
-            return packed
-        val = self._delta_value(head, const)
-        if val > 0:
-            m = 0
-            cur_h = val
-            while arena.kind(cur_h) == KIND_LAMBDA:
-                cur_h = arena.field_b(cur_h)
-                m += 1
-            packed = (m << 32) | cur_h
-            arena.leaf_delta_body[j] = packed
-            return packed
-        arena.leaf_delta_body[j] = -1
-        return -1
+        dag = self.env.dag
+        if dkind.value_id < 0 or dag is None:
+            arena.leaf_delta_body[j] = -1
+            return -1
+        if self.tracer.recording and arena.leaf_delta_body[j] == 0:
+            self.tracer.delta(const.name)
+        nodes = dag.nodes
+        cur_id = dkind.value_id
+        m = 0
+        while (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_LAM:
+            cur_id = _s32(nodes[cur_id * 3 + 2])
+            m += 1
+        fast_packed = self._encode_fast_delta_dag(dag, m, cur_id)
+        if fast_packed != 0:
+            arena.leaf_delta_body[j] = fast_packed
+            return fast_packed
+        body_h = arena.import_const_dag(const, decl, dag, cur_id)
+        if m == 0:
+            arena.leaf_delta[j] = _i32(body_h)
+        packed = (m << 32) | body_h
+        arena.leaf_delta_body[j] = packed
+        return packed
 
     def _delta_value(self, head, const):
         arena = self.arena
@@ -712,17 +704,11 @@ class _WhnfMixin(object):
         if decl is not None:
             dkind = decl.kind
             if isinstance(dkind, Definition):
-                if dkind.value is None and dkind.value_id >= 0 and self.env.dag is not None:
-                    dag = self.env.dag
+                dag = self.env.dag
+                if dkind.value_id >= 0 and dag is not None:
                     if self.tracer.recording and arena.leaf_delta_body[j] == 0:
                         self.tracer.delta(const.name)
                     val = arena.import_const_dag(const, decl, dag, dkind.value_id)
-                else:
-                    target = dkind.get_delta_reduce_target()
-                    if target is not None:
-                        if self.tracer.recording and arena.leaf_delta_body[j] == 0:
-                            self.tracer.delta(const.name)
-                        val = arena.import_const_expr(const, decl, target)
         arena.leaf_delta[j] = _i32(val if val > 0 else -1)
         return val
 

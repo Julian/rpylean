@@ -286,11 +286,8 @@ def check_recursor(kind, type, checker):
         )
     arena = checker.arena
     dag = checker.env.dag
-    if type is not None:
-        type_h = arena.import_expr(type)
-    else:
-        assert dag is not None and checker.decl.type_id >= 0
-        type_h = arena.import_dag(dag, checker.decl.type_id)
+    assert dag is not None and checker.decl.type_id >= 0
+    type_h = arena.import_dag(dag, checker.decl.type_id)
     expected_h = arena.import_expr(expected_type)
     if type_h != expected_h:
         if checker.infer_sort(type_h) is None or not checker.def_eq(
@@ -331,11 +328,8 @@ def check_recursor(kind, type, checker):
         if substs is not None:
             rhs = rhs.subst_levels(substs)
         rhs_h = arena.import_expr(rhs)
-        if rule.rhs is not None:
-            rule_rhs_h = arena.import_expr(rule.rhs)
-        else:
-            assert dag is not None and rule.rhs_id >= 0
-            rule_rhs_h = arena.import_dag(dag, rule.rhs_id)
+        assert dag is not None and rule.rhs_id >= 0
+        rule_rhs_h = arena.import_dag(dag, rule.rhs_id)
         if rule_rhs_h != rhs_h:
             rhs_type = checker.infer(rule_rhs_h, True)
             if (not checker.def_eq(rhs_type, checker.infer(rhs_h, True))

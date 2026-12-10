@@ -332,6 +332,12 @@ class Environment(object):
                 # object across multiple `Environment` instances.
                 if kind._cache is not None:
                     kind._cache = None
+        elif isinstance(kind, Theorem):
+            if kind.value is not None:
+                kind.value_id = dag.intern_expr(kind.value)
+        elif isinstance(kind, Opaque):
+            if kind.value is not None:
+                kind.value_id = dag.intern_expr(kind.value)
         elif isinstance(kind, Recursor):
             for rule in kind.rules:
                 if rule.rhs is not None:

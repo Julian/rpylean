@@ -10,7 +10,7 @@ from rpython.rlib.objectmodel import (
 )
 from rpython.rlib.rstack import stack_almost_full
 
-from rpylean.exceptions import DeepRecursion, IncorrectLevelCount
+from rpylean.exceptions import DeepRecursion
 from rpylean._objects._exprs import (
     _mk_forall,
     _mk_lambda,
@@ -30,7 +30,6 @@ from rpylean.objects import (
     Proj,
     Sort,
     expr_id_dict,
-    name_dict,
     syntactic_eq,
 )
 
@@ -260,22 +259,6 @@ class _ImportMixin(object):
             self._lgenN_dirty = True
         return lgen
 
-    def import_const_expr(self, const, decl, target):
-        """Import ``target`` instantiated with ``const.levels`` (cold fallback
-        when `FlatDAG` is unavailable, plus unit tests)."""
-        params = decl.levels
-        n = len(params)
-        clevels = const.levels
-        if len(clevels) != n:
-            raise IncorrectLevelCount(const.name, n, len(clevels))
-        if (n > 0 and target.has_level_param()
-                and not _is_identity_levels(params, clevels, n)):
-            substs = name_dict()
-            for i in range(n):
-                substs[params[i]] = clevels[i]
-            target = target.subst_levels(substs)
-        return self.import_expr(target)
-
     def _clear_cs_state(self):
         n = self._cs_gens_len
         if n > 0:
@@ -298,15 +281,6 @@ class _ImportMixin(object):
         if depth + 1 > self._cs_gens_len:
             self._cs_gens_len = depth + 1
         return g
-
-    @dont_inline
-    def import_const_subst_buf(self, const, decl, target, arg_base, m):
-        """Import ``target`` instantiated with ``const.levels`` and substitute
-        ``BVar(k) -> _spine_buf[arg_base + k]`` (``0 <= k < m``)."""
-        h = self.import_const_expr(const, decl, target)
-        if m == 0 or target.loose_bvar_range() == 0:
-            return h
-        return self.instantiate_multi_buf(h, arg_base, m, 0)
 
     def export_expr(self, h):
         """The `Expr` for ``h``, memoised per record."""

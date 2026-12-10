@@ -97,35 +97,25 @@ def _is_verified_type_annotation(head, arity, declarations, current, dag=None):
     dk = decl.kind
     if not isinstance(dk, Definition):
         return False
-    if dk.value is None and dk.value_id >= 0 and dag is not None:
-        nodes = dag.nodes
-        v = dk.value_id
-        if (_s32(nodes[v * 3]) & DAG_TAG_MASK) != DAG_LAM:
-            return False
-        b1 = _s32(nodes[v * 3 + 2])
-        if arity == 1:
-            return (
-                (_s32(nodes[b1 * 3]) & DAG_TAG_MASK) == DAG_BVAR
-                and _s32(nodes[b1 * 3 + 1]) == 0
-            )
-        if (_s32(nodes[b1 * 3]) & DAG_TAG_MASK) != DAG_LAM:
-            return False
-        b2 = _s32(nodes[b1 * 3 + 2])
-        return (
-            (_s32(nodes[b2 * 3]) & DAG_TAG_MASK) == DAG_BVAR
-            and _s32(nodes[b2 * 3 + 1]) == 1
-        )
-    v = dk.get_delta_reduce_target(dag)
-    if v is None:
+    if dk.value_id < 0 or dag is None:
         return False
-    if isinstance(v, Lambda):
-        b1 = v.body
-        if arity == 1:
-            return isinstance(b1, BVar) and b1.id == 0
-        if isinstance(b1, Lambda):
-            b2 = b1.body
-            return isinstance(b2, BVar) and b2.id == 1
-    return False
+    nodes = dag.nodes
+    v = dk.value_id
+    if (_s32(nodes[v * 3]) & DAG_TAG_MASK) != DAG_LAM:
+        return False
+    b1 = _s32(nodes[v * 3 + 2])
+    if arity == 1:
+        return (
+            (_s32(nodes[b1 * 3]) & DAG_TAG_MASK) == DAG_BVAR
+            and _s32(nodes[b1 * 3 + 1]) == 0
+        )
+    if (_s32(nodes[b1 * 3]) & DAG_TAG_MASK) != DAG_LAM:
+        return False
+    b2 = _s32(nodes[b1 * 3 + 2])
+    return (
+        (_s32(nodes[b2 * 3]) & DAG_TAG_MASK) == DAG_BVAR
+        and _s32(nodes[b2 * 3 + 1]) == 1
+    )
 
 
 def _consume_type_annotations_id(arena, h, declarations, current, dag=None):

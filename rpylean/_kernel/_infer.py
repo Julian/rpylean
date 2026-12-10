@@ -527,12 +527,9 @@ class _InferMixin(object):
                 decl = get_decl(self.declarations, e.name)
             if check:
                 self._check_const_leaf(j, e, decl)
-            if decl.type is not None:
-                t = arena.import_const_expr(e, decl, decl.type)
-            else:
-                dag = self.env.dag
-                assert dag is not None
-                t = arena.import_const_dag(e, decl, dag, decl.type_id)
+            dag = self.env.dag
+            assert dag is not None and decl.type_id >= 0
+            t = arena.import_const_dag(e, decl, dag, decl.type_id)
         elif isinstance(e, Sort):
             if check:
                 if e.level.has_param:
@@ -885,16 +882,11 @@ class _InferMixin(object):
                     j += 1
                 return arena.instantiate_multi_buf(ft_h, base, field_index + nt, 0)
 
-            if ctor_decl.type is not None:
-                ctor_type = arena.import_const_expr(
-                    head_const, ctor_decl, ctor_decl.type,
-                )
-            else:
-                dag = self.env.dag
-                assert dag is not None
-                ctor_type = arena.import_const_dag(
-                    head_const, ctor_decl, dag, ctor_decl.type_id,
-                )
+            dag = self.env.dag
+            assert dag is not None and ctor_decl.type_id >= 0
+            ctor_type = arena.import_const_dag(
+                head_const, ctor_decl, dag, ctor_decl.type_id,
+            )
             # Batch-instantiate leading type arguments left to right using `_spine_buf`.
             plen = 0
             i = nt - 1

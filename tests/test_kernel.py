@@ -413,6 +413,7 @@ class TestInstantiateMulti(object):
 
 class TestImportConstTerm(object):
     def test_overlapping_level_substitution(self, store):
+        from rpylean._objects._dag import FlatDAG
         # Simultaneous substitution {u -> 0, u_1 -> u} where u_1 maps onto u
         # must never overwrite the memo entry for Sort u or const.{u}.
         u_name = Name.simple("u")
@@ -424,8 +425,13 @@ class TestImportConstTerm(object):
         )
         decl = g.axiom(levels=[u_name, u1_name], type=target)
         const = g.const([PROP.level, u_lvl])
-        h = store.import_const_expr(const, decl, target)
-        expected = forall(x.binder(u_lvl.sort()))(
+        dag = FlatDAG.new_interning(32)
+        try:
+            tid = dag.intern_expr(target)
+            h = store.import_const_dag(const, decl, dag, tid)
+        finally:
+            dag.free()
+        expected = forall(Name.ANONYMOUS.binder(u_lvl.sort()))(
             f.const([u_lvl]).app(PROP, f.const([PROP.level])),
         )
         assert syntactic_eq(store.export_expr(h), expected)
@@ -548,24 +554,32 @@ class TestU32Map(object):
             levels=[u, v],
             type=f.const([u_lvl, v_lvl]).app(v_lvl.sort()),
         )
-        with ExprArena(capacity=16) as store:
-            h1_0 = store.import_const_expr(d1.const([LEVEL_ZERO]), d1, d1.type)
-            h1_1 = store.import_const_expr(d1.const([LEVEL_ONE]), d1, d1.type)
-            assert h1_0 != h1_1
-            h2_0 = store.import_const_expr(d2.const([LEVEL_ZERO]), d2, d2.type)
-            assert store.field_b(h2_0) == h1_0
-            h2_1 = store.import_const_expr(d2.const([LEVEL_ONE]), d2, d2.type)
-            assert store.field_b(h2_1) == h1_1
-            h3_01 = store.import_const_expr(d3.const([LEVEL_ZERO, LEVEL_ONE]), d3, d3.type)
-            h3_10 = store.import_const_expr(d3.const([LEVEL_ONE, LEVEL_ZERO]), d3, d3.type)
-            assert h3_01 != h3_10
-            assert store.import_const_expr(d3.const([LEVEL_ZERO, LEVEL_ONE]), d3, d3.type) == h3_01
-            # Reset invalidates _lgen1/_lgen2 cleanly
-            store.reset()
-            h1_0_after = store.import_const_expr(d1.const([LEVEL_ZERO]), d1, d1.type)
-            assert store.export_expr(h1_0_after).syntactic_eq(
-                f.const([LEVEL_ZERO]).app(PROP),
-            )
+        from rpylean._objects._dag import FlatDAG
+        dag = FlatDAG.new_interning(32)
+        try:
+            t1 = dag.intern_expr(d1.type)
+            t2 = dag.intern_expr(d2.type)
+            t3 = dag.intern_expr(d3.type)
+            with ExprArena(capacity=16) as store:
+                h1_0 = store.import_const_dag(d1.const([LEVEL_ZERO]), d1, dag, t1)
+                h1_1 = store.import_const_dag(d1.const([LEVEL_ONE]), d1, dag, t1)
+                assert h1_0 != h1_1
+                h2_0 = store.import_const_dag(d2.const([LEVEL_ZERO]), d2, dag, t2)
+                assert store.field_b(h2_0) == h1_0
+                h2_1 = store.import_const_dag(d2.const([LEVEL_ONE]), d2, dag, t2)
+                assert store.field_b(h2_1) == h1_1
+                h3_01 = store.import_const_dag(d3.const([LEVEL_ZERO, LEVEL_ONE]), d3, dag, t3)
+                h3_10 = store.import_const_dag(d3.const([LEVEL_ONE, LEVEL_ZERO]), d3, dag, t3)
+                assert h3_01 != h3_10
+                assert store.import_const_dag(d3.const([LEVEL_ZERO, LEVEL_ONE]), d3, dag, t3) == h3_01
+                # Reset invalidates _lgen1/_lgen2 cleanly
+                store.reset()
+                h1_0_after = store.import_const_dag(d1.const([LEVEL_ZERO]), d1, dag, t1)
+                assert store.export_expr(h1_0_after).syntactic_eq(
+                    f.const([LEVEL_ZERO]).app(PROP),
+                )
+        finally:
+            dag.free()
 
     def test_inst_eq_buf_matches_instantiate_multi_buf(self):
         with ExprArena(capacity=32) as store:
@@ -2152,9 +2166,9 @@ class TestJointCheckAndInferExpected(object):
             store.spine_push(store.bvar(0))  # n = BVar(0) (open!)
             store.spine_push(store.import_expr(v_l.sort()))  # α = Sort v
             try:
-                inner_body = poly_def.kind.value.body.body
-                res_open = store.import_const_subst_buf(
-                    poly_def.const([v_l]), poly_def, inner_body, sm, 2,
+                inner_body_id = env.dag.intern_expr(poly_def.kind.value.body.body)
+                res_open = store.import_const_dag_subst_buf(
+                    poly_def.const([v_l]), poly_def, env.dag, inner_body_id, sm, 2,
                 )
             finally:
                 store.unapp_pop(sm)
@@ -2431,9 +2445,9 @@ class TestJointCheckAndInferExpected(object):
         ])
         with env.checker() as m:
             store = m.arena
-            box_nat_ast = box_decl.const([u_l]).app(NAT)
-            h_box_nat = store.import_const_expr(
-                box_decl.const([LEVEL_ONE]), box_decl, box_nat_ast,
+            box_nat_id = env.dag.intern_expr(box_decl.const([u_l]).app(NAT))
+            h_box_nat = store.import_const_dag(
+                box_decl.const([LEVEL_ONE]), box_decl, env.dag, box_nat_id,
             )
             # Monomorphic closed subterm pattern match.
             mono_sub = box_decl.const([LEVEL_ONE]).app(NAT)
@@ -2523,6 +2537,7 @@ class TestJointCheckAndInferExpected(object):
             assert m.fvar_for_domain(h_id, store.field_a(h_id)) == fv
 
     def test_cow_identity_levels_does_not_mutate_name_level_cache(self):
+        from rpylean._objects._dag import FlatDAG
         from rpylean._objects._levels import _LEVEL_PARAM_CACHE
         from rpylean.objects import LevelParam
 
@@ -2531,10 +2546,15 @@ class TestJointCheckAndInferExpected(object):
         u_param = LevelParam(u)
         decl = Name.simple("PolyId").axiom(levels=[u], type=u_param.sort())
         const = decl.const([u_param])
-        with ExprArena(capacity=16) as store:
-            h = store.import_const_expr(const, decl, decl.type)
-            assert store.export_expr(h).syntactic_eq(u_param.sort())
-            assert u not in _LEVEL_PARAM_CACHE
+        dag = FlatDAG.new_interning(16)
+        try:
+            tid = dag.intern_expr(decl.type)
+            with ExprArena(capacity=16) as store:
+                h = store.import_const_dag(const, decl, dag, tid)
+                assert store.export_expr(h).syntactic_eq(u_param.sort())
+                assert u not in _LEVEL_PARAM_CACHE
+        finally:
+            dag.free()
 
     def test_warm_let_does_not_pollute_names_and_reset_shrinks(self):
         with ExprArena(capacity=16) as store:
@@ -2602,8 +2622,12 @@ class TestJointCheckAndInferExpected(object):
             store._spine_buf[mark] = _u32(h_arg)
             store._spine_top = mark + 1
             try:
-                c_rc = store.import_const_subst_buf(const, decl, ast_rc, mark, 1)
-                c_plain = store.import_const_subst_buf(const, decl, ast_plain, mark, 1)
+                c_rc = store.import_const_dag_subst_buf(
+                    const, decl, b_rc.env.dag, b_rc.declarations[0].type_id, mark, 1,
+                )
+                c_plain = store.import_const_dag_subst_buf(
+                    const, decl, b_plain.env.dag, b_plain.declarations[0].type_id, mark, 1,
+                )
             finally:
                 store.unapp_pop(mark)
             assert c_rc == c_plain
@@ -2878,10 +2902,18 @@ class TestKernelCheckerLifecycle(object):
                 assert arena._pe_params is None
                 assert arena._pe_clevels is None
 
-                # 2. import_const_subst_buf (poly, d0 + depth>0) vs import_const_expr + instantiate_multi_buf
-                h_poly_raw = arena.import_const_expr(const_poly, decl_poly, pat_poly)
-                h_poly_ref = arena.instantiate_multi_buf(h_poly_raw, mark, 2, 0)
-                h_poly_cs = arena.import_const_subst_buf(const_poly, decl_poly, pat_poly, mark, 2)
+                # 2. import_const_dag_subst_buf (poly, d0 + depth>0) vs import_const_dag + instantiate_multi_buf
+                from rpylean._objects._dag import FlatDAG
+                pdag = FlatDAG.new_interning(32)
+                try:
+                    pat_poly_id = pdag.intern_expr(pat_poly)
+                    h_poly_raw = arena.import_const_dag(const_poly, decl_poly, pdag, pat_poly_id)
+                    h_poly_ref = arena.instantiate_multi_buf(h_poly_raw, mark, 2, 0)
+                    h_poly_cs = arena.import_const_dag_subst_buf(
+                        const_poly, decl_poly, pdag, pat_poly_id, mark, 2,
+                    )
+                finally:
+                    pdag.free()
                 assert h_poly_cs == h_poly_ref
                 assert arena.inst_eq_buf(h_poly_raw, mark, 2, h_poly_ref)
                 assert not arena.inst_eq_buf(h_poly_raw, mark, 2, h_c)
@@ -2928,7 +2960,8 @@ class TestKernelCheckerLifecycle(object):
                 else:
                     assert arena.ninfos == 0
 
-        # 2. _import_const_levels across 1..5 universe parameters (hits _import_const_levels_many)
+        # 2. _import_const_levels across 1..5 universe parameters (hits _lgenN cache)
+        from rpylean._objects._dag import FlatDAG
         us = [Name.simple("u%d" % i) for i in range(5)]
         ps = [LevelParam(u) for u in us]
         ls = [LEVEL_ZERO, LEVEL_ONE, LEVEL_ONE.succ(), LEVEL_ONE.succ().succ(), LEVEL_ZERO]
@@ -2937,8 +2970,13 @@ class TestKernelCheckerLifecycle(object):
             decl = Name.simple("D%d" % k).axiom(levels=us[:k], type=c_ast)
             inst_c = decl.const(ls[:k])
             expected_ast = Name.simple("Poly%d" % k).const(ls[:k])
-            with ExprArena(capacity=32) as arena:
-                h = arena.import_const_expr(inst_c, decl, c_ast)
-                assert syntactic_eq(arena.export_expr(h), expected_ast)
-                # Second call hits lgen cache
-                assert arena.import_const_expr(inst_c, decl, c_ast) == h
+            kdag = FlatDAG.new_interning(16)
+            try:
+                cid = kdag.intern_expr(c_ast)
+                with ExprArena(capacity=32) as arena:
+                    h = arena.import_const_dag(inst_c, decl, kdag, cid)
+                    assert syntactic_eq(arena.export_expr(h), expected_ast)
+                    # Second call hits lgen cache
+                    assert arena.import_const_dag(inst_c, decl, kdag, cid) == h
+            finally:
+                kdag.free()

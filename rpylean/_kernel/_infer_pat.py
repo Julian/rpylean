@@ -372,7 +372,7 @@ def _install_infer_lambda_expected(checker_cls):
                         tb_needs_fv = False
                     else:
                         if is_dag:
-                            bid = _s32(nodes[tc_id * 3 + 1])
+                            bid = _s32(dag.nodes[tc_id * 3 + 1])
                         else:
                             bid = (_s32(arena.leaf_meta[leaf_index(tc)]) >> 1) - 1
                         if bid == 0:
@@ -511,6 +511,8 @@ def _install_infer_lambda_expected(checker_cls):
                                     arena.field_a(tcur), smark + k - m, m + exp_n, domain):
                                 break
                     self._ensure_sort(domain, True)
+                    if is_dag:
+                        nodes = dag.nodes
                     fvar = self._open_fvar(vcur, domain)
                     records.append(vcur)
                     fvars.append(fvar)

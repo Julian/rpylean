@@ -141,16 +141,11 @@ def _decl_type_id(checker, decl, levels=None):
     optionally instantiating ``decl.levels`` -> ``levels``."""
     arena = checker.arena
     dag = checker.env.dag
+    assert dag is not None and decl.type_id >= 0
     if levels is None:
-        if decl.type_id >= 0 and dag is not None:
-            return arena.import_dag(dag, decl.type_id)
-        assert decl.type is not None
-        return arena.import_expr(decl.type)
+        return arena.import_dag(dag, decl.type_id)
     const = decl.name.const(levels)
-    if decl.type_id >= 0 and dag is not None:
-        return arena.import_const_dag(const, decl, dag, decl.type_id)
-    assert decl.type is not None
-    return arena.import_const_expr(const, decl, decl.type)
+    return arena.import_const_dag(const, decl, dag, decl.type_id)
 
 
 class _Member(object):
