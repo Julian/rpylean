@@ -16,10 +16,10 @@ from rpylean.exceptions import (
     InvalidQuotient,
     LooseBoundVariable,
 )
+from rpylean._objects._builders import _arrow
 from rpylean._objects._exprs import (
     _QUOT_LIFT_NAME,
     _QUOT_MK_NAME,
-    _arrow,
     _trim_fun_binder_cache,
 )
 from rpylean.objects import (

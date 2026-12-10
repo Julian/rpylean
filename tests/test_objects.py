@@ -1,7 +1,7 @@
 from rpython.rlib.rbigint import rbigint
 import pytest
 
-from rpylean._objects._exprs import _arrow
+from rpylean._objects._builders import _arrow
 from rpylean.objects import (
     BOOL,
     BOOL_FALSE,
