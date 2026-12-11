@@ -30,14 +30,17 @@ from rpylean.objects import (
     DeclKindVisitor,
     Declaration,
     Expr,
-    ExprVisitor,
-    ExprWalker,
     FVar,
+    ForAll,
     FunBase,
     LEVEL_ZERO,
+    Lambda,
     Let,
+    LitNat,
+    LitStr,
     Name,
     Proj,
+    Sort,
     name_dict,
     syntactic_eq,
 )
@@ -171,27 +174,15 @@ _P_APP_LAST = 8
 _P_APP_MID = 16
 
 
-class _PrecQuery(ExprWalker):
-    """Zero-allocation parenthesization table over `Expr` subclasses."""
-
-    _attrs_ = ['mask']
-
-    def __init__(self):
-        self.mask = 0
-
-    def of(self, expr):
-        self.mask = 0
-        expr.accept(self)
-        return self.mask
-
-    def visit_app(self, expr):
-        self.mask = _P_PROJ | _P_APP_LAST | _P_APP_MID
-
-    def visit_forall(self, expr):
-        self.mask = _P_ARROW_LHS | _P_APP_LAST | _P_APP_MID
-
-    def visit_lambda(self, expr):
-        self.mask = _P_APP_HEAD | _P_APP_MID
+def _prec_of(expr):
+    """Parenthesization bitmask for `expr`."""
+    if isinstance(expr, App):
+        return _P_PROJ | _P_APP_LAST | _P_APP_MID
+    if isinstance(expr, ForAll):
+        return _P_ARROW_LHS | _P_APP_LAST | _P_APP_MID
+    if isinstance(expr, Lambda):
+        return _P_APP_HEAD | _P_APP_MID
+    return 0
 
 
 def name_with_levels(name, levels):
@@ -406,92 +397,17 @@ def _subst_const_levels(expr, decl, const):
     return expr
 
 
-class _IsPropStep(ExprWalker):
-    _attrs_ = ['constants', 'stack', 'env', 'checking_type', 'found']
-
-    def __init__(self, constants, stack):
-        self.constants = constants
-        self.stack = stack
-        self.env = None
-        self.checking_type = False
-        self.found = False
-
-    def visit_sort(self, expr):
-        if self.checking_type and expr.level.eq(LEVEL_ZERO):
-            self.found = True
-
-    def visit_fvar(self, expr):
-        if not self.checking_type:
-            self.stack.append((expr.binder.type, None, True))
-
-    def visit_bvar(self, expr):
-        bid = expr.id
-        cur_env = self.env
-        while bid > 0 and cur_env is not None:
-            cur_env = cur_env.prev
-            bid -= 1
-        if cur_env is not None:
-            if cur_env.is_value:
-                self.stack.append(
-                    (cur_env.expr, cur_env.expr_env, self.checking_type),
-                )
-            elif not self.checking_type:
-                self.stack.append((cur_env.expr, cur_env.expr_env, True))
-
-    def visit_forall(self, expr):
-        if not self.checking_type:
-            # imax(sort_of(A), sort_of(B)) = 0 whenever sort_of(B) = 0,
-            # so ∀ (x : A), B is Prop iff B is Prop.
-            next_env = _PropEnv(expr.type, self.env, False, self.env)
-            self.stack.append((expr.body, next_env, False))
-
-    def visit_const(self, expr):
-        decl = self.constants.get(expr.name, None)
-        if decl is not None:
-            if self.checking_type:
-                val = decl.kind.get_delta_reduce_target()
-                if val is not None:
-                    val = _subst_const_levels(val, decl, expr)
-                    self.stack.append((val, None, True))
-            elif decl.type is not None:
-                decl_type = _subst_const_levels(decl.type, decl, expr)
-                self.stack.append((decl_type, None, True))
-
-    def _peel_binders(self, expr, args, env, is_lambda):
-        out_env = None
-        j = len(args) - 1
-        while j >= 0:
-            fun = expr.as_lambda() if is_lambda else expr.as_forall()
-            if fun is None:
-                return None, None
-            out_env = _PropEnv(args[j], env, True, out_env)
-            expr = fun.body
-            j -= 1
-        return expr, out_env
-
-    def visit_app(self, expr):
-        head, args = expr.unapp()
-        if not isinstance(head, Const):
-            return
-        decl = self.constants.get(head.name, None)
-        if decl is None:
-            return
-        env = self.env
-        checking_type = self.checking_type
-        val = decl.kind.get_delta_reduce_target()
-        if val is not None:
-            body, val_env = self._peel_binders(
-                _subst_const_levels(val, decl, head), args, env, True,
-            )
-            if body is not None:
-                self.stack.append((body, val_env, checking_type))
-                return
-        if not checking_type and decl.type is not None:
-            body, dt_env = self._peel_binders(
-                _subst_const_levels(decl.type, decl, head), args, env, False,
-            )
-            if body is not None:
-                self.stack.append((body, dt_env, True))
+def _peel_prop_binders(expr, args, env, is_lambda):
+    out_env = None
+    j = len(args) - 1
+    while j >= 0:
+        fun = expr.as_lambda() if is_lambda else expr.as_forall()
+        if fun is None:
+            return None, None
+        out_env = _PropEnv(args[j], env, True, out_env)
+        expr = fun.body
+        j -= 1
+    return expr, out_env
 
 
 def _is_prop_type(expr, constants, init_env):
@@ -500,16 +416,65 @@ def _is_prop_type(expr, constants, init_env):
     #   checking_type=False -> test whether `current` has type `Prop`
     #   checking_type=True  -> test whether `current` reduces to `Sort 0`
     stack = [(expr, init_env, False)]
-    step = _IsPropStep(constants, stack)
     steps = 0
     while stack and steps < 256:
         steps += 1
         current, env, checking_type = stack.pop()
-        step.env = env
-        step.checking_type = checking_type
-        current.accept(step)
-        if step.found:
-            return True
+        if isinstance(current, Sort):
+            if checking_type and current.level.eq(LEVEL_ZERO):
+                return True
+        elif isinstance(current, FVar):
+            if not checking_type:
+                stack.append((current.binder.type, None, True))
+        elif isinstance(current, BVar):
+            bid = current.id
+            cur_env = env
+            while bid > 0 and cur_env is not None:
+                cur_env = cur_env.prev
+                bid -= 1
+            if cur_env is not None:
+                if cur_env.is_value:
+                    stack.append((cur_env.expr, cur_env.expr_env, checking_type))
+                elif not checking_type:
+                    stack.append((cur_env.expr, cur_env.expr_env, True))
+        elif isinstance(current, ForAll):
+            if not checking_type:
+                # imax(sort_of(A), sort_of(B)) = 0 whenever sort_of(B) = 0,
+                # so ∀ (x : A), B is Prop iff B is Prop.
+                next_env = _PropEnv(current.type, env, False, env)
+                stack.append((current.body, next_env, False))
+        elif isinstance(current, Const):
+            decl = constants.get(current.name, None)
+            if decl is not None:
+                if checking_type:
+                    val = decl.kind.get_delta_reduce_target()
+                    if val is not None:
+                        val = _subst_const_levels(val, decl, current)
+                        stack.append((val, None, True))
+                elif decl.type is not None:
+                    decl_type = _subst_const_levels(decl.type, decl, current)
+                    stack.append((decl_type, None, True))
+        elif isinstance(current, App):
+            head, args = current.unapp()
+            if not isinstance(head, Const):
+                continue
+            decl = constants.get(head.name, None)
+            if decl is None:
+                continue
+            val = decl.kind.get_delta_reduce_target()
+            if val is not None:
+                body, val_env = _peel_prop_binders(
+                    _subst_const_levels(val, decl, head), args, env, True,
+                )
+                if body is not None:
+                    stack.append((body, val_env, checking_type))
+                    continue
+            if not checking_type and decl.type is not None:
+                body, dt_env = _peel_prop_binders(
+                    _subst_const_levels(decl.type, decl, head), args, env, False,
+                )
+                if body is not None:
+                    stack.append((body, dt_env, True))
     return False
 
 
@@ -570,21 +535,45 @@ def _app_explicit_mask(decl_type, args):
     return None
 
 
-class _ExprFormatter(ExprVisitor):
-    """Stateful double-dispatch formatter over `Expr` subclasses."""
+class _ExprFormatter(object):
+    """Stateful formatter over `Expr` subclasses."""
 
-    _attrs_ = ['constants', 'marker', 'bvar_env', 'result', '_prec']
+    _attrs_ = ['constants', 'marker', 'bvar_env']
 
     def __init__(self, constants, marker, bvar_env):
         self.constants = constants
         self.marker = marker
         self.bvar_env = bvar_env
-        self.result = _format.NIL
-        self._prec = _PrecQuery()
 
     def format_one(self, expr):
-        expr.accept(self)
-        return self.result
+        if isinstance(expr, App):
+            return self._format_app(expr)
+        if isinstance(expr, Const):
+            return name_with_levels_format(expr.name, [])
+        if isinstance(expr, BVar):
+            bvar_env = self.bvar_env
+            env_len = 0 if bvar_env is None else len(bvar_env)
+            if 0 <= expr.id < env_len:
+                b = bvar_env[env_len - 1 - expr.id]
+                return _format.text(BINDER_NAME, b.name.user_name().str())
+            return _format.text(BINDER_NAME, "#%d" % (expr.id - env_len))
+        if isinstance(expr, FVar):
+            return _format.text(BINDER_NAME, expr.str())
+        if isinstance(expr, ForAll):
+            return self._format_forall(expr)
+        if isinstance(expr, Lambda):
+            return self._format_lambda(expr)
+        if isinstance(expr, Sort):
+            return _format.text(SORT, expr.str())
+        if isinstance(expr, Let):
+            return self._format_let(expr)
+        if isinstance(expr, Proj):
+            return self._format_proj(expr)
+        if isinstance(expr, LitNat):
+            return _format.text(LITERAL, expr.str())
+        if isinstance(expr, LitStr):
+            return _format.text(LITERAL, expr.str())
+        return _format.NIL
 
     def format_binder(self, binder):
         return _format.concat([
@@ -718,7 +707,7 @@ class _ExprFormatter(ExprVisitor):
             body_fmt,
         ])
 
-    def visit_app(self, expr):
+    def _format_app(self, expr):
         current, args = expr.unapp()
         explicit_mask = None
         head_fmt = None
@@ -732,7 +721,7 @@ class _ExprFormatter(ExprVisitor):
                         head_fmt = _format.tag(_format.MARK_TAG, head_fmt)
 
         if head_fmt is None:
-            wrap_fn = (self._prec.of(current) & _P_APP_HEAD) != 0
+            wrap_fn = (_prec_of(current) & _P_APP_HEAD) != 0
             inner = self.sub_expr(current)
             head_fmt = _parens(inner) if wrap_fn else inner
 
@@ -754,30 +743,15 @@ class _ExprFormatter(ExprVisitor):
                     parts.append(_format.append(_format.LINE, lam_fmt))
                     continue
             paren_bit = _P_APP_LAST if idx == 0 else _P_APP_MID
-            needs_parens = (self._prec.of(arg) & paren_bit) != 0
+            needs_parens = (_prec_of(arg) & paren_bit) != 0
             arg_fmt = self.sub_expr(arg)
             if needs_parens:
                 arg_fmt = _parens(arg_fmt)
             parts.append(_format.append(_format.LINE, arg_fmt))
 
-        self.result = _format.fill(_format.nest(2, _format.concat(parts)))
+        return _format.fill(_format.nest(2, _format.concat(parts)))
 
-    def visit_const(self, expr):
-        self.result = name_with_levels_format(expr.name, [])
-
-    def visit_bvar(self, expr):
-        bvar_env = self.bvar_env
-        env_len = 0 if bvar_env is None else len(bvar_env)
-        if 0 <= expr.id < env_len:
-            b = bvar_env[env_len - 1 - expr.id]
-            self.result = _format.text(BINDER_NAME, b.name.user_name().str())
-            return
-        self.result = _format.text(BINDER_NAME, "#%d" % (expr.id - env_len))
-
-    def visit_fvar(self, expr):
-        self.result = _format.text(BINDER_NAME, expr.str())
-
-    def visit_forall(self, expr):
+    def _format_forall(self, expr):
         bvar_env = self._ensure_bvar_env()
         prop_env = _prop_env_from_binders(bvar_env)
         is_forall, next_prop_env = _forall_is_quantifier(
@@ -806,12 +780,11 @@ class _ExprFormatter(ExprVisitor):
             parts.append(_format.LINE)
             parts.append(self.sub_expr(cur))
             del bvar_env[base_len:]
-            self.result = _format.fill(_format.nest(2, _format.concat(parts)))
-            return
+            return _format.fill(_format.nest(2, _format.concat(parts)))
 
         used = _uses_bvar0(expr.body, 0)
         if expr.is_default_binder() and not used:
-            wrap = (self._prec.of(expr.type) & _P_ARROW_LHS) != 0
+            wrap = (_prec_of(expr.type) & _P_ARROW_LHS) != 0
             inner = self.sub_expr(expr.type)
             lhs = _parens(inner) if wrap else inner
         elif expr.is_instance_binder() and not used and expr.name.has_macro_scopes():
@@ -826,14 +799,14 @@ class _ExprFormatter(ExprVisitor):
         bvar_env.append(expr.get_binder())
         body_fmt = self.sub_expr(expr.body)
         bvar_env.pop()
-        self.result = _format.group(_format.concat([
+        return _format.group(_format.concat([
             head,
             _format.nest(2, _format.append(_format.LINE, body_fmt)),
         ]))
 
-    def visit_lambda(self, expr):
+    def _format_lambda(self, expr):
         binder_doc, body_fmt = self._format_lambda_parts(expr)
-        self.result = _format.concat([
+        return _format.concat([
             _format.text(KEYWORD, "fun"),
             _format.text(PLAIN, " "),
             _format.fill(_format.nest(4, binder_doc)),
@@ -841,16 +814,13 @@ class _ExprFormatter(ExprVisitor):
             _format.group(_format.nest(2, _format.append(_format.LINE, body_fmt))),
         ])
 
-    def visit_sort(self, expr):
-        self.result = _format.text(SORT, expr.str())
-
-    def visit_let(self, expr):
+    def _format_let(self, expr):
         bvar_env = self._ensure_bvar_env()
         val_fmt = self.sub_expr(expr.value)
         bvar_env.append(expr.name.binder(type=expr.type))
         body_fmt = self.sub_expr(expr.body)
         bvar_env.pop()
-        self.result = _format.concat([
+        return _format.concat([
             _format.text(KEYWORD, "let"),
             _format.text(PLAIN, " "),
             _format.text(BINDER_NAME, expr.name.user_name().str()),
@@ -860,7 +830,7 @@ class _ExprFormatter(ExprVisitor):
             body_fmt,
         ])
 
-    def visit_proj(self, expr):
+    def _format_proj(self, expr):
         mark_whole = self.marker.try_claim_expr(expr.struct_expr, self.bvar_env)
         decl = self.constants.get(expr.struct_name, None)
         field_name = None
@@ -868,7 +838,7 @@ class _ExprFormatter(ExprVisitor):
             field_name = decl.kind.field_name(expr.field_index)
         if field_name is None:
             field_name = "%d" % expr.field_index
-        needs_parens = (self._prec.of(expr.struct_expr) & _P_PROJ) != 0
+        needs_parens = (_prec_of(expr.struct_expr) & _P_PROJ) != 0
         inner = self.sub_expr(expr.struct_expr)
         result = _format.concat([
             _parens(inner) if needs_parens else inner,
@@ -877,13 +847,7 @@ class _ExprFormatter(ExprVisitor):
         ])
         if mark_whole:
             result = _format.tag(_format.MARK_TAG, result)
-        self.result = result
-
-    def visit_lit_nat(self, expr):
-        self.result = _format.text(LITERAL, expr.str())
-
-    def visit_lit_str(self, expr):
-        self.result = _format.text(LITERAL, expr.str())
+        return result
 
 
 class _DeclFormatter(DeclKindVisitor):
