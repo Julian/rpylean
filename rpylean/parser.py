@@ -39,7 +39,6 @@ from rpylean._parser._parallel import (  # noqa: F401
 )
 from rpylean._parser._refcount import (
     RefCountTable,
-    _SCAN_SCAFFOLD,
     _bad_index,
     _get_name,
     _register_at,
@@ -71,13 +70,16 @@ class EnvironmentBuilder(object):
     """
 
     _attrs_ = [
-        'levels', 'exprs', 'names', 'declarations', 'env',
+        'levels', 'names', 'declarations', 'env',
         '_refcount', '_scanning', 'ordered', 'dag', 'flat_names',
+        '_keep_binder_names', '_max_eidx',
     ]
 
-    def __init__(self, levels=None, exprs=None, names=None, env=None):
+    def __init__(
+        self, levels=None, exprs=None, names=None, env=None,
+        keep_binder_names=True,
+    ):
         self.levels = [objects.LEVEL_ZERO] if levels is None else levels
-        self.exprs = [] if exprs is None else exprs
         self.names = (
             [objects.Name.ANONYMOUS] if names is None
             else [objects.Name.ANONYMOUS] + names
@@ -90,14 +92,42 @@ class EnvironmentBuilder(object):
         # Whether registration order is declaration order. True for exports,
         # which list each declaration after everything it uses.
         self.ordered = True
-        # Expr-pool pruning (see `ref_expr`). `_refcount` is `None` on the
-        # default path (no pruning — REPL, tests, stdin); a `RefCountTable`
-        # when a pre-scan has run. While `_scanning` is True this builder IS
-        # that counting pre-pass (used as a test oracle for `prescan_refcounts`).
         self._refcount = None
         self._scanning = False
-        self.dag = None
+        self._keep_binder_names = keep_binder_names
+        self._max_eidx = -1
         self.flat_names = None
+        dag = _dag.FlatDAG(64, self.names, self.levels)
+        if keep_binder_names:
+            dag.enable_binder_names()
+        self.dag = dag
+        self.env.set_dag(dag)
+        if exprs is not None:
+            self._seed_exprs(exprs)
+
+    @not_rpython
+    def _seed_exprs(self, exprs):
+        """Test-only helper to store an explicit `exprs` list for equality checks."""
+        self._seed_exprs_list = exprs
+
+    @property
+    @not_rpython
+    def exprs(self):
+        """Test-only materialized view of parsed `FlatDAG` expression slots."""
+        seeded = getattr(self, '_seed_exprs_list', None)
+        if seeded is not None:
+            return seeded
+        dag = self.dag
+        if dag is None or self._max_eidx < 0:
+            return []
+        out = []
+        for i in range(self._max_eidx + 1):
+            nid = dag.resolve_nid(i)
+            if dag.has_node(nid):
+                out.append(dag.materialize(nid))
+            else:
+                out.append(None)
+        return out
 
     def get_name(self, nidx):
         if nidx == 0:
@@ -133,17 +163,15 @@ class EnvironmentBuilder(object):
         self._refcount = RefCountTable(4096)
 
     def clear_refcount(self):
-        """Detach any attached `RefCountTable` and drop the temporary expr pool."""
+        """Detach any attached `RefCountTable`."""
         self._refcount = None
-        self.exprs = []
 
     def release_pools(self):
-        """Drop all temporary parse-time index tables (`exprs`, `names`,
-        `levels`, `declarations`) and detach any attached `RefCountTable`."""
+        """Drop all temporary parse-time index tables (`names`, `levels`,
+        `declarations`) and detach any attached `RefCountTable`."""
         if self.dag is not None:
             self.dag.finish_compacting()
         self._refcount = None
-        self.exprs = []
         self.names = []
         self.levels = []
         self.declarations = []
@@ -153,55 +181,59 @@ class EnvironmentBuilder(object):
     def set_refcount(
         self, counts, use_dag=False, compact_proofs=False,
         scratch_threshold=_dag.DAG_SCRATCH_RESET_THRESHOLD,
-        parallel_compact=False,
+        parallel_compact=False, keep_binder_names=None,
     ):
-        """Attach pre-scanned reference counts and pre-size the expr/name pools.
+        """Attach pre-scanned reference counts and pre-size the `FlatDAG` / name pools.
 
-        When ``use_dag`` is True, expressions are stored directly in a compact
-        unmanaged `FlatDAG` (12 bytes/node, zero GC `Expr` allocations during
-        parsing) instead of `self.exprs`. When ``compact_proofs`` is also True,
-        `FlatDAG` uses a two-slab layout that promotes persistent declaration
-        subgraphs into a permanent live slab and reclaims checked proof terms.
+        When ``compact_proofs`` is True, `FlatDAG` uses a two-slab layout that
+        promotes persistent declaration subgraphs into a permanent live slab
+        and reclaims checked proof terms.
         """
         self._refcount = counts
+        if keep_binder_names is None:
+            keep_binder_names = not use_dag
+        self._keep_binder_names = keep_binder_names
         n = counts.length
         if len(self.names) == 1 and n > 16384:
             nhint = n >> 4
             names = newlist_hint(nhint if nhint >= 1024 else 1024)
             names.append(objects.Name.ANONYMOUS)
             self.names = names
-        if use_dag and len(self.exprs) == 0:
-            if compact_proofs and (
-                n >= _dag.DAG_COMPACT_MIN_NODES
-                or scratch_threshold < _dag.DAG_SCRATCH_RESET_THRESHOLD
-            ):
-                eff_threshold = scratch_threshold
-                if (parallel_compact
-                        and eff_threshold == _dag.DAG_SCRATCH_RESET_THRESHOLD):
-                    eff_threshold = _dag.DAG_PARALLEL_SCRATCH_RESET_THRESHOLD
-                dag = _dag.FlatDAG.new_compacting(
-                    n, self.names, self.levels,
-                    scratch_threshold=eff_threshold,
-                )
-            else:
-                dag = _dag.FlatDAG(n if n > 0 else 16, self.names, self.levels)
+        old_dag = self.dag
+        if compact_proofs and not keep_binder_names and (
+            n >= _dag.DAG_COMPACT_MIN_NODES
+            or scratch_threshold < _dag.DAG_SCRATCH_RESET_THRESHOLD
+        ):
+            eff_threshold = scratch_threshold
+            if (parallel_compact
+                    and eff_threshold == _dag.DAG_SCRATCH_RESET_THRESHOLD):
+                eff_threshold = _dag.DAG_PARALLEL_SCRATCH_RESET_THRESHOLD
+            dag = _dag.FlatDAG.new_compacting(
+                n, self.names, self.levels,
+                scratch_threshold=eff_threshold,
+            )
+        else:
+            dag = _dag.FlatDAG(n if n > 0 else 16, self.names, self.levels)
+            if keep_binder_names:
+                dag.enable_binder_names()
+        if not keep_binder_names:
             fn = _dag.FlatNames(n >> 4 if n > 512 else 64)
             dag.flat_names = fn
             self.flat_names = fn
-            self.dag = dag
-            self.env.set_dag(dag)
-            return
-        cur_len = len(self.exprs)
-        if cur_len == 0 and n > 0:
-            self.exprs = [None] * n
-        elif cur_len < n:
-            self.exprs.extend([None] * (n - cur_len))
-        elif cur_len > n:
-            counts.ensure(cur_len - 1)
+        else:
+            self.flat_names = None
+        self.dag = dag
+        self.env.set_dag(dag)
+        if old_dag is not None and old_dag is not dag:
+            old_dag.free()
 
     def ref_dag_id(self, eidx):
         """Validate ``eidx`` in `self.dag`, decrement its parse-time refcount
         when compacting, and return its current `FlatDAG` node ID."""
+        if self._scanning:
+            assert self._refcount is not None
+            self._refcount.bump(eidx)
+            return 0
         dag = self.dag
         assert dag is not None
         if dag.preparsed and eidx >= dag.prop_hi:
@@ -226,6 +258,8 @@ class EnvironmentBuilder(object):
         """Validate ``eidx`` in `self.dag` and promote its reachable subgraph
         into the permanent live slab (no-op when not compacting)."""
         nid = self.ref_dag_id(eidx)
+        if self._scanning:
+            return 0
         dag = self.dag
         assert dag is not None
         return dag.promote(nid)
@@ -241,6 +275,12 @@ class EnvironmentBuilder(object):
                 dag.reset_scratch(counts.data, counts.length, release_all=release_all)
 
     def _dag_sbit(self, eidx):
+        if self._scanning:
+            assert self._refcount is not None
+            self._refcount.set_zero(eidx)
+            return -1
+        if eidx > self._max_eidx:
+            self._max_eidx = eidx
         counts = self._refcount
         if counts is not None and eidx < counts.length:
             c = rffi.cast(lltype.Signed, counts.data[eidx])
@@ -251,51 +291,7 @@ class EnvironmentBuilder(object):
             return -1
         return _dag.DAG_SHARED_BIT
 
-    def _is_live_expr(self, eidx):
-        counts = self._refcount
-        if counts is None or self._scanning:
-            return True
-        return (
-            r_uint(eidx) < r_uint(counts.length)
-            and rffi.cast(lltype.Signed, counts.data[eidx]) != 0
-        )
-
-    def ref_expr(self, eidx):
-        """
-        Resolve one parse-time reference to expression index ``eidx``.
-
-        Every ``builder.exprs[...]`` read in the parser goes through here,
-        enabling expr-pool pruning when `_refcount` is attached: once a
-        slot's count hits 0, the pool drops its hold so checked proof terms
-        can be reclaimed.
-        """
-        dag = self.dag
-        if dag is not None:
-            return dag.materialize(self.ref_dag_id(eidx))
-        counts = self._refcount
-        if counts is None:
-            exprs = self.exprs
-            if eidx < 0 or eidx >= len(exprs):
-                raise _bad_index("expr", eidx)
-            assert eidx >= 0
-            e = exprs[eidx]
-            if e is None:
-                raise _bad_index("expr", eidx)
-            return e
-        if self._scanning:
-            counts.bump(eidx)
-            return _SCAN_SCAFFOLD
-        exprs = self.exprs
-        if eidx < 0 or eidx >= len(exprs):
-            raise _bad_index("expr", eidx)
-        assert eidx >= 0
-        e = exprs[eidx]
-        if e is None:
-            raise _bad_index("expr", eidx)
-        if counts.dec(eidx) == 0:
-            exprs[eidx] = None
-        return e
-
+    @not_rpython
     def __eq__(self, other):
         if self.__class__ is not other.__class__:
             return NotImplemented
@@ -335,18 +331,22 @@ class EnvironmentBuilder(object):
         `lit`, and declarations) in exact file order."""
         counts = preparse.refcount
         self._refcount = counts
+        self._keep_binder_names = False
         n = counts.length
         if len(self.names) == 1 and n > 16384:
             nhint = n >> 4
             names = newlist_hint(nhint if nhint >= 1024 else 1024)
             names.append(objects.Name.ANONYMOUS)
             self.names = names
+        old_dag = self.dag
         dag = preparse.take_dag(self.names, self.levels)
         fn = preparse.take_flat_names()
         dag.flat_names = fn
         self.flat_names = fn
         self.dag = dag
         self.env.set_dag(dag)
+        if old_dag is not None and old_dag is not dag:
+            old_dag.free()
         cursor = Cursor("")
         n = 0
         stop_on_decl = hook is not None
@@ -379,30 +379,10 @@ class EnvironmentBuilder(object):
             preparse.release_rem(w)
         return self
 
-    # Skipped `in`/`ie`/`il` indices are padded with a same-typed placeholder
+    # Skipped `in`/`il` indices are padded with a same-typed placeholder
     # so the tables stay homogeneous lists rather than `Optional` ones.
     def register_name(self, nidx, name):
         _register_at(self.names, nidx, name, objects.Name.ANONYMOUS)
-
-    def register_expr(self, eidx, expr):
-        if self._scanning:
-            self._refcount.set_zero(eidx)
-            return
-        if eidx < 0:
-            raise _bad_index("expr", eidx)
-        counts = self._refcount
-        if counts is not None:
-            if eidx >= counts.length:
-                return
-            if rffi.cast(lltype.Signed, counts.data[eidx]) == 0:
-                return
-        exprs = self.exprs
-        if eidx < len(exprs):
-            exprs[eidx] = expr
-        elif eidx == len(exprs):
-            exprs.append(expr)
-        else:
-            _register_at(exprs, eidx, expr, None)
 
     def register_level(self, uidx, level):
         _register_at(self.levels, uidx, level, objects.LEVEL_ZERO)
@@ -433,8 +413,13 @@ class EnvironmentBuilder(object):
         self.env.check_name(name)
 
     def register_declaration(self, decl, group=-1):
+        if self._scanning:
+            return decl
+        if self._keep_binder_names and self.dag is not None:
+            decl = decl.materialize(self.dag)
         self.env.register_declaration(decl, group=group, ordered=self.ordered)
         self.declarations.append(decl)
+        return decl
 
     def finish(self):
         """

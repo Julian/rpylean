@@ -135,6 +135,7 @@ class FlatDAG(object):
         'let_pairs', 'let_len', 'let_cap',
         'proj_pairs', 'proj_len', 'proj_cap',
         'level_ids', 'level_ids_len', 'level_ids_cap',
+        'binder_names',
         '_mat_cache', '_freed', '_mmap_bytes', 'prop_hi', 'preparsed',
         'flat_names',
         'compacting', 'live_len', 'scratch_base', 'scratch_ie_base',
@@ -160,6 +161,7 @@ class FlatDAG(object):
         self.level_ids_cap = 1024
         self.level_ids = _alloc_u32_uninit(self.level_ids_cap)
         self.level_ids_len = 0
+        self.binder_names = lltype.nullptr(_U32_ARRAY)
         self._mat_cache = {}
         self._intern_name_map = None
         self._intern_level_map = None
@@ -257,6 +259,18 @@ class FlatDAG(object):
         dag.preparsed = True
         return dag
 
+    def enable_binder_names(self):
+        """Allocate the opt-in binder-name side table (`name_idx` per node)."""
+        if not self.binder_names and self.cap > 0:
+            self.binder_names = _alloc_u32(self.cap)
+
+    def binder_name(self, nid):
+        """Return the preserved binder `Name` for `nid`, or `Name.ANONYMOUS`."""
+        bnames = self.binder_names
+        if bnames:
+            return self.get_name(_s32(bnames[nid]))
+        return Name.ANONYMOUS
+
     def _free_compacting_tables(self):
         if self.ie_to_live is not None:
             self.ie_to_live.free()
@@ -295,6 +309,9 @@ class FlatDAG(object):
         if self.level_ids:
             _free_u32(self.level_ids)
             self.level_ids = lltype.nullptr(_U32_ARRAY)
+        if self.binder_names:
+            _free_u32(self.binder_names)
+            self.binder_names = lltype.nullptr(_U32_ARRAY)
         if self.flat_names is not None:
             self.flat_names.free()
             self.flat_names = None
@@ -421,6 +438,8 @@ class FlatDAG(object):
                         self.live_len = lnid + 1
                         lbase = lnid * 3
                         nodes[lbase] = nodes[base]
+                        if self.binder_names:
+                            self.binder_names[lnid] = self.binder_names[nid]
                         nodes[lbase + 1] = _u32(a)
                         nodes[lbase + 2] = _u32(b)
                         fwd[off] = _u32(lnid + 1)
@@ -477,6 +496,8 @@ class FlatDAG(object):
                 self.live_len = lnid + 1
                 lbase = lnid * 3
                 nodes[lbase] = nodes[base]
+                if self.binder_names:
+                    self.binder_names[lnid] = self.binder_names[nid]
                 if tag == DAG_APP or tag == DAG_LAM or tag == DAG_FORALL:
                     a = _s32(nodes[base + 1])
                     b = _s32(nodes[base + 2])
@@ -660,6 +681,8 @@ class FlatDAG(object):
             self.nodes = new_nodes
         else:
             self.nodes = _grow_u32(self.nodes, old_cap * 3, new_cap * 3)
+        if self.binder_names:
+            self.binder_names = _grow_u32(self.binder_names, old_cap, new_cap)
         self.cap = new_cap
 
     @dont_inline
@@ -937,6 +960,9 @@ class FlatDAG(object):
         )
         nodes[base + 1] = _u32(type_id)
         nodes[base + 2] = _u32(body_id)
+        bnames = self.binder_names
+        if bnames:
+            bnames[eidx] = _u32(name_idx)
 
     def set_let(
         self, eidx, name_idx, type_id, val_id, body_id, sbit=DAG_SHARED_BIT,
@@ -965,6 +991,9 @@ class FlatDAG(object):
         nodes[base] = _u32(DAG_LET | lp | sbit | (lbr << DAG_LBR_SHIFT))
         nodes[base + 1] = _u32(type_id)
         nodes[base + 2] = _u32(pidx)
+        bnames = self.binder_names
+        if bnames:
+            bnames[eidx] = _u32(name_idx)
 
     @always_inline
     def set_proj(
@@ -1157,7 +1186,8 @@ class FlatDAG(object):
                         nid = self._intern_next
                         self._intern_next = nid + 1
                         tag = DAG_LAM if isinstance(e, Lambda) else DAG_FORALL
-                        self.set_binder(nid, tag, e.binder_style(), 0, tid, bid, 0)
+                        bnidx = self._intern_name(e.name) if self.binder_names else 0
+                        self.set_binder(nid, tag, e.binder_style(), bnidx, tid, bid, 0)
                         emap[e] = nid
                 elif isinstance(e, Let):
                     tid = emap[e.type]
@@ -1168,7 +1198,8 @@ class FlatDAG(object):
                     else:
                         nid = self._intern_next
                         self._intern_next = nid + 1
-                        self.set_let(nid, 0, tid, vid, bid, 0)
+                        bnidx = self._intern_name(e.name) if self.binder_names else 0
+                        self.set_let(nid, bnidx, tid, vid, bid, 0)
                         emap[e] = nid
                 elif isinstance(e, Proj):
                     sid = emap[e.struct_expr]
@@ -1303,10 +1334,11 @@ class FlatDAG(object):
                     style = (nhdr >> DAG_SUB_SHIFT) & DAG_SUB_MASK
                     ty_e = _mat_get(cache, local, c1)
                     body_e = _mat_get(cache, local, c2)
+                    bname = self.binder_name(nid)
                     if ntag == DAG_LAM:
-                        res = _mk_lambda_flat(Name.ANONYMOUS, style, ty_e, body_e)
+                        res = _mk_lambda_flat(bname, style, ty_e, body_e)
                     else:
-                        res = _mk_forall_flat(Name.ANONYMOUS, style, ty_e, body_e)
+                        res = _mk_forall_flat(bname, style, ty_e, body_e)
                 elif ntag == DAG_PROJ:
                     c1 = _s32(nodes[base + 1])
                     pidx = _s32(nodes[base + 2])
@@ -1323,7 +1355,7 @@ class FlatDAG(object):
                     c2 = _s32(lpairs[pidx << 1])
                     c3 = _s32(lpairs[(pidx << 1) + 1])
                     res = Let(
-                        Name.ANONYMOUS,
+                        self.binder_name(nid),
                         _mat_get(cache, local, c1),
                         _mat_get(cache, local, c2),
                         _mat_get(cache, local, c3),

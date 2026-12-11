@@ -415,6 +415,7 @@ def _make_chunk_fast(mode):
             return ~pos
         if is_plain:
             if (target.dag is not None
+                    and not target.dag.binder_names
                     and target._refcount is not None
                     and not target._scanning):
                 if target.dag.compacting:
@@ -528,6 +529,8 @@ def _make_chunk_fast(mode):
                     line, pos, end, target, _try_prescan_compact_rare,
                 )
             return _prescan_chunk_tail_raw(line, pos, end, target)
+        dag = target.dag
+        assert dag is not None
         while pos < end:
             if pos + 8 > end:
                 break
@@ -542,12 +545,13 @@ def _make_chunk_fast(mode):
                         if fn_eidx >= 0:
                             eidx, np = _match_close_ie_eol_swar(line, q, end)
                             if np >= 0:
-                                fn_expr = target.ref_expr(fn_eidx)
-                                arg_expr = target.ref_expr(arg_eidx)
-                                if target._is_live_expr(eidx):
-                                    target.register_expr(
-                                        eidx,
-                                        objects.App(fn_expr, arg_expr),
+                                fn_id = target.ref_dag_id(fn_eidx)
+                                arg_id = target.ref_dag_id(arg_eidx)
+                                sbit = target._dag_sbit(eidx)
+                                if sbit >= 0:
+                                    dag.set_app(
+                                        dag.slot_for_ie(eidx),
+                                        fn_id, arg_id, sbit,
                                     )
                                 pos = np
                                 continue
@@ -568,15 +572,15 @@ def _make_chunk_fast(mode):
                         if q >= 0:
                             np = _match_close2_eol(line, q, end)
                             if np >= 0:
-                                bname = target.get_name(name_idx)
-                                type_expr = target.ref_expr(type_eidx)
-                                body_expr = target.ref_expr(body_eidx)
-                                if target._is_live_expr(eidx):
-                                    target.register_expr(
-                                        eidx,
-                                        _exprs._mk_lambda_flat(
-                                            bname, bcode, type_expr, body_expr,
-                                        ),
+                                target.check_name_exists(name_idx)
+                                tid = target.ref_dag_id(type_eidx)
+                                bid = target.ref_dag_id(body_eidx)
+                                sbit = target._dag_sbit(eidx)
+                                if sbit >= 0:
+                                    dag.set_binder(
+                                        dag.slot_for_ie(eidx),
+                                        _dag.DAG_LAM, bcode, name_idx,
+                                        tid, bid, sbit,
                                     )
                                 pos = np
                                 continue
@@ -594,15 +598,15 @@ def _make_chunk_fast(mode):
                         if q >= 0:
                             eidx, np = _match_close_ie_eol_swar(line, q, end)
                             if np >= 0:
-                                bname = target.get_name(name_idx)
-                                type_expr = target.ref_expr(type_eidx)
-                                body_expr = target.ref_expr(body_eidx)
-                                if target._is_live_expr(eidx):
-                                    target.register_expr(
-                                        eidx,
-                                        _exprs._mk_forall_flat(
-                                            bname, bcode, type_expr, body_expr,
-                                        ),
+                                target.check_name_exists(name_idx)
+                                tid = target.ref_dag_id(type_eidx)
+                                bid = target.ref_dag_id(body_eidx)
+                                sbit = target._dag_sbit(eidx)
+                                if sbit >= 0:
+                                    dag.set_binder(
+                                        dag.slot_for_ie(eidx),
+                                        _dag.DAG_FORALL, bcode, name_idx,
+                                        tid, bid, sbit,
                                     )
                                 pos = np
                                 continue

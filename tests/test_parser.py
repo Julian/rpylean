@@ -614,9 +614,11 @@ def test_streaming_prescan_with_saturated_and_dead_exprs():
             b_plain = EnvironmentBuilder()
             b_plain.consume(StringIO(body))
             assert b_rc.declarations[0].type == b_plain.declarations[0].type
-            # Saturated expr 0 stayed pinned; single-use expr 2 was pruned to None.
-            assert b_rc.exprs[0] is not None
-            assert b_rc.exprs[2] is None
+            # Saturated expr 0 is marked shared; dead expr 1 was skipped;
+            # single-use expr 2 is unshared in the FlatDAG.
+            assert b_rc.dag.is_shared(0)
+            assert b_rc.exprs[1] is None
+            assert not b_rc.dag.is_shared(2)
 
 
 @pytest.mark.parametrize(

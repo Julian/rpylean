@@ -181,18 +181,25 @@ class Declaration(_Item):
         ty = dag.materialize(self.type_id)
         wk = self.kind
         if isinstance(wk, Definition) and wk.value_id >= 0:
-            kind = Definition(dag.materialize(wk.value_id), wk.hint)
+            val = dag.materialize(wk.value_id)
+            if isinstance(wk, _MutualDefinition):
+                kind = _MutualDefinition(
+                    val, wk.hint, wk._all, value_id=wk.value_id,
+                )
+            else:
+                kind = Definition(val, wk.hint, value_id=wk.value_id)
         elif isinstance(wk, Theorem) and wk.value_id >= 0:
-            kind = Theorem(dag.materialize(wk.value_id))
+            kind = Theorem(dag.materialize(wk.value_id), value_id=wk.value_id)
         elif isinstance(wk, Opaque) and wk.value_id >= 0:
-            kind = Opaque(dag.materialize(wk.value_id))
+            kind = Opaque(dag.materialize(wk.value_id), value_id=wk.value_id)
         elif isinstance(wk, Inductive):
             ctors = [c.materialize(dag) for c in wk.constructors]
+            recs = [r.materialize(dag) for r in wk.recursors]
             kind = Inductive(
                 name=wk.name,
                 all=wk.all,
                 constructors=ctors,
-                recursors=wk.recursors,
+                recursors=recs,
                 num_nested=wk.num_nested,
                 num_params=wk.num_params,
                 num_indices=wk.num_indices,
@@ -206,6 +213,7 @@ class Declaration(_Item):
                     r.ctor_name,
                     r.num_fields,
                     r.rhs if r.rhs is not None else dag.materialize(r.rhs_id),
+                    rhs_id=r.rhs_id,
                 )
                 for r in wk.rules
             ]
@@ -219,6 +227,7 @@ class Declaration(_Item):
         return Declaration(
             name=self.name, type=ty, kind=kind,
             levels=self.levels, safety=self.safety,
+            type_id=self.type_id,
         )
 
     @not_rpython

@@ -346,11 +346,11 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
         # reference is consumed, so proof terms of already-checked theorems
         # don't pin the heap. Non-seekable streams (stdin, pipes, FIFOs,
         # `/dev/fd/N`) keep the single-pass path without reopening `path`.
-        use_dag = not Printer.needs_expr_ast(run.print_mode)
+        keep_binder_names = Printer.needs_expr_ast(run.print_mode)
         if path != "-":
             try:
                 prescan_jobs = 1 if (run.trace or run.stats) else run.jobs
-                if prescan_jobs > 1 and use_dag and run.max_memory == 0:
+                if prescan_jobs > 1 and not keep_binder_names and run.max_memory == 0:
                     res.preparse = parser.try_prescan_dag(file, jobs=prescan_jobs)
                 if res.preparse is None:
                     res.refcount = parser.try_prescan_refcounts(
@@ -360,13 +360,15 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
                 _raise_read_error(path, err)
 
         env, runner, tracer = run.start(abort_at)
-        builder = EnvironmentBuilder(env=env)
+        builder = EnvironmentBuilder(
+            env=env, keep_binder_names=keep_binder_names,
+        )
         if res.preparse is None and res.refcount is not None:
             builder.set_refcount(
                 res.refcount,
-                use_dag=use_dag,
-                compact_proofs=use_dag,
+                compact_proofs=not keep_binder_names,
                 parallel_compact=(not runner.checks_immediately()),
+                keep_binder_names=keep_binder_names,
             )
         bytes_at_start = rgcstats.bytes_allocated()
         try:

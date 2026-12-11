@@ -183,13 +183,11 @@ def _parse_compact_ie_leaf(line, q, end, dw, eidx, builder):
                 if np >= 0:
                     assert s >= 0 and q >= s
                     lit = _exprs._mk_litstr(_slice_buf(line, s, q))
-                    if builder.dag is not None:
-                        sbit = builder._dag_sbit(eidx)
-                        if sbit >= 0:
-                            dag = builder.dag
-                            dag.set_lit(dag.slot_for_ie(eidx), lit, sbit)
-                    else:
-                        builder.register_expr(eidx, lit)
+                    sbit = builder._dag_sbit(eidx)
+                    if sbit >= 0:
+                        dag = builder.dag
+                        assert dag is not None
+                        dag.set_lit(dag.slot_for_ie(eidx), lit, sbit)
                     return np << 1
         return -1
     if dw == _W8_SORT:
@@ -199,15 +197,13 @@ def _parse_compact_ie_leaf(line, q, end, dw, eidx, builder):
             np = _at_eol_pos(line, q + 1, end)
             if np >= 0:
                 lvl = _get_level(builder.levels, lidx)
-                if builder.dag is not None:
-                    sbit = builder._dag_sbit(eidx)
-                    if sbit >= 0:
-                        dag = builder.dag
-                        dag.set_sort(
-                            dag.slot_for_ie(eidx), lidx, lvl.has_param, sbit,
-                        )
-                else:
-                    builder.register_expr(eidx, lvl.sort())
+                sbit = builder._dag_sbit(eidx)
+                if sbit >= 0:
+                    dag = builder.dag
+                    assert dag is not None
+                    dag.set_sort(
+                        dag.slot_for_ie(eidx), lidx, lvl.has_param, sbit,
+                    )
                 return np << 1
         return -1
     if dw == _W8_NATV_0:
@@ -229,13 +225,11 @@ def _parse_compact_ie_leaf(line, q, end, dw, eidx, builder):
                 np = _at_eol_pos(line, q2 + 2, end)
                 if np >= 0:
                     lit = _exprs._mk_litnat(rbigint.fromint(val))
-                    if builder.dag is not None:
-                        sbit = builder._dag_sbit(eidx)
-                        if sbit >= 0:
-                            dag = builder.dag
-                            dag.set_lit(dag.slot_for_ie(eidx), lit, sbit)
-                    else:
-                        builder.register_expr(eidx, lit)
+                    sbit = builder._dag_sbit(eidx)
+                    if sbit >= 0:
+                        dag = builder.dag
+                        assert dag is not None
+                        dag.set_lit(dag.slot_for_ie(eidx), lit, sbit)
                     return np << 1
     return -1
 
@@ -278,9 +272,7 @@ def _make_compact_rare(prescan):
                     nlev = 0
                     l0 = 0
                     l1 = 0
-                    levels = None
                     level_idxs = None
-                    use_dag = target.dag is not None
                     if q < end and _load_u8(line, q) == 93:
                         q += 1
                     else:
@@ -302,23 +294,12 @@ def _make_compact_rare(prescan):
                             elif ch == 44:
                                 nlev = 3
                                 q += 1
-                                if use_dag:
-                                    level_idxs = [l0, l1]
-                                else:
-                                    levels = [
-                                        _get_level(target.levels, l0),
-                                        _get_level(target.levels, l1),
-                                    ]
+                                level_idxs = [l0, l1]
                                 while True:
                                     lidx, q = _read_uint(line, q, end)
                                     if lidx < 0 or q >= end:
                                         return -1
-                                    if use_dag:
-                                        assert level_idxs is not None
-                                        level_idxs.append(lidx)
-                                    else:
-                                        assert levels is not None
-                                        levels.append(_get_level(target.levels, lidx))
+                                    level_idxs.append(lidx)
                                     ch = _load_u8(line, q)
                                     if ch == 93:
                                         q += 1
@@ -332,60 +313,41 @@ def _make_compact_rare(prescan):
                             return -1
                     eidx, np = _match_close_ie_eol(line, q, end)
                     if np >= 0:
-                        if use_dag:
-                            dag = target.dag
-                            assert dag is not None
-                            target.get_name(nidx)
-                            sbit = target._dag_sbit(eidx)
-                            if nlev == 0:
-                                if sbit >= 0:
-                                    dag.set_const0(
-                                        dag.slot_for_ie(eidx), nidx, sbit,
-                                    )
-                            elif nlev == 1:
-                                lv0 = _get_level(target.levels, l0)
-                                if sbit >= 0:
-                                    dag.set_const1(
-                                        dag.slot_for_ie(eidx), nidx, l0,
-                                        lv0.has_param, sbit,
-                                    )
-                            elif nlev == 2:
-                                lv0 = _get_level(target.levels, l0)
-                                lv1 = _get_level(target.levels, l1)
-                                if sbit >= 0:
-                                    dag.set_const2(
-                                        dag.slot_for_ie(eidx), nidx, l0, l1,
-                                        lv0.has_param or lv1.has_param, sbit,
-                                    )
-                            else:
-                                assert level_idxs is not None
-                                has_lp = False
-                                for li in level_idxs:
-                                    if _get_level(target.levels, li).has_param:
-                                        has_lp = True
-                                if sbit >= 0:
-                                    dag.set_const_many(
-                                        dag.slot_for_ie(eidx), nidx,
-                                        level_idxs, has_lp, sbit,
-                                    )
-                            return np << 1
-                        name = target.get_name(nidx)
+                        dag = target.dag
+                        assert dag is not None
+                        target.get_name(nidx)
+                        sbit = target._dag_sbit(eidx)
                         if nlev == 0:
-                            const = name.const_empty()
+                            if sbit >= 0:
+                                dag.set_const0(
+                                    dag.slot_for_ie(eidx), nidx, sbit,
+                                )
                         elif nlev == 1:
-                            const = _exprs._mk_const1(
-                                name, _get_level(target.levels, l0),
-                            )
+                            lv0 = _get_level(target.levels, l0)
+                            if sbit >= 0:
+                                dag.set_const1(
+                                    dag.slot_for_ie(eidx), nidx, l0,
+                                    lv0.has_param, sbit,
+                                )
                         elif nlev == 2:
-                            const = _exprs._mk_const2(
-                                name,
-                                _get_level(target.levels, l0),
-                                _get_level(target.levels, l1),
-                            )
+                            lv0 = _get_level(target.levels, l0)
+                            lv1 = _get_level(target.levels, l1)
+                            if sbit >= 0:
+                                dag.set_const2(
+                                    dag.slot_for_ie(eidx), nidx, l0, l1,
+                                    lv0.has_param or lv1.has_param, sbit,
+                                )
                         else:
-                            assert levels is not None
-                            const = name.const(_exprs._freeze_levels(levels))
-                        target.register_expr(eidx, const)
+                            assert level_idxs is not None
+                            has_lp = False
+                            for li in level_idxs:
+                                if _get_level(target.levels, li).has_param:
+                                    has_lp = True
+                            if sbit >= 0:
+                                dag.set_const_many(
+                                    dag.slot_for_ie(eidx), nidx,
+                                    level_idxs, has_lp, sbit,
+                                )
                         return np << 1
             return -1
         if w0 == _W8_THM_0:
@@ -410,20 +372,13 @@ def _make_compact_rare(prescan):
                                 target.bump(type_eidx)
                                 target.bump(value_eidx)
                                 return np
-                            if target.dag is not None:
-                                decl = target.get_name(name_idx).theorem(
-                                    levels=levels,
-                                    type=None,
-                                    value=None,
-                                    value_id=target.ref_dag_id(value_eidx),
-                                    type_id=target.ref_live_dag_id(type_eidx),
-                                )
-                            else:
-                                decl = target.get_name(name_idx).theorem(
-                                    levels=levels,
-                                    type=target.ref_expr(type_eidx),
-                                    value=target.ref_expr(value_eidx),
-                                )
+                            decl = target.get_name(name_idx).theorem(
+                                levels=levels,
+                                type=None,
+                                value=None,
+                                value_id=target.ref_dag_id(value_eidx),
+                                type_id=target.ref_live_dag_id(type_eidx),
+                            )
                             target.register_declaration(decl)
                             return (np << 1) | 1
             return -1
@@ -456,27 +411,17 @@ def _make_compact_rare(prescan):
                                     target.bump(value_eidx)
                                     target.bump(body_eidx)
                                     return np
-                                if target.dag is not None:
-                                    target.check_name_exists(name_idx)
-                                    t_nid = target.ref_dag_id(type_eidx)
-                                    v_nid = target.ref_dag_id(value_eidx)
-                                    b_nid = target.ref_dag_id(body_eidx)
-                                    sbit = target._dag_sbit(eidx)
-                                    if sbit >= 0:
-                                        dag = target.dag
-                                        dag.set_let(
-                                            dag.slot_for_ie(eidx), name_idx,
-                                            t_nid, v_nid, b_nid, sbit,
-                                        )
-                                else:
-                                    target.register_expr(
-                                        eidx,
-                                        objects.Let(
-                                            target.get_name(name_idx),
-                                            target.ref_expr(type_eidx),
-                                            target.ref_expr(value_eidx),
-                                            target.ref_expr(body_eidx),
-                                        ),
+                                target.check_name_exists(name_idx)
+                                t_nid = target.ref_dag_id(type_eidx)
+                                v_nid = target.ref_dag_id(value_eidx)
+                                b_nid = target.ref_dag_id(body_eidx)
+                                sbit = target._dag_sbit(eidx)
+                                if sbit >= 0:
+                                    dag = target.dag
+                                    assert dag is not None
+                                    dag.set_let(
+                                        dag.slot_for_ie(eidx), name_idx,
+                                        t_nid, v_nid, b_nid, sbit,
                                     )
                                 return np << 1
                 return -1
@@ -507,23 +452,15 @@ def _make_compact_rare(prescan):
                                         target.ensure(eidx)
                                         target.bump(struct_eidx)
                                         return np
-                                    if target.dag is not None:
-                                        target.get_name(tname_idx)
-                                        s_nid = target.ref_dag_id(struct_eidx)
-                                        sbit = target._dag_sbit(eidx)
-                                        if sbit >= 0:
-                                            dag = target.dag
-                                            dag.set_proj(
-                                                dag.slot_for_ie(eidx),
-                                                tname_idx, idx, s_nid, sbit,
-                                            )
-                                    else:
-                                        target.register_expr(
-                                            eidx,
-                                            target.get_name(tname_idx).proj(
-                                                idx,
-                                                target.ref_expr(struct_eidx),
-                                            ),
+                                    target.get_name(tname_idx)
+                                    s_nid = target.ref_dag_id(struct_eidx)
+                                    sbit = target._dag_sbit(eidx)
+                                    if sbit >= 0:
+                                        dag = target.dag
+                                        assert dag is not None
+                                        dag.set_proj(
+                                            dag.slot_for_ie(eidx),
+                                            tname_idx, idx, s_nid, sbit,
                                         )
                                     return np << 1
                 return -1
@@ -608,26 +545,16 @@ def _make_compact_rare(prescan):
                 target.bump(type_eidx)
                 target.bump(value_eidx)
                 return np
-            if target.dag is not None:
-                decl = target.get_name(name_idx).definition(
-                    levels=levels,
-                    type=None,
-                    value=None,
-                    hint=hint,
-                    safety=safety,
-                    all=all_names,
-                    value_id=target.ref_live_dag_id(value_eidx),
-                    type_id=target.ref_live_dag_id(type_eidx),
-                )
-            else:
-                decl = target.get_name(name_idx).definition(
-                    levels=levels,
-                    type=target.ref_expr(type_eidx),
-                    value=target.ref_expr(value_eidx),
-                    hint=hint,
-                    safety=safety,
-                    all=all_names,
-                )
+            decl = target.get_name(name_idx).definition(
+                levels=levels,
+                type=None,
+                value=None,
+                hint=hint,
+                safety=safety,
+                all=all_names,
+                value_id=target.ref_live_dag_id(value_eidx),
+                type_id=target.ref_live_dag_id(type_eidx),
+            )
             target.register_declaration(decl)
             return (np << 1) | 1
         if w0 == _W8_OPQ_0:
@@ -669,22 +596,14 @@ def _make_compact_rare(prescan):
                                         target.bump(type_eidx)
                                         target.bump(value_eidx)
                                         return np
-                                    if target.dag is not None:
-                                        decl = target.get_name(name_idx).opaque(
-                                            levels=levels,
-                                            type=None,
-                                            value=None,
-                                            is_unsafe=is_unsafe,
-                                            value_id=target.ref_dag_id(value_eidx),
-                                            type_id=target.ref_live_dag_id(type_eidx),
-                                        )
-                                    else:
-                                        decl = target.get_name(name_idx).opaque(
-                                            levels=levels,
-                                            type=target.ref_expr(type_eidx),
-                                            value=target.ref_expr(value_eidx),
-                                            is_unsafe=is_unsafe,
-                                        )
+                                    decl = target.get_name(name_idx).opaque(
+                                        levels=levels,
+                                        type=None,
+                                        value=None,
+                                        is_unsafe=is_unsafe,
+                                        value_id=target.ref_dag_id(value_eidx),
+                                        type_id=target.ref_live_dag_id(type_eidx),
+                                    )
                                     target.register_declaration(decl)
                                     return (np << 1) | 1
             return -1
@@ -703,13 +622,11 @@ def _make_compact_rare(prescan):
                         if prescan:
                             target.ensure(eidx)
                             return np
-                        if target.dag is not None:
-                            sbit = target._dag_sbit(eidx)
-                            if sbit >= 0:
-                                dag = target.dag
-                                dag.set_bvar(dag.slot_for_ie(eidx), bidx, sbit)
-                        else:
-                            target.register_expr(eidx, _exprs._mk_bvar(bidx))
+                        sbit = target._dag_sbit(eidx)
+                        if sbit >= 0:
+                            dag = target.dag
+                            assert dag is not None
+                            dag.set_bvar(dag.slot_for_ie(eidx), bidx, sbit)
                         return np << 1
             return -1
         return -1
