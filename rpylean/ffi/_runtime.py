@@ -74,16 +74,18 @@ from rpython.rlib.rbigint import rbigint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean.ffi import _lltypes as _lean
+from rpylean._objects._dag import (
+    DAG_FORALL,
+    DAG_LAM,
+    DAG_SHARED_BIT,
+    FlatDAG,
+)
 from rpylean._objects._decls import _freeze_level_names
 from rpylean._objects._exprs import (
     _BINDER_DEFAULT,
     _BINDER_IMPLICIT,
     _BINDER_INSTANCE,
     _BINDER_STRICT_IMPLICIT,
-    _freeze_levels,
-    _mk_bvar,
-    _mk_forall_flat,
-    _mk_lambda_flat,
     _mk_litnat,
     _mk_litstr,
 )
@@ -115,17 +117,24 @@ from rpylean.objects import (
 # globals at runtime — `.clear()` on dict attributes is fine.
 
 class _WalkState(object):
-    _attrs_ = ['exprs', 'levels', 'names']
+    _attrs_ = ['dag', 'expr_ids', 'levels', 'names']
 
     def __init__(self):
-        self.exprs = {}    # int (ptr addr) -> Expr
-        self.levels = {}   # int (ptr addr) -> Level
-        self.names = {}    # int (ptr addr) -> Name
+        self.dag = None
+        self.expr_ids = {}  # int (ptr addr) -> FlatDAG node id
+        self.levels = {}    # int (ptr addr) -> Level
+        self.names = {}     # int (ptr addr) -> Name
 
     def reset(self):
-        self.exprs.clear()
+        self.dag = None
+        self.expr_ids.clear()
         self.levels.clear()
         self.names.clear()
+
+    def bind_dag(self, dag):
+        if self.dag is not dag:
+            self.expr_ids.clear()
+            self.dag = dag
 
 
 _WALK = _WalkState()
@@ -297,64 +306,116 @@ def _binder_style(scalar_byte):
     return _BINDER_DEFAULT
 
 
-def read_expr(o):
+def read_expr_to_dag(o, dag):
     if _lean.is_scalar(o):
         raise _lean.FFIError("read_expr: unexpected scalar")
+    _WALK.bind_dag(dag)
     key = _ptr_key(o)
-    cached = _WALK.exprs.get(key, None)
-    if cached is not None:
+    cached = _WALK.expr_ids.get(key, -1)
+    if cached >= 0:
         return cached
-    result = _read_expr_uncached(o)
-    _WALK.exprs[key] = result
-    return result
+    nid = _read_expr_to_dag_uncached(o, dag)
+    _WALK.expr_ids[key] = nid
+    return nid
 
 
-def _read_expr_uncached(o):
+def _alloc_dag_slot(dag):
+    nid = dag._intern_next
+    dag._intern_next = nid + 1
+    return nid
+
+
+def _read_expr_to_dag_uncached(o, dag):
     tag = _lean.ptr_tag(o)
     if tag == 0:  # bvar(deBruijnIndex)
-        return _mk_bvar(read_nat_int(_lean.ctor_get(o, 0)))
+        bidx = read_nat_int(_lean.ctor_get(o, 0))
+        nid = _alloc_dag_slot(dag)
+        dag.set_bvar(nid, bidx, DAG_SHARED_BIT)
+        return nid
     if tag == 1:  # fvar
         raise _lean.FFIError("read_expr: unexpected Expr.fvar in kernel term")
     if tag == 2:  # mvar
         raise _lean.FFIError("read_expr: unexpected Expr.mvar in kernel term")
     if tag == 3:  # sort(u)
-        return read_level(_lean.ctor_get(o, 0)).sort()
+        lvl = read_level(_lean.ctor_get(o, 0))
+        lidx = dag._intern_level(lvl)
+        nid = _alloc_dag_slot(dag)
+        dag.set_sort(nid, lidx, lvl.has_param, DAG_SHARED_BIT)
+        return nid
     if tag == 4:  # const(name, us : List Level)
-        name = read_name(_lean.ctor_get(o, 0))
-        levels = _freeze_levels(_read_level_list(_lean.ctor_get(o, 1)))
-        return name.const(levels=levels)
+        nidx = dag._intern_name(read_name(_lean.ctor_get(o, 0)))
+        lvls = _read_level_list(_lean.ctor_get(o, 1))
+        nl = len(lvls)
+        nid = _alloc_dag_slot(dag)
+        if nl == 0:
+            dag.set_const0(nid, nidx, DAG_SHARED_BIT)
+        elif nl == 1:
+            l0 = lvls[0]
+            dag.set_const1(
+                nid, nidx, dag._intern_level(l0), l0.has_param, DAG_SHARED_BIT,
+            )
+        else:
+            lidxs = [0] * nl
+            has_lp = False
+            for i in range(nl):
+                lv = lvls[i]
+                if lv.has_param:
+                    has_lp = True
+                lidxs[i] = dag._intern_level(lv)
+            dag.set_const_many(nid, nidx, lidxs, has_lp, DAG_SHARED_BIT)
+        return nid
     if tag == 5:  # app(fn, arg)
-        return read_expr(_lean.ctor_get(o, 0)).app(
-            read_expr(_lean.ctor_get(o, 1)))
+        fn_id = read_expr_to_dag(_lean.ctor_get(o, 0), dag)
+        arg_id = read_expr_to_dag(_lean.ctor_get(o, 1), dag)
+        nid = _alloc_dag_slot(dag)
+        dag.set_app(nid, fn_id, arg_id, DAG_SHARED_BIT)
+        return nid
     if tag == 6 or tag == 7:  # lam / forallE
-        name = read_name(_lean.ctor_get(o, 0))
-        ty = read_expr(_lean.ctor_get(o, 1))
-        body = read_expr(_lean.ctor_get(o, 2))
+        bnidx = (
+            dag._intern_name(read_name(_lean.ctor_get(o, 0)))
+            if dag.binder_names else 0
+        )
+        tid = read_expr_to_dag(_lean.ctor_get(o, 1), dag)
+        bid = read_expr_to_dag(_lean.ctor_get(o, 2), dag)
         style = _binder_style(_lean.ctor_get_byte(o, 3, 8))
-        if tag == 6:
-            return _mk_lambda_flat(name, style, ty, body)
-        return _mk_forall_flat(name, style, ty, body)
+        nid = _alloc_dag_slot(dag)
+        dag.set_binder(
+            nid, DAG_LAM if tag == 6 else DAG_FORALL,
+            style, bnidx, tid, bid, DAG_SHARED_BIT,
+        )
+        return nid
     if tag == 8:  # letE(name, type, value, body, nondep)
-        name = read_name(_lean.ctor_get(o, 0))
-        ty = read_expr(_lean.ctor_get(o, 1))
-        val = read_expr(_lean.ctor_get(o, 2))
-        body = read_expr(_lean.ctor_get(o, 3))
-        return name.let(ty, val, body)
+        bnidx = (
+            dag._intern_name(read_name(_lean.ctor_get(o, 0)))
+            if dag.binder_names else 0
+        )
+        tid = read_expr_to_dag(_lean.ctor_get(o, 1), dag)
+        vid = read_expr_to_dag(_lean.ctor_get(o, 2), dag)
+        bid = read_expr_to_dag(_lean.ctor_get(o, 3), dag)
+        nid = _alloc_dag_slot(dag)
+        dag.set_let(nid, bnidx, tid, vid, bid, DAG_SHARED_BIT)
+        return nid
     if tag == 9:  # lit(Literal)
         lit = _lean.ctor_get(o, 0)
         ltag = _lean.ptr_tag(lit)
         if ltag == 0:  # natVal
-            return _mk_litnat(read_nat(_lean.ctor_get(lit, 0)))
-        if ltag == 1:  # strVal
-            return _mk_litstr(_lean.string_cstr(_lean.ctor_get(lit, 0)))
-        raise _lean.FFIError("read_expr: unexpected literal tag=%d" % ltag)
+            lit_obj = _mk_litnat(read_nat(_lean.ctor_get(lit, 0)))
+        elif ltag == 1:  # strVal
+            lit_obj = _mk_litstr(_lean.string_cstr(_lean.ctor_get(lit, 0)))
+        else:
+            raise _lean.FFIError("read_expr: unexpected literal tag=%d" % ltag)
+        nid = _alloc_dag_slot(dag)
+        dag.set_lit(nid, lit_obj, DAG_SHARED_BIT)
+        return nid
     if tag == 10:  # mdata: drop the metadata, walk the inner expr
-        return read_expr(_lean.ctor_get(o, 1))
+        return read_expr_to_dag(_lean.ctor_get(o, 1), dag)
     if tag == 11:  # proj(typeName, idx, struct)
-        struct_name = read_name(_lean.ctor_get(o, 0))
+        snidx = dag._intern_name(read_name(_lean.ctor_get(o, 0)))
         idx = read_nat_int(_lean.ctor_get(o, 1))
-        struct = read_expr(_lean.ctor_get(o, 2))
-        return struct_name.proj(idx, struct)
+        sid = read_expr_to_dag(_lean.ctor_get(o, 2), dag)
+        nid = _alloc_dag_slot(dag)
+        dag.set_proj(nid, snidx, idx, sid, DAG_SHARED_BIT)
+        return nid
     raise _lean.FFIError("read_expr: unexpected tag=%d" % tag)
 
 
@@ -375,44 +436,57 @@ def _read_hints(o):
     return _lean.ctor_get_uint32(o, 0, 0)
 
 
-def _read_constant_val(cval):
-    """Read a `ConstantVal`'s {name, levelParams, type} fields."""
+def _read_constant_val(cval, dag):
+    """Read a `ConstantVal`'s {name, levelParams, type_id} fields."""
     name = read_name(_lean.ctor_get(cval, 0))
     levels = _freeze_level_names(_read_name_list(_lean.ctor_get(cval, 1)))
-    type_expr = read_expr(_lean.ctor_get(cval, 2))
-    return name, levels, type_expr
+    type_id = read_expr_to_dag(_lean.ctor_get(cval, 2), dag)
+    return name, levels, type_id
 
 
 #: `DefinitionSafety` by constructor tag: unsafe, safe, partial.
 _SAFETY_FROM_LEAN = [SAFETY_UNSAFE, SAFETY_SAFE, SAFETY_PARTIAL]
 
 
-def read_constant_info(ci):
+def read_constant_info(ci, dag=None, materialize=True):
     """
     Convert a `Lean.ConstantInfo` runtime object into a `Declaration`.
 
-    For inductive and recursor variants we do *not* recursively look up
-    the related constructor/recursor declarations — those references are
-    returned as `Name`s, and `Inductive.constructors` / `Recursor`'s
-    rules etc. are populated via the same mechanism the lean4export
-    parser uses for mutual blocks: empty at first, filled in as the
-    constructors/recursors are walked separately.
+    When ``dag`` is given, expressions are interned directly into ``dag``
+    without allocating intermediate `Expr` ASTs; if ``materialize`` is False,
+    the returned `Declaration` keeps `type=None`/`value=None` with `FlatDAG`
+    IDs for zero-AST checking.
     """
+    owns_dag = dag is None
+    if owns_dag:
+        dag = FlatDAG.new_interning(64)
+        dag.enable_binder_names()
+        materialize = True
+    try:
+        decl = _read_constant_info_dag(ci, dag)
+        if materialize:
+            decl = decl.materialize(dag)
+        return decl
+    finally:
+        if owns_dag:
+            _WALK.bind_dag(None)
+            dag.free()
+
+
+def _read_constant_info_dag(ci, dag):
     tag = _lean.ptr_tag(ci)
     val = _lean.ctor_get(ci, 0)
     cval = _lean.ctor_get(val, 0)
-    name, levels, type_expr = _read_constant_val(cval)
+    name, levels, type_id = _read_constant_val(cval, dag)
 
     if tag == 0:  # axiomInfo
-        # AxiomVal: scalar byte 0 = isUnsafe (no obj fields beyond
-        # `toConstantVal`, so num_objs = 1).
         is_unsafe = _lean.ctor_get_byte(val, 1, 0) != 0
-        return name.axiom(type=type_expr, levels=levels, is_unsafe=is_unsafe)
+        return name.axiom(
+            type=None, levels=levels, is_unsafe=is_unsafe, type_id=type_id,
+        )
     if tag == 1:  # defnInfo
-        value = read_expr(_lean.ctor_get(val, 1))
+        value_id = read_expr_to_dag(_lean.ctor_get(val, 1), dag)
         hint = _read_hints(_lean.ctor_get(val, 2))
-        # DefinitionVal: obj field 3 = `all`; scalar byte 0 = safety
-        # enum (0=unsafe, 1=safe, 2=partial). 4 obj fields preceding.
         all_names = _read_name_list(_lean.ctor_get(val, 3))
         safety_byte = _lean.ctor_get_byte(val, 4, 0)
         if safety_byte < 0 or safety_byte >= len(_SAFETY_FROM_LEAN):
@@ -421,29 +495,31 @@ def read_constant_info(ci):
             )
         safety = _SAFETY_FROM_LEAN[safety_byte]
         return name.definition(
-            type=type_expr, value=value, hint=hint, levels=levels,
+            type=None, value=None, hint=hint, levels=levels,
             safety=safety, all=all_names if len(all_names) > 1 else None,
+            value_id=value_id, type_id=type_id,
         )
     if tag == 2:  # thmInfo — always safe.
-        value = read_expr(_lean.ctor_get(val, 1))
-        return name.theorem(type=type_expr, value=value, levels=levels)
+        value_id = read_expr_to_dag(_lean.ctor_get(val, 1), dag)
+        return name.theorem(
+            type=None, value=None, levels=levels,
+            value_id=value_id, type_id=type_id,
+        )
     if tag == 3:  # opaqueInfo
-        value = read_expr(_lean.ctor_get(val, 1))
-        # OpaqueVal: scalar byte 0 = isUnsafe. 3 obj fields.
+        value_id = read_expr_to_dag(_lean.ctor_get(val, 1), dag)
         is_unsafe = _lean.ctor_get_byte(val, 3, 0) != 0
-        return name.opaque(type=type_expr, value=value, levels=levels,
-                           is_unsafe=is_unsafe)
+        return name.opaque(
+            type=None, value=None, levels=levels, is_unsafe=is_unsafe,
+            value_id=value_id, type_id=type_id,
+        )
     if tag == 4:  # quotInfo
-        # QuotVal: extends ConstantVal (1 obj ref) + `kind` byte. The byte
-        # value matches Lean's `QuotKind` ctor tags 0..3, which is also
-        # what `Quotient.KIND_*` uses.
         kind = _lean.ctor_get_byte(val, 1, 0)
-        return name.quotient(type=type_expr, kind=kind, levels=levels)
+        return name.quotient(
+            type=dag.materialize(type_id), kind=kind, levels=levels,
+            type_id=type_id,
+        )
     if tag == 5:  # inductInfo
         all_names = _read_name_list(_lean.ctor_get(val, 3))
-        # InductiveVal.ctors lives at field 4 — list of ctor names in
-        # source-declaration order. Authoritative for "what ctors does
-        # this inductive have, in what order?".
         ctor_names = _read_name_list(_lean.ctor_get(val, 4))
         num_params = read_nat_int(_lean.ctor_get(val, 1))
         num_indices = read_nat_int(_lean.ctor_get(val, 2))
@@ -452,7 +528,7 @@ def read_constant_info(ci):
         is_unsafe = _lean.ctor_get_byte(val, 6, 1) != 0
         is_reflexive = _lean.ctor_get_byte(val, 6, 2) != 0
         return name.inductive(
-            type=type_expr,
+            type=None,
             all=all_names if all_names else None,
             num_params=num_params,
             num_indices=num_indices,
@@ -462,27 +538,23 @@ def read_constant_info(ci):
             ctor_names=ctor_names,
             levels=levels,
             is_unsafe=is_unsafe,
+            type_id=type_id,
         )
     if tag == 6:  # ctorInfo
-        # ConstructorVal layout (nested ConstantVal at field 0):
-        #   1: induct : Name
-        #   2: cidx : Nat
-        #   3: numParams : Nat
-        #   4: numFields : Nat
-        # + scalar byte 0 = isUnsafe (5 obj fields).
         induct = read_name(_lean.ctor_get(val, 1))
         cidx = read_nat_int(_lean.ctor_get(val, 2))
         num_params = read_nat_int(_lean.ctor_get(val, 3))
         num_fields = read_nat_int(_lean.ctor_get(val, 4))
         is_unsafe = _lean.ctor_get_byte(val, 5, 0) != 0
         return name.constructor(
-            type=type_expr,
+            type=None,
             num_params=num_params,
             num_fields=num_fields,
             cidx=cidx,
             levels=levels,
             is_unsafe=is_unsafe,
             induct=induct,
+            type_id=type_id,
         )
     if tag == 7:  # recInfo
         all_names = _read_name_list(_lean.ctor_get(val, 1))
@@ -490,8 +562,6 @@ def read_constant_info(ci):
         num_indices = read_nat_int(_lean.ctor_get(val, 3))
         num_motives = read_nat_int(_lean.ctor_get(val, 4))
         num_minors = read_nat_int(_lean.ctor_get(val, 5))
-        # Read the rules list inline (specialised per call location like
-        # _read_name_list, but easier to inline given it's the only caller).
         rules_obj = _lean.ctor_get(val, 6)
         rules = []
         while not _lean.is_scalar(rules_obj) and _lean.ptr_tag(rules_obj) == 1:
@@ -499,13 +569,14 @@ def read_constant_info(ci):
             rules.append(RecRule(
                 ctor_name=read_name(_lean.ctor_get(rule, 0)),
                 num_fields=read_nat_int(_lean.ctor_get(rule, 1)),
-                rhs=read_expr(_lean.ctor_get(rule, 2)),
+                rhs=None,
+                rhs_id=read_expr_to_dag(_lean.ctor_get(rule, 2), dag),
             ))
             rules_obj = _lean.ctor_get(rules_obj, 1)
         k = _lean.ctor_get_byte(val, 7, 0) != 0
         is_unsafe = _lean.ctor_get_byte(val, 7, 1) != 0
         return name.recursor(
-            type=type_expr,
+            type=None,
             all=all_names if all_names else None,
             rules=rules,
             k=k,
@@ -515,5 +586,6 @@ def read_constant_info(ci):
             num_minors=num_minors,
             levels=levels,
             is_unsafe=is_unsafe,
+            type_id=type_id,
         )
     raise _lean.FFIError("read_constant_info: unexpected tag=%d" % tag)

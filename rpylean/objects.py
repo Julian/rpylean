@@ -7,6 +7,7 @@ everything from `rpylean.objects`:
   `_objects._names` -> `_objects._levels` -> `_objects._exprs` -> `_objects._decls` -> `objects`
 """
 
+from rpylean._objects._dag import FlatDAG  # noqa: F401
 from rpylean._objects._names import (  # noqa: F401
     Name,
     NumName,
@@ -177,6 +178,7 @@ __all__ = [
     "Definition",
     "Expr",
     "FVar",
+    "FlatDAG",
     "ForAll",
     "FunBase",
     "Inductive",

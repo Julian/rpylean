@@ -6,6 +6,7 @@ export-closure loading for `rpylean ffi` subcommands.
 from time import time
 
 from rpylean._rlib import rgcstats
+from rpylean.display import Printer
 from rpylean.environment import Environment, Resolver, using_resolver
 from rpylean.exporter import (
     _CHAR_NAME,
@@ -20,6 +21,7 @@ from rpylean.exporter import (
 from rpylean.ffi import FFI, read_constant_info, read_name
 from rpylean.objects import (
     DeclKindWalker,
+    FlatDAG,
     Name,
     name_dict,
 )
@@ -41,15 +43,24 @@ def _check_ffi_env(
         or run.filter_match is not None
     )
     dep_queue = [] if need_dep_queue else None
-    collector = _FFICollector(env, runner)
+    materialize = Printer.needs_expr_ast(run.print_mode)
+    dag = env.ensure_dag()
+    if materialize:
+        dag.enable_binder_names()
+    collector = _FFICollector(env, runner, dag, materialize)
     missing = 0
-    with using_resolver(_FFIResolver(ffi_obj, env_obj, env, loaded=dep_queue)):
+    with using_resolver(_FFIResolver(
+        ffi_obj, env_obj, env, loaded=dep_queue,
+        dag=dag, materialize=materialize,
+    )):
         aborted = False
         if run.filter_names is not None:
             # Fast path: look up each filtered name individually rather than
             # walking the ConstMap.
             for fname in run.filter_names:
-                decl = ffi_obj.read_constant_named(env_obj, fname)
+                decl = ffi_obj.read_constant_named(
+                    env_obj, fname, dag=dag, materialize=materialize,
+                )
                 if decl is None:
                     stderr.write("%s: not found\n" % fname.str())
                     missing += 1
@@ -92,6 +103,7 @@ def _run_ffi_check_env(
             )
         finally:
             ffi_obj.release(env_obj)
+            env.close()
     finally:
         run.summarize(runner, tracer, bytes_at_start)
     stderr.write("checked in %fs\n" % (time() - start,))
@@ -190,7 +202,7 @@ class _DeclDepEnqueuer(DeclKindWalker):
             collect_expr_deps(rule.rhs, self.queue, self.seen, self.lit_flags)
 
 
-def _load_export_closure(ffi_obj, env_obj, exporter, root_names):
+def _load_export_closure(ffi_obj, env_obj, exporter, root_names, dag):
     """Demand-load ``root_names`` and their transitive dependencies into
     ``exporter``.
 
@@ -210,7 +222,9 @@ def _load_export_closure(ffi_obj, env_obj, exporter, root_names):
         i += 1
         decl = exporter.decls.get(name, None)
         if decl is None:
-            decl = ffi_obj.read_constant_named(env_obj, name)
+            decl = ffi_obj.read_constant_named(
+                env_obj, name, dag=dag, materialize=True,
+            )
             if decl is None:
                 continue
             exporter.register(decl)
@@ -244,10 +258,12 @@ def _ffi_export_load(
             )
             if not env_obj:
                 return False, None
+        dag = FlatDAG.new_interning(1024)
+        dag.enable_binder_names()
         try:
             if filter_names is not None:
                 extra_roots = _load_export_closure(
-                    ffi_obj, env_obj, exporter, filter_names,
+                    ffi_obj, env_obj, exporter, filter_names, dag,
                 )
                 missing = False
                 for fname in filter_names:
@@ -261,16 +277,17 @@ def _ffi_export_load(
                     return False, None
                 emit_names = extra_roots + filter_names
             elif is_module:
-                collector = _ExportCollector(exporter)
+                collector = _ExportCollector(exporter, dag)
                 ffi_obj.each_constant(env_obj, collector)
             else:
-                local = _ExportCollector(exporter, collect_roots=True)
+                local = _ExportCollector(exporter, dag, collect_roots=True)
                 ffi_obj.each_local_constant(env_obj, local)
                 extra_roots = _load_export_closure(
-                    ffi_obj, env_obj, exporter, local.roots,
+                    ffi_obj, env_obj, exporter, local.roots, dag,
                 )
                 emit_names = extra_roots + local.roots
         finally:
+            dag.free()
             ffi_obj.release(env_obj)
     return True, emit_names
 
@@ -278,10 +295,16 @@ def _ffi_export_load(
 class _FFICollectorBase(object):
     """Common base for ``FFI.each_constant`` / ``each_local_constant`` callbacks."""
 
-    _attrs_ = []
+    _attrs_ = ['dag', 'materialize']
+
+    def __init__(self, dag=None, materialize=True):
+        self.dag = dag
+        self.materialize = materialize
 
     def on_constant(self, name_obj, ci_obj):
-        return self.handle(read_constant_info(ci_obj))
+        return self.handle(read_constant_info(
+            ci_obj, dag=self.dag, materialize=self.materialize,
+        ))
 
     def handle(self, decl):
         raise NotImplementedError
@@ -293,7 +316,8 @@ class _ExportCollector(_FFICollectorBase):
 
     _attrs_ = ['exporter', 'roots']
 
-    def __init__(self, exporter, collect_roots=False):
+    def __init__(self, exporter, dag=None, collect_roots=False):
+        _FFICollectorBase.__init__(self, dag=dag, materialize=True)
         self.exporter = exporter
         self.roots = [] if collect_roots else None
 
@@ -312,6 +336,9 @@ class _FFILoader(_FFICollectorBase):
     _attrs_ = ['env']
 
     def __init__(self, env):
+        dag = env.ensure_dag()
+        dag.enable_binder_names()
+        _FFICollectorBase.__init__(self, dag=dag, materialize=True)
         self.env = env
 
     def handle(self, decl):
@@ -324,7 +351,8 @@ class _FFICollector(_FFICollectorBase):
 
     _attrs_ = ['env', 'runner', 'checked', 'skipped']
 
-    def __init__(self, env, runner):
+    def __init__(self, env, runner, dag=None, materialize=False):
+        _FFICollectorBase.__init__(self, dag=dag, materialize=materialize)
         self.env = env
         self.runner = runner
         self.checked = name_dict()
@@ -337,7 +365,9 @@ class _FFICollector(_FFICollectorBase):
         existing = self.env.declarations.get(name, None)
         if existing is not None:
             return self._finish_decl(existing)
-        return self.handle(read_constant_info(ci_obj))
+        return self.handle(read_constant_info(
+            ci_obj, dag=self.dag, materialize=self.materialize,
+        ))
 
     def handle(self, decl):
         name = decl.name
@@ -368,16 +398,26 @@ class _FFICollector(_FFICollectorBase):
 class _FFIResolver(Resolver):
     """Demand-load missing declarations from the Lean environment."""
 
-    _attrs_ = ['ffi', 'env_obj', 'env', 'loaded']
+    _attrs_ = ['ffi', 'env_obj', 'env', 'loaded', 'dag', 'materialize']
 
-    def __init__(self, ffi, env_obj, env, loaded=None):
+    def __init__(
+        self, ffi, env_obj, env, loaded=None, dag=None, materialize=True,
+    ):
         self.ffi = ffi
         self.env_obj = env_obj
         self.env = env
         self.loaded = loaded
+        if dag is None:
+            dag = env.ensure_dag()
+            if materialize:
+                dag.enable_binder_names()
+        self.dag = dag
+        self.materialize = materialize
 
     def resolve(self, name):
-        decl = self.ffi.read_constant_named(self.env_obj, name)
+        decl = self.ffi.read_constant_named(
+            self.env_obj, name, dag=self.dag, materialize=self.materialize,
+        )
         if decl is not None:
             self.env.register_declaration(decl, ordered=False)
             if self.loaded is not None:

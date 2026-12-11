@@ -665,7 +665,7 @@ class FFI(object):
         self.inc(env)
         return self._env_find(env, self._build_lean_name(name))
 
-    def read_constant_named(self, env, name):
+    def read_constant_named(self, env, name, dag=None, materialize=True):
         """
         Look up ``name`` in ``env`` and walk it into a `Declaration`,
         returning ``None`` when absent. Releases the Lean `Option` box.
@@ -674,7 +674,9 @@ class FFI(object):
         try:
             if _lean.obj_tag(opt) == 0:
                 return None
-            return _runtime.read_constant_info(_lean.ctor_get(opt, 0))
+            return _runtime.read_constant_info(
+                _lean.ctor_get(opt, 0), dag=dag, materialize=materialize,
+            )
         finally:
             self.release(opt)
 
