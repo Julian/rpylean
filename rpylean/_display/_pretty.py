@@ -144,15 +144,15 @@ def _tokens_from_format(fmt, span_holder):
     return tokens
 
 
-def _spend_budget():
+def _spend_budget_placeholder():
     budget = _RENDER_BUDGET
     if budget.remaining == 0:
-        return 0
+        return _format.NIL
     if budget.remaining > 0:
         budget.remaining -= 1
         if budget.remaining == 0:
-            return -1
-    return 1
+            return _format.text(MESSAGE, " …⟨diagnostic truncated⟩")
+    return None
 
 
 def _parens(inner):
@@ -457,6 +457,18 @@ class _IsPropStep(ExprWalker):
                 decl_type = _subst_const_levels(decl.type, decl, expr)
                 self.stack.append((decl_type, None, True))
 
+    def _peel_binders(self, expr, args, env, is_lambda):
+        out_env = None
+        j = len(args) - 1
+        while j >= 0:
+            fun = expr.as_lambda() if is_lambda else expr.as_forall()
+            if fun is None:
+                return None, None
+            out_env = _PropEnv(args[j], env, True, out_env)
+            expr = fun.body
+            j -= 1
+        return expr, out_env
+
     def visit_app(self, expr):
         head, args = expr.unapp()
         if not isinstance(head, Const):
@@ -467,34 +479,19 @@ class _IsPropStep(ExprWalker):
         env = self.env
         checking_type = self.checking_type
         val = decl.kind.get_delta_reduce_target()
-        unfolded = False
         if val is not None:
-            val = _subst_const_levels(val, decl, head)
-            val_env = None
-            j = len(args) - 1
-            while j >= 0:
-                lam = val.as_lambda()
-                if lam is None:
-                    break
-                val_env = _PropEnv(args[j], env, True, val_env)
-                val = lam.body
-                j -= 1
-            if j < 0:
-                self.stack.append((val, val_env, checking_type))
-                unfolded = True
-        if not unfolded and not checking_type and decl.type is not None:
-            decl_type = _subst_const_levels(decl.type, decl, head)
-            dt_env = None
-            j = len(args) - 1
-            while j >= 0:
-                fa = decl_type.as_forall()
-                if fa is None:
-                    break
-                dt_env = _PropEnv(args[j], env, True, dt_env)
-                decl_type = fa.body
-                j -= 1
-            if j < 0:
-                self.stack.append((decl_type, dt_env, True))
+            body, val_env = self._peel_binders(
+                _subst_const_levels(val, decl, head), args, env, True,
+            )
+            if body is not None:
+                self.stack.append((body, val_env, checking_type))
+                return
+        if not checking_type and decl.type is not None:
+            body, dt_env = self._peel_binders(
+                _subst_const_levels(decl.type, decl, head), args, env, False,
+            )
+            if body is not None:
+                self.stack.append((body, dt_env, True))
 
 
 def _is_prop_type(expr, constants, init_env):
@@ -599,21 +596,17 @@ class _ExprFormatter(ExprVisitor):
         ])
 
     def sub_expr(self, expr):
-        status = _spend_budget()
-        if status == 0:
-            return _format.NIL
-        if status < 0:
-            return _format.text(MESSAGE, " …⟨diagnostic truncated⟩")
+        trunc = _spend_budget_placeholder()
+        if trunc is not None:
+            return trunc
         if self.marker.try_claim_expr(expr, self.bvar_env):
             return _format.tag(_format.MARK_TAG, self.format_one(expr))
         return self.format_one(expr)
 
     def sub_binder(self, binder):
-        status = _spend_budget()
-        if status == 0:
-            return _format.NIL
-        if status < 0:
-            return _format.text(MESSAGE, " …⟨diagnostic truncated⟩")
+        trunc = _spend_budget_placeholder()
+        if trunc is not None:
+            return trunc
         if self.marker.try_claim_binder(binder):
             return _format.tag(_format.MARK_TAG, self.format_binder(binder))
         return self.format_binder(binder)
@@ -877,15 +870,11 @@ class _ExprFormatter(ExprVisitor):
             field_name = "%d" % expr.field_index
         needs_parens = (self._prec.of(expr.struct_expr) & _P_PROJ) != 0
         inner = self.sub_expr(expr.struct_expr)
-        parts = []
-        if needs_parens:
-            parts.append(_format.text(PUNCT, "("))
-        parts.append(inner)
-        if needs_parens:
-            parts.append(_format.text(PUNCT, ")"))
-        parts.append(_format.text(PUNCT, "."))
-        parts.append(_format.text(DECL_NAME, field_name))
-        result = _format.concat(parts)
+        result = _format.concat([
+            _parens(inner) if needs_parens else inner,
+            _format.text(PUNCT, "."),
+            _format.text(DECL_NAME, field_name),
+        ])
         if mark_whole:
             result = _format.tag(_format.MARK_TAG, result)
         self.result = result

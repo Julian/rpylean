@@ -299,15 +299,10 @@ def check(self, args, stdin, stdout, stderr):
     failures = 0
     for path in args.varargs:
         start = time()
-        if run.max_fail > 0:
-            # ``max(1, ...)`` preserves a quirk of the original: once we've hit
-            # max_fail, subsequent files still parse and emit a single error
-            # each before aborting.
-            abort_at = run.max_fail - failures
-            if abort_at < 1:
-                abort_at = 1
-        else:
-            abort_at = 0
+        # ``abort_at_for`` clamps to >= 1 when ``max_fail > 0``, preserving
+        # the quirk that subsequent files still parse and emit a single error
+        # each before aborting once ``max_fail`` has been reached.
+        abort_at = run.abort_at_for(failures)
         failures += _check_one_file(path, stdin, stderr, run, abort_at)
         elapsed = time() - start
         stderr.write("checked in %fs\n" % (elapsed,))
@@ -362,9 +357,7 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
                         file, jobs=prescan_jobs,
                     )
             except OSError as err:
-                raise UsageError(
-                    "Could not read `%s`: %s" % (path, os.strerror(err.errno))
-                )
+                _raise_read_error(path, err)
 
         env, runner, tracer = run.start(abort_at)
         builder = EnvironmentBuilder(env=env)
@@ -395,13 +388,10 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
             except ExportError as err:
                 if runner.finish():
                     return runner.failures
-                run.stderrw.writeline(err.tokens())
-                run.stderrw.write_plain("\n")
+                _write_export_error(run.stderrw, err)
                 return runner.failures + 1
             except OSError as err:
-                raise UsageError(
-                    "Could not read `%s`: %s" % (path, os.strerror(err.errno))
-                )
+                _raise_read_error(path, err)
             except UsageError:
                 raise
             except:
@@ -441,8 +431,7 @@ def dump(self, args, stdin, stdout, stderr):
     try:
         env = environment_from(path=path, stdin=stdin)
     except ExportError as err:
-        stderrw.writeline(err.tokens())
-        stderrw.write_plain("\n")
+        _write_export_error(stderrw, err)
         return 1
     names = (
         [Name.from_str(each) for each in args.varargs]
@@ -510,9 +499,7 @@ def repl(self, args, stdin, stdout, stderr):
     try:
         environment = environment_from(path=path, stdin=stdin)
     except ExportError as err:
-        stderrw = writer_from_arg(args.options["color"], stderr)
-        stderrw.writeline(err.tokens())
-        stderrw.write_plain("\n")
+        _write_export_error(writer_from_arg(args.options["color"], stderr), err)
         return 1
     return _run_repl(environment, args, stdin, stdout, stderr)
 
@@ -633,9 +620,7 @@ def _read_lean_source(path, stdin):
                     break
                 chunks.append(chunk)
         except OSError as err:
-            raise UsageError(
-                "Could not read `%s`: %s" % (path, os.strerror(err.errno))
-            )
+            _raise_read_error(path, err)
     finally:
         if path != "-":
             stream.close()
@@ -804,6 +789,15 @@ def ffi_export(self, args, stdin, stdout, stderr):
     return 0
 
 
+def _raise_read_error(path, err):
+    raise UsageError("Could not read `%s`: %s" % (path, os.strerror(err.errno)))
+
+
+def _write_export_error(stderrw, err):
+    stderrw.writeline(err.tokens())
+    stderrw.write_plain("\n")
+
+
 def _open_export(path, stdin):
     if path == "-":
         return fdopen_as_stream(stdin.fileno(), "r", 0)
@@ -823,9 +817,7 @@ def environment_from(path, stdin):
         try:
             return from_export(file)
         except OSError as err:
-            raise UsageError(
-                "Could not read `%s`: %s" % (path, os.strerror(err.errno))
-            )
+            _raise_read_error(path, err)
     finally:
         if path != "-":
             file.close()

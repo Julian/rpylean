@@ -604,6 +604,13 @@ class CheckRun(object):
         self.jobs = jobs
         self.min_fork_decls = min_fork_decls
 
+    def abort_at_for(self, failures):
+        """Failure budget remaining for the next file (0 means unlimited)."""
+        if self.max_fail <= 0:
+            return 0
+        abort_at = self.max_fail - failures
+        return 1 if abort_at < 1 else abort_at
+
     def start(self, abort_at):
         """
         A fresh ``(env, runner, tracer)`` wired with the parsed limits.

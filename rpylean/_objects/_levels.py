@@ -513,11 +513,14 @@ class LevelMax(Level):
             return self.lhs.norm_lt(other.lhs)
         return self.rhs.norm_lt(other.rhs)
 
+    @dont_inline
     def is_not_zero(self):
         return self.lhs.is_not_zero() or self.rhs.is_not_zero()
 
-    # Break the `is_not_zero` cycle on recursive subclasses so RPython never
-    # inserts a stack check into the `Level.is_not_zero` virtual dispatcher.
+    # Keep `@dont_inline` + `insert_stack_check_here` on recursive subclasses so
+    # backendopt does not inline them into the virtual dispatcher and make the
+    # dispatcher itself self-recursive (which would put a stack check on every
+    # `Level.is_not_zero()` call).
     is_not_zero.insert_stack_check_here = True
 
     def push_max_args(self, out):
@@ -662,6 +665,7 @@ class LevelIMax(Level):
             return self.lhs.norm_lt(other.lhs)
         return self.rhs.norm_lt(other.rhs)
 
+    @dont_inline
     def is_not_zero(self):
         return self.rhs.is_not_zero()
 

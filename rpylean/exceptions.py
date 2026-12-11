@@ -18,21 +18,23 @@ from rpylean.display import (
 from rpylean.objects import Name, SAFETY_UNSAFE
 
 
-class ExportError(Exception):
-    """
-    Something is wrong with the export file.
-    """
-
+class _TokenError(Exception):
     _attrs_ = []
 
     def __str__(self):
         return FORMAT_PLAIN(self.tokens())
 
     def tokens(self):
-        """
-        Return a token list describing this error.  Must be overridden.
-        """
+        """Return a token list describing this error.  Must be overridden."""
         raise NotImplementedError
+
+
+class ExportError(_TokenError):
+    """
+    Something is wrong with the export file.
+    """
+
+    _attrs_ = []
 
 
 class ExportVersionError(ExportError):
@@ -199,7 +201,7 @@ def _error_diagnostic(declaration, name, expr, prefix, message, declarations):
     return Diagnostic(result, NO_SPAN, message)
 
 
-class KernelError(Exception):
+class KernelError(_TokenError):
     """
     An exception which might happen at (rpylean) runtime.
     """
@@ -207,18 +209,6 @@ class KernelError(Exception):
     _attrs_ = []
     allow_cold_recheck = True
     flush_caches_on_error = False
-
-    def __str__(self):
-        """
-        Show our runtime message when we're raised in Python-land.
-        """
-        return FORMAT_PLAIN(self.tokens())
-
-    def tokens(self):
-        """
-        Return a token list describing this error.  Must be overridden.
-        """
-        raise NotImplementedError
 
     def write_to(self, writer):
         """Write this error to a TokenWriter."""
@@ -232,7 +222,24 @@ class KernelError(Exception):
         return Diagnostic(tokens, NO_SPAN, message)
 
 
-class InvalidDeclaration(KernelError):
+class _DiagnosticError(KernelError):
+    _attrs_ = []
+
+    def as_diagnostic(self):
+        """Return this error as a ``Diagnostic``."""
+        raise NotImplementedError
+
+    def tokens(self):
+        """Return a flat token list (without caret spans)."""
+        d = _render_budgeted(self)
+        return d.tokens + d.message
+
+    def write_to(self, writer):
+        """Write this error as a diagnostic with caret underlines."""
+        writer.writeline_diagnostic(_render_budgeted(self))
+
+
+class InvalidDeclaration(_DiagnosticError):
     """
     A type-checking error attributed to a specific declaration.
     """
@@ -247,14 +254,6 @@ class InvalidDeclaration(KernelError):
     def as_diagnostic(self):
         """Return this error as a ``Diagnostic`` with declaration context."""
         return self.inner.diagnostic_in(self.declaration, self.declarations)
-
-    def tokens(self):
-        d = _render_budgeted(self)
-        return d.tokens + d.message
-
-    def write_to(self, writer):
-        """Write this error as a diagnostic with declaration context."""
-        writer.writeline_diagnostic(_render_budgeted(self))
 
 
 class UnknownDeclaration(KernelError):
@@ -379,72 +378,47 @@ class InvalidProjection(KernelError):
     def not_a_structure(struct_name, field_index, num_constructors, expr):
         """The projection target is not a single-constructor inductive."""
         n = num_constructors
-        return InvalidProjection(
-            struct_name,
-            field_index,
-            expr,
-            [
-                DECL_NAME.emit(struct_name.str()),
-                ERROR.emit(
-                    " is not a structure (it has %d constructor%s)"
-                    % (n, "s" if n != 1 else "")
-                ),
-            ],
-        )
+        return InvalidProjection(struct_name, field_index, expr, [
+            DECL_NAME.emit(struct_name.str()),
+            ERROR.emit(
+                " is not a structure (it has %d constructor%s)"
+                % (n, "s" if n != 1 else "")
+            ),
+        ])
 
     @staticmethod
     def unknown_structure(struct_name, field_index, expr):
         """The projection names a structure not in the environment."""
-        return InvalidProjection(
-            struct_name,
-            field_index,
-            expr,
-            [
-                ERROR.emit("unknown structure "),
-                DECL_NAME.emit(struct_name.str()),
-            ],
-        )
+        return InvalidProjection(struct_name, field_index, expr, [
+            ERROR.emit("unknown structure "),
+            DECL_NAME.emit(struct_name.str()),
+        ])
 
     @staticmethod
     def mismatched_structure(struct_name, field_index, actual_name, expr):
         """The projected value's type is a different structure."""
-        return InvalidProjection(
-            struct_name,
-            field_index,
-            expr,
-            [
-                ERROR.emit("expected a value of type "),
-                DECL_NAME.emit(struct_name.str()),
-                ERROR.emit(", got one of type "),
-                DECL_NAME.emit(actual_name.str()),
-            ],
-        )
+        return InvalidProjection(struct_name, field_index, expr, [
+            ERROR.emit("expected a value of type "),
+            DECL_NAME.emit(struct_name.str()),
+            ERROR.emit(", got one of type "),
+            DECL_NAME.emit(actual_name.str()),
+        ])
 
     @staticmethod
     def not_a_structure_type(struct_name, field_index, expr):
         """The projected value's type is not headed by a constant."""
-        return InvalidProjection(
-            struct_name,
-            field_index,
-            expr,
-            [
-                ERROR.emit("the projected value's type is not "),
-                DECL_NAME.emit(struct_name.str()),
-            ],
-        )
+        return InvalidProjection(struct_name, field_index, expr, [
+            ERROR.emit("the projected value's type is not "),
+            DECL_NAME.emit(struct_name.str()),
+        ])
 
     @staticmethod
     def not_an_inductive(struct_name, field_index, expr):
         """The projection names something which isn't an inductive type."""
-        return InvalidProjection(
-            struct_name,
-            field_index,
-            expr,
-            [
-                DECL_NAME.emit(struct_name.str()),
-                ERROR.emit(" is not an inductive type"),
-            ],
-        )
+        return InvalidProjection(struct_name, field_index, expr, [
+            DECL_NAME.emit(struct_name.str()),
+            ERROR.emit(" is not an inductive type"),
+        ])
 
     @staticmethod
     def out_of_bounds(struct_name, field_index, num_fields, expr):
@@ -455,64 +429,46 @@ class InvalidProjection(KernelError):
             info = "only 1 field"
         else:
             info = "only %d fields" % num_fields
-        return InvalidProjection(
-            struct_name,
-            field_index,
-            expr,
-            [ERROR.emit("%s has %s" % (struct_name.str(), info))],
-        )
+        return InvalidProjection(struct_name, field_index, expr, [
+            ERROR.emit("%s has %s" % (struct_name.str(), info)),
+        ])
 
     @staticmethod
     def non_prop_field(struct_name, field_index, expr):
         """The field is not propositional but the structure is Prop-valued."""
-        return InvalidProjection(
-            struct_name,
-            field_index,
-            expr,
-            [
-                ERROR.emit(
-                    "cannot project a non-propositional field"
-                    " from a propositional structure"
-                )
-            ],
-        )
+        return InvalidProjection(struct_name, field_index, expr, [
+            ERROR.emit(
+                "cannot project a non-propositional field"
+                " from a propositional structure"
+            ),
+        ])
 
     @staticmethod
     def indexed_structure(struct_name, field_index, num_indices, expr):
         """The inductive type has indices and does not support projections."""
-        return InvalidProjection(
-            struct_name,
-            field_index,
-            expr,
-            [
-                DECL_NAME.emit(struct_name.str()),
-                ERROR.emit(
-                    " is not a structure (it has %d %s)"
-                    % (num_indices, "index" if num_indices == 1 else "indices")
-                ),
-            ],
-        )
+        return InvalidProjection(struct_name, field_index, expr, [
+            DECL_NAME.emit(struct_name.str()),
+            ERROR.emit(
+                " is not a structure (it has %d %s)"
+                % (num_indices, "index" if num_indices == 1 else "indices")
+            ),
+        ])
 
     @staticmethod
     def param_count_mismatch(struct_name, field_index, expected, got, expr):
         """The projected value's type does not have the structure's parameter count."""
-        return InvalidProjection(
-            struct_name,
-            field_index,
-            expr,
-            [
-                DECL_NAME.emit(struct_name.str()),
-                ERROR.emit(
-                    " expects %d parameter%s, got %d"
-                    % (expected, "" if expected == 1 else "s", got)
-                ),
-            ],
-        )
+        return InvalidProjection(struct_name, field_index, expr, [
+            DECL_NAME.emit(struct_name.str()),
+            ERROR.emit(
+                " expects %d parameter%s, got %d"
+                % (expected, "" if expected == 1 else "s", got)
+            ),
+        ])
 
 
 # ---- Type-checking errors (returned/raised by declaration checking) --------
 
-class CheckError(KernelError):
+class CheckError(_DiagnosticError):
     """
     Base class for type-checking errors returned by declaration checking.
     """
@@ -543,19 +499,6 @@ class CheckError(KernelError):
                 [MESSAGE.emit(":\n" + text)],
             )
         return Diagnostic([], NO_SPAN, [MESSAGE.emit(text)])
-
-    def as_diagnostic(self):
-        """Return this error as a ``Diagnostic``."""
-        raise NotImplementedError
-
-    def tokens(self):
-        """Return a flat token list (without caret spans)."""
-        d = _render_budgeted(self)
-        return d.tokens + d.message
-
-    def write_to(self, writer):
-        """Write this error as a diagnostic with caret underlines."""
-        writer.writeline_diagnostic(_render_budgeted(self))
 
 
 class TypeMismatch(CheckError):

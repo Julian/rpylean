@@ -860,8 +860,13 @@ def _install_inst_family(arena_cls):
                 fn.__name__ = "_inst_multi_buf_oneshot"
         if non_app_helper is not None:
             non_app_helper.__name__ = fn.__name__ + "_non_app"
+            # Pin stack checks on the cache-miss helpers so RPython's
+            # `break_cycles_v` never inserts one into the leaf/cache-hit
+            # fast-path entry points (`_inst_d0`, `_inst_closed`, etc.).
+            non_app_helper.insert_stack_check_here = True
         if app_helper is not None:
             app_helper.__name__ = fn.__name__ + "_app"
+            app_helper.insert_stack_check_here = True
         return fn, non_app_helper, app_helper
 
     for source, modes in (

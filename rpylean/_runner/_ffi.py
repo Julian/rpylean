@@ -112,12 +112,7 @@ def _ffi_check_files(prefix, sources, run, check_deps, check_imports, stderr):
     failures = 0
     with FFI.from_prefix(prefix) as ffi_obj:
         for source, file_name, module_name in sources:
-            if run.max_fail > 0:
-                abort_at = run.max_fail - failures
-                if abort_at < 1:
-                    abort_at = 1
-            else:
-                abort_at = 0
+            abort_at = run.abort_at_for(failures)
             env_obj = ffi_obj.elaborate_source(
                 source, file_name=file_name, module_name=module_name,
             )
@@ -269,7 +264,7 @@ def _ffi_export_load(
                 collector = _ExportCollector(exporter)
                 ffi_obj.each_constant(env_obj, collector)
             else:
-                local = _LocalExportCollector(exporter)
+                local = _ExportCollector(exporter, collect_roots=True)
                 ffi_obj.each_local_constant(env_obj, local)
                 extra_roots = _load_export_closure(
                     ffi_obj, env_obj, exporter, local.roots,
@@ -293,30 +288,20 @@ class _FFICollectorBase(object):
 
 
 class _ExportCollector(_FFICollectorBase):
-    """Register every walked constant with the Exporter."""
-
-    _attrs_ = ['exporter']
-
-    def __init__(self, exporter):
-        self.exporter = exporter
-
-    def handle(self, decl):
-        self.exporter.register(decl)
-        return False
-
-
-class _LocalExportCollector(_FFICollectorBase):
-    """Register local constants with the Exporter and collect non-internal roots."""
+    """Register walked constants with the Exporter, optionally collecting
+    non-internal, non-unsafe root names."""
 
     _attrs_ = ['exporter', 'roots']
 
-    def __init__(self, exporter):
+    def __init__(self, exporter, collect_roots=False):
         self.exporter = exporter
-        self.roots = []
+        self.roots = [] if collect_roots else None
 
     def handle(self, decl):
         self.exporter.register(decl)
-        if not decl.name.is_internal and not decl.is_unsafe():
+        if (self.roots is not None
+                and not decl.name.is_internal
+                and not decl.is_unsafe()):
             self.roots.append(decl.name)
         return False
 
