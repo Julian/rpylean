@@ -16,7 +16,7 @@ from rpylean.exporter import (
     _STRING_NAME,
     _STRING_OF_LIST_NAME,
     _enqueue_dep as _enqueue_name,
-    collect_expr_deps,
+    collect_dag_deps,
 )
 from rpylean.ffi import FFI, read_constant_info, read_name
 from rpylean.objects import (
@@ -154,30 +154,31 @@ def _ffi_repl_modules(prefix, targets):
 
 
 class _DeclDepEnqueuer(DeclKindWalker):
-    _attrs_ = ['queue', 'seen', 'lit_flags']
+    _attrs_ = ['dag', 'queue', 'seen', 'lit_flags']
 
-    def __init__(self, queue, seen, lit_flags):
+    def __init__(self, dag, queue, seen, lit_flags):
+        self.dag = dag
         self.queue = queue
         self.seen = seen
         self.lit_flags = lit_flags
 
     def enqueue(self, decl):
-        collect_expr_deps(decl.type, self.queue, self.seen, self.lit_flags)
+        collect_dag_deps(self.dag, decl.type_id, self.queue, self.seen, self.lit_flags)
         decl.kind.accept(self)
 
     def visit_definition(self, kind):
-        collect_expr_deps(kind.value, self.queue, self.seen, self.lit_flags)
+        collect_dag_deps(self.dag, kind.value_id, self.queue, self.seen, self.lit_flags)
         if kind.all is not None:
             for n in kind.all:
                 _enqueue_name(n, self.queue, self.seen)
 
     def visit_theorem(self, kind):
-        if kind.value is not None:
-            collect_expr_deps(kind.value, self.queue, self.seen, self.lit_flags)
+        if kind.value_id >= 0:
+            collect_dag_deps(self.dag, kind.value_id, self.queue, self.seen, self.lit_flags)
 
     def visit_opaque(self, kind):
-        if kind.value is not None:
-            collect_expr_deps(kind.value, self.queue, self.seen, self.lit_flags)
+        if kind.value_id >= 0:
+            collect_dag_deps(self.dag, kind.value_id, self.queue, self.seen, self.lit_flags)
 
     def visit_inductive(self, kind):
         for n in kind.all:
@@ -199,7 +200,7 @@ class _DeclDepEnqueuer(DeclKindWalker):
             _enqueue_name(n, self.queue, self.seen)
         for rule in kind.rules:
             _enqueue_name(rule.ctor_name, self.queue, self.seen)
-            collect_expr_deps(rule.rhs, self.queue, self.seen, self.lit_flags)
+            collect_dag_deps(self.dag, rule.rhs_id, self.queue, self.seen, self.lit_flags)
 
 
 def _load_export_closure(ffi_obj, env_obj, exporter, root_names, dag):
@@ -213,7 +214,7 @@ def _load_export_closure(ffi_obj, env_obj, exporter, root_names, dag):
     queue = []
     seen = name_dict()
     lit_flags = [False, False]  # [has_lit_nat, has_lit_str]
-    enqueuer = _DeclDepEnqueuer(queue, seen, lit_flags)
+    enqueuer = _DeclDepEnqueuer(dag, queue, seen, lit_flags)
     for name in root_names:
         _enqueue_name(name, queue, seen)
     i = 0
@@ -223,7 +224,7 @@ def _load_export_closure(ffi_obj, env_obj, exporter, root_names, dag):
         decl = exporter.decls.get(name, None)
         if decl is None:
             decl = ffi_obj.read_constant_named(
-                env_obj, name, dag=dag, materialize=True,
+                env_obj, name, dag=dag, materialize=False,
             )
             if decl is None:
                 continue
@@ -260,6 +261,7 @@ def _ffi_export_load(
                 return False, None
         dag = FlatDAG.new_interning(1024)
         dag.enable_binder_names()
+        exporter.set_dag(dag, owns=True)
         try:
             if filter_names is not None:
                 extra_roots = _load_export_closure(
@@ -274,6 +276,8 @@ def _ffi_export_load(
                         )
                         missing = True
                 if missing:
+                    dag.free()
+                    exporter.set_dag(None, owns=False)
                     return False, None
                 emit_names = extra_roots + filter_names
             elif is_module:
@@ -286,8 +290,11 @@ def _ffi_export_load(
                     ffi_obj, env_obj, exporter, local.roots, dag,
                 )
                 emit_names = extra_roots + local.roots
-        finally:
+        except:
             dag.free()
+            exporter.set_dag(None, owns=False)
+            raise
+        finally:
             ffi_obj.release(env_obj)
     return True, emit_names
 
@@ -317,7 +324,7 @@ class _ExportCollector(_FFICollectorBase):
     _attrs_ = ['exporter', 'roots']
 
     def __init__(self, exporter, dag=None, collect_roots=False):
-        _FFICollectorBase.__init__(self, dag=dag, materialize=True)
+        _FFICollectorBase.__init__(self, dag=dag, materialize=False)
         self.exporter = exporter
         self.roots = [] if collect_roots else None
 

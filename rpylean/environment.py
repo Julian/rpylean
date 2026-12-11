@@ -492,7 +492,7 @@ class Environment(object):
         """Write this environment as lean4export NDJSON to ``stream``."""
         decls = self.declarations.values()
         _DeclTimSort(decls).sort()
-        exporter = Exporter(stream)
+        exporter = Exporter(stream, dag=self.dag)
         exporter.register_all(decls)
         exporter.export(names)
 
