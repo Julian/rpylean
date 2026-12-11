@@ -7,13 +7,20 @@ from time import time
 
 from rpylean._rlib import rgcstats
 from rpylean.environment import Environment, Resolver, using_resolver
-from rpylean.exporter import collect_expr_deps
+from rpylean.exporter import (
+    _CHAR_NAME,
+    _CHAR_OF_NAT_NAME,
+    _LIST_NAME,
+    _NAT_NAME,
+    _STRING_NAME,
+    _STRING_OF_LIST_NAME,
+    _enqueue_dep as _enqueue_name,
+    collect_expr_deps,
+)
 from rpylean.ffi import FFI, read_constant_info, read_name
 from rpylean.objects import (
     DeclKindWalker,
-    ExprWalker,
     Name,
-    expr_id_dict,
     name_dict,
 )
 
@@ -68,35 +75,43 @@ def _check_ffi_env(
     return missing
 
 
-def _ffi_check_modules(prefix, targets, run, check_deps, stderr):
+def _run_ffi_check_env(
+    ffi_obj, env_obj, run, abort_at, local_only, check_deps, stderr,
+):
     start = time()
+    env, runner, tracer = run.start(abort_at)
+    bytes_at_start = rgcstats.bytes_allocated()
+    missing = 0
+    try:
+        try:
+            missing = _check_ffi_env(
+                ffi_obj, env_obj, env, runner, run,
+                local_only=local_only,
+                check_deps=check_deps,
+                stderr=stderr,
+            )
+        finally:
+            ffi_obj.release(env_obj)
+    finally:
+        run.summarize(runner, tracer, bytes_at_start)
+    stderr.write("checked in %fs\n" % (time() - start,))
+    return runner.failures + missing
+
+
+def _ffi_check_modules(prefix, targets, run, check_deps, stderr):
     abort_at = run.max_fail if run.max_fail > 0 else 0
     with FFI.from_prefix(prefix) as ffi_obj:
         env_obj = ffi_obj.import_modules(targets)
-        env, runner, tracer = run.start(abort_at)
-        bytes_at_start = rgcstats.bytes_allocated()
-        missing = 0
-        try:
-            try:
-                missing = _check_ffi_env(
-                    ffi_obj, env_obj, env, runner, run,
-                    local_only=False,
-                    check_deps=check_deps,
-                    stderr=stderr,
-                )
-            finally:
-                ffi_obj.release(env_obj)
-        finally:
-            run.summarize(runner, tracer, bytes_at_start)
-    stderr.write("checked in %fs\n" % (time() - start,))
-    return 1 if (runner.failures or missing) else 0
+        failed = _run_ffi_check_env(
+            ffi_obj, env_obj, run, abort_at, False, check_deps, stderr,
+        )
+    return 1 if failed else 0
 
 
 def _ffi_check_files(prefix, sources, run, check_deps, check_imports, stderr):
     failures = 0
     with FFI.from_prefix(prefix) as ffi_obj:
         for source, file_name, module_name in sources:
-            start = time()
             if run.max_fail > 0:
                 abort_at = run.max_fail - failures
                 if abort_at < 1:
@@ -111,23 +126,9 @@ def _ffi_check_files(prefix, sources, run, check_deps, check_imports, stderr):
                 if 0 < run.max_fail <= failures:
                     break
                 continue
-            env, runner, tracer = run.start(abort_at)
-            bytes_at_start = rgcstats.bytes_allocated()
-            missing = 0
-            try:
-                try:
-                    missing = _check_ffi_env(
-                        ffi_obj, env_obj, env, runner, run,
-                        local_only=not check_imports,
-                        check_deps=check_deps,
-                        stderr=stderr,
-                    )
-                finally:
-                    ffi_obj.release(env_obj)
-            finally:
-                run.summarize(runner, tracer, bytes_at_start)
-            stderr.write("checked in %fs\n" % (time() - start,))
-            failures += runner.failures + missing
+            failures += _run_ffi_check_env(
+                ffi_obj, env_obj, run, abort_at, not check_imports, check_deps, stderr,
+            )
             if 0 < run.max_fail <= failures:
                 break
     return 1 if failures else 0
@@ -143,20 +144,6 @@ def _ffi_repl_modules(prefix, targets):
         finally:
             ffi_obj.release(env_obj)
     return env
-
-
-_NAT_NAME = Name.simple("Nat")
-_STRING_NAME = Name.simple("String")
-_STRING_OF_LIST_NAME = _STRING_NAME.child("ofList")
-_LIST_NAME = Name.simple("List")
-_CHAR_NAME = Name.simple("Char")
-_CHAR_OF_NAT_NAME = _CHAR_NAME.child("ofNat")
-
-
-def _enqueue_name(name, queue, seen):
-    if name not in seen:
-        seen[name] = True
-        queue.append(name)
 
 
 class _DeclDepEnqueuer(DeclKindWalker):

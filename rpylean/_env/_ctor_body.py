@@ -1028,44 +1028,7 @@ def init_ctor_body(kind, store, max_depth=6):
 
 def _dag_has_bvar_lt(dag, nid, limit, depth):
     """Whether `FlatDAG` node ``nid`` mentions any ``BVar(j)`` with
-    ``depth <= j < depth + limit``."""
-    if limit <= 0:
+    ``depth <= j < depth + limit`` (conservatively `True` on >62 or deep trees)."""
+    if limit <= 0 or dag.loose_bvar_range(nid) <= depth:
         return False
-    if dag.loose_bvar_range(nid) <= depth:
-        return False
-    nodes = dag.nodes
-    stack_id = [nid]
-    stack_d = [depth]
-    while stack_id:
-        cur = stack_id.pop()
-        d = stack_d.pop()
-        if dag.loose_bvar_range(cur) <= d:
-            continue
-        t = _s32(nodes[cur * 3]) & DAG_TAG_MASK
-        if t == DAG_BVAR:
-            bid = _s32(nodes[cur * 3 + 1])
-            if d <= bid < d + limit:
-                return True
-        elif t == DAG_APP:
-            stack_id.append(_s32(nodes[cur * 3 + 1]))
-            stack_d.append(d)
-            stack_id.append(_s32(nodes[cur * 3 + 2]))
-            stack_d.append(d)
-        elif t == DAG_LAM or t == DAG_FORALL:
-            stack_id.append(_s32(nodes[cur * 3 + 1]))
-            stack_d.append(d)
-            stack_id.append(_s32(nodes[cur * 3 + 2]))
-            stack_d.append(d + 1)
-        elif t == DAG_LET:
-            pidx = _s32(nodes[cur * 3 + 2])
-            lpairs = dag.let_pairs
-            stack_id.append(_s32(nodes[cur * 3 + 1]))
-            stack_d.append(d)
-            stack_id.append(_s32(lpairs[pidx << 1]))
-            stack_d.append(d)
-            stack_id.append(_s32(lpairs[(pidx << 1) + 1]))
-            stack_d.append(d + 1)
-        elif t == DAG_PROJ:
-            stack_id.append(_s32(nodes[cur * 3 + 1]))
-            stack_d.append(d)
-    return False
+    return _dag_bvar_mask(dag, nid, limit, depth, {}) != 0

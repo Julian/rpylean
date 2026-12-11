@@ -516,6 +516,10 @@ class LevelMax(Level):
     def is_not_zero(self):
         return self.lhs.is_not_zero() or self.rhs.is_not_zero()
 
+    # Break the `is_not_zero` cycle on recursive subclasses so RPython never
+    # inserts a stack check into the `Level.is_not_zero` virtual dispatcher.
+    is_not_zero.insert_stack_check_here = True
+
     def push_max_args(self, out):
         self.lhs.push_max_args(out)
         self.rhs.push_max_args(out)
@@ -660,6 +664,8 @@ class LevelIMax(Level):
 
     def is_not_zero(self):
         return self.rhs.is_not_zero()
+
+    is_not_zero.insert_stack_check_here = True
 
     def normalize_at(self, k):
         lhs = self.lhs.normalize()

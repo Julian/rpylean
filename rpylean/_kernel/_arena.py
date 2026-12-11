@@ -1003,6 +1003,11 @@ class ExprArena(object):
             app_wide[p + 1] = h
         return h
 
+    # Break the `_cons_app_miss -> _cons_app_wide -> cons_app -> _cons_app_miss`
+    # resize edge deterministically on the cold side so RPython's `break_cycles_v`
+    # never inserts a stack check into hot `_cons_app_miss`.
+    _cons_app_wide.insert_stack_check_here = True
+
     @always_inline
     def cons(self, kind, a, b, info=_NO_INFO):
         """

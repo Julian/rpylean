@@ -453,6 +453,11 @@ class Exporter(object):
         self._level_ids[level] = lid
         return lid
 
+    def _push_child(self, child, stack_expr, stack_state):
+        if self._expr_ids.get(child, -1) == -1:
+            stack_expr.append(child)
+            stack_state.append(0)
+
     def expr_id(self, root):
         cached = self._expr_ids.get(root, -1)
         if cached != -1:
@@ -468,20 +473,15 @@ class Exporter(object):
                 if isinstance(expr, App):
                     stack_expr.append(expr)
                     stack_state.append(1)
-                    if self._expr_ids.get(expr.arg, -1) == -1:
-                        stack_expr.append(expr.arg)
-                        stack_state.append(0)
-                    if self._expr_ids.get(expr.fn, -1) == -1:
-                        stack_expr.append(expr.fn)
-                        stack_state.append(0)
+                    self._push_child(expr.arg, stack_expr, stack_state)
+                    self._push_child(expr.fn, stack_expr, stack_state)
                 elif isinstance(expr, Const):
                     nid = self.name_id(expr.name)
                     level_ids = [self.level_id(l) for l in expr.levels]
                     eid = self._next_expr_id()
-                    us = "[" + ",".join([str(l) for l in level_ids]) + "]"
                     self.stream.write(
                         '{"const":{"name":%d,"us":%s},"ie":%d}\n'
-                        % (nid, us, eid),
+                        % (nid, self._ids_list(level_ids), eid),
                     )
                     self._expr_ids[expr] = eid
                 elif isinstance(expr, BVar):
@@ -492,12 +492,8 @@ class Exporter(object):
                     self.name_id(expr.name)
                     stack_expr.append(expr)
                     stack_state.append(1)
-                    if self._expr_ids.get(expr.body, -1) == -1:
-                        stack_expr.append(expr.body)
-                        stack_state.append(0)
-                    if self._expr_ids.get(expr.type, -1) == -1:
-                        stack_expr.append(expr.type)
-                        stack_state.append(0)
+                    self._push_child(expr.body, stack_expr, stack_state)
+                    self._push_child(expr.type, stack_expr, stack_state)
                 elif isinstance(expr, Sort):
                     lid = self.level_id(expr.level)
                     eid = self._next_expr_id()
@@ -507,21 +503,13 @@ class Exporter(object):
                     self.name_id(expr.name)
                     stack_expr.append(expr)
                     stack_state.append(1)
-                    if self._expr_ids.get(expr.body, -1) == -1:
-                        stack_expr.append(expr.body)
-                        stack_state.append(0)
-                    if self._expr_ids.get(expr.value, -1) == -1:
-                        stack_expr.append(expr.value)
-                        stack_state.append(0)
-                    if self._expr_ids.get(expr.type, -1) == -1:
-                        stack_expr.append(expr.type)
-                        stack_state.append(0)
+                    self._push_child(expr.body, stack_expr, stack_state)
+                    self._push_child(expr.value, stack_expr, stack_state)
+                    self._push_child(expr.type, stack_expr, stack_state)
                 elif isinstance(expr, Proj):
                     stack_expr.append(expr)
                     stack_state.append(1)
-                    if self._expr_ids.get(expr.struct_expr, -1) == -1:
-                        stack_expr.append(expr.struct_expr)
-                        stack_state.append(0)
+                    self._push_child(expr.struct_expr, stack_expr, stack_state)
                 elif isinstance(expr, LitNat):
                     eid = self._next_expr_id()
                     self.stream.write(

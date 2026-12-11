@@ -237,23 +237,20 @@ class StreamTracer(Tracer):
         self._writer.write(expr_tokens(expr, declarations))
         self._writer.write_plain("\n")
 
+    def _inc_name(self, counts, name):
+        counts[name] = counts.get(name, 0) + 1
+
     def iota(self, recursor_name):
-        self.iota_by_name[recursor_name] = (
-            self.iota_by_name.get(recursor_name, 0) + 1
-        )
+        self._inc_name(self.iota_by_name, recursor_name)
 
     def beta(self):
         self.beta_count += 1
 
     def delta(self, const_name):
-        self.delta_by_name[const_name] = (
-            self.delta_by_name.get(const_name, 0) + 1
-        )
+        self._inc_name(self.delta_by_name, const_name)
 
     def nat_reduce(self, op_name):
-        self.nat_reduce_by_name[op_name] = (
-            self.nat_reduce_by_name.get(op_name, 0) + 1
-        )
+        self._inc_name(self.nat_reduce_by_name, op_name)
 
     def eqv_hit(self):
         self.eqv_hit_count += 1
@@ -269,22 +266,10 @@ class StreamTracer(Tracer):
 
     def census(self, nrecs, nleaves, inst, shift, bind, eqv, neq, failed):
         tm = self.table_max
-        if nrecs > tm[0]:
-            tm[0] = nrecs
-        if nleaves > tm[1]:
-            tm[1] = nleaves
-        if inst > tm[2]:
-            tm[2] = inst
-        if shift > tm[3]:
-            tm[3] = shift
-        if bind > tm[4]:
-            tm[4] = bind
-        if eqv > tm[5]:
-            tm[5] = eqv
-        if neq > tm[6]:
-            tm[6] = neq
-        if failed > tm[7]:
-            tm[7] = failed
+        vals = [nrecs, nleaves, inst, shift, bind, eqv, neq, failed]
+        for i in range(8):
+            if vals[i] > tm[i]:
+                tm[i] = vals[i]
 
     def begin_argcheck(self):
         self._arg_marks.append(self.def_eq_count)

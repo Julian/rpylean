@@ -6,12 +6,10 @@ Parallel POSIX ``fork()`` + ``pread()`` + ``MAP_SHARED`` prescanning and
 import os
 
 from rpython.rlib import streamio
-from rpython.rlib.objectmodel import we_are_translated
 from rpython.rlib.rarithmetic import intmask
 from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean._objects import _dag
-from rpylean import objects
 from rpylean._parser._general import validate_export_metadata
 from rpylean._parser._prescan import _prescan_line_general
 from rpylean._parser._refcount import (
@@ -20,7 +18,6 @@ from rpylean._parser._refcount import (
     _MAX_CAP,
     _PrescanOverflow,
     _RC_U8_ARRAY,
-    _SCAN_SCAFFOLD,
 )
 from rpylean._parser._stream import _prescan_stream
 from rpylean._parser._swar import (
@@ -83,69 +80,86 @@ def _unpack_u64(buf, pos):
     return lo
 
 
-def _prescan_fd_range(fd, start_off, end_off, target, cursor):
-    """Prescan complete NDJSON lines in byte range ``[start_off, end_off)``
-    of ``fd`` via ``pread`` (safe across forked workers sharing ``fd``)."""
-    if start_off >= end_off:
-        return
-    cap = _STREAM_BUF_CAP
-    buf = lltype.malloc(rffi.CCHARP.TO, cap, flavor='raw')
-    off = start_off
-    rem = 0
-    try:
-        while True:
-            want = end_off - off
-            if want > cap - rem:
-                want = cap - rem
-            if want > 0:
-                got = rposix.raw_pread(fd, rffi.ptradd(buf, rem), want, off)
-                off += got
-            else:
-                got = 0
-            if got == 0:
-                if rem > 0:
-                    end = rem
-                    if _load_u8(buf, end - 1) == 13:
-                        end -= 1
-                    res = _prescan_chunk_fast_raw(buf, 0, end, target)
-                    if res < 0:
-                        tail = _slice_buf(buf, 0, end)
-                        cursor.reset(tail, 0, end)
-                        _prescan_line_general(cursor, target)
-                return
-            clen = rem + got
-            last_nl = _rfind_nl(buf, rem, clen)
-            if last_nl < 0:
-                if clen == cap:
-                    if cap >= _MAX_CAP:
-                        raise MalformedLine("line buffer overflow")
-                    buf = _grow_raw_buf(buf, clen, cap * 2)
-                    cap *= 2
-                rem = clen
-                continue
-            limit = last_nl + 1
-            pos = 0
-            while pos <= last_nl:
-                res = _prescan_chunk_fast_raw(buf, pos, limit, target)
-                if res >= 0:
-                    pos = res
+def _make_prescan_fd_range(is_dag):
+    """Import-time factory generating `_prescan_fd_range` (refcount only) and
+    `_prescan_dag_fd_range` (fused refcount + `MAP_SHARED` `FlatDAG.nodes`)."""
+    chunk_fn = (
+        _prescan_dag_chunk_fast_raw if is_dag else _prescan_chunk_fast_raw
+    )
+
+    def _fd_range(fd, start_off, end_off, target, cursor):
+        if start_off >= end_off:
+            return
+        cap = _STREAM_BUF_CAP
+        buf = lltype.malloc(rffi.CCHARP.TO, cap, flavor='raw')
+        off = start_off
+        rem = 0
+        try:
+            while True:
+                want = end_off - off
+                if want > cap - rem:
+                    want = cap - rem
+                if want > 0:
+                    got = rposix.raw_pread(fd, rffi.ptradd(buf, rem), want, off)
+                    off += got
                 else:
-                    pos = ~res
-                    assert pos >= 0
-                    nl_next = _find_nl(buf, pos, limit)
-                    nl = nl_next - 1
-                    end = nl
-                    if end > pos and _load_u8(buf, end - 1) == 13:
-                        end -= 1
-                    line = _slice_buf(buf, pos, end)
-                    cursor.reset(line, 0, len(line))
-                    _prescan_line_general(cursor, target)
-                    pos = nl_next
-            rem = clen - pos
-            if rem > 0:
-                _move_raw_buf(buf, 0, pos, rem)
-    finally:
-        lltype.free(buf, flavor='raw')
+                    got = 0
+                if got == 0:
+                    if rem > 0:
+                        end = rem
+                        if _load_u8(buf, end - 1) == 13:
+                            end -= 1
+                        res = chunk_fn(buf, 0, end, target)
+                        if res < 0:
+                            tail = _slice_buf(buf, 0, end)
+                            cursor.reset(tail, 0, end)
+                            _prescan_line_general(cursor, target)
+                            if is_dag:
+                                target.append_rem_nl_raw(buf, 0, end)
+                    return
+                clen = rem + got
+                last_nl = _rfind_nl(buf, rem, clen)
+                if last_nl < 0:
+                    if clen == cap:
+                        if cap >= _MAX_CAP:
+                            raise MalformedLine("line buffer overflow")
+                        buf = _grow_raw_buf(buf, clen, cap * 2)
+                        cap *= 2
+                    rem = clen
+                    continue
+                limit = last_nl + 1
+                pos = 0
+                while pos <= last_nl:
+                    res = chunk_fn(buf, pos, limit, target)
+                    if res >= 0:
+                        pos = res
+                    else:
+                        pos = ~res
+                        assert pos >= 0
+                        nl_next = _find_nl(buf, pos, limit)
+                        end = nl_next - 1
+                        if end > pos and _load_u8(buf, end - 1) == 13:
+                            end -= 1
+                        line = _slice_buf(buf, pos, end)
+                        cursor.reset(line, 0, len(line))
+                        _prescan_line_general(cursor, target)
+                        if is_dag:
+                            target.append_rem_raw(buf, pos, nl_next)
+                        pos = nl_next
+                rem = clen - pos
+                if rem > 0:
+                    _move_raw_buf(buf, 0, pos, rem)
+        finally:
+            lltype.free(buf, flavor='raw')
+
+    _fd_range.__name__ = (
+        "_prescan_dag_fd_range" if is_dag else "_prescan_fd_range"
+    )
+    return _fd_range
+
+
+_prescan_fd_range = _make_prescan_fd_range(False)
+_prescan_dag_fd_range = _make_prescan_fd_range(True)
 
 
 def _find_line_splits(fd, body_start, total_end, nchunks):
@@ -509,75 +523,6 @@ class ParallelDagPreparse(object):
         if self.refcount is not None:
             self.refcount.free()
             self.refcount = None
-
-
-def _prescan_dag_fd_range(fd, start_off, end_off, target, cursor):
-    """Parallel worker scan of `[start_off, end_off)` in ``fd``: writes
-    `App`/`lam`/`forallE`/`bvar`/`sort`/`const0`/`const1` directly into
-    `target.nodes`, tallies refcounts into `target`, and copies all other
-    lines verbatim into `target.rem_buf`."""
-    if start_off >= end_off:
-        return
-    cap = _STREAM_BUF_CAP
-    buf = lltype.malloc(rffi.CCHARP.TO, cap, flavor='raw')
-    off = start_off
-    rem = 0
-    try:
-        while True:
-            want = end_off - off
-            if want > cap - rem:
-                want = cap - rem
-            if want > 0:
-                got = rposix.raw_pread(fd, rffi.ptradd(buf, rem), want, off)
-                off += got
-            else:
-                got = 0
-            if got == 0:
-                if rem > 0:
-                    end = rem
-                    if _load_u8(buf, end - 1) == 13:
-                        end -= 1
-                    res = _prescan_dag_chunk_fast_raw(buf, 0, end, target)
-                    if res < 0:
-                        tail = _slice_buf(buf, 0, end)
-                        cursor.reset(tail, 0, end)
-                        _prescan_line_general(cursor, target)
-                        target.append_rem_nl_raw(buf, 0, end)
-                return
-            clen = rem + got
-            last_nl = _rfind_nl(buf, rem, clen)
-            if last_nl < 0:
-                if clen == cap:
-                    if cap >= _MAX_CAP:
-                        raise MalformedLine("line buffer overflow")
-                    buf = _grow_raw_buf(buf, clen, cap * 2)
-                    cap *= 2
-                rem = clen
-                continue
-            limit = last_nl + 1
-            pos = 0
-            while pos <= last_nl:
-                res = _prescan_dag_chunk_fast_raw(buf, pos, limit, target)
-                if res >= 0:
-                    pos = res
-                else:
-                    pos = ~res
-                    assert pos >= 0
-                    nl_next = _find_nl(buf, pos, limit)
-                    nl = nl_next - 1
-                    end = nl
-                    if end > pos and _load_u8(buf, end - 1) == 13:
-                        end -= 1
-                    line = _slice_buf(buf, pos, end)
-                    cursor.reset(line, 0, len(line))
-                    _prescan_line_general(cursor, target)
-                    target.append_rem_raw(buf, pos, nl_next)
-                    pos = nl_next
-            rem = clen - pos
-            if rem > 0:
-                _move_raw_buf(buf, 0, pos, rem)
-    finally:
-        lltype.free(buf, flavor='raw')
 
 
 def _prescan_dag_parallel(fd, body_start, total_end, size_hint, dag_cap, jobs):

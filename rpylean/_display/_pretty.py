@@ -309,87 +309,12 @@ def _shifted_eq_key_hash(k):
     return (k[0].hash() * 1000003) ^ (k[1].hash() * 31) ^ k[2]
 
 
-class _ShiftedEqStep(ExprWalker):
-    """Push matching children for one compound node pair in `_shifted_syntactic_eq`."""
-
-    _attrs_ = ['stack', 'other', 'd', 'ok']
-
-    def __init__(self, stack):
-        self.stack = stack
-        self.other = None
-        self.d = 0
-        self.ok = True
-
-    def _fallback(self, expr):
-        other = self.other
-        assert other is not None
-        self.ok = syntactic_eq(expr, other)
-
-    def visit_fvar(self, expr):
-        self._fallback(expr)
-
-    def visit_sort(self, expr):
-        self._fallback(expr)
-
-    def visit_const(self, expr):
-        self._fallback(expr)
-
-    def visit_lit_nat(self, expr):
-        self._fallback(expr)
-
-    def visit_lit_str(self, expr):
-        self._fallback(expr)
-
-    def visit_app(self, expr):
-        other = self.other
-        assert isinstance(other, App)
-        d = self.d
-        self.stack.append((expr.arg, other.arg, d))
-        self.stack.append((expr.fn, other.fn, d))
-        self.ok = True
-
-    def visit_fun(self, expr):
-        other = self.other
-        assert isinstance(other, FunBase)
-        if (expr.binder_style() != other.binder_style()
-                or not syntactic_eq(expr.name, other.name)):
-            self.ok = False
-            return
-        d = self.d
-        self.stack.append((expr.body, other.body, d + 1))
-        self.stack.append((expr.type, other.type, d))
-        self.ok = True
-
-    def visit_let(self, expr):
-        other = self.other
-        assert isinstance(other, Let)
-        if not syntactic_eq(expr.name, other.name):
-            self.ok = False
-            return
-        d = self.d
-        self.stack.append((expr.body, other.body, d + 1))
-        self.stack.append((expr.value, other.value, d))
-        self.stack.append((expr.type, other.type, d))
-        self.ok = True
-
-    def visit_proj(self, expr):
-        other = self.other
-        assert isinstance(other, Proj)
-        if (not expr.struct_name.syntactic_eq(other.struct_name)
-                or expr.field_index != other.field_index):
-            self.ok = False
-            return
-        self.stack.append((expr.struct_expr, other.struct_expr, self.d))
-        self.ok = True
-
-
 def _shifted_syntactic_eq(e1, shift, e2, depth):
     """Whether ``e1`` (with free BVars >= ``depth`` shifted up by ``shift``)
     is syntactically equal to ``e2``."""
     if shift == 0:
         return syntactic_eq(e1, e2)
     stack = [(e1, e2, depth)]
-    step = _ShiftedEqStep(stack)
     seen = None
     steps = 0
     while stack:
@@ -416,10 +341,31 @@ def _shifted_syntactic_eq(e1, shift, e2, depth):
             if len(seen) >= 4096:
                 return False
             seen[key] = True
-        step.other = b
-        step.d = d
-        a.accept(step)
-        if not step.ok:
+        if isinstance(a, App):
+            assert isinstance(b, App)
+            stack.append((a.arg, b.arg, d))
+            stack.append((a.fn, b.fn, d))
+        elif isinstance(a, FunBase):
+            assert isinstance(b, FunBase)
+            if (a.binder_style() != b.binder_style()
+                    or not syntactic_eq(a.name, b.name)):
+                return False
+            stack.append((a.body, b.body, d + 1))
+            stack.append((a.type, b.type, d))
+        elif isinstance(a, Let):
+            assert isinstance(b, Let)
+            if not syntactic_eq(a.name, b.name):
+                return False
+            stack.append((a.body, b.body, d + 1))
+            stack.append((a.value, b.value, d))
+            stack.append((a.type, b.type, d))
+        elif isinstance(a, Proj):
+            assert isinstance(b, Proj)
+            if (not a.struct_name.syntactic_eq(b.struct_name)
+                    or a.field_index != b.field_index):
+                return False
+            stack.append((a.struct_expr, b.struct_expr, d))
+        elif not syntactic_eq(a, b):
             return False
     return True
 
@@ -951,15 +897,6 @@ class _ExprFormatter(ExprVisitor):
         self.result = _format.text(LITERAL, expr.str())
 
 
-def format_binder(binder, constants, marker, bvar_env=None):
-    return _ExprFormatter(constants, marker, bvar_env).format_binder(binder)
-
-
-def format_expr(expr, constants, marker, bvar_env=None):
-    """Build a ``Format`` document for any `Expr`."""
-    return _ExprFormatter(constants, marker, bvar_env).format_one(expr)
-
-
 class _DeclFormatter(DeclKindVisitor):
     """Double-dispatch formatter over `DeclarationKind` subclasses."""
 
@@ -981,17 +918,9 @@ class _DeclFormatter(DeclKindVisitor):
         ])
 
     def _with_value(self, keyword, value):
-        decl = self.decl
-        head = _format.concat([
-            _format.text(KEYWORD, keyword),
-            _format.text(PLAIN, " "),
-            name_with_levels_format(decl.name, decl.levels),
-            _format.text(PUNCT, " : "),
-            self.fmt.sub_expr(decl.type),
-            _format.text(OPERATOR, " :="),
-        ])
         return _format.concat([
-            head,
+            self._signature(keyword),
+            _format.text(OPERATOR, " :="),
             _format.nest(2, _format.append(
                 _format.text(PLAIN, "\n"),
                 self.fmt.sub_expr(value),

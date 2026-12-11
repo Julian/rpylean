@@ -6,7 +6,7 @@ and structure projection field-type cache (`init_proj_cache`).
 
 from rpython.rlib.objectmodel import dont_inline
 
-from rpylean._env._ctor_body import _dag_has_bvar_lt
+from rpylean._env._ctor_body import _dag_const_nlevels, _dag_has_bvar_lt
 from rpylean._env._lookup import find_decl
 from rpylean._rlib.rraw import s32 as _s32
 from rpylean._objects._dag import (
@@ -190,14 +190,7 @@ def _init_cases_body_dag(kind, cache, store, max_depth):
     if target_decl is None:
         cache.cases_body = _NO_CASES_BODY
         return _NO_CASES_BODY
-    sub = (nhdr >> DAG_SUB_SHIFT) & DAG_SUB_MASK
-    if sub == 0:
-        nlvl = 0
-    elif sub == 1:
-        nlvl = 1
-    else:
-        nlvl = _s32(dag.level_ids[_s32(nodes[node_id * 3 + 2])])
-    if nlvl != len(target_decl.levels):
+    if _dag_const_nlevels(dag, node_id, nhdr) != len(target_decl.levels):
         cache.cases_body = _NO_CASES_BODY
         return _NO_CASES_BODY
     target_kind = target_decl.kind

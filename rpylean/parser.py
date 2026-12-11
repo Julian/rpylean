@@ -41,7 +41,6 @@ from rpylean._parser._refcount import (
     RefCountTable,
     _SCAN_SCAFFOLD,
     _bad_index,
-    _get_level,
     _get_name,
     _register_at,
 )

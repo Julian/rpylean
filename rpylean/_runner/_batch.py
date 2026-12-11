@@ -139,6 +139,16 @@ class BaseRunner(DeclarationHook):
     def set_preparsed_batching(self):
         """Use larger wave sizes when ``ParallelDagPreparse`` is active."""
 
+    def _begin_declaration(self, decl):
+        self.n_seen += 1
+        self._poll_progress(decl)
+        if self.should_skip(decl):
+            dag = self.env.dag
+            if dag is not None and dag.compacting:
+                decl.drop_checked_value()
+            return True
+        return False
+
     def checks_immediately(self):
         """Return True if ``on_declaration`` checks each declaration before
         returning (allowing proof-only `FlatDAG` scratch compaction)."""
@@ -166,12 +176,7 @@ class StreamingRunner(BaseRunner):
         return True
 
     def on_declaration(self, decl):
-        self.n_seen += 1
-        self._poll_progress(decl)
-        if self.should_skip(decl):
-            dag = self.env.dag
-            if dag is not None and dag.compacting:
-                decl.drop_checked_value()
+        if self._begin_declaration(decl):
             return False
         self.n_checked += 1
         if self.break_at is not None and self.break_at in decl.name.str():
@@ -313,13 +318,18 @@ class ParallelRunner(BaseRunner):
         inflight = self._inflight
         return inflight is not None and len(inflight.pids) > 0
 
+    def _should_flush_batch(self, blen, force):
+        if force or blen >= self._batch_size:
+            return True
+        return (
+            we_are_translated()
+            and blen >= MIN_MEM_FLUSH_BATCH
+            and (rgcstats.live_memory() - self._batch_start_live
+                 >= MAX_BATCH_LIVE_GROWTH)
+        )
+
     def on_declaration(self, decl):
-        self.n_seen += 1
-        self._poll_progress(decl)
-        if self.should_skip(decl):
-            dag = self.env.dag
-            if dag is not None and dag.compacting:
-                decl.drop_checked_value()
+        if self._begin_declaration(decl):
             return False
         batch = self._batch
         batch.append(decl)
@@ -332,17 +342,8 @@ class ParallelRunner(BaseRunner):
             return False
         # Flush only at a clean non-grouped boundary so inductive blocks
         # stay intact within a single batch.
-        if decl.group < 0:
-            blen = len(batch)
-            should_flush = blen >= self._batch_size
-            if (not should_flush
-                    and we_are_translated()
-                    and blen >= MIN_MEM_FLUSH_BATCH
-                    and (rgcstats.live_memory() - self._batch_start_live
-                         >= MAX_BATCH_LIVE_GROWTH)):
-                should_flush = True
-            if should_flush:
-                return self._dispatch_batch()
+        if decl.group < 0 and self._should_flush_batch(len(batch), False):
+            return self._dispatch_batch()
         return False
 
     def on_chunk_end(self):
@@ -353,17 +354,10 @@ class ParallelRunner(BaseRunner):
         blen = len(batch)
         if blen == 0 or batch[blen - 1].group >= 0:
             return False
-        should_flush = (
-            blen >= self._batch_size
-            or (dag.scratch_hi - dag.scratch_ie_base >= dag.scratch_threshold)
+        scratch_full = (
+            dag.scratch_hi - dag.scratch_ie_base >= dag.scratch_threshold
         )
-        if (not should_flush
-                and we_are_translated()
-                and blen >= MIN_MEM_FLUSH_BATCH
-                and (rgcstats.live_memory() - self._batch_start_live
-                     >= MAX_BATCH_LIVE_GROWTH)):
-            should_flush = True
-        if should_flush:
+        if self._should_flush_batch(blen, scratch_full):
             return self._dispatch_batch()
         return False
 

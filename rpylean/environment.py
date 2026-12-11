@@ -282,6 +282,12 @@ class Environment(object):
         """Release unmanaged resources owned by this environment."""
         self.release_dag()
 
+    def _raise_already_declared(self, name):
+        env_decls = self.declarations
+        raise AlreadyDeclared(
+            name, env_decls, env_decls[name].materialize(self.dag),
+        )
+
     @always_inline
     def check_name(self, name):
         """
@@ -293,20 +299,11 @@ class Environment(object):
             cached_dict = name._decl_dict
             if cached_dict is not None:
                 if cached_dict is env_decls or name in env_decls:
-                    raise AlreadyDeclared(
-                        name, env_decls,
-                        env_decls[name].materialize(self.dag),
-                    )
+                    self._raise_already_declared(name)
             elif self._prepopulated and name in env_decls:
-                raise AlreadyDeclared(
-                    name, env_decls,
-                    env_decls[name].materialize(self.dag),
-                )
+                self._raise_already_declared(name)
         elif name in env_decls:
-            raise AlreadyDeclared(
-                name, env_decls,
-                env_decls[name].materialize(self.dag),
-            )
+            self._raise_already_declared(name)
 
     def ensure_dag(self):
         """Return this environment's `FlatDAG`, lazily creating a small one
@@ -628,7 +625,7 @@ class Environment(object):
         """
         All declarations in the environment.
         """
-        return _AllDeclarations(self.declarations)
+        return self.declarations.values()
 
     def only(self, names):
         """
@@ -636,13 +633,14 @@ class Environment(object):
         """
         if not names:
             return self.all()
-        return _NamedDeclarations(self.declarations, names)
+        decls = self.declarations
+        return [decls[name] for name in names]
 
     def public(self):
         """
         All public declarations in the environment.
         """
-        return self.all().public()
+        return [d for d in self.declarations.itervalues() if not d.name.is_private]
 
     def def_eq(self, expr1, expr2):
         """
@@ -683,52 +681,3 @@ class Environment(object):
 
 #: The empty environment.
 Environment.EMPTY = Environment.having([])
-
-
-class _Declarations(object):
-    _attrs_ = []
-
-    def __iter__(self):
-        return self
-
-    def public(self):
-        return _PublicDeclarations(self)
-
-
-class _AllDeclarations(_Declarations):
-    _attrs_ = ['declarations', 'iter']
-
-    def __init__(self, declarations):
-        self.declarations = declarations
-        self.iter = iter(self.declarations.itervalues())
-
-    def next(self):
-        return next(self.iter)
-
-
-class _NamedDeclarations(_Declarations):
-    _attrs_ = ['declarations', 'names', 'iter']
-
-    def __init__(self, declarations, names):
-        self.declarations = declarations
-        self.names = names
-        self.iter = iter(self.names)
-
-    def next(self):
-        name = next(self.iter)
-        assert name in self.declarations, name.str()
-        return self.declarations[name]
-
-
-class _PublicDeclarations(_Declarations):
-    _attrs_ = ['iter']
-
-    def __init__(self, iterator):
-        self.iter = iterator
-
-    def next(self):
-        for declaration in self.iter:
-            if declaration.name.is_private:
-                continue
-            return declaration
-        raise StopIteration
