@@ -156,7 +156,7 @@ def _expand_litstr(val, cache, checker):
     exp = val.expanded
     if exp is not None:
         return exp
-    code = cache.compile_expr(val.lit.build_str_expr(), None)
+    code = cache.compile_litstr(val.lit)
     exp = eval_whnf(code, cache, checker)
     val.expanded = exp
     return exp

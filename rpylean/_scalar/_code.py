@@ -12,6 +12,19 @@ from rpylean._env._analyses import (
     init_prop_mask,
 )
 from rpylean._env._lookup import find_decl
+from rpylean._objects._dag import (
+    DAG_APP,
+    DAG_BVAR,
+    DAG_CONST,
+    DAG_LAM,
+    DAG_LET,
+    DAG_LIT,
+    DAG_PROJ,
+    DAG_SUB_MASK,
+    DAG_SUB_SHIFT,
+    DAG_TAG_MASK,
+    FlatDAG,
+)
 from rpylean._objects._ir import (
     KIND_APP,
     KIND_LAMBDA,
@@ -64,34 +77,39 @@ from rpylean._scalar._nodes import (  # noqa: F401
     mk_const_small_nat,
 )
 from rpylean._objects._exprs import (
+    _CHAR_CONST,
     _NAT_REC_NAME,
     _NAT_SUCC_NAME,
     _QUOT_LIFT_NAME,
     _QUOT_MK_NAME,
     _canonical_const,
 )
+from rpylean._rlib.rraw import s32 as _s32
+from rpylean._rlib.rutf8 import decode_codepoints
 from rpylean.objects import (
     BOOL_FALSE,
     BOOL_TRUE,
+    LEVEL_ZERO,
     NAT_OP_NONE as OP_NONE,
     NAT_ZERO,
-    App,
     BVar,
     Const,
     Constructor,
     Definition,
     Inductive,
-    Lambda,
-    Let,
     LitNat,
     LitStr,
-    Proj,
+    Name,
     Quotient,
     Recursor,
-    expr_id_dict,
     nat_op_id,
     syntactic_eq,
 )
+
+_LIST_CONS_0 = Name.from_str("List.cons").const([LEVEL_ZERO])
+_LIST_NIL_0 = Name.from_str("List.nil").const([LEVEL_ZERO])
+_CHAR_OF_NAT_CONST = Name.from_str("Char.ofNat").const()
+_STRING_OF_LIST_CONST = Name.from_str("String.ofList").const()
 
 
 # ---- CodeCache (persistent per Environment) ------------------------------
@@ -102,12 +120,6 @@ def _const_eq(a, b):
 
 def _const_hash(a):
     return a.hash()
-
-
-def _subst_const_levels(const, level_subst):
-    if level_subst is None or not const.levels:
-        return const
-    return const.subst_levels(level_subst)
 
 
 def _code_has_rec(root):
@@ -596,15 +608,15 @@ class CodeCache(object):
             self._consts[const] = node
             self._rec_inserted.append(const)
             try:
+                dag = self.store.dag
                 for i in range(nrules):
                     r = kind.rules[i]
-                    r_rhs = r.rhs
-                    if r_rhs is None:
-                        dag = self.store.dag
-                        if dag is None or r.rhs_id < 0:
-                            raise _EvalBail()
-                        r_rhs = dag.materialize(r.rhs_id)
-                    rhs_node = self.compile_expr(r_rhs, level_subst)
+                    if dag is not None and r.rhs_id >= 0:
+                        rhs_node = self.compile_dag(dag, r.rhs_id, level_subst)
+                    elif r.rhs is not None:
+                        rhs_node = self.compile_expr(r.rhs, level_subst)
+                    else:
+                        raise _EvalBail()
                     rules_rhs[i] = rhs_node
                     rules_is_rec[i] = _code_has_rec(rhs_node)
             except:
@@ -628,7 +640,7 @@ class CodeCache(object):
         self._consts[const] = _C_OPAQUE
         return _C_OPAQUE
 
-    def _compile_leaf(self, e, level_subst):
+    def _compile_leaf(self, e):
         cls = e.__class__
         if cls is BVar:
             assert isinstance(e, BVar)
@@ -641,8 +653,7 @@ class CodeCache(object):
             return CVal(self.litstr_val(e))
         if cls is Const:
             assert isinstance(e, Const)
-            c = _subst_const_levels(e, level_subst)
-            node = self.const_node(c)
+            node = self.const_node(e)
             if isinstance(node, CCtor) and node.singleton_val is not None:
                 return CVal(node.singleton_val)
             return node
@@ -656,8 +667,6 @@ class CodeCache(object):
         const = def_node.const
         kind = decl.kind
         assert isinstance(kind, Definition)
-        target = kind.get_delta_reduce_target(self.store.dag)
-        assert target is not None
         level_subst = None
         if decl.levels:
             if len(decl.levels) != len(const.levels):
@@ -665,75 +674,156 @@ class CodeCache(object):
             level_subst = {}
             for i in range(len(decl.levels)):
                 level_subst[decl.levels[i]] = const.levels[i]
-        body = self.compile_expr(target, level_subst)
+        dag = self.store.dag
+        if dag is not None and kind.value_id >= 0:
+            body = self.compile_dag(dag, kind.value_id, level_subst)
+        else:
+            target = kind.get_delta_reduce_target(dag)
+            assert target is not None
+            body = self.compile_expr(target, level_subst)
         def_node.body = body
         def_node.is_compiled = True
         return body
 
+    def compile_litstr(self, lit):
+        """Compile a `LitStr` to `String.ofList (List.cons (Char.ofNat c) ...)`
+        directly as `CodeNode`s without materializing an `Expr` AST."""
+        char_node = self.const_node(_CHAR_CONST)
+        nil_node = self.const_node(_LIST_NIL_0)
+        cons_node = self.const_node(_LIST_CONS_0)
+        char_of_nat = self.const_node(_CHAR_OF_NAT_CONST)
+        str_of_list = self.const_node(_STRING_OF_LIST_CONST)
+        if isinstance(nil_node, CCtor) and nil_node.total_arity == 1:
+            lst = _compile_full_ctor(nil_node, [char_node], True)
+        else:
+            lst = CApp(nil_node, [char_node])
+        codepoints = decode_codepoints(lit.val)
+        for i in range(len(codepoints) - 1, -1, -1):
+            ch = CApp(char_of_nat, [CVal(mk_const_small_nat(codepoints[i]))])
+            if isinstance(cons_node, CCtor) and cons_node.total_arity == 3:
+                lst = _compile_full_ctor(cons_node, [char_node, ch, lst], True)
+            else:
+                lst = CApp(cons_node, [char_node, ch, lst])
+        return CApp(str_of_list, [lst])
+
     @jit.dont_look_inside
     def compile_expr(self, expr, level_subst):
-        """Iteratively compile an `Expr` DAG into immutable `CodeNode`s."""
-        memo = expr_id_dict()
-        return self._compile_expr_iter(expr, level_subst, memo)
+        """Compile an `Expr` AST by interning into a temporary `FlatDAG`."""
+        dag = FlatDAG.new_interning(64)
+        try:
+            nid = dag.intern_expr(expr)
+            if nid < 0:
+                raise _EvalBail()
+            return self.compile_dag(dag, nid, level_subst)
+        finally:
+            dag.free()
 
-    def _compile_expr_iter(self, root, level_subst, memo):
-        # Explicit post-order stack so deep literal Lists / nested apps
-        # never blow the C stack.
-        # Frames: (expr, state): state 0 = visit, state 1 = finish
-        stack_expr = [root]
-        stack_state = [0]
-        while stack_expr:
-            e = stack_expr.pop()
-            st = stack_state.pop()
-            if e in memo:
-                continue
-            if st == 0:
-                if isinstance(e, App):
-                    # Flatten the entire spine iteratively.
-                    cur = e
-                    rev_args = []
-                    while isinstance(cur, App):
-                        rev_args.append(cur.arg)
-                        cur = cur.fn
-                    stack_expr.append(e)
-                    stack_state.append(1)
-                    if cur not in memo:
-                        stack_expr.append(cur)
-                        stack_state.append(0)
-                    for a in rev_args:
-                        if a not in memo:
-                            stack_expr.append(a)
-                            stack_state.append(0)
-                elif isinstance(e, Lambda):
-                    stack_expr.append(e)
-                    stack_state.append(1)
-                    if e.body not in memo:
-                        stack_expr.append(e.body)
-                        stack_state.append(0)
-                elif isinstance(e, Let):
-                    stack_expr.append(e)
-                    stack_state.append(1)
-                    if e.value not in memo:
-                        stack_expr.append(e.value)
-                        stack_state.append(0)
-                    if e.body not in memo:
-                        stack_expr.append(e.body)
-                        stack_state.append(0)
-                elif isinstance(e, Proj):
-                    stack_expr.append(e)
-                    stack_state.append(1)
-                    if e.struct_expr not in memo:
-                        stack_expr.append(e.struct_expr)
-                        stack_state.append(0)
-                else:
-                    memo[e] = self._compile_leaf(e, level_subst)
+    def _compile_dag_leaf(self, dag, nid, hdr, level_subst):
+        tag = hdr & DAG_TAG_MASK
+        nodes = dag.nodes
+        if tag == DAG_BVAR:
+            return _mk_bvar(_s32(nodes[nid * 3 + 1]))
+        if tag == DAG_LIT:
+            lit = dag.lits[_s32(nodes[nid * 3 + 1])]
+            if isinstance(lit, LitNat):
+                return CVal(mk_const_nat_from_bigint(lit.val))
+            if isinstance(lit, LitStr):
+                return CVal(self.litstr_val(lit))
+            return _C_ATOM
+        if tag == DAG_CONST:
+            name = dag.get_name(_s32(nodes[nid * 3 + 1]))
+            sub = (hdr >> DAG_SUB_SHIFT) & DAG_SUB_MASK
+            if sub == 0:
+                lvls = []
+            elif sub == 1:
+                l0 = dag.levels[_s32(nodes[nid * 3 + 2])]
+                if level_subst is not None and l0.has_param:
+                    l0 = l0.subst_levels(level_subst)
+                lvls = [l0]
             else:
-                if isinstance(e, App):
-                    cur = e
+                start = _s32(nodes[nid * 3 + 2])
+                lids = dag.level_ids
+                nl = _s32(lids[start])
+                lvls = [None] * nl
+                for i in range(nl):
+                    lv = dag.levels[_s32(lids[start + 1 + i])]
+                    if level_subst is not None and lv.has_param:
+                        lv = lv.subst_levels(level_subst)
+                    lvls[i] = lv
+            node = self.const_node(_canonical_const(name.const(lvls)))
+            if isinstance(node, CCtor) and node.singleton_val is not None:
+                return CVal(node.singleton_val)
+            return node
+        return _C_ATOM
+
+    @jit.dont_look_inside
+    def compile_dag(self, dag, root_id, level_subst):
+        """Iteratively compile a `FlatDAG` subgraph into immutable `CodeNode`s."""
+        nodes = dag.nodes
+        lpairs = dag.let_pairs
+        ppairs = dag.proj_pairs
+        memo = {}
+        stack_id = [root_id]
+        stack_st = [0]
+        while stack_id:
+            nid = stack_id.pop()
+            st = stack_st.pop()
+            if nid in memo:
+                continue
+            hdr = _s32(nodes[nid * 3])
+            tag = hdr & DAG_TAG_MASK
+            if st == 0:
+                if tag == DAG_APP:
+                    cur = nid
                     rev_args = []
-                    while isinstance(cur, App):
-                        rev_args.append(cur.arg)
-                        cur = cur.fn
+                    while (_s32(nodes[cur * 3]) & DAG_TAG_MASK) == DAG_APP:
+                        rev_args.append(_s32(nodes[cur * 3 + 2]))
+                        cur = _s32(nodes[cur * 3 + 1])
+                    stack_id.append(nid)
+                    stack_st.append(1)
+                    if cur not in memo:
+                        stack_id.append(cur)
+                        stack_st.append(0)
+                    for aid in rev_args:
+                        if aid not in memo:
+                            stack_id.append(aid)
+                            stack_st.append(0)
+                elif tag == DAG_LAM:
+                    bid = _s32(nodes[nid * 3 + 2])
+                    stack_id.append(nid)
+                    stack_st.append(1)
+                    if bid not in memo:
+                        stack_id.append(bid)
+                        stack_st.append(0)
+                elif tag == DAG_LET:
+                    pidx = _s32(nodes[nid * 3 + 2])
+                    vid = _s32(lpairs[pidx << 1])
+                    bid = _s32(lpairs[(pidx << 1) + 1])
+                    stack_id.append(nid)
+                    stack_st.append(1)
+                    if vid not in memo:
+                        stack_id.append(vid)
+                        stack_st.append(0)
+                    if bid not in memo:
+                        stack_id.append(bid)
+                        stack_st.append(0)
+                elif tag == DAG_PROJ:
+                    sid_node = _s32(nodes[nid * 3 + 1])
+                    stack_id.append(nid)
+                    stack_st.append(1)
+                    if sid_node not in memo:
+                        stack_id.append(sid_node)
+                        stack_st.append(0)
+                else:
+                    memo[nid] = self._compile_dag_leaf(dag, nid, hdr, level_subst)
+            else:
+                closed = dag.loose_bvar_range(nid) == 0
+                if tag == DAG_APP:
+                    cur = nid
+                    rev_args = []
+                    while (_s32(nodes[cur * 3]) & DAG_TAG_MASK) == DAG_APP:
+                        rev_args.append(_s32(nodes[cur * 3 + 2]))
+                        cur = _s32(nodes[cur * 3 + 1])
                     fn_node = memo[cur]
                     n = len(rev_args)
                     cargs = [None] * n
@@ -747,34 +837,33 @@ class CodeCache(object):
                             fi = i - np
                             if fi < 61 and (pmask & (1 << fi)) != 0:
                                 continue
-                            ae = rev_args[n - 1 - i]
-                            if ae.loose_bvar_range() != 0 or ae.has_fvar():
+                            if dag.loose_bvar_range(rev_args[n - 1 - i]) != 0:
                                 fields_closed = False
                                 break
-                        memo[e] = _compile_full_ctor(
+                        memo[nid] = _compile_full_ctor(
                             fn_node, cargs, fields_closed,
                         )
                     else:
-                        node = CApp(fn_node, cargs)
-                        memo[e] = _wrap_closed(
-                            node, e.loose_bvar_range() == 0 and not e.has_fvar(),
-                        )
-                elif isinstance(e, Lambda):
-                    memo[e] = _mk_lam(memo[e.body])
-                elif isinstance(e, Let):
-                    node = CLet(memo[e.value], memo[e.body])
-                    memo[e] = _wrap_closed(
-                        node, e.loose_bvar_range() == 0 and not e.has_fvar(),
+                        memo[nid] = _wrap_closed(CApp(fn_node, cargs), closed)
+                elif tag == DAG_LAM:
+                    memo[nid] = _mk_lam(memo[_s32(nodes[nid * 3 + 2])])
+                elif tag == DAG_LET:
+                    pidx = _s32(nodes[nid * 3 + 2])
+                    node = CLet(
+                        memo[_s32(lpairs[pidx << 1])],
+                        memo[_s32(lpairs[(pidx << 1) + 1])],
                     )
-                elif isinstance(e, Proj):
-                    if e.field_index < 0:
+                    memo[nid] = _wrap_closed(node, closed)
+                elif tag == DAG_PROJ:
+                    pidx = _s32(nodes[nid * 3 + 2])
+                    fidx = _s32(ppairs[(pidx << 1) + 1])
+                    if fidx < 0:
                         raise _EvalBail()
-                    sid = self._intern_id(self._induct_ids, e.struct_name)
-                    node = CProj(memo[e.struct_expr], sid, e.field_index)
-                    memo[e] = _wrap_closed(
-                        node, e.loose_bvar_range() == 0 and not e.has_fvar(),
-                    )
-        return memo[root]
+                    sname = dag.get_name(_s32(ppairs[pidx << 1]))
+                    sid = self._intern_id(self._induct_ids, sname)
+                    node = CProj(memo[_s32(nodes[nid * 3 + 1])], sid, fidx)
+                    memo[nid] = _wrap_closed(node, closed)
+        return memo[root_id]
 
     @jit.dont_look_inside
     def compile_expr_id(self, arena, root_id):
@@ -793,7 +882,7 @@ class CodeCache(object):
                     continue
                 if st == 0:
                     if is_leaf(h):
-                        memo[h] = self._compile_leaf(arena.leaf(h), None)
+                        memo[h] = self._compile_leaf(arena.leaf(h))
                         continue
                     kind = arena.kind(h)
                     if kind == KIND_APP:
