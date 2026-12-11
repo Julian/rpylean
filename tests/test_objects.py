@@ -301,39 +301,19 @@ class TestName(object):
 
     def test_binder(self):
         Nat = Name.simple("Nat").const()
-        assert x.binder(type=Nat) == Binder(
-            name=x,
-            type=Nat,
-            left="(",
-            right=")",
-        )
+        assert x.binder(type=Nat) == Binder.default(x, Nat)
 
     def test_implicit_binder(self):
         Nat = Name.simple("Nat").const()
-        assert x.implicit_binder(type=Nat) == Binder(
-            name=x,
-            type=Nat,
-            left="{",
-            right="}",
-        )
+        assert x.implicit_binder(type=Nat) == Binder.implicit(x, Nat)
 
     def test_instance_implicit_binder(self):
         NeZero = Name.simple("NeZero").const()
-        assert x.instance_binder(type=NeZero) == Binder(
-            name=x,
-            type=NeZero,
-            left="[",
-            right="]",
-        )
+        assert x.instance_binder(type=NeZero) == Binder.instance(x, NeZero)
 
     def test_strict_implicit_binder(self):
         Nat = Name.simple("Nat").const()
-        assert x.strict_implicit_binder(type=Nat) == Binder(
-            name=x,
-            type=Nat,
-            left="⦃",
-            right="⦄",
-        )
+        assert x.strict_implicit_binder(type=Nat) == Binder.strict_implicit(x, Nat)
 
     def test_hash_is_order_sensitive(self):
         assert Name.of(["foo", "bar"]).hash() != Name.of(["bar", "foo"]).hash()

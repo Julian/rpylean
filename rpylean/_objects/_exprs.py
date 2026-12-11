@@ -229,13 +229,6 @@ def _mk_const2(name, l0, l1):
 # this silently corrupts inferred types (e.g. `∀ p p, Eq p p` checks
 # even where the declared signature was `∀ p a, Eq p a`).
 
-def _mk_app(fn, arg):
-    """Allocate a `App(fn, arg)`."""
-    assert isinstance(fn, Expr)
-    assert isinstance(arg, Expr)
-    return App(fn, arg)
-
-
 def _mk_lambda(binder, body):
     return _BoundLambda(binder, body)
 
@@ -247,13 +240,6 @@ def _mk_forall(binder, body):
 _LP_BIT = 1 << 62
 _STYLE_SHIFT = 60
 _CANON_BIT = 1 << 59
-#: Reuses bit 59 on compound AST nodes (`App`/`Lambda`/`ForAll`/`Let`/`Proj`),
-#: where `_CANON_BIT` is unused: set by default, cleared only by the RC parser
-#: for newly constructed nodes with refcount == 1 (unique AST parent). Single-
-#: call import passes (`_import_fvars_rec` / `_import_const_subst_rec`) skip
-#: cache lookups and writes on unshared nodes since no DAG path can revisit
-#: them at the same depth.
-_SHARED_BIT = _CANON_BIT
 _LOOSE_MASK = 0x03FFFFFF
 _LOOSE_SHIFTED_MASK = _LOOSE_MASK << 33
 _CLOSED_GROUND_MASK = _LOOSE_SHIFTED_MASK | _LP_BIT
@@ -261,16 +247,16 @@ _NON_STYLE_UPPER_MASK = _LOOSE_SHIFTED_MASK | (1 << 32) | _LP_BIT
 
 
 @always_inline
-def _mk_lambda_flat(name, style, btype, body, shared_bit=_SHARED_BIT):
+def _mk_lambda_flat(name, style, btype, body):
     e = instantiate(Lambda)
-    e._init_flat(name, btype, body, style, shared_bit)
+    e._init_flat(name, btype, body, style)
     return e
 
 
 @always_inline
-def _mk_forall_flat(name, style, btype, body, shared_bit=_SHARED_BIT):
+def _mk_forall_flat(name, style, btype, body):
     e = instantiate(ForAll)
-    e._init_flat(name, btype, body, style, shared_bit)
+    e._init_flat(name, btype, body, style)
     return e
 
 
@@ -323,16 +309,7 @@ class Binder(_Item):
         """
         return Binder(name, type, style=_BINDER_STRICT_IMPLICIT)
 
-    def __init__(self, name, type, left=None, right=None, style=_BINDER_DEFAULT):
-        if left is not None:
-            if left == "{":
-                style = _BINDER_IMPLICIT
-            elif left == "[":
-                style = _BINDER_INSTANCE
-            elif left == "\xe2\xa6\x83":
-                style = _BINDER_STRICT_IMPLICIT
-            else:
-                style = _BINDER_DEFAULT
+    def __init__(self, name, type, style=_BINDER_DEFAULT):
         self.name = name
         self.type = type
         #: Packs `(position << 2) | style`: the binding position this binder
@@ -550,28 +527,8 @@ class Expr(_Item):
         """Whether any universe level parameter (`LevelParam`) occurs."""
         return (self._packed & _LP_BIT) != 0
 
-    @always_inline
-    def is_shared(self):
-        """Whether this compound AST node may be shared (in-degree != 1)."""
-        return (self._packed & _SHARED_BIT) != 0
-
-
-    def instantiate(self, expr, depth=0):
-        return self
-
     def incr_free_bvars(self, count, depth):
         return self
-
-    def head(self):
-        """
-        The head of an application spine.
-
-        For ``f a b c``, returns ``f``. For non-applications, returns self.
-        """
-        expr = self
-        while isinstance(expr, App):
-            expr = expr.fn
-        return expr
 
     def unapp(self):
         """
@@ -607,7 +564,7 @@ class Expr(_Item):
         """
         Apply this (which better be a function) to the given argument(s).
         """
-        expr = _mk_app(self, arg)
+        expr = App(self, arg)
         if not more:
             return expr
         return expr.app(*more)
@@ -654,13 +611,6 @@ class BVar(Expr):
     def syntactic_eq(self, other):
         assert isinstance(other, BVar)
         return self.id == other.id
-
-    def instantiate(self, expr, depth=0):
-        if self.id == depth:
-            return expr.incr_free_bvars(depth, 0)
-        elif self.id > depth:
-            return _mk_bvar(self.id - 1)
-        return self
 
     def incr_free_bvars(self, count, depth):
         if self.id >= depth:
@@ -1112,19 +1062,12 @@ class Proj(Expr):
         self._packed = (
             (((h * 1000003) ^ 0x9709) & 0xFFFFFFFF)
             | (sp & _NON_STYLE_UPPER_MASK)
-            | _SHARED_BIT
         )
-
 
     def incr_free_bvars(self, count, depth):
         if self.loose_bvar_range() <= depth:
             return self
         return self.with_expr(self.struct_expr.incr_free_bvars(count, depth))
-
-    def instantiate(self, expr, depth=0):
-        if self.loose_bvar_range() <= depth:
-            return self
-        return self.with_expr(self.struct_expr.instantiate(expr, depth))
 
     def subst_levels(self, substs):
         if not self.has_level_param():
@@ -1169,7 +1112,7 @@ class FunBase(Expr):
         )
 
     @always_inline
-    def _init_flat(self, name, btype, body, style, shared_bit=_SHARED_BIT):
+    def _init_flat(self, name, btype, body, style):
         self.name = name
         self.type = btype
         self.body = body
@@ -1189,7 +1132,6 @@ class FunBase(Expr):
             | (loose << 33)
             | ((style & 3) << _STYLE_SHIFT)
             | flags
-            | shared_bit
         )
 
     @always_inline
@@ -1212,6 +1154,17 @@ class FunBase(Expr):
     def _rebuild(self, new_type, new_body):
         raise NotImplementedError
 
+    @not_rpython
+    def __eq__(self, other):
+        if not isinstance(other, FunBase) or not self._same_kind_cross(other):
+            return NotImplemented
+        return (
+            self.binder_style() == other.binder_style()
+            and self.name == other.name
+            and self.type == other.type
+            and self.body == other.body
+        )
+
     def syntactic_eq(self, other):
         assert isinstance(other, FunBase)
         return (
@@ -1220,15 +1173,6 @@ class FunBase(Expr):
             and syntactic_eq(self.type, other.type)
             and syntactic_eq(self.body, other.body)
         )
-
-    def instantiate(self, expr, depth=0):
-        if self.loose_bvar_range() <= depth:
-            return self
-        new_type = self.type.instantiate(expr, depth)
-        new_body = self.body.instantiate(expr, depth + 1)
-        if new_type is self.type and new_body is self.body:
-            return self
-        return self._rebuild(new_type, new_body)
 
     def incr_free_bvars(self, count, depth):
         if self.loose_bvar_range() <= depth:
@@ -1252,17 +1196,6 @@ class ForAll(FunBase):
     _attrs_ = []
 
     _hash_tag = 0xF0A1
-
-    @not_rpython
-    def __eq__(self, other):
-        if not isinstance(other, ForAll):
-            return NotImplemented
-        return (
-            self.binder_style() == other.binder_style()
-            and self.name == other.name
-            and self.type == other.type
-            and self.body == other.body
-        )
 
     def _same_kind_cross(self, other):
         return isinstance(other, ForAll)
@@ -1301,17 +1234,6 @@ class Lambda(FunBase):
     _attrs_ = []
 
     _hash_tag = 0x1A3B
-
-    @not_rpython
-    def __eq__(self, other):
-        if not isinstance(other, Lambda):
-            return NotImplemented
-        return (
-            self.binder_style() == other.binder_style()
-            and self.name == other.name
-            and self.type == other.type
-            and self.body == other.body
-        )
 
     def _same_kind_cross(self, other):
         return isinstance(other, Lambda)
@@ -1373,16 +1295,6 @@ class Let(Expr):
             (((h * 1000003) ^ 0x1ED7) & 0xFFFFFFFF)
             | (bf << 32)
             | lp
-            | _SHARED_BIT
-        )
-
-    def instantiate(self, expr, depth=0):
-        if self.loose_bvar_range() <= depth:
-            return self
-        return self.name.let(
-            type=self.type.instantiate(expr, depth),
-            value=self.value.instantiate(expr, depth),
-            body=self.body.instantiate(expr, depth + 1),
         )
 
     def incr_free_bvars(self, count, depth):
@@ -1427,7 +1339,7 @@ class App(Expr):
     _immutable_fields_ = ['fn', 'arg']
 
     @always_inline
-    def __init__(self, fn, arg, shared_bit=_SHARED_BIT):
+    def __init__(self, fn, arg):
         self.fn = fn
         self.arg = arg
         fp = fn._packed
@@ -1441,7 +1353,6 @@ class App(Expr):
             (((h * 1000003) ^ 0xAB30) & 0xFFFFFFFF)
             | loose_sh
             | flags
-            | shared_bit
         )
 
 
@@ -1461,15 +1372,6 @@ class App(Expr):
             lhs = lhs.fn
             rhs = rhs.fn
         return syntactic_eq(lhs, rhs)
-
-    def instantiate(self, expr, depth=0):
-        if self.loose_bvar_range() <= depth:
-            return self
-        new_fn = self.fn.instantiate(expr, depth)
-        new_arg = self.arg.instantiate(expr, depth)
-        if new_fn is self.fn and new_arg is self.arg:
-            return self
-        return new_fn.app(new_arg)
 
     def incr_free_bvars(self, count, depth):
         if self.loose_bvar_range() <= depth:
@@ -1522,8 +1424,9 @@ def _fun_id_hash(e):
 #: Side-table caching materialized `Binder`s for plain 48-byte `ForAll`/`Lambda`
 #: nodes (used only on cold inductive/recursor/error/trace paths) so repeated
 #: `get_binder()` calls return the same `Binder` identity without adding a field
-#: to every `FunBase` instance. Uses `_fun_is`/`_fun_id_hash` so it never
-#: writes GC identity-hash flags onto COW-shared parent pages.
+#: to every `FunBase` instance. Uses `_fun_is`/`_fun_id_hash` (distinct from
+#: `_expr_is`/`_expr_id_hash` because RPython `r_dict` requires matching key
+#: lowleveltypes per `(eq, hash)` pair).
 _FUN_BINDER_CACHE = r_dict(_fun_is, _fun_id_hash)
 
 

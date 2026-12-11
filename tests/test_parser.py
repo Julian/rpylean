@@ -750,6 +750,10 @@ def test_rc_shared_bit_and_dead_expr_skip():
         b_rc = EnvironmentBuilder()
         b_rc.set_refcount(rc)
         b_rc.consume(StringIO(body))
+    with parser.prescan_refcounts(StringIO(body)) as rc_dag:
+        b_dag = EnvironmentBuilder()
+        b_dag.set_refcount(rc_dag, use_dag=True)
+        b_dag.consume(StringIO(body))
     b_plain = EnvironmentBuilder()
     b_plain.consume(StringIO(body))
 
@@ -757,22 +761,27 @@ def test_rc_shared_bit_and_dead_expr_skip():
     ty_plain = b_plain.declarations[0].type
     assert ty_rc == ty_plain
     assert b_rc.exprs[10] is None
-    # Direct / plain constructors default to shared=True
-    assert ty_plain.is_shared() is True
-    assert App(ty_plain, ty_plain).is_shared() is True
-    # RC-parsed unique vs shared nodes
-    assert isinstance(ty_rc, ForAll) and ty_rc.is_shared() is False
+    # RC-parsed unique vs shared nodes in FlatDAG
+    dag = b_dag.dag
+    assert not dag.is_shared(9)   # single-use ForAll
+    assert not dag.is_shared(8)   # single-use App
+    assert dag.is_shared(7)       # shared Lambda
+    assert not dag.is_shared(6)   # single-use App
+    assert not dag.is_shared(5) and not dag.is_shared(4)
+    assert dag.is_shared(3)       # shared App
+    assert not dag.has_node(10)   # unreferenced App skipped
+    # RC-parsed AST preserves object sharing
+    assert isinstance(ty_rc, ForAll)
     app8 = ty_rc.body
-    assert isinstance(app8, App) and app8.is_shared() is False
+    assert isinstance(app8, App)
     lam7 = app8.fn
     assert lam7 is app8.arg
-    assert isinstance(lam7, Lambda) and lam7.is_shared() is True
+    assert isinstance(lam7, Lambda)
     app6 = lam7.body
-    assert isinstance(app6, App) and app6.is_shared() is False
-    assert app6.fn.is_shared() is False and app6.arg.is_shared() is False
+    assert isinstance(app6, App)
     shared_app3 = app6.fn.arg
     assert shared_app3 is app6.arg.arg
-    assert shared_app3.is_shared() is True
+    b_dag.release_pools()
 
 
 def test_swar_uint_exhaustive_non_digit_bytes():

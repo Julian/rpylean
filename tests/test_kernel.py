@@ -260,8 +260,39 @@ class TestRecords(object):
         store.free()
 
 
+def _expr_instantiate(e, sub, depth=0):
+    from rpylean.objects import App, ForAll, Lambda, Let, Proj
+
+    if e.loose_bvar_range() <= depth:
+        return e
+    if isinstance(e, BVar):
+        if e.id == depth:
+            return sub.incr_free_bvars(depth, 0)
+        if e.id > depth:
+            return BVar(e.id - 1)
+        return e
+    if isinstance(e, App):
+        return _expr_instantiate(e.fn, sub, depth).app(
+            _expr_instantiate(e.arg, sub, depth),
+        )
+    if isinstance(e, (ForAll, Lambda)):
+        return e._rebuild(
+            _expr_instantiate(e.type, sub, depth),
+            _expr_instantiate(e.body, sub, depth + 1),
+        )
+    if isinstance(e, Let):
+        return e.name.let(
+            type=_expr_instantiate(e.type, sub, depth),
+            value=_expr_instantiate(e.value, sub, depth),
+            body=_expr_instantiate(e.body, sub, depth + 1),
+        )
+    if isinstance(e, Proj):
+        return e.with_expr(_expr_instantiate(e.struct_expr, sub, depth))
+    return e
+
+
 def check_instantiate(store, e, sub, depth=0):
-    expected = e.instantiate(sub, depth)
+    expected = _expr_instantiate(e, sub, depth)
     got = store.export_expr(
         store.instantiate(store.import_expr(e), store.import_expr(sub), depth),
     )
@@ -2607,10 +2638,7 @@ class TestJointCheckAndInferExpected(object):
 
         ast_rc = b_rc.declarations[0].type
         ast_plain = b_plain.declarations[0].type
-        assert ast_rc.is_shared() is False
-        assert ast_rc.fn.is_shared() is False
-        assert ast_rc.arg.body.is_shared() is True  # ie 3 shared across depths
-        assert ast_plain.is_shared() is True
+        assert syntactic_eq(ast_rc, ast_plain)
 
         with ExprArena(capacity=32) as store:
             h_arg = store.import_expr(NAT_ZERO)

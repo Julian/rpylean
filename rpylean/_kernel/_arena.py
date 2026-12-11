@@ -159,11 +159,10 @@ class ExprArena(object):
         # Pattern equality matching (_PatEqMixin)
         '_pe_params', '_pe_clevels',
         # AST import/export & COW caches (_ImportMixin)
-        '_import_spine', '_import_spine_len',
         '_fvar_buf', '_fvar_buf_cap', '_fvar_nf',
         '_fvar_gens', '_fvar_gens_len', '_fvar_base_gen',
-        '_cs_gens', '_cs_gens_len', '_cs_base_gen',
-        '_cs_params', '_cs_clevels', '_cs_has_lp', '_cs_lgen',
+        '_cs_gens', '_cs_gens_len',
+        '_cs_params', '_cs_clevels', '_cs_has_lp',
         '_cs_base', '_cs_m',
         '_lgen1_p', '_lgen1_l', '_lgen1_g', '_lgen1_dirty',
         '_lgen2_p0', '_lgen2_p1', '_lgen2_l0', '_lgen2_l1', '_lgen2_g', '_lgen2_dirty',
@@ -219,10 +218,6 @@ class ExprArena(object):
         self._content_head = U32Map(1 << 11, keep_cap=1 << 15)
         #: Unique generation tag stamping `Expr._cache` for this arena epoch.
         self._arena_gen = _next_cache_gen()
-        spine = [None] * 64
-        make_sure_not_resized(spine)
-        self._import_spine = spine
-        self._import_spine_len = 0
         self._fvar_buf_cap = 64
         self._fvar_buf = _alloc_u32_uninit(self._fvar_buf_cap)
         self._fvar_nf = 0
@@ -231,11 +226,9 @@ class ExprArena(object):
         self._fvar_base_gen = 0
         self._cs_gens = [0] * 64
         self._cs_gens_len = 0
-        self._cs_base_gen = 0
         self._cs_params = None
         self._cs_clevels = None
         self._cs_has_lp = False
-        self._cs_lgen = 0
         self._cs_base = 0
         self._cs_m = 0
         self._pe_params = None

@@ -91,7 +91,6 @@ class TestFlatDAG(object):
             assert not dag.is_shared(6)
             m6 = dag.materialize(6)
             assert syntactic_eq(m6, App(f_name.const(), _mk_bvar(0)))
-            assert not m6.is_shared()
 
             # 7: Lambda(implicit, x : Sort(u) => App(f, BVar(0)))
             dag.set_binder(7, DAG_LAM, _BINDER_IMPLICIT, 3, 1, 6)

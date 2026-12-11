@@ -586,13 +586,10 @@ class _ImportDagMixin(object):
             self._cs_params = params
             self._cs_clevels = clevels
             self._cs_has_lp = True
-            self._cs_lgen = lgen
         else:
             self._cs_has_lp = False
-            self._cs_lgen = 0
         self._cs_base = arg_base
         self._cs_m = m
-        self._cs_base_gen = fgen
         mark = self._dag_spine_len
         try:
             return self._import_dag_const_subst_rec(dag, root_id, 0, fgen, lgen)
@@ -839,11 +836,7 @@ def _install_import_dag_subst(arena_cls):
         _non_app.__name__ = "_import_dag_%s_non_app" % tag
         _app.__name__ = "_import_dag_%s_app" % tag
         _rec.__name__ = "_import_dag_%s_rec" % tag
-        return _non_app, _rec
+        return _rec
 
-    fvars_na, fvars_rec = _make_subst_walker(True)
-    cs_na, cs_rec = _make_subst_walker(False)
-    arena_cls._import_dag_fvars_non_app = fvars_na
-    arena_cls._import_dag_fvars_rec = fvars_rec
-    arena_cls._import_dag_const_subst_non_app = cs_na
-    arena_cls._import_dag_const_subst_rec = cs_rec
+    arena_cls._import_dag_fvars_rec = _make_subst_walker(True)
+    arena_cls._import_dag_const_subst_rec = _make_subst_walker(False)

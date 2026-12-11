@@ -42,13 +42,13 @@ from rpylean._objects._exprs import (
     Const,
     FVar,
     ForAll,
+    FunBase,
     Lambda,
     Let,
     LitNat,
     LitStr,
     Proj,
     Sort,
-    _SHARED_BIT,
     _mk_bvar,
     _mk_const1,
     _mk_const2,
@@ -120,6 +120,13 @@ def _lvl_id_hash(lvl):
     return lvl.hash()
 
 
+def _mat_get(cache, local, cid):
+    res = cache.get(cid, None)
+    if res is None:
+        return local[cid]
+    return res
+
+
 class FlatDAG(object):
     """Compact raw-memory expression DAG indexed directly by export `ie` IDs."""
 
@@ -137,17 +144,10 @@ class FlatDAG(object):
         '_intern_expr_map',
     ]
 
-    def __init__(self, initial_cap, names, levels):
-        cap = initial_cap if initial_cap >= 16 else 16
-        nbytes = cap * 3 * rffi.sizeof(rffi.UINT)
-        raw = rposix.mmap_private_anon(nbytes) if cap >= _MMAP_MIN_CAP else lltype.nullptr(rffi.VOIDP.TO)
-        if raw:
-            self.nodes = rffi.cast(_U32_PTR, raw)
-            self._mmap_bytes = nbytes
-        else:
-            self.nodes = _alloc_u32(cap * 3)
-            self._mmap_bytes = 0
+    def _init_fields(self, nodes, cap, mmap_bytes, names, levels):
+        self.nodes = nodes
         self.cap = cap
+        self._mmap_bytes = mmap_bytes
         self.names = names
         self.levels = levels
         self.lits = []
@@ -181,6 +181,18 @@ class FlatDAG(object):
         self._promote_stack = None
         self._intern_next = 1
         self._intern_mode = False
+
+    def __init__(self, initial_cap, names, levels):
+        cap = initial_cap if initial_cap >= 16 else 16
+        nbytes = cap * 3 * rffi.sizeof(rffi.UINT)
+        raw = rposix.mmap_private_anon(nbytes) if cap >= _MMAP_MIN_CAP else lltype.nullptr(rffi.VOIDP.TO)
+        if raw:
+            nodes = rffi.cast(_U32_PTR, raw)
+            mmap_bytes = nbytes
+        else:
+            nodes = _alloc_u32(cap * 3)
+            mmap_bytes = 0
+        self._init_fields(nodes, cap, mmap_bytes, names, levels)
 
     @staticmethod
     def new_interning(initial_cap=256):
@@ -224,84 +236,25 @@ class FlatDAG(object):
             rposix.munmap_raw(raw, mmap_bytes)
             return FlatDAG(n_exprs if n_exprs > 0 else 16, names, levels)
         dag = instantiate(FlatDAG)
-        dag.nodes = rffi.cast(_U32_PTR, raw)
-        dag.cap = total_cap
-        dag.names = names
-        dag.levels = levels
-        dag.lits = []
-        dag.let_cap = 256
-        dag.let_pairs = _alloc_u32_uninit(dag.let_cap << 1)
-        dag.let_len = 0
-        dag.proj_cap = 256
-        dag.proj_pairs = _alloc_u32_uninit(dag.proj_cap << 1)
-        dag.proj_len = 0
-        dag.level_ids_cap = 1024
-        dag.level_ids = _alloc_u32_uninit(dag.level_ids_cap)
-        dag.level_ids_len = 0
-        dag._mat_cache = {}
-        dag._freed = False
-        dag._mmap_bytes = mmap_bytes
-        dag.prop_hi = 0
-        dag.preparsed = False
-        dag.flat_names = None
+        dag._init_fields(
+            rffi.cast(_U32_PTR, raw), total_cap, mmap_bytes, names, levels,
+        )
         dag.compacting = True
-        dag.live_len = 0
         dag.scratch_base = live_reserve
-        dag.scratch_ie_base = 0
-        dag.scratch_hi = 0
         dag.scratch_threshold = scratch_threshold
         dag.ie_to_live = _U32Map(1 << 12, keep_cap=1 << 16)
         dag.ie_cache = _alloc_words(_IE_CACHE_SIZE)
         dag.scratch_fwd = rffi.cast(_U32_PTR, fwd_raw)
         dag._scratch_fwd_mmap_bytes = fwd_bytes
         dag._promote_stack = []
-        dag._intern_next = 1
-        dag._intern_mode = False
-        dag._intern_name_map = None
-        dag._intern_level_map = None
-        dag._intern_expr_map = None
         return dag
 
     @staticmethod
     def from_mmap_nodes(nodes_ptr, cap, mmap_bytes, names, levels):
         """Wrap a `MAP_SHARED` `u32` `nodes` array populated by parallel workers."""
         dag = instantiate(FlatDAG)
-        dag.nodes = nodes_ptr
-        dag.cap = cap
-        dag.names = names
-        dag.levels = levels
-        dag.lits = []
-        dag.let_cap = 256
-        dag.let_pairs = _alloc_u32_uninit(dag.let_cap << 1)
-        dag.let_len = 0
-        dag.proj_cap = 256
-        dag.proj_pairs = _alloc_u32_uninit(dag.proj_cap << 1)
-        dag.proj_len = 0
-        dag.level_ids_cap = 1024
-        dag.level_ids = _alloc_u32_uninit(dag.level_ids_cap)
-        dag.level_ids_len = 0
-        dag._mat_cache = {}
-        dag._freed = False
-        dag._mmap_bytes = mmap_bytes
-        dag.prop_hi = 0
+        dag._init_fields(nodes_ptr, cap, mmap_bytes, names, levels)
         dag.preparsed = True
-        dag.flat_names = None
-        dag.compacting = False
-        dag.live_len = 0
-        dag.scratch_base = 0
-        dag.scratch_ie_base = 0
-        dag.scratch_hi = 0
-        dag.scratch_threshold = DAG_SCRATCH_RESET_THRESHOLD
-        dag.ie_to_live = None
-        dag.ie_cache = lltype.nullptr(_SIGNED_ARRAY)
-        dag.scratch_fwd = lltype.nullptr(_U32_ARRAY)
-        dag._scratch_fwd_mmap_bytes = 0
-        dag._promote_stack = None
-        dag._intern_next = 1
-        dag._intern_mode = False
-        dag._intern_name_map = None
-        dag._intern_level_map = None
-        dag._intern_expr_map = None
         return dag
 
     def _free_compacting_tables(self):
@@ -1195,7 +1148,7 @@ class FlatDAG(object):
                         self._intern_next = nid + 1
                         self.set_app(nid, fid, aid, 0)
                         emap[e] = nid
-                elif isinstance(e, Lambda):
+                elif isinstance(e, FunBase):
                     tid = emap[e.type]
                     bid = emap[e.body]
                     if tid < 0 or bid < 0:
@@ -1203,17 +1156,8 @@ class FlatDAG(object):
                     else:
                         nid = self._intern_next
                         self._intern_next = nid + 1
-                        self.set_binder(nid, DAG_LAM, e.binder_style(), 0, tid, bid, 0)
-                        emap[e] = nid
-                elif isinstance(e, ForAll):
-                    tid = emap[e.type]
-                    bid = emap[e.body]
-                    if tid < 0 or bid < 0:
-                        emap[e] = -1
-                    else:
-                        nid = self._intern_next
-                        self._intern_next = nid + 1
-                        self.set_binder(nid, DAG_FORALL, e.binder_style(), 0, tid, bid, 0)
+                        tag = DAG_LAM if isinstance(e, Lambda) else DAG_FORALL
+                        self.set_binder(nid, tag, e.binder_style(), 0, tid, bid, 0)
                         emap[e] = nid
                 elif isinstance(e, Let):
                     tid = emap[e.type]
@@ -1346,71 +1290,50 @@ class FlatDAG(object):
                 base = nid * 3
                 nhdr = _s32(nodes[base])
                 ntag = nhdr & DAG_TAG_MASK
-                sbit = _SHARED_BIT if (nhdr & DAG_SHARED_BIT) != 0 else 0
                 if ntag == DAG_APP:
                     c1 = _s32(nodes[base + 1])
                     c2 = _s32(nodes[base + 2])
-                    fn_e = cache.get(c1, None)
-                    if fn_e is None:
-                        fn_e = local[c1]
-                    arg_e = cache.get(c2, None)
-                    if arg_e is None:
-                        arg_e = local[c2]
-                    res = App(fn_e, arg_e, sbit)
+                    res = App(
+                        _mat_get(cache, local, c1),
+                        _mat_get(cache, local, c2),
+                    )
                 elif ntag == DAG_LAM or ntag == DAG_FORALL:
                     c1 = _s32(nodes[base + 1])
                     c2 = _s32(nodes[base + 2])
                     style = (nhdr >> DAG_SUB_SHIFT) & DAG_SUB_MASK
-                    ty_e = cache.get(c1, None)
-                    if ty_e is None:
-                        ty_e = local[c1]
-                    body_e = cache.get(c2, None)
-                    if body_e is None:
-                        body_e = local[c2]
+                    ty_e = _mat_get(cache, local, c1)
+                    body_e = _mat_get(cache, local, c2)
                     if ntag == DAG_LAM:
-                        res = _mk_lambda_flat(
-                            Name.ANONYMOUS, style, ty_e, body_e, sbit,
-                        )
+                        res = _mk_lambda_flat(Name.ANONYMOUS, style, ty_e, body_e)
                     else:
-                        res = _mk_forall_flat(
-                            Name.ANONYMOUS, style, ty_e, body_e, sbit,
-                        )
+                        res = _mk_forall_flat(Name.ANONYMOUS, style, ty_e, body_e)
                 elif ntag == DAG_PROJ:
                     c1 = _s32(nodes[base + 1])
                     pidx = _s32(nodes[base + 2])
                     ppairs = self.proj_pairs
                     snidx = _s32(ppairs[pidx << 1])
                     fidx = _s32(ppairs[(pidx << 1) + 1])
-                    sname = self.get_name(snidx)
-                    se = cache.get(c1, None)
-                    if se is None:
-                        se = local[c1]
-                    res = Proj(sname, fidx, se)
+                    res = Proj(
+                        self.get_name(snidx), fidx, _mat_get(cache, local, c1),
+                    )
                 elif ntag == DAG_LET:
                     c1 = _s32(nodes[base + 1])
                     pidx = _s32(nodes[base + 2])
                     lpairs = self.let_pairs
                     c2 = _s32(lpairs[pidx << 1])
                     c3 = _s32(lpairs[(pidx << 1) + 1])
-                    ty_e = cache.get(c1, None)
-                    if ty_e is None:
-                        ty_e = local[c1]
-                    val_e = cache.get(c2, None)
-                    if val_e is None:
-                        val_e = local[c2]
-                    body_e = cache.get(c3, None)
-                    if body_e is None:
-                        body_e = local[c3]
-                    res = Let(Name.ANONYMOUS, ty_e, val_e, body_e)
+                    res = Let(
+                        Name.ANONYMOUS,
+                        _mat_get(cache, local, c1),
+                        _mat_get(cache, local, c2),
+                        _mat_get(cache, local, c3),
+                    )
                 else:
                     raise AssertionError(
                         "invalid FlatDAG tag %d at %d" % (ntag, nid),
                     )
-                if cache_result and sbit != 0:
+                if cache_result and (nhdr & DAG_SHARED_BIT) != 0:
                     cache[nid] = res
                 else:
                     local[nid] = res
-        res = cache.get(root_id, None)
-        if res is None:
-            res = local[root_id]
-        return res
+        return _mat_get(cache, local, root_id)

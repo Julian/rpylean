@@ -544,11 +544,10 @@ def _make_chunk_fast(mode):
                             if np >= 0:
                                 fn_expr = target.ref_expr(fn_eidx)
                                 arg_expr = target.ref_expr(arg_eidx)
-                                sbit = target._expr_sbit(eidx)
-                                if sbit >= 0:
+                                if target._is_live_expr(eidx):
                                     target.register_expr(
                                         eidx,
-                                        objects.App(fn_expr, arg_expr, sbit),
+                                        objects.App(fn_expr, arg_expr),
                                     )
                                 pos = np
                                 continue
@@ -572,12 +571,11 @@ def _make_chunk_fast(mode):
                                 bname = target.get_name(name_idx)
                                 type_expr = target.ref_expr(type_eidx)
                                 body_expr = target.ref_expr(body_eidx)
-                                sbit = target._expr_sbit(eidx)
-                                if sbit >= 0:
+                                if target._is_live_expr(eidx):
                                     target.register_expr(
                                         eidx,
                                         _exprs._mk_lambda_flat(
-                                            bname, bcode, type_expr, body_expr, sbit,
+                                            bname, bcode, type_expr, body_expr,
                                         ),
                                     )
                                 pos = np
@@ -599,12 +597,11 @@ def _make_chunk_fast(mode):
                                 bname = target.get_name(name_idx)
                                 type_expr = target.ref_expr(type_eidx)
                                 body_expr = target.ref_expr(body_eidx)
-                                sbit = target._expr_sbit(eidx)
-                                if sbit >= 0:
+                                if target._is_live_expr(eidx):
                                     target.register_expr(
                                         eidx,
                                         _exprs._mk_forall_flat(
-                                            bname, bcode, type_expr, body_expr, sbit,
+                                            bname, bcode, type_expr, body_expr,
                                         ),
                                     )
                                 pos = np

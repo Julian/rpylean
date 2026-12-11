@@ -22,7 +22,7 @@ from rpython.rlib.objectmodel import newlist_hint, not_rpython
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
-from rpylean._objects import _dag, _exprs
+from rpylean._objects import _dag
 from rpylean import objects
 from rpylean._parser._general import (  # noqa: F401
     EXPORT_VERSION,
@@ -252,16 +252,14 @@ class EnvironmentBuilder(object):
             return -1
         return _dag.DAG_SHARED_BIT
 
-    def _expr_sbit(self, eidx):
+    def _is_live_expr(self, eidx):
         counts = self._refcount
         if counts is None or self._scanning:
-            return _exprs._SHARED_BIT
-        if r_uint(eidx) < r_uint(counts.length):
-            c = rffi.cast(lltype.Signed, counts.data[eidx])
-            if c == 0:
-                return -1
-            return 0 if c == 1 else _exprs._SHARED_BIT
-        return -1
+            return True
+        return (
+            r_uint(eidx) < r_uint(counts.length)
+            and rffi.cast(lltype.Signed, counts.data[eidx]) != 0
+        )
 
     def ref_expr(self, eidx):
         """

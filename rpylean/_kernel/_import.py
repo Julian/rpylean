@@ -100,48 +100,6 @@ class _ImportMixin(object):
         self.nodes.append(e)
         self.rec_node[ri] = _u32(len(self.nodes))
 
-    @dont_inline
-    def _grow_import_spine(self, top, e):
-        old = self._import_spine
-        new_cap = len(old) * 2
-        if new_cap <= top:
-            new_cap = top + 64
-        new_spine = [None] * new_cap
-        make_sure_not_resized(new_spine)
-        i = 0
-        while i < top:
-            new_spine[i] = old[i]
-            i += 1
-        new_spine[top] = e
-        self._import_spine = new_spine
-        return new_spine
-
-    @dont_inline
-    def _grow_import_spine2(self, top, e, fn):
-        old = self._import_spine
-        new_cap = len(old) * 2
-        if new_cap <= top + 1:
-            new_cap = top + 64
-        new_spine = [None] * new_cap
-        make_sure_not_resized(new_spine)
-        i = 0
-        while i < top:
-            new_spine[i] = old[i]
-            i += 1
-        new_spine[top] = e
-        new_spine[top + 1] = fn
-        self._import_spine = new_spine
-        return new_spine
-
-    @dont_inline
-    def _clear_import_spine(self, mark):
-        spine = self._import_spine
-        top = self._import_spine_len
-        while top > mark:
-            top -= 1
-            spine[top] = None
-        self._import_spine_len = mark
-
     def import_expr(self, e):
         """The handle for the term ``e``, memoised per arena epoch in
         `self._expr_cache` without mutating `Expr`."""
@@ -152,12 +110,7 @@ class _ImportMixin(object):
             h = ec.get(e, 0)
             if h != 0:
                 return h
-        mark = self._import_spine_len
-        try:
-            return self._import_rec(e)
-        finally:
-            if self._import_spine_len > mark:
-                self._clear_import_spine(mark)
+        return self._import_rec(e)
 
     @dont_inline
     def _depth_gen_for_depth(self, gens, depth):
@@ -264,12 +217,10 @@ class _ImportMixin(object):
         if n > 0:
             self._clear_depth_gens(self._cs_gens, n)
             self._cs_gens_len = 0
-        self._cs_base_gen = 0
         if self._cs_has_lp:
             self._cs_params = None
             self._cs_clevels = None
             self._cs_has_lp = False
-            self._cs_lgen = 0
 
     def _cs_gen_for_depth(self, depth):
         gens = self._cs_gens
@@ -392,39 +343,37 @@ class _ImportMixin(object):
         self._content_head.set(key, h)
         return h
 
-    @dont_inline
-    def _import_closed_miss(self, ch, save_top):
-        """Cold miss path for a closed child (handles `BVar` and `Const`)."""
-        if isinstance(ch, BVar):
-            return self._bvar_leaf_fast(ch)
-        if isinstance(ch, Const):
-            return self.leaf_for(ch)
-        if save_top >= 0:
-            self._import_spine_len = save_top
-        return self._import_rec(ch)
-
-    @always_inline
-    def _import_closed_child(self, ch, save_top):
-        """Fast inline cache-hit for a closed child."""
-        if isinstance(ch, BVar):
-            return self._bvar_leaf_fast(ch)
-        h = self._ec_get(ch)
-        if h != 0:
-            return h
-        if not we_are_translated() and isinstance(ch, App):
-            if save_top >= 0:
-                self._import_spine_len = save_top
-            return self._import_rec(ch)
-        return self._import_closed_miss(ch, save_top)
-
-    @dont_inline
-    def _import_rec_non_app(self, e):
+    def _import_rec(self, e):
         if isinstance(e, BVar):
             return self._bvar_leaf_fast(e)
+        h = self._ec_get(e)
+        if h != 0:
+            return h
+        if isinstance(e, App):
+            spine = [e]
+            cur = e.fn
+            while isinstance(cur, App):
+                head = self._ec_get(cur)
+                if head != 0:
+                    break
+                spine.append(cur)
+                cur = cur.fn
+            else:
+                head = self._import_rec(cur)
+            i = len(spine) - 1
+            while i >= 0:
+                app = spine[i]
+                i -= 1
+                arg_h = self._import_rec(app.arg)
+                head = self._cons_app_fast(head, arg_h)
+                self._ec_put(app, head)
+                if self.record_nodes:
+                    self.set_node(head, app)
+            return head
         if isinstance(e, Const):
             return self.leaf_for(e)
         if isinstance(e, FunBase):
-            type_h = self._import_closed_child(e.type, -1)
+            type_h = self._import_rec(e.type)
             body_h = self._import_rec(e.body)
             if isinstance(e, Lambda):
                 h = self.lam(e, type_h, body_h)
@@ -447,72 +396,3 @@ class _ImportMixin(object):
         if self.record_nodes:
             self.set_node(h, e)
         return h
-
-    def _import_rec(self, e):
-        if isinstance(e, BVar):
-            return self._bvar_leaf_fast(e)
-        h = self._ec_get(e)
-        if h != 0:
-            return h
-        if not isinstance(e, App):
-            return self._import_rec_non_app(e)
-        fn = e.fn
-        if isinstance(fn, App):
-            fn_h = self._ec_get(fn)
-            if fn_h == 0:
-                spine = self._import_spine
-                mark = self._import_spine_len
-                top = mark
-                assert top >= 0
-                if top + 1 < len(spine):
-                    spine[top] = e
-                    spine[top + 1] = fn
-                else:
-                    spine = self._grow_import_spine2(top, e, fn)
-                top += 2
-                cur = fn.fn
-                head = 0
-                while True:
-                    if not isinstance(cur, App):
-                        head = self._import_closed_child(cur, top)
-                        break
-                    head = self._ec_get(cur)
-                    if head != 0:
-                        break
-                    assert top >= 0
-                    if top < len(spine):
-                        spine[top] = cur
-                    else:
-                        spine = self._grow_import_spine(top, cur)
-                    top += 1
-                    cur = cur.fn
-                while top > mark:
-                    top -= 1
-                    assert top >= 0
-                    spine = self._import_spine
-                    app = spine[top]
-                    spine[top] = None
-                    arg_h = self._import_closed_child(app.arg, top)
-                    head = self._cons_app_fast(head, arg_h)
-                    self._ec_put(app, head)
-                    if self.record_nodes:
-                        self.set_node(head, app)
-                self._import_spine_len = mark
-                return head
-        else:
-            if isinstance(fn, BVar):
-                fn_h = self._bvar_leaf_fast(fn)
-            else:
-                fn_h = self._ec_get(fn)
-                if fn_h == 0:
-                    fn_h = (
-                        self.leaf_for(fn)
-                        if isinstance(fn, Const)
-                        else self._import_rec_non_app(fn)
-                    )
-        arg_h = self._import_closed_child(e.arg, -1)
-        head = self._cons_app_fast(fn_h, arg_h)
-        self._ec_put(e, head)
-        if self.record_nodes:
-            self.set_node(head, e)
-        return head
