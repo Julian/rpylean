@@ -312,10 +312,11 @@ def _start_fork_pool(
     if we_are_translated():
         rgc.collect(-1)
 
+    nchildren = nworkers - 1 if parent_participates else nworkers
     pids = []
     res_rfds = []
     try:
-        for _ in range(nworkers - 1):
+        for _ in range(nchildren):
             try:
                 res_r, res_w = os.pipe()
             except OSError:

@@ -754,10 +754,10 @@ def _prescan_dag_parallel(fd, body_start, total_end, size_hint, dag_cap, jobs):
             counts.free()
 
 
-# Above ~32M estimated exprs (~1.6 GB), fall back to parallel refcount prescan
-# + two-slab compacting FlatDAG so proof pages are reclaimed between waves
-# instead of holding the entire file's proof nodes in MAP_SHARED.
-_MAX_PREPARSE_DAG_BYTES = _dag.DAG_COMPACT_MIN_NODES * 50
+# Above 8 GiB (or when `--max-memory-per-decl` is set), fall back to parallel
+# refcount prescan + two-slab compacting FlatDAG so proof pages are reclaimed
+# between waves instead of holding the entire file's proof nodes in MAP_SHARED.
+_MAX_PREPARSE_DAG_BYTES = 8 * 1024 * 1024 * 1024
 
 
 def try_prescan_dag(
