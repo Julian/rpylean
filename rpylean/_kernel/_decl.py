@@ -61,12 +61,14 @@ def _check_eq_for_quot(checker):
         return "`Eq` must have 1 constructor"
     alpha = Name.simple("α").implicit_binder(eq_u.sort()).fvar()
     expected_eq_type = forall_fvars([alpha], _arrow(alpha, _arrow(alpha, PROP)))
-    eq_type = eq_decl.type
-    if eq_type is None:
+    arena = checker.arena
+    if eq_decl.type is not None:
+        eq_type_h = arena.import_expr(eq_decl.type)
+    else:
         dag = checker.env.dag
         assert dag is not None
-        eq_type = dag.materialize(eq_decl.type_id)
-    if not checker.def_eq_expr(eq_type, expected_eq_type):
+        eq_type_h = arena.import_dag(dag, eq_decl.type_id)
+    if not checker.def_eq(eq_type_h, arena.import_expr(expected_eq_type)):
         return "`Eq` does not have the expected type"
     eq_refl = find_decl(checker.declarations, eq_ind.ctor_names[0])
     if (
@@ -89,26 +91,41 @@ def _check_eq_for_quot(checker):
     expected_refl_type = forall_fvars(
         [refl_alpha, a], _EQ_NAME.const([refl_u]).app(refl_alpha, a, a),
     )
-    refl_type = eq_refl.type
-    if refl_type is None:
+    if eq_refl.type is not None:
+        refl_type_h = arena.import_expr(eq_refl.type)
+    else:
         dag = checker.env.dag
         assert dag is not None
-        refl_type = dag.materialize(eq_refl.type_id)
-    if not checker.def_eq_expr(refl_type, expected_refl_type):
+        refl_type_h = arena.import_dag(dag, eq_refl.type_id)
+    if not checker.def_eq(refl_type_h, arena.import_expr(expected_refl_type)):
         return "`Eq` constructor does not have the expected type"
     return None
 
 
-def _check_quotient(quot, type, checker):
-    err = checker.ensure_sort_expr(type)
+def _quot_err_type(decl, checker):
+    if decl.type is not None:
+        return decl.type
+    dag = checker.env.dag
+    if dag is not None and decl.type_id >= 0:
+        return dag.materialize(decl.type_id)
+    return None
+
+
+def _check_quotient(quot, decl, checker):
+    if decl.type is not None:
+        err = checker.ensure_sort_expr(decl.type)
+    else:
+        dag = checker.env.dag
+        assert dag is not None
+        err = checker.ensure_sort_dag(dag, decl.type_id)
     if err is not None:
         return err
-    decl = checker.decl
-    if decl is None:
+    if checker.decl is None:
         return None
     if decl.safety != SAFETY_SAFE:
         return InvalidQuotient(
-            checker.declarations, "quotient declaration must be safe", type,
+            checker.declarations, "quotient declaration must be safe",
+            _quot_err_type(decl, checker),
         )
     kind = quot.kind
     if kind == Quotient.KIND_TYPE:
@@ -125,20 +142,21 @@ def _check_quotient(quot, type, checker):
         expected_nlevels = 1
     else:
         return InvalidQuotient(
-            checker.declarations, "unknown quotient kind", type,
+            checker.declarations, "unknown quotient kind",
+            _quot_err_type(decl, checker),
         )
 
     if not name_eq(decl.name, expected_name):
         return InvalidQuotient(
             checker.declarations,
             "quotient kind does not match declaration name",
-            type,
+            _quot_err_type(decl, checker),
         )
     if len(decl.levels) != expected_nlevels:
         return InvalidQuotient(
             checker.declarations,
             "unexpected number of universe parameters",
-            type,
+            _quot_err_type(decl, checker),
         )
 
     u = decl.levels[0].as_level_param()
@@ -155,7 +173,7 @@ def _check_quotient(quot, type, checker):
             return InvalidQuotient(
                 checker.declarations,
                 "missing quotient type declaration `Quot`",
-                type,
+                _quot_err_type(decl, checker),
             )
         quot_kind = quot_decl.kind
         if (
@@ -166,7 +184,7 @@ def _check_quotient(quot, type, checker):
             return InvalidQuotient(
                 checker.declarations,
                 "missing quotient type declaration `Quot`",
-                type,
+                _quot_err_type(decl, checker),
             )
         quot_u = _QUOT_NAME.const([u])
         checker.check_reference(quot_u, quot_decl)
@@ -177,7 +195,9 @@ def _check_quotient(quot, type, checker):
         elif kind == Quotient.KIND_LIFT:
             eq_err = _check_eq_for_quot(checker)
             if eq_err is not None:
-                return InvalidQuotient(checker.declarations, eq_err, type)
+                return InvalidQuotient(
+                    checker.declarations, eq_err, _quot_err_type(decl, checker),
+                )
             v = decl.levels[1].as_level_param()
             r = Name.simple("r").implicit_binder(r_type).fvar()
             beta = Name.simple("β").implicit_binder(v.sort()).fvar()
@@ -198,7 +218,7 @@ def _check_quotient(quot, type, checker):
                 return InvalidQuotient(
                     checker.declarations,
                     "missing quotient constructor `Quot.mk`",
-                    type,
+                    _quot_err_type(decl, checker),
                 )
             mk_kind = mk_decl.kind
             if (
@@ -209,7 +229,7 @@ def _check_quotient(quot, type, checker):
                 return InvalidQuotient(
                     checker.declarations,
                     "missing quotient constructor `Quot.mk`",
-                    type,
+                    _quot_err_type(decl, checker),
                 )
             quot_mk_u = _QUOT_MK_NAME.const([u])
             checker.check_reference(quot_mk_u, mk_decl)
@@ -226,11 +246,18 @@ def _check_quotient(quot, type, checker):
                 _arrow(mk_hyp, forall_fvars([q], beta.app(q))),
             )
 
-    if not checker.def_eq_expr(type, expected):
+    arena = checker.arena
+    if decl.type is not None:
+        type_h = arena.import_expr(decl.type)
+    else:
+        dag = checker.env.dag
+        assert dag is not None
+        type_h = arena.import_dag(dag, decl.type_id)
+    if not checker.def_eq(type_h, arena.import_expr(expected)):
         return InvalidQuotient(
             checker.declarations,
             "quotient type does not match Lean's specification",
-            type,
+            _quot_err_type(decl, checker),
         )
     return None
 
@@ -288,7 +315,7 @@ def check_declaration(decl, checker):
                 assert dag is not None
                 error = checker.ensure_sort_dag(dag, decl.type_id)
         elif isinstance(wk, Quotient):
-            error = _check_quotient(wk, decl.type, checker)
+            error = _check_quotient(wk, decl, checker)
         elif isinstance(wk, Inductive):
             error = check_inductive(wk, decl.type, checker)
         elif isinstance(wk, Constructor):

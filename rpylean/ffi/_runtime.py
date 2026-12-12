@@ -515,7 +515,7 @@ def _read_constant_info_dag(ci, dag):
     if tag == 4:  # quotInfo
         kind = _lean.ctor_get_byte(val, 1, 0)
         return name.quotient(
-            type=dag.materialize(type_id), kind=kind, levels=levels,
+            type=None, kind=kind, levels=levels,
             type_id=type_id,
         )
     if tag == 5:  # inductInfo

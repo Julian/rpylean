@@ -517,9 +517,8 @@ def _parse_simple_decl(cursor, builder, decl_kind):
                 if quot_kind < 0:
                     raise MalformedLine("quot record missing `kind`")
                 tid = builder.ref_live_dag_id(type_eidx)
-                type_expr = None if builder._scanning else builder.dag.materialize(tid)
                 builder.register_quotient(
-                    name, type_expr, level_names, quot_kind, type_id=tid,
+                    name, None, level_names, quot_kind, type_id=tid,
                 )
                 return
             builder.register_declaration(decl)
