@@ -11,10 +11,6 @@ from rpython.rlib.objectmodel import (
 from rpython.rlib.rstack import stack_almost_full
 
 from rpylean.exceptions import DeepRecursion
-from rpylean._objects._exprs import (
-    _mk_forall,
-    _mk_lambda,
-)
 from rpylean._objects._names import _next_cache_gen
 from rpylean.objects import (
     App,
@@ -22,6 +18,7 @@ from rpylean.objects import (
     Binder,
     Const,
     FVar,
+    ForAll,
     FunBase,
     Lambda,
     Let,
@@ -280,9 +277,9 @@ class _ImportMixin(object):
                 binder = b.with_type(ty)
             body = self.export_expr(self.field_b(h))
             if kind == KIND_LAMBDA:
-                e = _mk_lambda(binder, body)
+                e = Lambda(binder, body)
             else:
-                e = _mk_forall(binder, body)
+                e = ForAll(binder, body)
         elif kind == KIND_PROJ:
             e = Proj(
                 self.name_of(h), self.proj_index(h),

@@ -419,10 +419,6 @@ class DeclarationKind(_Item):
         whose value must survive for delta-reduction.
         """
 
-    def is_constructor(self):
-        """Polymorphic predicate: `Constructor` overrides to True."""
-        return False
-
     def allows_warm_cache(self):
         """Whether checking a declaration of this kind may reuse a warm
         `KernelChecker` across consecutive declarations (the declaration only
@@ -771,9 +767,6 @@ class Constructor(DeclarationKind):
         visitor.visit_constructor(self)
 
     def is_opaque_type_head(self):
-        return True
-
-    def is_constructor(self):
         return True
 
 

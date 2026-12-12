@@ -20,7 +20,6 @@ from rpylean._objects._builders import _arrow
 from rpylean._objects._exprs import (
     _QUOT_LIFT_NAME,
     _QUOT_MK_NAME,
-    _trim_fun_binder_cache,
 )
 from rpylean.objects import (
     PROP,
@@ -264,7 +263,6 @@ def _check_quotient(quot, decl, checker):
 
 def check_declaration(decl, checker):
     """Type-check ``decl`` using ``checker``; returns a `CheckError` or ``None``."""
-    _trim_fun_binder_cache()
     if decl.type is not None:
         if decl.type.loose_bvar_range() > 0:
             raise LooseBoundVariable(decl.type.loose_bvar_range() - 1)

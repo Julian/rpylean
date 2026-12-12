@@ -9,12 +9,12 @@ from rpylean._objects._exprs import (
     App,
     Binder,
     FVar,
+    ForAll,
     FunBase,
+    Lambda,
     Let,
     Proj,
     _mk_bvar,
-    _mk_forall,
-    _mk_lambda,
 )
 from rpylean._objects._names import (
     Name,
@@ -140,7 +140,7 @@ def _mk_binders(fvars, body, is_pi):
             )
             if new_type is not binder.type:
                 binder = binder.with_type(new_type)
-        body = _mk_forall(binder, body) if is_pi else _mk_lambda(binder, body)
+        body = ForAll(binder, body) if is_pi else Lambda(binder, body)
         i -= 1
     return body
 
@@ -162,7 +162,7 @@ def fun_fvars(fvars, body):
 def _arrow(dom, cod):
     """Non-dependent function type ``dom → cod``, shifting free `BVar`s in
     ``cod`` by 1 for the anonymous binder."""
-    return _mk_forall(Name.ANONYMOUS.binder(dom), cod.incr_free_bvars(1, 0))
+    return ForAll(Name.ANONYMOUS.binder(dom), cod.incr_free_bvars(1, 0))
 
 
 @not_rpython
@@ -210,7 +210,7 @@ class Telescope(object):
             for i in range(n - 1, -1, -1):
                 binder = items[i]
                 assert isinstance(binder, Binder)
-                result = _mk_forall(binder, result) if is_pi else _mk_lambda(binder, result)
+                result = ForAll(binder, result) if is_pi else Lambda(binder, result)
             return result
         memo = _DepthMemo()
         result = _bind_fvars_prefix(body, fvar_idx, n, 0, memo.base_gen, memo)
@@ -225,7 +225,7 @@ class Telescope(object):
                 )
                 if new_type is not binder.type:
                     binder = binder.with_type(new_type)
-            result = _mk_forall(binder, result) if is_pi else _mk_lambda(binder, result)
+            result = ForAll(binder, result) if is_pi else Lambda(binder, result)
         return result
 
     @not_rpython

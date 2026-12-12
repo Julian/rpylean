@@ -39,6 +39,7 @@ from rpython.rtyper.lltypesystem import lltype, rffi
 from rpylean._objects._exprs import (
     App,
     BVar,
+    Binder,
     Const,
     FVar,
     ForAll,
@@ -52,8 +53,6 @@ from rpylean._objects._exprs import (
     _mk_bvar,
     _mk_const1,
     _mk_const2,
-    _mk_forall_flat,
-    _mk_lambda_flat,
     expr_id_dict,
 )
 from rpylean._objects._flat_names import (  # noqa: F401
@@ -1492,9 +1491,9 @@ class FlatDAG(object):
                     body_e = _mat_get(cache, local, c2)
                     bname = self.binder_name(nid)
                     if ntag == DAG_LAM:
-                        res = _mk_lambda_flat(bname, style, ty_e, body_e)
+                        res = Lambda(Binder(bname, ty_e, style=style), body_e)
                     else:
-                        res = _mk_forall_flat(bname, style, ty_e, body_e)
+                        res = ForAll(Binder(bname, ty_e, style=style), body_e)
                 elif ntag == DAG_PROJ:
                     c1 = _s32(nodes[base + 1])
                     pidx = _s32(nodes[base + 2])

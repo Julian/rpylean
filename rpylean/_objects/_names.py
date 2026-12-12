@@ -112,9 +112,6 @@ class _Item(object):
         """Whether this item is a leaf (constant, level parameter) with the given name."""
         return False
 
-    def _same_kind_cross(self, other):
-        return False
-
 
 @always_inline
 def name_eq(name, other):
@@ -191,7 +188,7 @@ def syntactic_eq(expr1, expr2):
     """
     if expr1 is expr2:
         return True
-    if expr1.__class__ is not expr2.__class__ and not expr1._same_kind_cross(expr2):
+    if expr1.__class__ is not expr2.__class__:
         return False
     return expr1.syntactic_eq(expr2)
 

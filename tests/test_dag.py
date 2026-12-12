@@ -13,16 +13,17 @@ from rpylean._objects._exprs import (
     _BINDER_IMPLICIT,
     _BINDER_INSTANCE,
     _mk_bvar,
-    _mk_forall_flat,
-    _mk_lambda_flat,
     _mk_litnat,
     _mk_litstr,
 )
 from rpylean.objects import (
     App,
+    Binder,
     Const,
+    ForAll,
     LEVEL_ONE,
     LEVEL_ZERO,
+    Lambda,
     Let,
     LitNat,
     LitStr,
@@ -97,8 +98,8 @@ class TestFlatDAG(object):
             assert dag.loose_bvar_range(7) == 0
             assert dag.has_level_param(7)
             m7 = dag.materialize(7)
-            expected7 = _mk_lambda_flat(
-                Name.ANONYMOUS, _BINDER_IMPLICIT, u_lvl.sort(),
+            expected7 = Lambda(
+                Binder(Name.ANONYMOUS, u_lvl.sort(), style=_BINDER_IMPLICIT),
                 App(f_name.const(), _mk_bvar(0)),
             )
             assert syntactic_eq(m7, expected7)
@@ -108,8 +109,9 @@ class TestFlatDAG(object):
             dag.set_binder(8, DAG_FORALL, _BINDER_INSTANCE, 4, 9, 0)
             assert dag.loose_bvar_range(8) == 0
             assert not dag.has_level_param(8)
-            expected8 = _mk_forall_flat(
-                Name.ANONYMOUS, _BINDER_INSTANCE, LEVEL_ONE.sort(), _mk_bvar(0),
+            expected8 = ForAll(
+                Binder(Name.ANONYMOUS, LEVEL_ONE.sort(), style=_BINDER_INSTANCE),
+                _mk_bvar(0),
             )
             assert syntactic_eq(dag.materialize(8), expected8)
 
