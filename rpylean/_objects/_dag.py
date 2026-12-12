@@ -102,6 +102,7 @@ DAG_FORALL = 6
 DAG_LET = 7
 DAG_PROJ = 8
 DAG_LIT = 9
+DAG_FVAR = 10
 
 DAG_TAG_MASK = 0xF
 DAG_LP_BIT = 1 << 4
@@ -130,8 +131,20 @@ def _mat_get(cache, local, cid):
 class FlatDAG(object):
     """Compact raw-memory expression DAG indexed directly by export `ie` IDs."""
 
+    TAG_DEAD = DAG_DEAD
+    TAG_BVAR = DAG_BVAR
+    TAG_SORT = DAG_SORT
+    TAG_CONST = DAG_CONST
+    TAG_APP = DAG_APP
+    TAG_LAM = DAG_LAM
+    TAG_FORALL = DAG_FORALL
+    TAG_LET = DAG_LET
+    TAG_PROJ = DAG_PROJ
+    TAG_LIT = DAG_LIT
+    TAG_FVAR = DAG_FVAR
+
     _attrs_ = [
-        'nodes', 'cap', 'names', 'levels', 'lits',
+        'nodes', 'cap', 'names', 'levels', 'lits', 'fvars',
         'let_pairs', 'let_len', 'let_cap',
         'proj_pairs', 'proj_len', 'proj_cap',
         'level_ids', 'level_ids_len', 'level_ids_cap',
@@ -142,7 +155,7 @@ class FlatDAG(object):
         'scratch_hi', 'scratch_threshold', 'ie_to_live', 'ie_cache',
         'scratch_fwd', '_scratch_fwd_mmap_bytes', '_promote_stack',
         '_intern_next', '_intern_mode', '_intern_name_map', '_intern_level_map',
-        '_intern_expr_map',
+        '_intern_expr_map', '_intern_binder_fvar_ids', '_intern_mark_binder_nid',
     ]
 
     def _init_fields(self, nodes, cap, mmap_bytes, names, levels):
@@ -152,6 +165,7 @@ class FlatDAG(object):
         self.names = names
         self.levels = levels
         self.lits = []
+        self.fvars = None
         self.let_cap = 256
         self.let_pairs = _alloc_u32_uninit(self.let_cap << 1)
         self.let_len = 0
@@ -166,6 +180,8 @@ class FlatDAG(object):
         self._intern_name_map = None
         self._intern_level_map = None
         self._intern_expr_map = None
+        self._intern_binder_fvar_ids = None
+        self._intern_mark_binder_nid = -1
         self._freed = False
         self.prop_hi = 0
         self.preparsed = False
@@ -323,6 +339,8 @@ class FlatDAG(object):
         self._intern_name_map = None
         self._intern_level_map = None
         self._intern_expr_map = None
+        self._intern_binder_fvar_ids = None
+        self.fvars = None
 
     @always_inline
     def lookup_old_ie(self, eidx):
@@ -1025,6 +1043,110 @@ class FlatDAG(object):
         nodes[base] = _u32(DAG_LIT | sbit)
         nodes[base + 1] = _u32(lidx)
 
+    def set_fvar(self, eidx, fvar_expr, type_id=0, sbit=DAG_SHARED_BIT):
+        self.ensure(eidx)
+        fvars = self.fvars
+        if fvars is None:
+            fvars = []
+            self.fvars = fvars
+        fidx = len(fvars)
+        fvars.append(fvar_expr)
+        base = eidx * 3
+        nodes = self.nodes
+        nodes[base] = _u32(DAG_FVAR | sbit)
+        nodes[base + 1] = _u32(fidx)
+        nodes[base + 2] = _u32(type_id if type_id >= 0 else 0)
+
+    def node_tag(self, nid):
+        return _s32(self.nodes[nid * 3]) & DAG_TAG_MASK
+
+    def node_lbr(self, nid):
+        return _s32(self.nodes[nid * 3]) >> DAG_LBR_SHIFT
+
+    def node_sub(self, nid):
+        return (_s32(self.nodes[nid * 3]) >> DAG_SUB_SHIFT) & DAG_SUB_MASK
+
+    def node_a(self, nid):
+        return _s32(self.nodes[nid * 3 + 1])
+
+    def node_b(self, nid):
+        return _s32(self.nodes[nid * 3 + 2])
+
+    def node_sort_level(self, nid):
+        return self.levels[_s32(self.nodes[nid * 3 + 1])]
+
+    def node_const_name(self, nid):
+        return self.get_name(_s32(self.nodes[nid * 3 + 1]))
+
+    def node_const_levels(self, nid):
+        base = nid * 3
+        sub = (_s32(self.nodes[base]) >> DAG_SUB_SHIFT) & DAG_SUB_MASK
+        if sub == 0:
+            return []
+        b = _s32(self.nodes[base + 2])
+        if sub == 1:
+            return [self.levels[b]]
+        lids = self.level_ids
+        cnt = _s32(lids[b])
+        lvls = self.levels
+        return [lvls[_s32(lids[b + 1 + i])] for i in range(cnt)]
+
+    def node_binder_name(self, nid):
+        if self.binder_names:
+            return self.get_name(_s32(self.binder_names[nid]))
+        return Name.ANONYMOUS
+
+    def node_let_value(self, nid):
+        pidx = _s32(self.nodes[nid * 3 + 2])
+        return _s32(self.let_pairs[pidx << 1])
+
+    def node_let_body(self, nid):
+        pidx = _s32(self.nodes[nid * 3 + 2])
+        return _s32(self.let_pairs[(pidx << 1) + 1])
+
+    def node_proj_struct_name(self, nid):
+        pidx = _s32(self.nodes[nid * 3 + 2])
+        return self.get_name(_s32(self.proj_pairs[pidx << 1]))
+
+    def node_proj_field_index(self, nid):
+        pidx = _s32(self.nodes[nid * 3 + 2])
+        return _s32(self.proj_pairs[(pidx << 1) + 1])
+
+    def node_lit(self, nid):
+        return self.lits[_s32(self.nodes[nid * 3 + 1])]
+
+    def node_fvar(self, nid):
+        assert self.fvars is not None
+        return self.fvars[_s32(self.nodes[nid * 3 + 1])]
+
+    def node_fvar_type_id(self, nid):
+        return _s32(self.nodes[nid * 3 + 2])
+
+    def node_binder_fvar_id(self, nid):
+        fmap = self._intern_binder_fvar_ids
+        if fmap is not None:
+            return fmap.get(nid, -1)
+        return -1
+
+    def unapp_ids(self, nid):
+        """Return ``(head_nid, args_reversed)`` for an application spine."""
+        nodes = self.nodes
+        args = []
+        cur = nid
+        while (_s32(nodes[cur * 3]) & DAG_TAG_MASK) == DAG_APP:
+            args.append(_s32(nodes[cur * 3 + 2]))
+            cur = _s32(nodes[cur * 3 + 1])
+        return cur, args
+
+    def lookup_interned_expr(self, expr):
+        emap = self._intern_expr_map
+        if emap is None:
+            return -1
+        return emap.get(expr, -1)
+
+    def get_intern_mark_binder_nid(self):
+        return self._intern_mark_binder_nid
+
     def copy_node(self, dst_eidx, src_eidx, sbit=DAG_SHARED_BIT):
         """Alias ``dst_eidx`` to a shallow copy of ``src_eidx`` (for `mdata`)."""
         self.ensure(dst_eidx)
@@ -1042,6 +1164,8 @@ class FlatDAG(object):
         self._intern_name_map = None
         self._intern_level_map = None
         self._intern_expr_map = None
+        self._intern_binder_fvar_ids = None
+        self.fvars = None
 
     def _intern_name(self, name):
         if name is Name.ANONYMOUS:
@@ -1073,10 +1197,11 @@ class FlatDAG(object):
         lmap[lvl] = idx
         return idx
 
-    def intern_expr(self, expr):
+    def intern_expr(self, expr, allow_fvar=False, mark_binder=None):
         """Intern an `Expr` AST into this `FlatDAG` (preserving sharing) and
         return its node index, or ``-1`` if the expression cannot be
-        represented (e.g. contains `FVar` or out-of-range indices)."""
+        represented (e.g. contains `FVar` when ``allow_fvar`` is False, or
+        out-of-range indices)."""
         emap = self._intern_expr_map
         if emap is None:
             emap = expr_id_dict()
@@ -1162,6 +1287,18 @@ class FlatDAG(object):
                     self._intern_next = nid + 1
                     self.set_lit(nid, e, 0)
                     emap[e] = nid
+                elif allow_fvar and isinstance(e, FVar):
+                    b = e.binder
+                    if b is not None and b.type is not None:
+                        stack_e.append(e)
+                        stack_state.append(1)
+                        stack_e.append(b.type)
+                        stack_state.append(0)
+                    else:
+                        nid = self._intern_next
+                        self._intern_next = nid + 1
+                        self.set_fvar(nid, e, 0, 0)
+                        emap[e] = nid
                 else:
                     emap[e] = -1
             else:
@@ -1188,6 +1325,18 @@ class FlatDAG(object):
                         tag = DAG_LAM if isinstance(e, Lambda) else DAG_FORALL
                         bnidx = self._intern_name(e.name) if self.binder_names else 0
                         self.set_binder(nid, tag, e.binder_style(), bnidx, tid, bid, 0)
+                        if allow_fvar or mark_binder is not None:
+                            b = e.get_binder()
+                            if allow_fvar:
+                                fid = b.fvar_id()
+                                if fid >= 0:
+                                    fmap = self._intern_binder_fvar_ids
+                                    if fmap is None:
+                                        fmap = {}
+                                        self._intern_binder_fvar_ids = fmap
+                                    fmap[nid] = fid
+                            if mark_binder is not None and b is mark_binder and self._intern_mark_binder_nid < 0:
+                                self._intern_mark_binder_nid = nid
                         emap[e] = nid
                 elif isinstance(e, Let):
                     tid = emap[e.type]
@@ -1212,6 +1361,13 @@ class FlatDAG(object):
                         nidx = self._intern_name(e.struct_name)
                         self.set_proj(nid, nidx, fidx, sid, 0)
                         emap[e] = nid
+                elif allow_fvar and isinstance(e, FVar):
+                    b = e.binder
+                    tid = emap[b.type] if (b is not None and b.type is not None) else 0
+                    nid = self._intern_next
+                    self._intern_next = nid + 1
+                    self.set_fvar(nid, e, tid if tid > 0 else 0, 0)
+                    emap[e] = nid
         return emap[expr]
 
     def _materialize_leaf(self, eidx, hdr, base):

@@ -72,12 +72,12 @@ class EnvironmentBuilder(object):
     _attrs_ = [
         'levels', 'names', 'declarations', 'env',
         '_refcount', '_scanning', 'ordered', 'dag', 'flat_names',
-        '_keep_binder_names', '_max_eidx',
+        '_keep_binder_names', '_materialize_decls', '_max_eidx',
     ]
 
     def __init__(
         self, levels=None, exprs=None, names=None, env=None,
-        keep_binder_names=True,
+        keep_binder_names=True, materialize_decls=None,
     ):
         self.levels = [objects.LEVEL_ZERO] if levels is None else levels
         self.names = (
@@ -95,6 +95,9 @@ class EnvironmentBuilder(object):
         self._refcount = None
         self._scanning = False
         self._keep_binder_names = keep_binder_names
+        if materialize_decls is None:
+            materialize_decls = keep_binder_names
+        self._materialize_decls = materialize_decls
         self._max_eidx = -1
         self.flat_names = None
         dag = _dag.FlatDAG(64, self.names, self.levels)
@@ -193,6 +196,8 @@ class EnvironmentBuilder(object):
         if keep_binder_names is None:
             keep_binder_names = not use_dag
         self._keep_binder_names = keep_binder_names
+        if not keep_binder_names:
+            self._materialize_decls = False
         n = counts.length
         if len(self.names) == 1 and n > 16384:
             nhint = n >> 4
@@ -332,6 +337,7 @@ class EnvironmentBuilder(object):
         counts = preparse.refcount
         self._refcount = counts
         self._keep_binder_names = False
+        self._materialize_decls = False
         n = counts.length
         if len(self.names) == 1 and n > 16384:
             nhint = n >> 4
@@ -415,7 +421,7 @@ class EnvironmentBuilder(object):
     def register_declaration(self, decl, group=-1):
         if self._scanning:
             return decl
-        if self._keep_binder_names and self.dag is not None:
+        if self._materialize_decls and self.dag is not None:
             decl = decl.materialize(self.dag)
         self.env.register_declaration(decl, group=group, ordered=self.ordered)
         self.declarations.append(decl)
@@ -428,12 +434,14 @@ class EnvironmentBuilder(object):
         return self.env
 
 
-def from_export(export):
+def from_export(export, materialize_decls=True):
     """
     Load an environment out of some lean4export-formatted export.
     """
     validate_export_metadata(export)
-    return EnvironmentBuilder().consume(export).finish()
+    return EnvironmentBuilder(
+        materialize_decls=materialize_decls,
+    ).consume(export).finish()
 
 
 @not_rpython

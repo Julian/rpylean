@@ -488,17 +488,6 @@ class Expr(_Item):
         return expr.app(*more)
 
 
-    def binder_name(self, index):
-        """The name of the ``index``-th binder, or None."""
-        expr = self
-        i = 0
-        while isinstance(expr, ForAll):
-            if i == index:
-                return expr.name.user_name().str()
-            i += 1
-            expr = expr.body
-        return None
-
     def as_forall(self):
         return None
 

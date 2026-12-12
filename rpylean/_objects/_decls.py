@@ -394,10 +394,16 @@ class DeclarationKind(_Item):
     def has_delta_reduce_target(self):
         return False
 
+    def get_delta_reduce_target_id(self):
+        return -1
+
     def get_value(self):
         """The value expression of this declaration kind (`Definition`,
         `Theorem`, or `Opaque`), or ``None`` if absent/dropped."""
         return None
+
+    def get_value_id(self):
+        return -1
 
     def is_opaque_type_head(self):
         """Whether a constant of this kind can never WHNF-unfold into a `ForAll`."""
@@ -422,10 +428,6 @@ class DeclarationKind(_Item):
         `KernelChecker` across consecutive declarations (the declaration only
         calls `check_value` and never modifies inductive-block `stage`)."""
         return False
-
-    def field_name(self, index):
-        """The name of the field at ``index``, or None."""
-        return None
 
 
 #: Reducibility hints. For regular we use positive ints.
@@ -512,8 +514,14 @@ class Definition(DeclarationKind):
     def has_delta_reduce_target(self):
         return self.value is not None or self.value_id >= 0
 
+    def get_delta_reduce_target_id(self):
+        return self.value_id
+
     def get_value(self):
         return self.value
+
+    def get_value_id(self):
+        return self.value_id
 
     def allows_warm_cache(self):
         return True
@@ -555,6 +563,9 @@ class Opaque(DeclarationKind):
     def get_value(self):
         return self.value
 
+    def get_value_id(self):
+        return self.value_id
+
     def is_opaque_type_head(self):
         return True
 
@@ -585,6 +596,9 @@ class Theorem(DeclarationKind):
 
     def get_value(self):
         return self.value
+
+    def get_value_id(self):
+        return self.value_id
 
     def drop_checked_value(self):
         # The proof term is dead now: a theorem is never a delta-reduce
@@ -739,14 +753,6 @@ class Inductive(DeclarationKind):
 
     def is_opaque_type_head(self):
         return True
-
-    def field_name(self, index):
-        if len(self.constructors) != 1:
-            return None
-        ctor_type = self.constructors[0].type
-        if ctor_type is None:
-            return None
-        return ctor_type.binder_name(self.num_params + index)
 
 
 class Constructor(DeclarationKind):

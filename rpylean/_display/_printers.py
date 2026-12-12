@@ -86,7 +86,7 @@ class _DeclPrinter(Printer):
     _attrs_ = []
 
     def before(self, env, decl):
-        self.writer.writeline(decl_tokens(decl, env.declarations))
+        self.writer.writeline(decl_tokens(decl, env.declarations, dag=env.dag))
 
 
 class _NamePrinter(Printer):

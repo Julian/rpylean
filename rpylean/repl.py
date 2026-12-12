@@ -98,7 +98,7 @@ def _lookup_decl(env, name_str, stderrw):
 @command(["dump", "d"], help="Dump the current environment.")
 def dump(env, _, __, stdoutw, ___):
     for each in env.public():
-        stdoutw.writeline(decl_tokens(each, env.declarations))
+        stdoutw.writeline(decl_tokens(each, env.declarations, dag=env.dag))
 
 
 @command(
@@ -160,7 +160,7 @@ def print_decl(env, args, _, stdoutw, stderrw):
     declaration = _lookup_decl(env, args[0], stderrw)
     if declaration is None:
         return
-    stdoutw.writeline(decl_tokens(declaration, env.declarations))
+    stdoutw.writeline(decl_tokens(declaration, env.declarations, dag=env.dag))
 
 
 @command(
@@ -172,7 +172,7 @@ def reduce_decl(env, args, _, stdoutw, stderrw):
     declaration = _lookup_decl(env, args[0], stderrw)
     if declaration is None:
         return
-    if declaration.kind.get_delta_reduce_target() is None:
+    if not declaration.kind.has_delta_reduce_target():
         stderrw.write_plain(
             "%s has no reducible value.\n" % declaration.name.str(),
         )

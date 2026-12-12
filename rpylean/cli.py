@@ -362,6 +362,7 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
         env, runner, tracer = run.start(abort_at)
         builder = EnvironmentBuilder(
             env=env, keep_binder_names=keep_binder_names,
+            materialize_decls=False,
         )
         if res.preparse is None and res.refcount is not None:
             builder.set_refcount(
@@ -454,7 +455,7 @@ def dump(self, args, stdin, stdout, stderr):
         return 0
     declarations = env.only(names) if names is not None else env.all()
     for each in declarations:
-        stdoutw.writeline(decl_tokens(each, env.declarations))
+        stdoutw.writeline(decl_tokens(each, env.declarations, dag=env.dag))
     return 0
 
 
@@ -817,7 +818,7 @@ def environment_from(path, stdin):
     file = _open_export(path, stdin)
     try:
         try:
-            return from_export(file)
+            return from_export(file, materialize_decls=False)
         except OSError as err:
             _raise_read_error(path, err)
     finally:

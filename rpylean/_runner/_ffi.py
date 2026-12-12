@@ -43,15 +43,14 @@ def _check_ffi_env(
         or run.filter_match is not None
     )
     dep_queue = [] if need_dep_queue else None
-    materialize = Printer.needs_expr_ast(run.print_mode)
+    keep_binder_names = Printer.needs_expr_ast(run.print_mode)
     dag = env.ensure_dag()
-    if materialize:
+    if keep_binder_names:
         dag.enable_binder_names()
-    collector = _FFICollector(env, runner, dag, materialize)
+    collector = _FFICollector(env, runner, dag)
     missing = 0
     with using_resolver(_FFIResolver(
-        ffi_obj, env_obj, env, loaded=dep_queue,
-        dag=dag, materialize=materialize,
+        ffi_obj, env_obj, env, loaded=dep_queue, dag=dag,
     )):
         aborted = False
         if run.filter_names is not None:
@@ -59,7 +58,7 @@ def _check_ffi_env(
             # walking the ConstMap.
             for fname in run.filter_names:
                 decl = ffi_obj.read_constant_named(
-                    env_obj, fname, dag=dag, materialize=materialize,
+                    env_obj, fname, dag=dag, materialize=False,
                 )
                 if decl is None:
                     stderr.write("%s: not found\n" % fname.str())
@@ -302,15 +301,14 @@ def _ffi_export_load(
 class _FFICollectorBase(object):
     """Common base for ``FFI.each_constant`` / ``each_local_constant`` callbacks."""
 
-    _attrs_ = ['dag', 'materialize']
+    _attrs_ = ['dag']
 
-    def __init__(self, dag=None, materialize=True):
+    def __init__(self, dag=None):
         self.dag = dag
-        self.materialize = materialize
 
     def on_constant(self, name_obj, ci_obj):
         return self.handle(read_constant_info(
-            ci_obj, dag=self.dag, materialize=self.materialize,
+            ci_obj, dag=self.dag, materialize=False,
         ))
 
     def handle(self, decl):
@@ -324,7 +322,7 @@ class _ExportCollector(_FFICollectorBase):
     _attrs_ = ['exporter', 'roots']
 
     def __init__(self, exporter, dag=None, collect_roots=False):
-        _FFICollectorBase.__init__(self, dag=dag, materialize=False)
+        _FFICollectorBase.__init__(self, dag=dag)
         self.exporter = exporter
         self.roots = [] if collect_roots else None
 
@@ -345,7 +343,7 @@ class _FFILoader(_FFICollectorBase):
     def __init__(self, env):
         dag = env.ensure_dag()
         dag.enable_binder_names()
-        _FFICollectorBase.__init__(self, dag=dag, materialize=True)
+        _FFICollectorBase.__init__(self, dag=dag)
         self.env = env
 
     def handle(self, decl):
@@ -358,8 +356,8 @@ class _FFICollector(_FFICollectorBase):
 
     _attrs_ = ['env', 'runner', 'checked', 'skipped']
 
-    def __init__(self, env, runner, dag=None, materialize=False):
-        _FFICollectorBase.__init__(self, dag=dag, materialize=materialize)
+    def __init__(self, env, runner, dag=None):
+        _FFICollectorBase.__init__(self, dag=dag)
         self.env = env
         self.runner = runner
         self.checked = name_dict()
@@ -373,7 +371,7 @@ class _FFICollector(_FFICollectorBase):
         if existing is not None:
             return self._finish_decl(existing)
         return self.handle(read_constant_info(
-            ci_obj, dag=self.dag, materialize=self.materialize,
+            ci_obj, dag=self.dag, materialize=False,
         ))
 
     def handle(self, decl):
@@ -405,25 +403,20 @@ class _FFICollector(_FFICollectorBase):
 class _FFIResolver(Resolver):
     """Demand-load missing declarations from the Lean environment."""
 
-    _attrs_ = ['ffi', 'env_obj', 'env', 'loaded', 'dag', 'materialize']
+    _attrs_ = ['ffi', 'env_obj', 'env', 'loaded', 'dag']
 
-    def __init__(
-        self, ffi, env_obj, env, loaded=None, dag=None, materialize=True,
-    ):
+    def __init__(self, ffi, env_obj, env, loaded=None, dag=None):
         self.ffi = ffi
         self.env_obj = env_obj
         self.env = env
         self.loaded = loaded
         if dag is None:
             dag = env.ensure_dag()
-            if materialize:
-                dag.enable_binder_names()
         self.dag = dag
-        self.materialize = materialize
 
     def resolve(self, name):
         decl = self.ffi.read_constant_named(
-            self.env_obj, name, dag=self.dag, materialize=self.materialize,
+            self.env_obj, name, dag=self.dag, materialize=False,
         )
         if decl is not None:
             self.env.register_declaration(decl, ordered=False)
