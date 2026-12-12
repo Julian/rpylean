@@ -6,15 +6,10 @@ AST telescope and binder builders (`forall`, `fun`, `arrow`, `forall_fvars`,
 from rpython.rlib.objectmodel import always_inline, not_rpython, r_dict
 
 from rpylean._objects._exprs import (
-    App,
     Binder,
     FVar,
     ForAll,
-    FunBase,
     Lambda,
-    Let,
-    Proj,
-    _mk_bvar,
 )
 from rpylean._objects._names import (
     Name,
@@ -65,55 +60,7 @@ def _bind_fvars_prefix(expr, fvar_idx, limit, depth, dgen, memo):
     starting at ``depth`` (innermost `fvars[limit-1]` -> ``depth``)."""
     if limit <= 0 or not expr.has_fvar():
         return expr
-    if isinstance(expr, FVar):
-        k = fvar_idx.get(expr.id, -1)
-        if 0 <= k < limit:
-            return _mk_bvar(depth + limit - 1 - k)
-        return expr
-    cached = memo.get(expr, depth, dgen)
-    if cached is not None:
-        return cached
-    if isinstance(expr, App):
-        new_fn = _bind_fvars_prefix(expr.fn, fvar_idx, limit, depth, dgen, memo)
-        new_arg = _bind_fvars_prefix(expr.arg, fvar_idx, limit, depth, dgen, memo)
-        if new_fn is expr.fn and new_arg is expr.arg:
-            res = expr
-        else:
-            res = new_fn.app(new_arg)
-    elif isinstance(expr, FunBase):
-        new_bt = _bind_fvars_prefix(expr.type, fvar_idx, limit, depth, dgen, memo)
-        ndepth = depth + 1
-        ndgen = memo.gen(ndepth)
-        new_body = _bind_fvars_prefix(
-            expr.body, fvar_idx, limit, ndepth, ndgen, memo,
-        )
-        if new_bt is expr.type and new_body is expr.body:
-            res = expr
-        else:
-            res = expr._rebuild(new_bt, new_body)
-    elif isinstance(expr, Let):
-        new_type = _bind_fvars_prefix(expr.type, fvar_idx, limit, depth, dgen, memo)
-        new_val = _bind_fvars_prefix(expr.value, fvar_idx, limit, depth, dgen, memo)
-        ndepth = depth + 1
-        ndgen = memo.gen(ndepth)
-        new_body = _bind_fvars_prefix(
-            expr.body, fvar_idx, limit, ndepth, ndgen, memo,
-        )
-        if (new_type is expr.type
-                and new_val is expr.value
-                and new_body is expr.body):
-            res = expr
-        else:
-            res = expr.name.let(type=new_type, value=new_val, body=new_body)
-    elif isinstance(expr, Proj):
-        new_se = _bind_fvars_prefix(
-            expr.struct_expr, fvar_idx, limit, depth, dgen, memo,
-        )
-        res = expr if new_se is expr.struct_expr else expr.with_expr(new_se)
-    else:
-        res = expr
-    memo.put(expr, depth, dgen, res)
-    return res
+    return expr._bind_fvars_prefix(fvar_idx, limit, depth, dgen, memo)
 
 
 def _mk_binders(fvars, body, is_pi):

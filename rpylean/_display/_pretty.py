@@ -1134,9 +1134,9 @@ def _intern_decl_for_pretty(tmp, decl, mark_binder):
     val = decl.kind.get_value()
     if val is not None:
         tmp.intern_expr(val, allow_fvar=True, mark_binder=mark_binder)
-    kind = decl.kind
-    if isinstance(kind, Inductive):
-        for ctor in kind.constructors:
+    ctors = decl.kind.get_constructors()
+    if ctors is not None:
+        for ctor in ctors:
             if ctor.type is not None:
                 tmp.intern_expr(
                     ctor.type, allow_fvar=True, mark_binder=mark_binder,
@@ -1146,9 +1146,9 @@ def _intern_decl_for_pretty(tmp, decl, mark_binder):
 def _can_format_decl_directly(decl, dag, mark):
     if dag is None or mark is not None or decl.type_id < 0:
         return False
-    kind = decl.kind
-    if isinstance(kind, Inductive):
-        for ctor in kind.constructors:
+    ctors = decl.kind.get_constructors()
+    if ctors is not None:
+        for ctor in ctors:
             if ctor.type_id < 0:
                 return False
     return True

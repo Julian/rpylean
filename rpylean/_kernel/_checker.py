@@ -101,7 +101,7 @@ from rpylean._kernel._ll import (
     leaf_index,
 )
 from rpylean._kernel._arena import ExprArena
-from rpylean._kernel._decl import check_declaration
+from rpylean._kernel._decl import _DeclChecker, check_declaration
 from rpylean._kernel._defeq import _DefEqMixin, _install_def_eq_slow
 from rpylean._kernel._infer import _InferMixin
 from rpylean._kernel._infer_app import _InferAppMixin
@@ -152,11 +152,13 @@ class KernelChecker(object):
         '_can_perm', '_saw_nonperm',
         '_proj_field_cache', '_proj_fidxs', '_proj_fidx_top', '_proj_popped',
         '_proj_raw_id',
+        '_decl_checker',
         'h_prop', 'h_true', 'h_false', 'h_nat', 'h_nat_zero', 'h_string',
     ]
     _immutable_fields_ = [
         'arena', '_open_memo', '_rule_memo', '_proj_field_cache',
         '_fvars', '_top_fvars', '_neq', '_failed',
+        '_decl_checker',
     ]
 
     _LAZY_DELTA_MAX_ITER = 100000
@@ -207,6 +209,7 @@ class KernelChecker(object):
         self._rem_plen = 0
         self._nat_binop_depth = 0
         self._freed = False
+        self._decl_checker = _DeclChecker(self)
         #: Generation tag for `check=True` memos so warm cross-declaration
         #: caches re-verify reference ordering, safety, and universe params
         #: on every declaration while reusing pure whnf/infer/def_eq memos.
@@ -244,6 +247,8 @@ class KernelChecker(object):
         self.tracer = None
         self.allowed_levels = None
         self.stage_block = None
+        self._decl_checker.decl = None
+        self._decl_checker.error = None
 
     def __enter__(self):
         return self

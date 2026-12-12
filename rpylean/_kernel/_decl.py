@@ -24,15 +24,11 @@ from rpylean._objects._exprs import (
 from rpylean.objects import (
     PROP,
     SAFETY_SAFE,
-    Axiom,
     Constructor,
-    Definition,
+    DeclKindVisitor,
     Inductive,
     Name,
-    Opaque,
     Quotient,
-    Recursor,
-    Theorem,
     forall_fvars,
     name_eq,
 )
@@ -249,6 +245,56 @@ def _check_quotient(quot, decl, checker):
     return None
 
 
+class _DeclChecker(DeclKindVisitor):
+    """Reusable per-`KernelChecker` visitor dispatching `check_declaration` by kind."""
+
+    _attrs_ = ['checker', 'decl', 'error']
+
+    def __init__(self, checker):
+        self.checker = checker
+        self.decl = None
+        self.error = None
+
+    def _check_value(self, kind, prop):
+        decl = self.decl
+        checker = self.checker
+        val = kind.get_value()
+        val_id = kind.get_value_id()
+        if (decl.type is None or val is None) and decl.type_id >= 0 and val_id >= 0:
+            dag = checker.env.dag
+            assert dag is not None
+            self.error = checker.check_value_dag(
+                dag, decl.type_id, val_id, prop,
+            )
+        else:
+            assert val is not None
+            self.error = checker.check_value(decl.type, val, prop)
+
+    def visit_definition(self, kind):
+        self._check_value(kind, False)
+
+    def visit_theorem(self, kind):
+        self._check_value(kind, True)
+
+    def visit_opaque(self, kind):
+        self._check_value(kind, False)
+
+    def visit_axiom(self, kind):
+        self.error = self.checker.ensure_sort_decl(self.decl)
+
+    def visit_quotient(self, kind):
+        self.error = _check_quotient(kind, self.decl, self.checker)
+
+    def visit_inductive(self, kind):
+        self.error = check_inductive(kind, self.decl.type, self.checker)
+
+    def visit_constructor(self, kind):
+        self.error = check_constructor(kind, self.decl.type, self.checker)
+
+    def visit_recursor(self, kind):
+        self.error = check_recursor(kind, self.decl.type, self.checker)
+
+
 def check_declaration(decl, checker):
     """Type-check ``decl`` using ``checker``; returns a `CheckError` or ``None``."""
     if decl.type is not None:
@@ -260,45 +306,28 @@ def check_declaration(decl, checker):
         tlbr = dag.loose_bvar_range(decl.type_id)
         if tlbr > 0:
             raise LooseBoundVariable(tlbr - 1)
-    wk = decl.kind
+    visitor = checker._decl_checker
+    visitor.decl = decl
+    visitor.error = None
     try:
-        if (isinstance(wk, Definition)
-                or isinstance(wk, Theorem)
-                or isinstance(wk, Opaque)):
-            prop = isinstance(wk, Theorem)
-            val = wk.get_value()
-            val_id = wk.get_value_id()
-            if (decl.type is None or val is None) and decl.type_id >= 0 and val_id >= 0:
-                dag = checker.env.dag
-                assert dag is not None
-                error = checker.check_value_dag(
-                    dag, decl.type_id, val_id, prop,
-                )
-            else:
-                assert val is not None
-                error = checker.check_value(decl.type, val, prop)
-        elif isinstance(wk, Axiom):
-            error = checker.ensure_sort_decl(decl)
-        elif isinstance(wk, Quotient):
-            error = _check_quotient(wk, decl, checker)
-        elif isinstance(wk, Inductive):
-            error = check_inductive(wk, decl.type, checker)
-        elif isinstance(wk, Constructor):
-            error = check_constructor(wk, decl.type, checker)
-        elif isinstance(wk, Recursor):
-            error = check_recursor(wk, decl.type, checker)
-        else:
-            error = None
+        decl.kind.accept(visitor)
+        error = visitor.error
     except CheckError as error:
+        visitor.decl = None
+        visitor.error = None
         error.name = decl.name
         error.declaration = decl.materialize(checker.env.dag)
         return error
     except StackOverflow:
+        visitor.decl = None
+        visitor.error = None
         check_stack_overflow()
         error = DeepRecursion("kernel")
         error.name = decl.name
         error.declaration = decl.materialize(checker.env.dag)
         return error
+    visitor.decl = None
+    visitor.error = None
     if error is not None:
         error.name = decl.name
         error.declaration = decl.materialize(checker.env.dag)

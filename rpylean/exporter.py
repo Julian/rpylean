@@ -63,6 +63,7 @@ from rpylean.objects import (
     NumName,
     StrName,
     Constructor,
+    DeclKindVisitor,
     Definition,
     Inductive,
     LevelIMax,
@@ -72,10 +73,7 @@ from rpylean.objects import (
     LevelZero,
     LitNat,
     LitStr,
-    Opaque,
-    Quotient,
     Recursor,
-    Theorem,
     name_dict,
     syntactic_eq,
 )
@@ -180,6 +178,71 @@ assert _SAFETY_JSON[SAFETY_PARTIAL] == "partial"
 assert _SAFETY_JSON[SAFETY_UNSAFE] == "unsafe"
 
 
+class _DeclDumper(DeclKindVisitor):
+    """Dispatch `Exporter.dump_constant` across all `DeclarationKind`s."""
+
+    _attrs_ = ['exporter', 'decl']
+
+    def __init__(self, exporter):
+        self.exporter = exporter
+        self.decl = None
+
+    def visit_definition(self, kind):
+        decl = self.decl
+        exp = self.exporter
+        exp._begin_decl(decl)
+        vid = exp._resolve_id(kind.value_id, kind.value)
+        exp.dump_deps(vid)
+        exp._emit_def(decl, vid, kind.hint)
+
+    def visit_theorem(self, kind):
+        decl = self.decl
+        exp = self.exporter
+        exp._begin_decl(decl)
+        vid = exp._resolve_id(kind.value_id, kind.value)
+        exp.dump_deps(vid)
+        exp._emit_thm(decl, vid)
+
+    def visit_opaque(self, kind):
+        decl = self.decl
+        exp = self.exporter
+        exp._begin_decl(decl)
+        vid = exp._resolve_id(kind.value_id, kind.value)
+        exp.dump_deps(vid)
+        exp._emit_opaque(decl, vid)
+
+    def visit_quotient(self, kind):
+        decl = self.decl
+        exp = self.exporter
+        exp._begin_decl(decl)
+        exp._emit_quot(decl, kind.kind_str())
+
+    def visit_inductive(self, kind):
+        self.exporter._dump_inductive(self.decl, kind)
+
+    def visit_constructor(self, kind):
+        decl = self.decl
+        exp = self.exporter
+        induct_name = exp._induct_for_ctor.get(decl.name, None)
+        if induct_name is not None and induct_name in exp.decls:
+            exp.dump_constant(exp.decls[induct_name])
+            return
+        exp._begin_decl(decl)
+        exp._emit_axiom(decl)
+
+    def visit_recursor(self, kind):
+        exp = self.exporter
+        for ind in kind.all:
+            if ind in exp.decls:
+                exp.dump_constant(exp.decls[ind])
+
+    def visit_axiom(self, kind):
+        decl = self.decl
+        exp = self.exporter
+        exp._begin_decl(decl)
+        exp._emit_axiom(decl)
+
+
 class Exporter(object):
     """
     Two-pass export: callers feed every declaration via `register`,
@@ -196,6 +259,7 @@ class Exporter(object):
         '_level_ids', '_dag_expr_ids', '_expr_by_key',
         '_induct_for_ctor', '_ctors_of', '_recs_of',
         '_indexed', '_lean_version', '_lean_githash',
+        '_dumper',
     ]
 
     def __init__(self, stream, dag=None):
@@ -219,6 +283,7 @@ class Exporter(object):
         self._indexed = False
         self._lean_version = ""
         self._lean_githash = ""
+        self._dumper = _DeclDumper(self)
 
     def set_dag(self, dag, owns=False):
         """Attach a `FlatDAG` holding registered declarations' expressions."""
@@ -348,41 +413,9 @@ class Exporter(object):
     def dump_constant(self, decl):
         if decl.name in self._visited:
             return
-        kind = decl.kind
-        if isinstance(kind, Definition):
-            self._begin_decl(decl)
-            vid = self._resolve_id(kind.value_id, kind.value)
-            self.dump_deps(vid)
-            self._emit_def(decl, vid, kind.hint)
-        elif isinstance(kind, Theorem):
-            self._begin_decl(decl)
-            vid = self._resolve_id(kind.value_id, kind.value)
-            self.dump_deps(vid)
-            self._emit_thm(decl, vid)
-        elif isinstance(kind, Opaque):
-            self._begin_decl(decl)
-            vid = self._resolve_id(kind.value_id, kind.value)
-            self.dump_deps(vid)
-            self._emit_opaque(decl, vid)
-        elif isinstance(kind, Quotient):
-            self._begin_decl(decl)
-            self._emit_quot(decl, kind.kind_str())
-        elif isinstance(kind, Inductive):
-            self._dump_inductive(decl, kind)
-        elif isinstance(kind, Constructor):
-            induct_name = self._induct_for_ctor.get(decl.name, None)
-            if induct_name is not None and induct_name in self.decls:
-                self.dump_constant(self.decls[induct_name])
-                return
-            self._begin_decl(decl)
-            self._emit_axiom(decl)
-        elif isinstance(kind, Recursor):
-            for ind in kind.all:
-                if ind in self.decls:
-                    self.dump_constant(self.decls[ind])
-        else:
-            self._begin_decl(decl)
-            self._emit_axiom(decl)
+        dumper = self._dumper
+        dumper.decl = decl
+        decl.kind.accept(dumper)
 
     def _dump_inductive(self, decl, kind):
         for n in kind.all:

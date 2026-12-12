@@ -166,11 +166,9 @@ class Declaration(_Item):
     def drop_checked_value(self):
         """Release a checked theorem/opaque proof term and replace `kind`
         with a shared singleton so per-theorem wrappers are collected."""
-        k = self.kind
-        if isinstance(k, Theorem):
-            self.kind = _CHECKED_THEOREM
-        elif isinstance(k, Opaque):
-            self.kind = _CHECKED_OPAQUE
+        new_kind = self.kind.checked_replacement()
+        if new_kind is not self.kind:
+            self.kind = new_kind
 
     def materialize(self, dag):
         """Return a declaration with AST `type` and `kind` values materialized
@@ -179,51 +177,7 @@ class Declaration(_Item):
         if self.type is not None or self.type_id < 0 or dag is None:
             return self
         ty = dag.materialize(self.type_id)
-        wk = self.kind
-        if isinstance(wk, Definition) and wk.value_id >= 0:
-            val = dag.materialize(wk.value_id)
-            if isinstance(wk, _MutualDefinition):
-                kind = _MutualDefinition(
-                    val, wk.hint, wk._all, value_id=wk.value_id,
-                )
-            else:
-                kind = Definition(val, wk.hint, value_id=wk.value_id)
-        elif isinstance(wk, Theorem) and wk.value_id >= 0:
-            kind = Theorem(dag.materialize(wk.value_id), value_id=wk.value_id)
-        elif isinstance(wk, Opaque) and wk.value_id >= 0:
-            kind = Opaque(dag.materialize(wk.value_id), value_id=wk.value_id)
-        elif isinstance(wk, Inductive):
-            ctors = [c.materialize(dag) for c in wk.constructors]
-            recs = [r.materialize(dag) for r in wk.recursors]
-            kind = Inductive(
-                name=wk.name,
-                all=wk.all,
-                constructors=ctors,
-                recursors=recs,
-                num_nested=wk.num_nested,
-                num_params=wk.num_params,
-                num_indices=wk.num_indices,
-                is_reflexive=wk.is_reflexive,
-                is_recursive=wk.is_recursive,
-                ctor_names=wk.ctor_names,
-            )
-        elif isinstance(wk, Recursor):
-            rules = [
-                RecRule(
-                    r.ctor_name,
-                    r.num_fields,
-                    r.rhs if r.rhs is not None else dag.materialize(r.rhs_id),
-                    rhs_id=r.rhs_id,
-                )
-                for r in wk.rules
-            ]
-            kind = Recursor(
-                all=wk.all, rules=rules, num_motives=wk.num_motives,
-                num_params=wk.num_params, num_indices=wk.num_indices,
-                num_minors=wk.num_minors, k=wk.k,
-            )
-        else:
-            kind = wk
+        kind = self.kind.materialize(dag)
         return Declaration(
             name=self.name, type=ty, kind=kind,
             levels=self.levels, safety=self.safety,
@@ -405,9 +359,27 @@ class DeclarationKind(_Item):
     def get_value_id(self):
         return -1
 
+    def get_constructors(self):
+        """The walked constructor `Declaration`s if this is an `Inductive`,
+        or ``None`` otherwise."""
+        return None
+
     def is_opaque_type_head(self):
         """Whether a constant of this kind can never WHNF-unfold into a `ForAll`."""
         return False
+
+    def checked_replacement(self):
+        """Shared singleton replacement once checked, or ``self`` if the kind
+        must stay intact."""
+        return self
+
+    def materialize(self, dag):
+        """Return a copy with AST sub-expressions materialized from ``dag``,
+        or ``self`` when nothing needs materialization."""
+        return self
+
+    def intern_into(self, dag):
+        """Intern any AST value/rule expressions into ``dag``."""
 
     def drop_checked_value(self):
         """
@@ -522,6 +494,21 @@ class Definition(DeclarationKind):
     def allows_warm_cache(self):
         return True
 
+    def materialize(self, dag):
+        if self.value_id >= 0:
+            return Definition(
+                dag.materialize(self.value_id), self.hint, value_id=self.value_id,
+            )
+        return self
+
+    def intern_into(self, dag):
+        if self.value is not None:
+            self.value_id = dag.intern_expr(self.value)
+            # Clear stale `_DefCache` if a test reused the same `Definition`
+            # object across multiple `Environment` instances.
+            if self._cache is not None:
+                self._cache = None
+
 
 class _MutualDefinition(Definition):
     """`Definition` belonging to a mutual block (`DefinitionVal.all` non-empty)."""
@@ -535,6 +522,14 @@ class _MutualDefinition(Definition):
 
     def _get_all(self):
         return self._all
+
+    def materialize(self, dag):
+        if self.value_id >= 0:
+            return _MutualDefinition(
+                dag.materialize(self.value_id), self.hint, self._all,
+                value_id=self.value_id,
+            )
+        return self
 
 
 class Opaque(DeclarationKind):
@@ -564,6 +559,18 @@ class Opaque(DeclarationKind):
 
     def is_opaque_type_head(self):
         return True
+
+    def checked_replacement(self):
+        return _CHECKED_OPAQUE
+
+    def materialize(self, dag):
+        if self.value_id >= 0:
+            return Opaque(dag.materialize(self.value_id), value_id=self.value_id)
+        return self
+
+    def intern_into(self, dag):
+        if self.value is not None:
+            self.value_id = dag.intern_expr(self.value)
 
     def drop_checked_value(self):
         self.value = None
@@ -595,6 +602,18 @@ class Theorem(DeclarationKind):
 
     def get_value_id(self):
         return self.value_id
+
+    def checked_replacement(self):
+        return _CHECKED_THEOREM
+
+    def materialize(self, dag):
+        if self.value_id >= 0:
+            return Theorem(dag.materialize(self.value_id), value_id=self.value_id)
+        return self
+
+    def intern_into(self, dag):
+        if self.value is not None:
+            self.value_id = dag.intern_expr(self.value)
 
     def drop_checked_value(self):
         # The proof term is dead now: a theorem is never a delta-reduce
@@ -747,6 +766,25 @@ class Inductive(DeclarationKind):
     def accept(self, visitor):
         visitor.visit_inductive(self)
 
+    def get_constructors(self):
+        return self.constructors
+
+    def materialize(self, dag):
+        ctors = [c.materialize(dag) for c in self.constructors]
+        recs = [r.materialize(dag) for r in self.recursors]
+        return Inductive(
+            name=self.name,
+            all=self.all,
+            constructors=ctors,
+            recursors=recs,
+            num_nested=self.num_nested,
+            num_params=self.num_params,
+            num_indices=self.num_indices,
+            is_reflexive=self.is_reflexive,
+            is_recursive=self.is_recursive,
+            ctor_names=self.ctor_names,
+        )
+
     def is_opaque_type_head(self):
         return True
 
@@ -778,6 +816,27 @@ class Recursor(DeclarationKind):
 
     def accept(self, visitor):
         visitor.visit_recursor(self)
+
+    def materialize(self, dag):
+        rules = [
+            RecRule(
+                r.ctor_name,
+                r.num_fields,
+                r.rhs if r.rhs is not None else dag.materialize(r.rhs_id),
+                rhs_id=r.rhs_id,
+            )
+            for r in self.rules
+        ]
+        return Recursor(
+            all=self.all, rules=rules, num_motives=self.num_motives,
+            num_params=self.num_params, num_indices=self.num_indices,
+            num_minors=self.num_minors, k=self.k,
+        )
+
+    def intern_into(self, dag):
+        for rule in self.rules:
+            if rule.rhs is not None:
+                rule.rhs_id = dag.intern_expr(rule.rhs)
 
     def group_key(self, name, safety):
         return self.all[0] if self.all else None

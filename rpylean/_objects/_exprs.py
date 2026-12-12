@@ -439,6 +439,9 @@ class Expr(_Item):
     def subst_levels(self, substs):
         return self
 
+    def _bind_fvars_prefix(self, fvar_idx, limit, depth, dgen, memo):
+        return self
+
     @unroll_safe
     def app(self, arg, *more):
         """
@@ -508,6 +511,12 @@ class FVar(Expr):
     def syntactic_eq(self, other):
         assert isinstance(other, FVar)
         return self.id == other.id and syntactic_eq(self.binder, other.binder)
+
+    def _bind_fvars_prefix(self, fvar_idx, limit, depth, dgen, memo):
+        k = fvar_idx.get(self.id, -1)
+        if 0 <= k < limit:
+            return _mk_bvar(depth + limit - 1 - k)
+        return self
 
 
 class LitStr(Expr):
@@ -918,6 +927,19 @@ class Proj(Expr):
             return self
         return self.with_expr(new_expr)
 
+    def _bind_fvars_prefix(self, fvar_idx, limit, depth, dgen, memo):
+        if not self.has_fvar():
+            return self
+        cached = memo.get(self, depth, dgen)
+        if cached is not None:
+            return cached
+        new_se = self.struct_expr._bind_fvars_prefix(
+            fvar_idx, limit, depth, dgen, memo,
+        )
+        res = self if new_se is self.struct_expr else self.with_expr(new_se)
+        memo.put(self, depth, dgen, res)
+        return res
+
     def with_expr(self, expr):
         return self.struct_name.proj(self.field_index, expr)
 
@@ -1016,6 +1038,27 @@ class FunBase(Expr):
             return self
         return self._rebuild(new_type, new_body)
 
+    def _bind_fvars_prefix(self, fvar_idx, limit, depth, dgen, memo):
+        if not self.has_fvar():
+            return self
+        cached = memo.get(self, depth, dgen)
+        if cached is not None:
+            return cached
+        new_bt = self.type._bind_fvars_prefix(
+            fvar_idx, limit, depth, dgen, memo,
+        )
+        ndepth = depth + 1
+        ndgen = memo.gen(ndepth)
+        new_body = self.body._bind_fvars_prefix(
+            fvar_idx, limit, ndepth, ndgen, memo,
+        )
+        if new_bt is self.type and new_body is self.body:
+            res = self
+        else:
+            res = self._rebuild(new_bt, new_body)
+        memo.put(self, depth, dgen, res)
+        return res
+
 
 class ForAll(FunBase):
     _attrs_ = []
@@ -1101,6 +1144,32 @@ class Let(Expr):
             type=new_type, value=new_value, body=new_body,
         )
 
+    def _bind_fvars_prefix(self, fvar_idx, limit, depth, dgen, memo):
+        if not self.has_fvar():
+            return self
+        cached = memo.get(self, depth, dgen)
+        if cached is not None:
+            return cached
+        new_type = self.type._bind_fvars_prefix(
+            fvar_idx, limit, depth, dgen, memo,
+        )
+        new_val = self.value._bind_fvars_prefix(
+            fvar_idx, limit, depth, dgen, memo,
+        )
+        ndepth = depth + 1
+        ndgen = memo.gen(ndepth)
+        new_body = self.body._bind_fvars_prefix(
+            fvar_idx, limit, ndepth, ndgen, memo,
+        )
+        if (new_type is self.type
+                and new_val is self.value
+                and new_body is self.body):
+            res = self
+        else:
+            res = self.name.let(type=new_type, value=new_val, body=new_body)
+        memo.put(self, depth, dgen, res)
+        return res
+
 
 class App(Expr):
     _attrs_ = ['fn', 'arg']
@@ -1155,6 +1224,25 @@ class App(Expr):
         if new_fn is self.fn and new_arg is self.arg:
             return self
         return new_fn.app(new_arg)
+
+    def _bind_fvars_prefix(self, fvar_idx, limit, depth, dgen, memo):
+        if not self.has_fvar():
+            return self
+        cached = memo.get(self, depth, dgen)
+        if cached is not None:
+            return cached
+        new_fn = self.fn._bind_fvars_prefix(
+            fvar_idx, limit, depth, dgen, memo,
+        )
+        new_arg = self.arg._bind_fvars_prefix(
+            fvar_idx, limit, depth, dgen, memo,
+        )
+        if new_fn is self.fn and new_arg is self.arg:
+            res = self
+        else:
+            res = new_fn.app(new_arg)
+        memo.put(self, depth, dgen, res)
+        return res
 
 
 _CHAR_CONST = Name.simple("Char").const()

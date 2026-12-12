@@ -23,8 +23,6 @@ from rpython.rlib.rbigint import rbigint
 
 from rpylean._scalar._code import CodeCache
 from rpylean._scalar._nodes import (
-    CTOR_BOOL_FALSE,
-    CTOR_BOOL_TRUE,
     CTOR_NAT_SUCC,
     CTOR_QUOT_MK,
     TAG_APP,
@@ -85,7 +83,6 @@ from rpylean._scalar._nodes import (
 from rpylean._objects._exprs import (
     _BIG_ONE,
     _BIG_ZERO,
-    _mk_litnat,
 )
 from rpylean.objects import NAT_OP_NONE as OP_NONE
 
@@ -151,6 +148,7 @@ def _check_limits(checker):
         checker.tick_wall_time()
 
 
+@dont_inline
 @jit.dont_look_inside
 def _expand_litstr(val, cache, checker):
     exp = val.expanded
@@ -160,6 +158,11 @@ def _expand_litstr(val, cache, checker):
     exp = eval_whnf(code, cache, checker)
     val.expanded = exp
     return exp
+
+
+# Pin stack checks onto the cold recursive entry helpers rather than letting
+# RPython's `break_cycles_v` insert a stack check into `eval_whnf` / `portal`.
+_expand_litstr.insert_stack_check_here = True
 
 
 def _arg_to_slot(arg_code, env):
@@ -1023,17 +1026,7 @@ class ScalarVM(object):
                     return 0
         except _EvalBail:
             return 0
-        if isinstance(val, VSmallNat):
-            return checker.arena.leaf_for(_mk_litnat(rbigint.fromint(val.n)))
-        if isinstance(val, VBigNat):
-            return checker.arena.leaf_for(_mk_litnat(val.big))
-        if isinstance(val, VCtor):
-            tk = val.ctor_node.tag_kind
-            if tk == CTOR_BOOL_TRUE:
-                return checker.h_true
-            if tk == CTOR_BOOL_FALSE:
-                return checker.h_false
-        return 0
+        return val.to_arena_handle(checker)
 
 
 @dont_inline

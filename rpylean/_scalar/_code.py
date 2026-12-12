@@ -95,13 +95,13 @@ from rpylean.objects import (
     BVar,
     Const,
     Constructor,
+    DeclKindWalker,
     Definition,
     Inductive,
     LitNat,
     LitStr,
     Name,
     Quotient,
-    Recursor,
     nat_op_id,
     syntactic_eq,
 )
@@ -360,18 +360,7 @@ def _compile_full_ctor(fn_node, cargs, fields_closed):
                     return CVal(mk_const_small_nat(v0.n + 1))
         slots = [None] * nf
         for i in range(nf):
-            an = field_codes[i]
-            if isinstance(an, CVal):
-                slots[i] = an.val
-            elif isinstance(an, CThunk):
-                slots[i] = an.thunk
-            elif isinstance(an, CDef):
-                slots[i] = an.self_thunk
-            elif isinstance(an, CLam):
-                cv = an.closed_val
-                slots[i] = cv if cv is not None else VClosure(an, None)
-            else:
-                slots[i] = Thunk(an, None)
+            slots[i] = field_codes[i].as_closed_slot()
         if nf == 1:
             return CVal(VCtor1(fn_node, slots[0]))
         if nf == 2:
@@ -386,6 +375,183 @@ def _wrap_closed(node, is_closed):
     return node
 
 
+class _ConstCompiler(DeclKindWalker):
+    """Compile a `Declaration` into its `CodeNode` by dispatching on `DeclarationKind`."""
+
+    _attrs_ = ['cache', 'const', 'decl', 'result']
+
+    def __init__(self, cache):
+        self.cache = cache
+        self.const = None
+        self.decl = None
+        self.result = None
+
+    def compile(self, const, decl):
+        self.const = const
+        self.decl = decl
+        self.result = None
+        decl.kind.accept(self)
+        res = self.result
+        if res is None:
+            res = _C_OPAQUE
+            self.cache._consts[const] = res
+        return res
+
+    def visit_quotient(self, kind):
+        const = self.const
+        name = const.name
+        cache = self.cache
+        if kind.kind == Quotient.KIND_LIFT and name.syntactic_eq(_QUOT_LIFT_NAME):
+            if len(const.levels) != 2:
+                raise _EvalBail()
+            cache._consts[const] = _C_QUOT_LIFT
+            self.result = _C_QUOT_LIFT
+            return
+        if kind.kind == Quotient.KIND_CTOR and name.syntactic_eq(_QUOT_MK_NAME):
+            if len(const.levels) != 1:
+                raise _EvalBail()
+            node = CCtor(
+                cidx=0,
+                ctor_id=cache._intern_id(cache._ctor_ids, name),
+                induct_id=cache._intern_id(cache._induct_ids, name),
+                num_params=2,
+                num_fields=1,
+                tag_kind=CTOR_QUOT_MK,
+            )
+            cache._consts[const] = node
+            self.result = node
+            return
+
+    def visit_constructor(self, kind):
+        const = self.const
+        decl = self.decl
+        name = const.name
+        cache = self.cache
+        tag_kind = CTOR_NORMAL
+        if kind.num_params == 0 and not decl.levels:
+            if kind.num_fields == 0:
+                if name.syntactic_eq(BOOL_TRUE.name):
+                    tag_kind = CTOR_BOOL_TRUE
+                elif name.syntactic_eq(BOOL_FALSE.name):
+                    tag_kind = CTOR_BOOL_FALSE
+                elif name.syntactic_eq(NAT_ZERO.name):
+                    tag_kind = CTOR_NAT_ZERO
+            elif kind.num_fields == 1 and name.syntactic_eq(_NAT_SUCC_NAME):
+                tag_kind = CTOR_NAT_SUCC
+        prop_field_mask = (
+            cache._ctor_prop_field_mask(decl, kind, const)
+            if tag_kind == CTOR_NORMAL else 0
+        )
+        node = CCtor(
+            cidx=kind.cidx,
+            ctor_id=cache._intern_id(cache._ctor_ids, name),
+            induct_id=cache._intern_id(cache._induct_ids, kind.induct),
+            num_params=kind.num_params,
+            num_fields=kind.num_fields,
+            tag_kind=tag_kind,
+            prop_field_mask=prop_field_mask,
+        )
+        cache._consts[const] = node
+        self.result = node
+
+    def visit_recursor(self, kind):
+        const = self.const
+        decl = self.decl
+        name = const.name
+        cache = self.cache
+        level_subst = None
+        if decl.levels:
+            level_subst = {}
+            for i in range(len(decl.levels)):
+                level_subst[decl.levels[i]] = const.levels[i]
+        nrules = len(kind.rules)
+        rules_rhs = [None] * nrules
+        rules_nfields = [0] * nrules
+        rules_ctor_ids = [0] * nrules
+        rules_is_rec = [False] * nrules
+        ind_id = cache._intern_id(cache._induct_ids, kind.all[0]) if kind.all else -1
+        is_simple = len(kind.all) == 1
+        for i in range(nrules):
+            r = kind.rules[i]
+            cdecl = find_decl(cache.declarations, r.ctor_name)
+            if cdecl is None:
+                is_simple = False
+            else:
+                ckind = cdecl.kind
+                if not isinstance(ckind, Constructor):
+                    is_simple = False
+                elif (ckind.cidx != i
+                        or cache._intern_id(cache._induct_ids, ckind.induct) != ind_id):
+                    is_simple = False
+            rules_ctor_ids[i] = cache._intern_id(cache._ctor_ids, r.ctor_name)
+            rules_nfields[i] = r.num_fields
+        keep = kind.num_params + kind.num_motives + kind.num_minors
+        is_nat_rec = (
+            name.syntactic_eq(_NAT_REC_NAME)
+            and keep == 3
+            and kind.num_indices == 0
+            and len(decl.levels) == 1
+            and nrules == 2
+            and kind.rules[0].ctor_name.syntactic_eq(NAT_ZERO.name)
+            and kind.rules[0].num_fields == 0
+            and kind.rules[1].ctor_name.syntactic_eq(_NAT_SUCC_NAME)
+            and kind.rules[1].num_fields == 1
+        )
+        node = CRec(
+            name_str=name.str(),
+            induct_id=ind_id,
+            skip=keep + kind.num_indices,
+            keep=keep,
+            is_nat_rec=is_nat_rec,
+            is_simple_cidx=is_simple,
+            rules_rhs=rules_rhs,
+            rules_nfields=rules_nfields,
+            rules_ctor_ids=rules_ctor_ids,
+            rules_is_rec=rules_is_rec,
+        )
+        # Register before compiling rule RHSs because recursive recursors
+        # (Nat.rec, List.rec, ...) reference themselves inside their rules.
+        # Track all recursors inserted during this top-level compile so an
+        # abort rolls back any mutually-referencing half-built nodes too.
+        is_root = cache._rec_compiling_depth == 0
+        cache._rec_compiling_depth += 1
+        cache._consts[const] = node
+        cache._rec_inserted.append(const)
+        try:
+            dag = cache.store.dag
+            for i in range(nrules):
+                r = kind.rules[i]
+                if dag is not None and r.rhs_id >= 0:
+                    rhs_node = cache.compile_dag(dag, r.rhs_id, level_subst)
+                elif r.rhs is not None:
+                    rhs_node = cache.compile_expr(r.rhs, level_subst)
+                else:
+                    raise _EvalBail()
+                rules_rhs[i] = rhs_node
+                rules_is_rec[i] = _code_has_rec(rhs_node)
+        except:
+            cache._rec_compiling_depth -= 1
+            if is_root:
+                for key in cache._rec_inserted:
+                    if key in cache._consts:
+                        del cache._consts[key]
+                del cache._rec_inserted[:]
+            raise
+        cache._rec_compiling_depth -= 1
+        if is_root:
+            del cache._rec_inserted[:]
+        self.result = node
+
+    def visit_definition(self, kind):
+        const = self.const
+        decl = self.decl
+        if kind.has_delta_reduce_target():
+            op_id = nat_op_id(const.name) if not decl.levels else OP_NONE
+            node = CDef(const, decl, op_id)
+            self.cache._consts[const] = node
+            self.result = node
+
+
 class CodeCache(object):
     """Persistent immutable `CodeNode` compiler attached to an `Environment`."""
 
@@ -393,9 +559,11 @@ class CodeCache(object):
         'store', 'declarations', 'prop_masks', '_consts', '_induct_ids', '_ctor_ids', '_str_vals',
         'v_true', 'v_false',
         '_ch_stack_h', '_ch_stack_st', '_ch_rev_args', '_ch_memo',
-        '_rec_compiling_depth', '_rec_inserted',
+        '_rec_compiling_depth', '_rec_inserted', '_const_compiler',
     ]
-    _immutable_fields_ = ['store', 'declarations', 'prop_masks', 'v_true?', 'v_false?']
+    _immutable_fields_ = [
+        'store', 'declarations', 'prop_masks', 'v_true?', 'v_false?', '_const_compiler',
+    ]
 
     def __init__(self, store):
         self.store = store
@@ -413,6 +581,7 @@ class CodeCache(object):
         self._ch_memo = {}
         self._rec_compiling_depth = 0
         self._rec_inserted = []
+        self._const_compiler = _ConstCompiler(self)
 
     def litstr_val(self, lit):
         val = self._str_vals.get(lit.val, None)
@@ -423,13 +592,13 @@ class CodeCache(object):
 
     def refresh_bools(self):
         if self.v_true is None:
-            node = self.const_node(BOOL_TRUE)
-            if isinstance(node, CCtor) and node.singleton_val is not None:
-                self.v_true = node.singleton_val
+            sv = self.const_node(BOOL_TRUE).get_singleton_val()
+            if sv is not None:
+                self.v_true = sv
         if self.v_false is None:
-            node = self.const_node(BOOL_FALSE)
-            if isinstance(node, CCtor) and node.singleton_val is not None:
-                self.v_false = node.singleton_val
+            sv = self.const_node(BOOL_FALSE).get_singleton_val()
+            if sv is not None:
+                self.v_false = sv
 
     def _intern_id(self, table, name):
         idx = table.get(name, -1)
@@ -499,146 +668,11 @@ class CodeCache(object):
             return _C_OPAQUE
         if decl.is_unsafe() or len(decl.levels) != len(const.levels):
             raise _EvalBail()
-        kind = decl.kind
-        if isinstance(kind, Quotient):
-            if kind.kind == Quotient.KIND_LIFT and name.syntactic_eq(_QUOT_LIFT_NAME):
-                if len(const.levels) != 2:
-                    raise _EvalBail()
-                self._consts[const] = _C_QUOT_LIFT
-                return _C_QUOT_LIFT
-            if kind.kind == Quotient.KIND_CTOR and name.syntactic_eq(_QUOT_MK_NAME):
-                if len(const.levels) != 1:
-                    raise _EvalBail()
-                node = CCtor(
-                    cidx=0,
-                    ctor_id=self._intern_id(self._ctor_ids, name),
-                    induct_id=self._intern_id(self._induct_ids, name),
-                    num_params=2,
-                    num_fields=1,
-                    tag_kind=CTOR_QUOT_MK,
-                )
-                self._consts[const] = node
-                return node
-            self._consts[const] = _C_OPAQUE
-            return _C_OPAQUE
-        if isinstance(kind, Constructor):
-            tag_kind = CTOR_NORMAL
-            if kind.num_params == 0 and not decl.levels:
-                if kind.num_fields == 0:
-                    if name.syntactic_eq(BOOL_TRUE.name):
-                        tag_kind = CTOR_BOOL_TRUE
-                    elif name.syntactic_eq(BOOL_FALSE.name):
-                        tag_kind = CTOR_BOOL_FALSE
-                    elif name.syntactic_eq(NAT_ZERO.name):
-                        tag_kind = CTOR_NAT_ZERO
-                elif kind.num_fields == 1 and name.syntactic_eq(_NAT_SUCC_NAME):
-                    tag_kind = CTOR_NAT_SUCC
-            prop_field_mask = (
-                self._ctor_prop_field_mask(decl, kind, const)
-                if tag_kind == CTOR_NORMAL else 0
-            )
-            node = CCtor(
-                cidx=kind.cidx,
-                ctor_id=self._intern_id(self._ctor_ids, name),
-                induct_id=self._intern_id(self._induct_ids, kind.induct),
-                num_params=kind.num_params,
-                num_fields=kind.num_fields,
-                tag_kind=tag_kind,
-                prop_field_mask=prop_field_mask,
-            )
-            self._consts[const] = node
-            return node
-        if isinstance(kind, Recursor):
-            level_subst = None
-            if decl.levels:
-                level_subst = {}
-                for i in range(len(decl.levels)):
-                    level_subst[decl.levels[i]] = const.levels[i]
-            nrules = len(kind.rules)
-            rules_rhs = [None] * nrules
-            rules_nfields = [0] * nrules
-            rules_ctor_ids = [0] * nrules
-            rules_is_rec = [False] * nrules
-            ind_id = self._intern_id(self._induct_ids, kind.all[0]) if kind.all else -1
-            is_simple = len(kind.all) == 1
-            for i in range(nrules):
-                r = kind.rules[i]
-                cdecl = find_decl(self.declarations, r.ctor_name)
-                if cdecl is None:
-                    is_simple = False
-                else:
-                    ckind = cdecl.kind
-                    if not isinstance(ckind, Constructor):
-                        is_simple = False
-                    elif (ckind.cidx != i
-                            or self._intern_id(self._induct_ids, ckind.induct) != ind_id):
-                        is_simple = False
-                rules_ctor_ids[i] = self._intern_id(self._ctor_ids, r.ctor_name)
-                rules_nfields[i] = r.num_fields
-            keep = kind.num_params + kind.num_motives + kind.num_minors
-            is_nat_rec = (
-                name.syntactic_eq(_NAT_REC_NAME)
-                and keep == 3
-                and kind.num_indices == 0
-                and len(decl.levels) == 1
-                and nrules == 2
-                and kind.rules[0].ctor_name.syntactic_eq(NAT_ZERO.name)
-                and kind.rules[0].num_fields == 0
-                and kind.rules[1].ctor_name.syntactic_eq(_NAT_SUCC_NAME)
-                and kind.rules[1].num_fields == 1
-            )
-            node = CRec(
-                name_str=name.str(),
-                induct_id=ind_id,
-                skip=keep + kind.num_indices,
-                keep=keep,
-                is_nat_rec=is_nat_rec,
-                is_simple_cidx=is_simple,
-                rules_rhs=rules_rhs,
-                rules_nfields=rules_nfields,
-                rules_ctor_ids=rules_ctor_ids,
-                rules_is_rec=rules_is_rec,
-            )
-            # Register before compiling rule RHSs because recursive recursors
-            # (Nat.rec, List.rec, ...) reference themselves inside their rules.
-            # Track all recursors inserted during this top-level compile so an
-            # abort rolls back any mutually-referencing half-built nodes too.
-            is_root = self._rec_compiling_depth == 0
-            self._rec_compiling_depth += 1
-            self._consts[const] = node
-            self._rec_inserted.append(const)
-            try:
-                dag = self.store.dag
-                for i in range(nrules):
-                    r = kind.rules[i]
-                    if dag is not None and r.rhs_id >= 0:
-                        rhs_node = self.compile_dag(dag, r.rhs_id, level_subst)
-                    elif r.rhs is not None:
-                        rhs_node = self.compile_expr(r.rhs, level_subst)
-                    else:
-                        raise _EvalBail()
-                    rules_rhs[i] = rhs_node
-                    rules_is_rec[i] = _code_has_rec(rhs_node)
-            except:
-                self._rec_compiling_depth -= 1
-                if is_root:
-                    for key in self._rec_inserted:
-                        if key in self._consts:
-                            del self._consts[key]
-                    del self._rec_inserted[:]
-                raise
-            self._rec_compiling_depth -= 1
-            if is_root:
-                del self._rec_inserted[:]
-            return node
-        if isinstance(kind, Definition):
-            if kind.has_delta_reduce_target():
-                op_id = nat_op_id(name) if not decl.levels else OP_NONE
-                node = CDef(const, decl, op_id)
-                self._consts[const] = node
-                return node
-        self._consts[const] = _C_OPAQUE
-        return _C_OPAQUE
+        return self._const_compiler.compile(const, decl)
+
+    # Pin stack checks onto cold constant compilation so `break_cycles_v`
+    # never inserts a stack check into `eval_whnf` / `portal` via `DeclKindVisitor`.
+    const_node.insert_stack_check_here = True
 
     def _compile_leaf(self, e):
         cls = e.__class__
@@ -654,8 +688,9 @@ class CodeCache(object):
         if cls is Const:
             assert isinstance(e, Const)
             node = self.const_node(e)
-            if isinstance(node, CCtor) and node.singleton_val is not None:
-                return CVal(node.singleton_val)
+            sv = node.get_singleton_val()
+            if sv is not None:
+                return CVal(sv)
             return node
         return _C_ATOM
 
@@ -751,8 +786,9 @@ class CodeCache(object):
                         lv = lv.subst_levels(level_subst)
                     lvls[i] = lv
             node = self.const_node(_canonical_const(name.const(lvls)))
-            if isinstance(node, CCtor) and node.singleton_val is not None:
-                return CVal(node.singleton_val)
+            sv = node.get_singleton_val()
+            if sv is not None:
+                return CVal(sv)
             return node
         return _C_ATOM
 

@@ -9,7 +9,7 @@ from rpython.rlib import jit
 from rpython.rlib.rarithmetic import LONG_BIT, ovfcheck
 from rpython.rlib.rbigint import rbigint
 
-from rpylean._objects._exprs import _BIG_ZERO
+from rpylean._objects._exprs import _BIG_ZERO, _mk_litnat
 from rpylean.objects import (
     NAT_OP_ADD as OP_ADD,
     NAT_OP_BEQ as OP_BEQ,
@@ -79,6 +79,9 @@ class Val(Slot):
 
     _attrs_ = []
 
+    def to_arena_handle(self, checker):
+        return 0
+
 
 class VSmallNat(Val):
     """A non-negative Nat fitting in a signed machine word."""
@@ -88,6 +91,9 @@ class VSmallNat(Val):
 
     def __init__(self, n):
         self.n = n
+
+    def to_arena_handle(self, checker):
+        return checker.arena.leaf_for(_mk_litnat(rbigint.fromint(self.n)))
 
 
 _MAX_SMALL_NAT = rbigint.fromint((1 << (LONG_BIT - 3)) - 1)
@@ -116,6 +122,9 @@ class VBigNat(Val):
     def __init__(self, big):
         self.big = big
 
+    def to_arena_handle(self, checker):
+        return checker.arena.leaf_for(_mk_litnat(self.big))
+
 
 def mk_nat_from_bigint(big):
     if big.le(_MAX_SMALL_NAT) and big.ge(_BIG_ZERO):
@@ -137,6 +146,14 @@ class VCtor(Val):
 
     def __init__(self, ctor_node):
         self.ctor_node = ctor_node
+
+    def to_arena_handle(self, checker):
+        tk = self.ctor_node.tag_kind
+        if tk == CTOR_BOOL_TRUE:
+            return checker.h_true
+        if tk == CTOR_BOOL_FALSE:
+            return checker.h_false
+        return 0
 
 
 class VCtor0(VCtor):
@@ -403,6 +420,12 @@ class CodeNode(object):
     jit_hot = False
     _bvar_mask = 0
 
+    def as_closed_slot(self):
+        return Thunk(self, None)
+
+    def get_singleton_val(self):
+        return None
+
 
 class CVal(CodeNode):
     _attrs_ = ['val']
@@ -412,6 +435,9 @@ class CVal(CodeNode):
         self.tag = TAG_VAL
         self._bvar_mask = 0
         self.val = val
+
+    def as_closed_slot(self):
+        return self.val
 
 
 class CThunk(CodeNode):
@@ -424,6 +450,9 @@ class CThunk(CodeNode):
         self.tag = TAG_THUNK
         self._bvar_mask = 0
         self.thunk = thunk
+
+    def as_closed_slot(self):
+        return self.thunk
 
 
 class CBVar(CodeNode):
@@ -448,6 +477,10 @@ class CLam(CodeNode):
         out_mask = (bm >> 1) | (bm & _BVAR_OVERFLOW_BIT)
         self._bvar_mask = out_mask
         self.closed_val = VClosure(self, None) if out_mask == 0 else None
+
+    def as_closed_slot(self):
+        cv = self.closed_val
+        return cv if cv is not None else VClosure(self, None)
 
 
 class CApp(CodeNode):
@@ -526,6 +559,9 @@ class CCtor(CodeNode):
             self.zero_field_val = None
             self.singleton_val = None
 
+    def get_singleton_val(self):
+        return self.singleton_val
+
 
 class CFullCtor(CodeNode):
     """Saturated constructor application storing only its `num_fields` field codes."""
@@ -582,6 +618,9 @@ class CDef(CodeNode):
             self.is_compiled = False
         self.name_str = const.name.str()
         self.self_thunk = Thunk(self, None)
+
+    def as_closed_slot(self):
+        return self.self_thunk
 
 
 class CRec(CodeNode):

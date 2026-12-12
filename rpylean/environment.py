@@ -35,13 +35,9 @@ from rpylean._objects._decls import NO_GROUP
 from rpylean.objects import (
     LEVEL_ZERO,
     Constructor,
-    Definition,
     Inductive,
     Name,
-    Opaque,
-    Recursor,
     StrName,
-    Theorem,
     name_dict,
 )
 
@@ -321,24 +317,7 @@ class Environment(object):
         decl.type_id = dag.intern_expr(decl.type)
         if decl._prop_mask != 0:
             decl._prop_mask = 0
-        kind = decl.kind
-        if isinstance(kind, Definition):
-            if kind.value is not None:
-                kind.value_id = dag.intern_expr(kind.value)
-                # Clear stale `_DefCache` if a test reused the same `Definition`
-                # object across multiple `Environment` instances.
-                if kind._cache is not None:
-                    kind._cache = None
-        elif isinstance(kind, Theorem):
-            if kind.value is not None:
-                kind.value_id = dag.intern_expr(kind.value)
-        elif isinstance(kind, Opaque):
-            if kind.value is not None:
-                kind.value_id = dag.intern_expr(kind.value)
-        elif isinstance(kind, Recursor):
-            for rule in kind.rules:
-                if rule.rhs is not None:
-                    rule.rhs_id = dag.intern_expr(rule.rhs)
+        decl.kind.intern_into(dag)
 
     def register_declaration(self, decl, group=-1, ordered=True):
         """
