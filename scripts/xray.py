@@ -1,6 +1,6 @@
 #!/usr/bin/env -S uv run --script
 # /// script
-# requires-python = ">=3.11"
+# requires-python = ">=3.14"
 # dependencies = [
 #     "click>=8.1",
 #     "rich>=13.0",
@@ -34,8 +34,7 @@ Examples:
   ./scripts/xray.py jit cslib perf/grind-ring-5 perf/magma-list-deep-n36 --traces
 """
 
-from __future__ import annotations
-
+from pathlib import Path
 import collections
 import json
 import os
@@ -44,14 +43,12 @@ import re
 import resource
 import shutil
 import subprocess
-import sys
 import tempfile
-from pathlib import Path
 
-import click
 from rich import box
 from rich.console import Console
 from rich.table import Table
+import click
 
 _term = shutil.get_terminal_size((156, 25))
 console = Console(
@@ -154,38 +151,129 @@ def _short_sym(sym: str) -> str:
 
 def _classify_sym(sym: str) -> str:
     s = _short_sym(sym)
-    if any(k in s for k in ("_import", "import_term", "import_expr", "import_const", "leaf_for", "_const_leaf", "_new_leaf", "_subst_level")):
+    if any(
+        k in s
+        for k in (
+            "_import",
+            "import_term",
+            "import_expr",
+            "import_const",
+            "leaf_for",
+            "_const_leaf",
+            "_new_leaf",
+            "_subst_level",
+        )
+    ):
         return "Import"
     if any(k in s for k in ("_inst", "instantiate", "bind_fvar", "shift")):
         return "Instantiate / Subst"
-    if any(k in s for k in ("cons_app", "cons_general", "_new_rec", "unapp_push", "TermStore_head", "ExprArena_head", "IntMap", "IntSet", "PairMap", "U32Map")):
+    if any(
+        k in s
+        for k in (
+            "cons_app",
+            "cons_general",
+            "_new_rec",
+            "unapp_push",
+            "TermStore_head",
+            "ExprArena_head",
+            "IntMap",
+            "IntSet",
+            "PairMap",
+            "U32Map",
+        )
+    ):
         return "Arena / Tables"
-    if any(k in s for k in ("infer", "_ensure_sort", "check_value", "_check_value", "_check_leaf", "check_reference", "check_level")):
+    if any(
+        k in s
+        for k in (
+            "infer",
+            "_ensure_sort",
+            "check_value",
+            "_check_value",
+            "_check_leaf",
+            "check_reference",
+            "check_level",
+        )
+    ):
         return "Infer / Check"
-    if any(k in s for k in ("def_eq", "_proj_lazy", "_try_lazy_delta", "__find", "__union")):
+    if any(
+        k in s for k in ("def_eq", "_proj_lazy", "_try_lazy_delta", "__find", "__union")
+    ):
         return "DefEq"
-    if any(k in s for k in (
-        "portal", "handle_jitexception", "execute_nonspec", "MetaInterp", "Blackhole",
-        "Jit", "Assembler", "Regalloc", "OptHeap", "Optimizer_", "eval_whnf",
-        "eval_closed_scalar", "ScalarVM", "scalar_vm", "CodeCache", "compile_expr_id",
-        "dispatch_loop",
-    )):
+    if any(
+        k in s
+        for k in (
+            "portal",
+            "handle_jitexception",
+            "execute_nonspec",
+            "MetaInterp",
+            "Blackhole",
+            "Jit",
+            "Assembler",
+            "Regalloc",
+            "OptHeap",
+            "Optimizer_",
+            "eval_whnf",
+            "eval_closed_scalar",
+            "ScalarVM",
+            "scalar_vm",
+            "CodeCache",
+            "compile_expr_id",
+            "dispatch_loop",
+        )
+    ):
         return "JIT / ScalarVM"
-    if any(k in s for k in ("whnf", "unfold", "proj", "iota", "beta", "ctor_body", "_peel_nested")):
+    if any(
+        k in s
+        for k in ("whnf", "unfold", "proj", "iota", "beta", "ctor_body", "_peel_nested")
+    ):
         return "WHNF / Unfold / Proj"
-    if any(k in s for k in ("parse", "prescan", "read_", "EnvironmentBuilder", "Stream", "FDFile", "read")):
+    if any(
+        k in s
+        for k in (
+            "parse",
+            "prescan",
+            "read_",
+            "EnvironmentBuilder",
+            "Stream",
+            "FDFile",
+            "read",
+        )
+    ):
         return "Parser / IO"
-    if any(k in s for k in (
-        "GC", "MiniMark", "malloc", "free", "gc_", "ll_arena", "memmove", "bzero", "memset",
-        "BaseWalker", "trace__", "visit_all_objects", "remember_young", "collect_ref_rec",
-    )):
+    if any(
+        k in s
+        for k in (
+            "GC",
+            "MiniMark",
+            "malloc",
+            "free",
+            "gc_",
+            "ll_arena",
+            "memmove",
+            "bzero",
+            "memset",
+            "BaseWalker",
+            "trace__",
+            "visit_all_objects",
+            "remember_young",
+            "collect_ref_rec",
+        )
+    ):
         return "GC / Alloc / Mem"
     if "ll_dict_" in s:
         return "RPython Dict"
     return "Other"
 
 
-def _parse_sample_output(txt: str) -> tuple[int, list[tuple[str, int]], dict[str, collections.Counter], dict[str, collections.Counter]]:
+def _parse_sample_output(
+    txt: str,
+) -> tuple[
+    int,
+    list[tuple[str, int]],
+    dict[str, collections.Counter],
+    dict[str, collections.Counter],
+]:
     self_rows: list[tuple[str, int]] = []
     idx = txt.find("Sort by top of stack")
     if idx >= 0:
@@ -199,8 +287,12 @@ def _parse_sample_output(txt: str) -> tuple[int, list[tuple[str, int]], dict[str
 
     total_samples = sum(c for _, c in self_rows)
 
-    direct_callers: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
-    high_callers: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    direct_callers: dict[str, collections.Counter] = collections.defaultdict(
+        collections.Counter
+    )
+    high_callers: dict[str, collections.Counter] = collections.defaultdict(
+        collections.Counter
+    )
     cg_start = txt.find("Call graph:")
     cg_end = txt.find("Total number in stack")
     if cg_start >= 0 and cg_end >= 0:
@@ -221,14 +313,16 @@ def _parse_sample_output(txt: str) -> tuple[int, list[tuple[str, int]], dict[str
                 if not caller.startswith("Thread_"):
                     direct_callers[fn][caller] += cnt
                 for _, _, pfn in reversed(stack):
-                    if (
-                        pfn.startswith("pypy_g_KernelChecker_")
-                        or pfn.startswith("pypy_g_Machine_")
-                        or pfn.startswith("pypy_g_Environment")
-                        or pfn.startswith("pypy_g_W_")
-                        or pfn.startswith("pypy_g_Expr_")
-                        or pfn.startswith("pypy_g_Declaration_")
-                        or pfn.startswith("pypy_g_Level_")
+                    if pfn.startswith(
+                        (
+                            "pypy_g_KernelChecker_",
+                            "pypy_g_Machine_",
+                            "pypy_g_Environment",
+                            "pypy_g_W_",
+                            "pypy_g_Expr_",
+                            "pypy_g_Declaration_",
+                            "pypy_g_Level_",
+                        )
                     ):
                         high_callers[fn][pfn] += cnt
                         break
@@ -241,19 +335,31 @@ def _single_thread_args(binary: Path) -> tuple[str, ...]:
     """Return `('-j', '1')` if `binary` supports `--jobs`, so single-PID
     profilers (`sample`, `lldb`, `perf`, `PYPYLOG`) measure one process cleanly."""
     try:
-        r = subprocess.run([str(binary), "check", "--help"], capture_output=True, text=True, timeout=5)
+        r = subprocess.run(
+            [str(binary), "check", "--help"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
         if "--jobs" in (r.stdout or "") + (r.stderr or ""):
             return ("-j", "1")
-    except Exception:
-        pass
+    except OSError, subprocess.SubprocessError:
+        return ()
     return ()
 
 
-def _run_native_sample(binary: Path, corpus_name: str, corpus_path: Path, top_n: int, interval_ms: int) -> None:
+def _run_native_sample(
+    binary: Path, corpus_name: str, corpus_path: Path, top_n: int, interval_ms: int
+) -> None:
     if platform.system() != "Darwin" or not shutil.which("sample"):
-        raise click.ClickException("`xray.py native` currently requires macOS `/usr/bin/sample`.")
+        raise click.ClickException(
+            "`xray.py native` currently requires macOS `/usr/bin/sample`."
+        )
 
-    fd, out_file = tempfile.mkstemp(prefix=f"rpylean-sample-{corpus_name}-", suffix=".txt")
+    fd, out_file = tempfile.mkstemp(
+        prefix=f"rpylean-sample-{corpus_name}-", suffix=".txt"
+    )
     os.close(fd)
     try:
         env = dict(os.environ)
@@ -265,13 +371,24 @@ def _run_native_sample(binary: Path, corpus_name: str, corpus_path: Path, top_n:
             env=env,
         )
         sample_res = subprocess.run(
-            ["sample", str(proc.pid), "300", str(interval_ms), "-mayDie", "-file", out_file],
+            [
+                "sample",
+                str(proc.pid),
+                "300",
+                str(interval_ms),
+                "-mayDie",
+                "-file",
+                out_file,
+            ],
             capture_output=True,
             text=True,
+            check=False,
         )
         rc = proc.wait()
         if rc != 0:
-            raise click.ClickException(f"{binary.name} failed on {corpus_name} (rc={rc})")
+            raise click.ClickException(
+                f"{binary.name} failed on {corpus_name} (rc={rc})"
+            )
         txt = Path(out_file).read_text(errors="replace")
         if not txt:
             raise click.ClickException(
@@ -283,7 +400,9 @@ def _run_native_sample(binary: Path, corpus_name: str, corpus_path: Path, top_n:
 
     total, self_rows, direct_callers, high_callers = _parse_sample_output(txt)
     if total == 0:
-        console.print(f"[yellow]{corpus_name}: 0 samples collected (corpus too fast for {interval_ms}ms interval?)[/yellow]")
+        console.print(
+            f"[yellow]{corpus_name}: 0 samples collected (corpus too fast for {interval_ms}ms interval?)[/yellow]"
+        )
         return
 
     # 1. Subsystem breakdown
@@ -304,7 +423,9 @@ def _run_native_sample(binary: Path, corpus_name: str, corpus_path: Path, top_n:
     console.print(sub_tbl)
 
     # 2. Top self-time functions
-    fn_tbl = Table(title=f"Top {top_n} Self-Time Functions — {corpus_name}", box=box.SIMPLE_HEAVY)
+    fn_tbl = Table(
+        title=f"Top {top_n} Self-Time Functions — {corpus_name}", box=box.SIMPLE_HEAVY
+    )
     fn_tbl.add_column("Function", style="cyan")
     fn_tbl.add_column("Subsystem", style="dim")
     fn_tbl.add_column("Samples", justify="right")
@@ -323,7 +444,9 @@ def _run_native_sample(binary: Path, corpus_name: str, corpus_path: Path, top_n:
     console.print(fn_tbl)
 
     # 3. Call-graph attribution for hot primitives
-    cg_tbl = Table(title=f"Hot Primitive Caller Attribution — {corpus_name}", box=box.SIMPLE_HEAVY)
+    cg_tbl = Table(
+        title=f"Hot Primitive Caller Attribution — {corpus_name}", box=box.SIMPLE_HEAVY
+    )
     cg_tbl.add_column("Target", style="bold magenta", no_wrap=True)
     cg_tbl.add_column("Incl", justify="right", no_wrap=True)
     cg_tbl.add_column("Top Direct Callers")
@@ -342,7 +465,7 @@ def _run_native_sample(binary: Path, corpus_name: str, corpus_path: Path, top_n:
 
 # ---- PyPy semantic allocation X-ray mode ----------------------------------
 
-_PYPY_ALLOCS_DRIVER = r'''
+_PYPY_ALLOCS_DRIVER = r"""
 import json
 import sys
 
@@ -602,7 +725,7 @@ payload = {
 }
 with open(out_json, "w") as f:
     json.dump(payload, f)
-'''
+"""
 
 
 def _render_allocs_report(corpus_name: str, data: dict, top_n: int) -> None:
@@ -616,14 +739,19 @@ def _render_allocs_report(corpus_name: str, data: dict, top_n: int) -> None:
         f"total new_recs=[bold cyan]{data['total_recs']:,}[/bold cyan]"
     )
     if has_apps:
-        header += f"  total cons_app=[bold magenta]{data['total_cons_app']:,}[/bold magenta]"
+        header += (
+            f"  total cons_app=[bold magenta]{data['total_cons_app']:,}[/bold magenta]"
+        )
     if data["errors"]:
         header += f"  [red]ERRORS: {data['errors']}[/red]"
     console.print()
     console.print(header)
 
     # 1. Top op/caller sites
-    op_tbl = Table(title=f"Top {top_n} Allocation Sites (sorted by {metric_label})", box=box.SIMPLE_HEAVY)
+    op_tbl = Table(
+        title=f"Top {top_n} Allocation Sites (sorted by {metric_label})",
+        box=box.SIMPLE_HEAVY,
+    )
     op_tbl.add_column("Op", style="bold")
     op_tbl.add_column("Caller", style="cyan")
     op_tbl.add_column("Calls", justify="right")
@@ -643,14 +771,19 @@ def _render_allocs_report(corpus_name: str, data: dict, top_n: int) -> None:
     console.print(op_tbl)
 
     # 2. Unfolds by (caller, shape)
-    uc_tbl = Table(title=f"Unfolds by (Caller, AST Shape) — sorted by {metric_label}", box=box.SIMPLE_HEAVY)
+    uc_tbl = Table(
+        title=f"Unfolds by (Caller, AST Shape) — sorted by {metric_label}",
+        box=box.SIMPLE_HEAVY,
+    )
     uc_tbl.add_column("Caller", style="cyan")
     uc_tbl.add_column("Shape", style="bold")
     uc_tbl.add_column("Calls", justify="right")
     if has_apps:
         uc_tbl.add_column("cons_app", justify="right")
     uc_tbl.add_column("new_recs", justify="right")
-    for k, (calls, da, dr) in sorted(data["unfold_by_caller"].items(), key=lambda kv: -kv[1][sort_idx])[:15]:
+    for k, (calls, da, dr) in sorted(
+        data["unfold_by_caller"].items(), key=lambda kv: -kv[1][sort_idx]
+    )[:15]:
         caller, sh = k.split("|", 1)
         row = [caller, sh, f"{calls:,}"]
         if has_apps:
@@ -660,7 +793,10 @@ def _render_allocs_report(corpus_name: str, data: dict, top_n: int) -> None:
     console.print(uc_tbl)
 
     # 3. Top unfolded declarations
-    ud_tbl = Table(title=f"Top {top_n} Unfolded Declarations (sorted by {metric_label})", box=box.SIMPLE_HEAVY)
+    ud_tbl = Table(
+        title=f"Top {top_n} Unfolded Declarations (sorted by {metric_label})",
+        box=box.SIMPLE_HEAVY,
+    )
     ud_tbl.add_column("Declaration", style="bold")
     ud_tbl.add_column("Shape", style="yellow")
     ud_tbl.add_column("Caller", style="dim")
@@ -668,7 +804,9 @@ def _render_allocs_report(corpus_name: str, data: dict, top_n: int) -> None:
     if has_apps:
         ud_tbl.add_column("cons_app", justify="right")
     ud_tbl.add_column("new_recs", justify="right")
-    for k, (calls, da, dr) in sorted(data["unfold_by_decl"].items(), key=lambda kv: -kv[1][sort_idx])[:top_n]:
+    for k, (calls, da, dr) in sorted(
+        data["unfold_by_decl"].items(), key=lambda kv: -kv[1][sort_idx]
+    )[:top_n]:
         nm, sh, caller = k.split("|", 2)
         row = [nm, sh, caller, f"{calls:,}"]
         if has_apps:
@@ -690,11 +828,13 @@ def _render_allocs_report(corpus_name: str, data: dict, top_n: int) -> None:
     t_il, f_il = il["true"], il["false"]
     cache_tbl.add_row(
         "_infer_leaf(check=True)",
-        f"{t_il[0]:,} calls, {t_il[2]:,} new_recs" + (f", {t_il[1]:,} cons_app" if has_apps else ""),
+        f"{t_il[0]:,} calls, {t_il[2]:,} new_recs"
+        + (f", {t_il[1]:,} cons_app" if has_apps else ""),
     )
     cache_tbl.add_row(
         "_infer_leaf(check=False)",
-        f"{f_il[0]:,} calls, {f_il[2]:,} new_recs" + (f", {f_il[1]:,} cons_app" if has_apps else ""),
+        f"{f_il[0]:,} calls, {f_il[2]:,} new_recs"
+        + (f", {f_il[1]:,} cons_app" if has_apps else ""),
     )
     ie_tot = c["inst_eq_hit"] + c["inst_eq_miss"]
     cache_tbl.add_row(
@@ -790,7 +930,12 @@ def _summarize_gc_stacks(
     cum = 0
     for caller, cnt in imm_counts.most_common(top_n):
         cum += cnt
-        imm_tbl.add_row(caller, f"{cnt:,}", f"{100.0 * cnt / total:5.1f}%", f"{100.0 * cum / total:5.1f}%")
+        imm_tbl.add_row(
+            caller,
+            f"{cnt:,}",
+            f"{100.0 * cnt / total:5.1f}%",
+            f"{100.0 * cum / total:5.1f}%",
+        )
     console.print()
     console.print(imm_tbl)
 
@@ -805,13 +950,23 @@ def _summarize_gc_stacks(
     cum = 0
     for caller, cnt in sem_counts.most_common(top_n):
         cum += cnt
-        sem_tbl.add_row(caller, f"{cnt:,}", f"{100.0 * cnt / total:5.1f}%", f"{100.0 * cum / total:5.1f}%")
+        sem_tbl.add_row(
+            caller,
+            f"{cnt:,}",
+            f"{100.0 * cnt / total:5.1f}%",
+            f"{100.0 * cum / total:5.1f}%",
+        )
     console.print(sem_tbl)
 
 
 def _run_gc_allocs_darwin(
-    binary: Path, corpus_name: str, corpus_path: Path, symbol: str,
-    depth: int, top_n: int, sites: bool,
+    binary: Path,
+    corpus_name: str,
+    corpus_path: Path,
+    symbol: str,
+    depth: int,
+    top_n: int,
+    sites: bool,
 ) -> None:
     if not shutil.which("lldb"):
         raise click.ClickException("`lldb` not found in PATH.")
@@ -820,7 +975,11 @@ def _run_gc_allocs_darwin(
     os.close(fd_cmd)
     try:
         jobs_prefix = " ".join(_single_thread_args(binary))
-        run_args = f"check {jobs_prefix} {corpus_path}" if jobs_prefix else f"check {corpus_path}"
+        run_args = (
+            f"check {jobs_prefix} {corpus_path}"
+            if jobs_prefix
+            else f"check {corpus_path}"
+        )
         # Use LLDB's built-in Python script callback to capture compact frames
         # without noisy full stop-info banners on every nursery refill.
         script = f"""settings set target.env-vars RPYLEAN_STACK_GROWN=1
@@ -847,12 +1006,13 @@ quit
             ["lldb", "--no-lldbinit", "--batch", "-s", cmd_file, str(binary)],
             capture_output=True,
             text=True,
+            check=False,
         )
         stacks: list[list[tuple[str, str]]] = []
         for line in r.stdout.splitlines():
             if not line.startswith("GCSTACK:"):
                 continue
-            raw_frames = line[len("GCSTACK:"):].split("|")
+            raw_frames = line[len("GCSTACK:") :].split("|")
             parsed: list[tuple[str, str]] = []
             for item in raw_frames:
                 if "+0x" in item:
@@ -882,45 +1042,79 @@ quit
 
 
 def _run_gc_allocs_linux(
-    binary: Path, corpus_name: str, corpus_path: Path, symbol: str,
-    depth: int, top_n: int, sites: bool,
+    binary: Path,
+    corpus_name: str,
+    corpus_path: Path,
+    symbol: str,
+    depth: int,
+    top_n: int,
+    sites: bool,
 ) -> None:
     for tool in ("gdb", "perf", "setarch"):
         if not shutil.which(tool):
-            raise click.ClickException(f"`{tool}` not found in PATH (required on Linux).")
+            raise click.ClickException(
+                f"`{tool}` not found in PATH (required on Linux)."
+            )
     # Resolve runtime address with ASLR disabled via GDB.
     g = subprocess.run(
         [
-            "gdb", "-nx", "-q", "-batch", str(binary),
-            "-ex", "set debuginfod enabled off",
-            "-ex", "set disable-randomization on",
-            "-ex", "starti",
-            "-ex", f"python assert gdb.selected_inferior().pid; print('ENTRY=%#x' % int(gdb.parse_and_eval('&{symbol}')))",
+            "gdb",
+            "-nx",
+            "-q",
+            "-batch",
+            str(binary),
+            "-ex",
+            "set debuginfod enabled off",
+            "-ex",
+            "set disable-randomization on",
+            "-ex",
+            "starti",
+            "-ex",
+            f"python assert gdb.selected_inferior().pid; print('ENTRY=%#x' % int(gdb.parse_and_eval('&{symbol}')))",
         ],
         capture_output=True,
         text=True,
+        check=False,
     )
-    m = re.search(r"^ENTRY=(0x[0-9a-fA-F]+)$", g.stdout, re.M)
+    m = re.search(r"^ENTRY=(0x[0-9a-fA-F]+)$", g.stdout, re.MULTILINE)
     if not m:
-        raise click.ClickException(f"Could not resolve `{symbol}` in GDB:\n{(g.stderr or g.stdout)[-600:]}")
+        raise click.ClickException(
+            f"Could not resolve `{symbol}` in GDB:\n{(g.stderr or g.stdout)[-600:]}"
+        )
     addr = m.group(1)
 
-    fd_p, perf_file = tempfile.mkstemp(prefix=f"rpylean-perf-gc-{corpus_name}-", suffix=".data")
+    fd_p, perf_file = tempfile.mkstemp(
+        prefix=f"rpylean-perf-gc-{corpus_name}-", suffix=".data"
+    )
     os.close(fd_p)
     try:
         env = dict(os.environ)
         env["RPYLEAN_STACK_GROWN"] = "1"
         rec = subprocess.run(
             [
-                "setarch", platform.machine(), "-R",
-                "perf", "record", "-o", perf_file,
-                "-e", f"mem:{addr}:x", "-c", "1",
-                "--call-graph", "dwarf,16384", "--",
-                str(binary), "check", *_single_thread_args(binary), str(corpus_path),
+                "setarch",
+                platform.machine(),
+                "-R",
+                "perf",
+                "record",
+                "-o",
+                perf_file,
+                "-e",
+                f"mem:{addr}:x",
+                "-c",
+                "1",
+                "--call-graph",
+                "dwarf,16384",
+                "--",
+                str(binary),
+                "check",
+                *_single_thread_args(binary),
+                str(corpus_path),
             ],
             capture_output=True,
             text=True,
             env=env,
+            check=False,
         )
         if rec.returncode != 0:
             raise click.ClickException(f"perf record failed:\n{rec.stderr[-600:]}")
@@ -928,6 +1122,7 @@ def _run_gc_allocs_linux(
             ["perf", "script", "-i", perf_file, "-F", "period,event,ip,sym,symoff"],
             capture_output=True,
             text=True,
+            check=False,
         )
         stacks: list[list[tuple[str, str]]] = []
         for block in scr.stdout.split("\n\n"):
@@ -962,18 +1157,20 @@ DEFAULT_JIT_CORPORA = (
     "perf/magma-list-deep-n36",
 )
 
-_RE_TIME = re.compile(r"^\s*([\d.]+)\s+real\s+([\d.]+)\s+user\s+([\d.]+)\s+sys", re.M)
-_RE_INST = re.compile(r"^\s*(\d+)\s+instructions retired", re.M)
-_RE_CYC = re.compile(r"^\s*(\d+)\s+cycles elapsed", re.M)
-_RE_ICX = re.compile(r"^\s*(\d+)\s+involuntary context switches", re.M)
-_RE_JIT_TRACING = re.compile(r"^Tracing:\s+\d+\s+([\d.]+)", re.M)
-_RE_JIT_BACKEND = re.compile(r"^Backend:\s+\d+\s+([\d.]+)", re.M)
-_RE_JIT_LOOPS = re.compile(r"^Total # of loops:\s*(\d+)", re.M)
-_RE_JIT_BRIDGES = re.compile(r"^Total # of bridges:\s*(\d+)", re.M)
-_RE_JIT_ABORT = re.compile(r"^abort:[^:]+:\s*(\d+)", re.M)
-_RE_JIT_OPT_OPS = re.compile(r"^opt ops:\s*(\d+)", re.M)
-_RE_JIT_NVIRT = re.compile(r"^nvirtuals:\s*(\d+)", re.M)
-_RE_JIT_GUARDS = re.compile(r"^opt guards:\s*(\d+)", re.M)
+_RE_TIME = re.compile(
+    r"^\s*([\d.]+)\s+real\s+([\d.]+)\s+user\s+([\d.]+)\s+sys", re.MULTILINE
+)
+_RE_INST = re.compile(r"^\s*(\d+)\s+instructions retired", re.MULTILINE)
+_RE_CYC = re.compile(r"^\s*(\d+)\s+cycles elapsed", re.MULTILINE)
+_RE_ICX = re.compile(r"^\s*(\d+)\s+involuntary context switches", re.MULTILINE)
+_RE_JIT_TRACING = re.compile(r"^Tracing:\s+\d+\s+([\d.]+)", re.MULTILINE)
+_RE_JIT_BACKEND = re.compile(r"^Backend:\s+\d+\s+([\d.]+)", re.MULTILINE)
+_RE_JIT_LOOPS = re.compile(r"^Total # of loops:\s*(\d+)", re.MULTILINE)
+_RE_JIT_BRIDGES = re.compile(r"^Total # of bridges:\s*(\d+)", re.MULTILINE)
+_RE_JIT_ABORT = re.compile(r"^abort:[^:]+:\s*(\d+)", re.MULTILINE)
+_RE_JIT_OPT_OPS = re.compile(r"^opt ops:\s*(\d+)", re.MULTILINE)
+_RE_JIT_NVIRT = re.compile(r"^nvirtuals:\s*(\d+)", re.MULTILINE)
+_RE_JIT_GUARDS = re.compile(r"^opt guards:\s*(\d+)", re.MULTILINE)
 
 
 def _grow_stack_preexec() -> None:
@@ -982,7 +1179,7 @@ def _grow_stack_preexec() -> None:
         target = hard if hard != resource.RLIM_INFINITY else 1024 * 1024 * 1024
         if target > soft:
             resource.setrlimit(resource.RLIMIT_STACK, (target, hard))
-    except (ValueError, OSError):
+    except ValueError, OSError:
         pass
 
 
@@ -1001,7 +1198,13 @@ def _measure_jit_run(
         os.close(fd)
         env["PYPYLOG"] = f"{pypylog_prefix}:{log_path}"
     try:
-        cmd = [str(binary), *jit_args, "check", *_single_thread_args(binary), str(corpus_path)]
+        cmd = [
+            str(binary),
+            *jit_args,
+            "check",
+            *_single_thread_args(binary),
+            str(corpus_path),
+        ]
         if platform.system() == "Darwin":
             r = subprocess.run(
                 ["/usr/bin/time", "-l", *cmd],
@@ -1009,9 +1212,12 @@ def _measure_jit_run(
                 text=True,
                 env=env,
                 preexec_fn=preexec,
+                check=False,
             )
             if r.returncode != 0:
-                raise click.ClickException(f"{binary.name} failed on {corpus_path.name} (rc={r.returncode})")
+                raise click.ClickException(
+                    f"{binary.name} failed on {corpus_path.name} (rc={r.returncode})"
+                )
             err = r.stderr
             m_t = _RE_TIME.search(err)
             real_s = float(m_t.group(1)) if m_t else 0.0
@@ -1023,13 +1229,27 @@ def _measure_jit_run(
             icx = int(m_x.group(1)) if m_x else None
         else:
             import time
+
             t0 = time.perf_counter()
-            r = subprocess.run(cmd, capture_output=True, text=True, env=env, preexec_fn=preexec)
+            r = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                env=env,
+                preexec_fn=preexec,
+                check=False,
+            )
             real_s = time.perf_counter() - t0
             if r.returncode != 0:
-                raise click.ClickException(f"{binary.name} failed on {corpus_path.name} (rc={r.returncode})")
+                raise click.ClickException(
+                    f"{binary.name} failed on {corpus_path.name} (rc={r.returncode})"
+                )
             inst = cyc = icx = None
-        log_txt = Path(log_path).read_text(errors="replace") if log_path and os.path.exists(log_path) else ""
+        log_txt = (
+            Path(log_path).read_text(errors="replace")
+            if log_path and os.path.exists(log_path)
+            else ""
+        )
         return real_s, inst, cyc, icx, log_txt
     finally:
         if log_path and os.path.exists(log_path):
@@ -1144,7 +1364,7 @@ def _summarize_jit_traces(corpus_name: str, log_txt: str, top_n: int) -> None:
             if not first_dmp:
                 first_dmp = lbl
             last_dmp = lbl
-            if lbl.startswith("def:") or lbl.startswith("rec:"):
+            if lbl.startswith(("def:", "rec:")):
                 if not first_named:
                     first_named = lbl
                 last_named = lbl
@@ -1159,7 +1379,13 @@ def _summarize_jit_traces(corpus_name: str, log_txt: str, top_n: int) -> None:
             cm = _RE_CONST_CLASS.search(s_op)
             if cm:
                 detail = f"({cm.group(1)})"
-            elif op in ("guard_value", "guard_nonnull", "guard_isnull", "guard_true", "guard_false"):
+            elif op in (
+                "guard_value",
+                "guard_nonnull",
+                "guard_isnull",
+                "guard_true",
+                "guard_false",
+            ):
                 fm = _RE_FIELD_NAME.search(last_op)
                 if fm:
                     detail = f"({_short_field(fm.group(1))})"
@@ -1176,20 +1402,35 @@ def _summarize_jit_traces(corpus_name: str, log_txt: str, top_n: int) -> None:
         title=f"JIT Trace Anatomy — {corpus_name} ({n_loops} loops, {n_bridges} bridges)",
         box=box.SIMPLE_HEAVY,
     )
-    tbl.add_column("First Named def:/rec: (or merge point)", style="cyan", overflow="fold")
+    tbl.add_column(
+        "First Named def:/rec: (or merge point)", style="cyan", overflow="fold"
+    )
     tbl.add_column("Loops", justify="right")
     tbl.add_column("Bridges", justify="right")
     tbl.add_column("Total Ops", justify="right")
     tbl.add_column("Max Ops", justify="right")
     all_keys = set(loop_dmps) | set(bridge_dmps)
-    ranked = sorted(all_keys, key=lambda k: (total_ops[k], bridge_dmps[k], loop_dmps[k]), reverse=True)
+    ranked = sorted(
+        all_keys,
+        key=lambda k: (total_ops[k], bridge_dmps[k], loop_dmps[k]),
+        reverse=True,
+    )
     for k in ranked[:top_n]:
-        tbl.add_row(k, str(loop_dmps[k]), str(bridge_dmps[k]), f"{total_ops[k]:,}", f"{max_ops[k]:,}")
+        tbl.add_row(
+            k,
+            str(loop_dmps[k]),
+            str(bridge_dmps[k]),
+            f"{total_ops[k]:,}",
+            f"{max_ops[k]:,}",
+        )
     console.print()
     console.print(tbl)
 
     if bridge_triggers:
-        gtbl = Table(title=f"Top Bridge Triggers (Failing Guards) — {corpus_name}", box=box.SIMPLE_HEAVY)
+        gtbl = Table(
+            title=f"Top Bridge Triggers (Failing Guards) — {corpus_name}",
+            box=box.SIMPLE_HEAVY,
+        )
         gtbl.add_column("Failing Guard", style="cyan", overflow="fold")
         gtbl.add_column("Context (nearest def:/rec:)", style="yellow", overflow="fold")
         gtbl.add_column("Bridges", justify="right")
@@ -1200,6 +1441,7 @@ def _summarize_jit_traces(corpus_name: str, log_txt: str, top_n: int) -> None:
 
 
 # ---- CLI ------------------------------------------------------------------
+
 
 @click.group(context_settings={"help_option_names": ["-h", "--help"]})
 def cli() -> None:
@@ -1214,9 +1456,23 @@ def cli() -> None:
     default=None,
     help="Path to rpylean-c binary (default: ./rpylean-c).",
 )
-@click.option("--tests-dir", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
-@click.option("--top", default=25, show_default=True, help="Number of top self-time functions to show.")
-@click.option("--interval-ms", default=1, show_default=True, help="Sampling interval in milliseconds.")
+@click.option(
+    "--tests-dir",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=None,
+)
+@click.option(
+    "--top",
+    default=25,
+    show_default=True,
+    help="Number of top self-time functions to show.",
+)
+@click.option(
+    "--interval-ms",
+    default=1,
+    show_default=True,
+    help="Sampling interval in milliseconds.",
+)
 def native(
     corpora: tuple[str, ...],
     binary: Path | None,
@@ -1227,7 +1483,9 @@ def native(
     """Profile translated rpylean-c via macOS `sample` and summarize hotspots."""
     bin_path = (binary or (repo_root() / "rpylean-c")).resolve()
     if not bin_path.is_file():
-        raise click.ClickException(f"Binary not found: {bin_path} (run `just translate --batch`).")
+        raise click.ClickException(
+            f"Binary not found: {bin_path} (run `just translate --batch`)."
+        )
     tdir = find_tests_dir(tests_dir)
     for spec in corpora:
         name, path = resolve_corpus(spec, tdir)
@@ -1236,17 +1494,34 @@ def native(
 
 @cli.command()
 @click.argument("corpus")
-@click.option("--start", default=0, show_default=True, help="First declaration index to check.")
-@click.option("--end", default=5000, show_default=True, help="End declaration index (0 = end of file).")
+@click.option(
+    "--start", default=0, show_default=True, help="First declaration index to check."
+)
+@click.option(
+    "--end",
+    default=5000,
+    show_default=True,
+    help="End declaration index (0 = end of file).",
+)
 @click.option(
     "--count-cons-app",
     is_flag=True,
     help="Also hook every ExprArena.cons_app call (more detail, ~5x slower).",
 )
 @click.option("--top", default=20, show_default=True, help="Rows per table.")
-@click.option("--tests-dir", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
-@click.option("--pypy-repo", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
-@click.option("--json-out", type=click.Path(dir_okay=False, path_type=Path), default=None)
+@click.option(
+    "--tests-dir",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=None,
+)
+@click.option(
+    "--pypy-repo",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=None,
+)
+@click.option(
+    "--json-out", type=click.Path(dir_okay=False, path_type=Path), default=None
+)
 def allocs(
     corpus: str,
     start: int,
@@ -1263,7 +1538,9 @@ def allocs(
         raise click.ClickException("`pypy` not found in PATH.")
     pypy_dir = find_pypy_repo(pypy_repo)
     if pypy_dir is None:
-        raise click.ClickException("PyPy/RPython source tree not found (pass --pypy-repo or set PYPY_REPO).")
+        raise click.ClickException(
+            "PyPy/RPython source tree not found (pass --pypy-repo or set PYPY_REPO)."
+        )
     tdir = find_tests_dir(tests_dir)
     name, path = resolve_corpus(corpus, tdir)
 
@@ -1275,14 +1552,19 @@ def allocs(
         Path(drv_file).write_text(_PYPY_ALLOCS_DRIVER)
         r = subprocess.run(
             [
-                pypy_bin, drv_file,
-                str(pypy_dir), str(repo_root()), str(path),
-                str(start), str(end),
+                pypy_bin,
+                drv_file,
+                str(pypy_dir),
+                str(repo_root()),
+                str(path),
+                str(start),
+                str(end),
                 "1" if count_cons_app else "0",
                 out_file,
             ],
             capture_output=True,
             text=True,
+            check=False,
         )
         if r.returncode != 0:
             raise click.ClickException(
@@ -1313,10 +1595,23 @@ def allocs(
     show_default=True,
     help="Collector nursery slow-path symbol to break on.",
 )
-@click.option("--depth", default=24, show_default=True, help="Stack frames to capture per nursery refill.")
+@click.option(
+    "--depth",
+    default=24,
+    show_default=True,
+    help="Stack frames to capture per nursery refill.",
+)
 @click.option("--top", default=20, show_default=True, help="Rows per table.")
-@click.option("--sites", is_flag=True, help="Keep caller+offset granularity instead of grouping by function.")
-@click.option("--tests-dir", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
+@click.option(
+    "--sites",
+    is_flag=True,
+    help="Keep caller+offset granularity instead of grouping by function.",
+)
+@click.option(
+    "--tests-dir",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=None,
+)
 def gc_allocs(
     corpora: tuple[str, ...],
     binary: Path | None,
@@ -1329,7 +1624,9 @@ def gc_allocs(
     """Attribute translated RPython GC nursery allocations via slow-path breakpoints."""
     bin_path = (binary or (repo_root() / "rpylean-c")).resolve()
     if not bin_path.is_file():
-        raise click.ClickException(f"Binary not found: {bin_path} (run `just translate --batch`).")
+        raise click.ClickException(
+            f"Binary not found: {bin_path} (run `just translate --batch`)."
+        )
     tdir = find_tests_dir(tests_dir)
     sysname = platform.system()
     for spec in corpora:
@@ -1360,8 +1657,14 @@ def gc_allocs(
     is_flag=True,
     help="Also inspect `PYPYLOG=jit-log-opt:` to rank bridge-spawning loops and guard ops.",
 )
-@click.option("--top", default=15, show_default=True, help="Rows per trace anatomy table.")
-@click.option("--tests-dir", type=click.Path(exists=True, file_okay=False, path_type=Path), default=None)
+@click.option(
+    "--top", default=15, show_default=True, help="Rows per trace anatomy table."
+)
+@click.option(
+    "--tests-dir",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default=None,
+)
 def jit_cmd(
     corpora: tuple[str, ...],
     binary: Path | None,
@@ -1373,12 +1676,16 @@ def jit_cmd(
     """Measure RPython JIT impact (`--jit off` vs `JIT on`) and trace/bridge counts."""
     bin_path = (binary or (repo_root() / "rpylean-c")).resolve()
     if not bin_path.is_file():
-        raise click.ClickException(f"Binary not found: {bin_path} (run `just translate --batch`).")
+        raise click.ClickException(
+            f"Binary not found: {bin_path} (run `just translate --batch`)."
+        )
     tdir = find_tests_dir(tests_dir)
     specs = corpora if corpora else DEFAULT_JIT_CORPORA
     resolved = [resolve_corpus(spec, tdir) for spec in specs]
     on_args: tuple[str, ...] = ("--jit", jit_opts) if jit_opts else ()
-    title = f"JIT Impact — {bin_path.name}" + (f" (--jit {jit_opts})" if jit_opts else " (default JIT)")
+    title = f"JIT Impact — {bin_path.name}" + (
+        f" (--jit {jit_opts})" if jit_opts else " (default JIT)"
+    )
 
     tbl = Table(title=title, box=box.SIMPLE_HEAVY)
     tbl.add_column("Corpus", style="bold", no_wrap=True)
@@ -1395,9 +1702,13 @@ def jit_cmd(
 
     trace_logs: list[tuple[str, str]] = []
     for name, path in resolved:
-        r_off, i_off, c_off, x_off, _ = _measure_jit_run(bin_path, path, ("--jit", "off"), None)
+        r_off, i_off, c_off, x_off, _ = _measure_jit_run(
+            bin_path, path, ("--jit", "off"), None
+        )
         log_prefix = "jit-summary,jit-log-opt" if traces else "jit-summary"
-        r_on, i_on, c_on, x_on, log_txt = _measure_jit_run(bin_path, path, on_args, log_prefix)
+        r_on, i_on, c_on, x_on, log_txt = _measure_jit_run(
+            bin_path, path, on_args, log_prefix
+        )
         jm = _parse_jit_metrics(log_txt)
         if traces and (jm["loops"] or jm["bridges"]):
             trace_logs.append((name, log_txt))
@@ -1413,7 +1724,7 @@ def jit_cmd(
                 return f"[red]{txt}[/red]"
             return f"[dim]{txt}[/dim]"
 
-        compile_ms = int(round((float(jm["tracing_s"]) + float(jm["backend_s"])) * 1000))
+        compile_ms = round((float(jm["tracing_s"]) + float(jm["backend_s"])) * 1000)
         tbl.add_row(
             name,
             f"{i_off / 1e9:6.2f}G" if i_off is not None else "n/a",

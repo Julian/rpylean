@@ -1,0 +1,4 @@
+target-version = "py314"
+
+[lint.isort]
+from-first = true

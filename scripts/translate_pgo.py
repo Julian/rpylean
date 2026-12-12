@@ -6,8 +6,7 @@ instrumented binary, profiles it on representative lean4export workloads
 (both ``-j 1`` and ``-j auto``), and recompiles with PGO + ThinLTO.
 """
 
-from __future__ import annotations
-
+from pathlib import Path
 import argparse
 import os
 import platform
@@ -15,7 +14,6 @@ import re
 import shutil
 import subprocess
 import sys
-from pathlib import Path
 
 
 def repo_root() -> Path:
@@ -61,7 +59,7 @@ def parse_makefile_var(makefile_text: str, name: str) -> str:
     prefix = f"{name} ="
     for i, line in enumerate(lines):
         if line.startswith(prefix):
-            parts = [line[len(prefix):].strip()]
+            parts = [line[len(prefix) :].strip()]
             while parts[-1].endswith("\\") and i + 1 < len(lines):
                 parts[-1] = parts[-1][:-1].strip()
                 i += 1
@@ -73,7 +71,9 @@ def parse_makefile_var(makefile_text: str, name: str) -> str:
 def detect_compiler(cc: str) -> str:
     try:
         out = subprocess.check_output(
-            [cc, "--version"], stderr=subprocess.STDOUT, text=True,
+            [cc, "--version"],
+            stderr=subprocess.STDOUT,
+            text=True,
         )
     except OSError:
         return "unknown"
@@ -85,10 +85,15 @@ def detect_compiler(cc: str) -> str:
 
 
 def find_llvm_profdata() -> list[str]:
-    if platform.system() == "Darwin":
-        if shutil.which("xcrun"):
-            return ["xcrun", "llvm-profdata"]
-    for cand in ("llvm-profdata", "llvm-profdata-21", "llvm-profdata-20", "llvm-profdata-19", "llvm-profdata-18"):
+    if platform.system() == "Darwin" and shutil.which("xcrun"):
+        return ["xcrun", "llvm-profdata"]
+    for cand in (
+        "llvm-profdata",
+        "llvm-profdata-21",
+        "llvm-profdata-20",
+        "llvm-profdata-19",
+        "llvm-profdata-18",
+    ):
         if shutil.which(cand):
             return [cand]
     raise SystemExit("error: llvm-profdata not found (required for Clang PGO)")
@@ -130,7 +135,9 @@ def run_rpython_source(
     if rc != 0:
         raise SystemExit(f"error: rpython --source exited with code {rc}")
     if source_dir is None or not (source_dir / "Makefile").is_file():
-        raise SystemExit("error: could not locate generated Makefile from rpython output")
+        raise SystemExit(
+            "error: could not locate generated Makefile from rpython output"
+        )
     return source_dir
 
 
@@ -183,7 +190,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", default=str(repo_root() / "rpylean-c"))
     parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 4)
     parser.add_argument("--no-lto", action="store_true", help="Disable LTO")
-    parser.add_argument("--no-native", action="store_true", help="Disable -mcpu=native / -march=native")
+    parser.add_argument(
+        "--no-native", action="store_true", help="Disable -mcpu=native / -march=native"
+    )
     parser.add_argument(
         "--source-dir",
         type=Path,
@@ -200,7 +209,9 @@ def main(argv: list[str] | None = None) -> int:
     args, rpython_extra = parser.parse_known_args(argv)
 
     output = Path(args.output).resolve()
-    corpora = [p.resolve() for p in args.train] if args.train else default_training_corpora()
+    corpora = (
+        [p.resolve() for p in args.train] if args.train else default_training_corpora()
+    )
     if not corpora:
         raise SystemExit(
             "error: no training .ndjson corpora found; pass --train PATH or set LEAN_KERNEL_ARENA"
@@ -218,7 +229,9 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit("error: --pypy-checkout or PYPY_CHECKOUT is required")
         rpython = Path(args.pypy_checkout) / "rpython" / "bin" / "rpython"
         target = repo_root() / "targetrpylean.py"
-        build_dir = run_rpython_source(args.pypy, rpython, target, output, rpython_extra)
+        build_dir = run_rpython_source(
+            args.pypy, rpython, target, output, rpython_extra
+        )
 
     makefile_text = (build_dir / "Makefile").read_text()
     cc = parse_makefile_var(makefile_text, "CC") or "cc"
@@ -246,8 +259,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if compiler == "clang":
         profdata = build_dir / "rpylean.profdata"
-        gen_cflags = " ".join(f for f in (base_cflags, lto_flags, arch_flags, "-fprofile-instr-generate") if f)
-        gen_ldflags = " ".join(f for f in (base_ldflags, lto_flags, "-fprofile-instr-generate") if f)
+        gen_cflags = " ".join(
+            f
+            for f in (base_cflags, lto_flags, arch_flags, "-fprofile-instr-generate")
+            if f
+        )
+        gen_ldflags = " ".join(
+            f for f in (base_ldflags, lto_flags, "-fprofile-instr-generate") if f
+        )
         run_make(build_dir, args.jobs, gen_cflags, gen_ldflags)
 
         train_env = os.environ.copy()
@@ -257,8 +276,15 @@ def main(argv: list[str] | None = None) -> int:
         profraws = sorted(build_dir.glob("train_*.profraw"))
         if not profraws:
             raise SystemExit("error: no .profraw files produced during PGO training")
-        merge_cmd = [*find_llvm_profdata(), "merge", f"-output={profdata}", *(str(p) for p in profraws)]
-        print(f"[pgo] merging {len(profraws)} profile files", file=sys.stderr, flush=True)
+        merge_cmd = [
+            *find_llvm_profdata(),
+            "merge",
+            f"-output={profdata}",
+            *(str(p) for p in profraws),
+        ]
+        print(
+            f"[pgo] merging {len(profraws)} profile files", file=sys.stderr, flush=True
+        )
         subprocess.run(merge_cmd, check=True)
 
         for p in build_dir.glob("*.o"):
@@ -266,14 +292,16 @@ def main(argv: list[str] | None = None) -> int:
         exe.unlink(missing_ok=True)
 
         use_cflags = " ".join(
-            f for f in (
+            f
+            for f in (
                 base_cflags,
                 lto_flags,
                 arch_flags,
                 f"-fprofile-instr-use={profdata}",
                 "-Wno-profile-instr-out-of-date",
                 "-Wno-profile-instr-unprofiled",
-            ) if f
+            )
+            if f
         )
         use_ldflags = " ".join(
             f for f in (base_ldflags, lto_flags, f"-fprofile-instr-use={profdata}") if f
@@ -283,8 +311,19 @@ def main(argv: list[str] | None = None) -> int:
         profdir = build_dir / "pgo_data"
         shutil.rmtree(profdir, ignore_errors=True)
         profdir.mkdir(exist_ok=True)
-        gen_cflags = " ".join(f for f in (base_cflags, lto_flags, arch_flags, f"-fprofile-generate={profdir}") if f)
-        gen_ldflags = " ".join(f for f in (base_ldflags, lto_flags, f"-fprofile-generate={profdir}") if f)
+        gen_cflags = " ".join(
+            f
+            for f in (
+                base_cflags,
+                lto_flags,
+                arch_flags,
+                f"-fprofile-generate={profdir}",
+            )
+            if f
+        )
+        gen_ldflags = " ".join(
+            f for f in (base_ldflags, lto_flags, f"-fprofile-generate={profdir}") if f
+        )
         run_make(build_dir, args.jobs, gen_cflags, gen_ldflags)
 
         run_training(exe, corpora, os.environ.copy())
@@ -294,7 +333,15 @@ def main(argv: list[str] | None = None) -> int:
         exe.unlink(missing_ok=True)
 
         use_cflags = " ".join(
-            f for f in (base_cflags, lto_flags, arch_flags, f"-fprofile-use={profdir}", "-fprofile-correction") if f
+            f
+            for f in (
+                base_cflags,
+                lto_flags,
+                arch_flags,
+                f"-fprofile-use={profdir}",
+                "-fprofile-correction",
+            )
+            if f
         )
         use_ldflags = " ".join(
             f for f in (base_ldflags, lto_flags, f"-fprofile-use={profdir}") if f
