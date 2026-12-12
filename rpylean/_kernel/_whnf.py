@@ -447,7 +447,7 @@ class _WhnfMixin(object):
         tag = _s32(nodes[cbase]) & DAG_TAG_MASK
         if tag == DAG_BVAR:
             bid = _s32(nodes[cbase + 1])
-            if 0 <= bid < m and m < (1 << 28):
+            if 0 <= bid < m < (1 << 28):
                 return _DB_BVAR_TAG | (m << 32) | bid
         elif tag == DAG_PROJ and m < 256:
             inner_id = _s32(nodes[cbase + 1])

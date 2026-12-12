@@ -123,9 +123,7 @@ class BaseRunner(DeclarationHook):
     def should_skip(self, decl):
         if self.filter_match is not None and self.filter_match not in decl.name.str():
             return True
-        if self.filter_names is not None and decl.name not in self.filter_names:
-            return True
-        return False
+        return self.filter_names is not None and decl.name not in self.filter_names
 
     def clear_filters(self):
         """Disable active declaration filters (e.g. for dependency sweeps)."""

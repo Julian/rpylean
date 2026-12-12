@@ -348,8 +348,7 @@ class _Block(object):
             member = self.members[qhead]
             declared = qhead < self.num_declared
             seen_ctors = name_dict()
-            ctor_idx = 0
-            for ctor_name in member.kind.ctor_names:
+            for ctor_idx, ctor_name in enumerate(member.kind.ctor_names):
                 if declared:
                     if ctor_name in seen_ctors:
                         raise self.fail(
@@ -402,7 +401,6 @@ class _Block(object):
                             self.env.declarations,
                             _decl_type(ctor_decl, self.env.dag),
                         )
-                ctor_idx += 1
                 ctor_decl_type_h = _decl_type_id(
                     checker, ctor_decl, None if declared else member.levels,
                 )

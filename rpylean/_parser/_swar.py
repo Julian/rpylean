@@ -12,23 +12,16 @@ from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean._objects import _dag
-from rpylean._parser._compact import (  # noqa: F401
-    _match_def_hint,
-    _match_def_safety,
-    _parse_compact_ie_leaf,
-    _parse_compact_il,
-    _parse_compact_in,
-    _scan_plain_str,
+from rpylean._parser._compact import (
     _try_parse_compact_rare,
     _try_prescan_compact_rare,
 )
 from rpylean._parser._refcount import (
     _raise_bad_index,
 )
-from rpylean._parser._swar_dag import (  # noqa: F401
+from rpylean._parser._swar_dag import (
     _pdag_write_node,
     _prescan_dag_chunk_tail_raw,
-    _prescan_dag_in_raw,
     _prescan_dag_non_app_raw,
     _prescan_record2,
 )
@@ -353,7 +346,7 @@ def _prescan_non_app_raw(line, pos, end, target):
         if is_binder != 0:
             bcode, q = _match_binfo_at(line, q, end)
             if bcode >= 0:
-                body_eidx, name_idx, type_eidx, q = (
+                body_eidx, _name_idx, type_eidx, q = (
                     _match_binder_fields_prescan_swar(line, q, end)
                 )
                 if q >= 0:

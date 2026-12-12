@@ -49,6 +49,7 @@ from rpylean._parser._swar_ops import (
     _match_close_ie_eol_swar,
     _read_uint,
     _read_uint_swar,
+    _scan_plain_str,
 )
 from rpylean._rlib.rraw import (
     load_u8 as _load_u8,
@@ -72,18 +73,6 @@ def _prescan_record2(target, rc_data, rc_len, rc_cap, eidx, a, b):
     target.length = rc_len
     target._record2_slow(eidx, a, b)
     return target.data, target.length, target.cap
-
-
-def _scan_plain_str(line, start, end):
-    p = start
-    while p < end:
-        c = _load_u8(line, p)
-        if c == 34:
-            return p
-        if c == 92 or c < 0x20:
-            return -1
-        p += 1
-    return -1
 
 
 def _pdag_write_node(nodes, nodes_cap, eidx, w0, w1, w2):
@@ -285,7 +274,7 @@ def _prescan_dag_non_app_raw(line, pos, end, target, try_rare):
         if is_binder != 0:
             bcode, q = _match_binfo_at(line, q, end)
             if bcode >= 0:
-                body_eidx, name_idx, type_eidx, q = (
+                body_eidx, _name_idx, type_eidx, q = (
                     _match_binder_fields_prescan_swar(line, q, end)
                 )
                 if q >= 0:

@@ -28,8 +28,10 @@ _eci = ExternalCompilationInfo(
         "sys/resource.h", "unistd.h", "stdlib.h", "limits.h", "stdint.h",
     ],
     post_include_bits=[
-        "RPY_EXTERN long rlib_grow_stack("
-        "long wanted, const char *env_var, char **argv);",
+        (
+            "RPY_EXTERN long rlib_grow_stack("
+            "long wanted, const char *env_var, char **argv);"
+        ),
     ],
     separate_module_sources=["""
 #include <sys/resource.h>

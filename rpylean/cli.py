@@ -213,14 +213,18 @@ CHECK_OPTIONS = [
     ),
     (
         "max-wall-time-per-decl",
-        "maximum wall-clock seconds per declaration before giving up "
-        "(suffixes: s/ms/m, default seconds; sampled every 1024 def_eq calls)",
+        (
+            "maximum wall-clock seconds per declaration before giving up "
+            "(suffixes: s/ms/m, default seconds; sampled every 1024 def_eq calls)"
+        ),
     ),
     (
         "max-memory-per-decl",
-        "give up on the declaration being checked when the process' "
-        "live heap exceeds this size (suffixes: K/M/G, default bytes; "
-        "sampled with the wall-time check)",
+        (
+            "give up on the declaration being checked when the process' "
+            "live heap exceeds this size (suffixes: K/M/G, default bytes; "
+            "sampled with the wall-time check)"
+        ),
     ),
     (
         "print",
@@ -231,14 +235,18 @@ CHECK_OPTIONS = [
     ),
     (
         "slower-than",
-        "print each declaration that exceeded this wall-clock duration "
-        "to check (suffixes: s/ms/m, default seconds)",
+        (
+            "print each declaration that exceeded this wall-clock duration "
+            "to check (suffixes: s/ms/m, default seconds)"
+        ),
     ),
     (
         "break-at",
-        "drop into pdb before checking each declaration whose name "
-        "contains this substring; requires running rpylean "
-        "untranslated (`pypy -m rpylean check ...`)",
+        (
+            "drop into pdb before checking each declaration whose name "
+            "contains this substring; requires running rpylean "
+            "untranslated (`pypy -m rpylean check ...`)"
+        ),
     ),
     COLOR,
     WIDTH,
@@ -252,8 +260,10 @@ CHECK_FLAGS = [
     ),
     (
         "stats",
-        "collect reduction counts (def_eq, whnf, iota, beta, delta, "
-        "native nat) and print a summary after the check",
+        (
+            "collect reduction counts (def_eq, whnf, iota, beta, delta, "
+            "native nat) and print a summary after the check"
+        ),
         "",
         "yes",
     ),
@@ -269,8 +279,10 @@ def _setup_writers(args, stdout, stderr):
 
 JOBS = (
     "jobs",
-    "number of parallel worker processes (positive integer, or 'auto'; "
-    "default: auto)",
+    (
+        "number of parallel worker processes (positive integer, or 'auto'; "
+        "default: auto)"
+    ),
 )
 CHECK_SHORT_OPTIONS = [
     ("j", "jobs"),
@@ -420,8 +432,10 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
     flags=[
         (
             "export",
-            "emit lean4export-format NDJSON (with transitive "
-            "dependencies) instead of pretty-printing",
+            (
+                "emit lean4export-format NDJSON (with transitive "
+                "dependencies) instead of pretty-printing"
+            ),
             "",
             "yes",
         ),
@@ -538,8 +552,10 @@ FFI_SHORT_OPTIONS = [
 FFI_CHECK_FLAGS = CHECK_FLAGS + FFI_SHARED_FLAGS + [
     (
         "check-deps",
-        "also type-check imported declarations transitively referenced by "
-        "checked declarations",
+        (
+            "also type-check imported declarations transitively referenced by "
+            "checked declarations"
+        ),
         "",
         "yes",
     ),
@@ -751,8 +767,10 @@ def ffi_repl(self, args, stdin, stdout, stderr):
     options=[
         (
             "filter",
-            "only emit the given declaration(s) (plus their transitive "
-            "dependencies), separated by commas",
+            (
+                "only emit the given declaration(s) (plus their transitive "
+                "dependencies), separated by commas"
+            ),
         ),
     ],
     flags=FFI_SHARED_FLAGS,

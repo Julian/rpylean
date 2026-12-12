@@ -26,13 +26,10 @@ from rpylean._objects import _dag
 from rpylean import objects
 from rpylean._parser._general import (  # noqa: F401
     EXPORT_VERSION,
-    _parse_metadata_version,
-    parse_cursor,
     parse_cursor_general,
     validate_export_metadata,
 )
 from rpylean._parser._parallel import (  # noqa: F401
-    ParallelDagPreparse,
     prescan_refcounts,
     try_prescan_dag,
     try_prescan_refcounts,

@@ -88,6 +88,7 @@ from rpylean._parser._swar_ops import (
     _match_type_value_eol,
     _read_level_names,
     _read_uint,
+    _scan_plain_str,
     _skip_optional_all,
     _skip_uint,
     _skip_uint_array,
@@ -99,21 +100,6 @@ from rpylean._rlib.rraw import (
     load_u64 as _load_u64,
     slice_buf as _slice_buf,
 )
-
-@always_inline
-def _scan_plain_str(line, start, end):
-    """Scan an unescaped single-line JSON string body starting at ``start``.
-    Returns the index of the closing ``"``, or ``-1`` on escape/newline/EOF."""
-    q = start
-    while q < end:
-        ch = _load_u8(line, q)
-        if ch == 34:
-            return q
-        if ch == 92 or ch == 10:
-            return -1
-        q += 1
-    return -1
-
 
 @always_inline
 def _match_def_hint(line, q, end):

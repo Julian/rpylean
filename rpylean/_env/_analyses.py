@@ -9,16 +9,12 @@ Thin re-export facade over:
 """
 
 from rpylean._env._ctor_body import (  # noqa: F401
-    _CtorBody,
-    _NO_CTOR_BODY,
-    _PeelResult,
-    _ProjFieldRule,
     _dag_has_bvar_lt,
     init_ctor_body,
     pack_proj_chain_key,
     simple_proj,
 )
-from rpylean._env._lookup import DeclStore, find_decl  # noqa: F401
+from rpylean._env._lookup import find_decl
 from rpylean._env._prop_mask import (  # noqa: F401
     PropMaskStore,
     _PROP_MASK_DONE,
@@ -26,8 +22,6 @@ from rpylean._env._prop_mask import (  # noqa: F401
     init_prop_mask,
 )
 from rpylean._env._recursor import (  # noqa: F401
-    _CasesBody,
-    _NO_CASES_BODY,
     init_cases_body,
     init_proj_cache,
     major_induct_name_dag,
