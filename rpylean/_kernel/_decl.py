@@ -43,6 +43,14 @@ _QUOT_IND_NAME = _QUOT_NAME.child("ind")
 _EQ_NAME = Name.simple("Eq")
 
 
+def _import_decl_type(arena, env, decl):
+    if decl.type is not None:
+        return arena.import_expr(decl.type)
+    dag = env.dag
+    assert dag is not None
+    return arena.import_dag(dag, decl.type_id)
+
+
 def _check_eq_for_quot(checker):
     """Verify ``Eq`` and its single constructor match Lean's prelude ``Eq``,
     as required by Lean's kernel before introducing ``Quot.lift``."""
@@ -61,12 +69,7 @@ def _check_eq_for_quot(checker):
     alpha = Name.simple("α").implicit_binder(eq_u.sort()).fvar()
     expected_eq_type = forall_fvars([alpha], _arrow(alpha, _arrow(alpha, PROP)))
     arena = checker.arena
-    if eq_decl.type is not None:
-        eq_type_h = arena.import_expr(eq_decl.type)
-    else:
-        dag = checker.env.dag
-        assert dag is not None
-        eq_type_h = arena.import_dag(dag, eq_decl.type_id)
+    eq_type_h = _import_decl_type(arena, checker.env, eq_decl)
     if not checker.def_eq(eq_type_h, arena.import_expr(expected_eq_type)):
         return "`Eq` does not have the expected type"
     eq_refl = find_decl(checker.declarations, eq_ind.ctor_names[0])
@@ -90,12 +93,7 @@ def _check_eq_for_quot(checker):
     expected_refl_type = forall_fvars(
         [refl_alpha, a], _EQ_NAME.const([refl_u]).app(refl_alpha, a, a),
     )
-    if eq_refl.type is not None:
-        refl_type_h = arena.import_expr(eq_refl.type)
-    else:
-        dag = checker.env.dag
-        assert dag is not None
-        refl_type_h = arena.import_dag(dag, eq_refl.type_id)
+    refl_type_h = _import_decl_type(arena, checker.env, eq_refl)
     if not checker.def_eq(refl_type_h, arena.import_expr(expected_refl_type)):
         return "`Eq` constructor does not have the expected type"
     return None
@@ -111,12 +109,7 @@ def _quot_err_type(decl, checker):
 
 
 def _check_quotient(quot, decl, checker):
-    if decl.type is not None:
-        err = checker.ensure_sort_expr(decl.type)
-    else:
-        dag = checker.env.dag
-        assert dag is not None
-        err = checker.ensure_sort_dag(dag, decl.type_id)
+    err = checker.ensure_sort_decl(decl)
     if err is not None:
         return err
     if checker.decl is None:
@@ -246,12 +239,7 @@ def _check_quotient(quot, decl, checker):
             )
 
     arena = checker.arena
-    if decl.type is not None:
-        type_h = arena.import_expr(decl.type)
-    else:
-        dag = checker.env.dag
-        assert dag is not None
-        type_h = arena.import_dag(dag, decl.type_id)
+    type_h = _import_decl_type(arena, checker.env, decl)
     if not checker.def_eq(type_h, arena.import_expr(expected)):
         return InvalidQuotient(
             checker.declarations,
@@ -274,44 +262,23 @@ def check_declaration(decl, checker):
             raise LooseBoundVariable(tlbr - 1)
     wk = decl.kind
     try:
-        if isinstance(wk, Definition):
-            if (decl.type is None or wk.value is None) and decl.type_id >= 0 and wk.value_id >= 0:
+        if (isinstance(wk, Definition)
+                or isinstance(wk, Theorem)
+                or isinstance(wk, Opaque)):
+            prop = isinstance(wk, Theorem)
+            val = wk.get_value()
+            val_id = wk.get_value_id()
+            if (decl.type is None or val is None) and decl.type_id >= 0 and val_id >= 0:
                 dag = checker.env.dag
                 assert dag is not None
                 error = checker.check_value_dag(
-                    dag, decl.type_id, wk.value_id, False,
+                    dag, decl.type_id, val_id, prop,
                 )
             else:
-                error = checker.check_value(decl.type, wk.value, False)
-        elif isinstance(wk, Theorem):
-            if (decl.type is None or wk.value is None) and decl.type_id >= 0 and wk.value_id >= 0:
-                dag = checker.env.dag
-                assert dag is not None
-                error = checker.check_value_dag(
-                    dag, decl.type_id, wk.value_id, True,
-                )
-            else:
-                value = wk.value
-                assert value is not None
-                error = checker.check_value(decl.type, value, True)
-        elif isinstance(wk, Opaque):
-            if (decl.type is None or wk.value is None) and decl.type_id >= 0 and wk.value_id >= 0:
-                dag = checker.env.dag
-                assert dag is not None
-                error = checker.check_value_dag(
-                    dag, decl.type_id, wk.value_id, False,
-                )
-            else:
-                value = wk.value
-                assert value is not None
-                error = checker.check_value(decl.type, value, False)
+                assert val is not None
+                error = checker.check_value(decl.type, val, prop)
         elif isinstance(wk, Axiom):
-            if decl.type is not None:
-                error = checker.ensure_sort_expr(decl.type)
-            else:
-                dag = checker.env.dag
-                assert dag is not None
-                error = checker.ensure_sort_dag(dag, decl.type_id)
+            error = checker.ensure_sort_decl(decl)
         elif isinstance(wk, Quotient):
             error = _check_quotient(wk, decl, checker)
         elif isinstance(wk, Inductive):

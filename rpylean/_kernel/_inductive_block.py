@@ -315,10 +315,7 @@ class _Block(object):
                         "the type of an inductive may not mention the "
                         "types being declared",
                     )
-                if member_decl.type is None and member_decl.type_id >= 0 and self.env.dag is not None:
-                    err = checker.ensure_sort_dag(self.env.dag, member_decl.type_id)
-                else:
-                    err = checker.ensure_sort_expr(_decl_type(member_decl, self.env.dag))
+                err = checker.ensure_sort_decl(member_decl)
                 if err is not None:
                     raise err
         finally:
@@ -772,10 +769,7 @@ class _Block(object):
                     checker.stage_block = self
                     checker.allowed_levels = self.level_names
                     try:
-                        if ctor.decl.type is None and ctor.decl.type_id >= 0 and self.env.dag is not None:
-                            err = checker.ensure_sort_dag(self.env.dag, ctor.decl.type_id)
-                        else:
-                            err = checker.ensure_sort_expr(_decl_type(ctor.decl, self.env.dag))
+                        err = checker.ensure_sort_decl(ctor.decl)
                         if err is not None:
                             raise err
                         if not self.result_level.eq(LEVEL_ZERO):

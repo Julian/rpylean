@@ -634,29 +634,33 @@ class KernelChecker(object):
         intermediate export/import round-trip, returning its `Sort` or ``None``."""
         return self.infer_sort(self.arena.import_expr(expr))
 
+    def _ensure_sort_handle(self, h, expr, dag, type_id):
+        arena = self.arena
+        t = self.infer(h, True)
+        if arena.sort_leaf(t) is not None or arena.sort_leaf(self.whnf(t)) is not None:
+            return None
+        err_expr = expr if expr is not None else dag.materialize(type_id)
+        return NotASort(
+            self.declarations, err_expr,
+            inferred_type=self.export_expr(t), name=None,
+        )
+
     def ensure_sort_expr(self, expr):
         """Verify ``expr`` has a `Sort` type, returning ``None`` on success
         or a `NotASort` error without an intermediate export/import round-trip."""
-        arena = self.arena
-        t = self.infer(arena.import_expr(expr), True)
-        if arena.sort_leaf(t) is not None or arena.sort_leaf(self.whnf(t)) is not None:
-            return None
-        return NotASort(
-            self.declarations, expr, inferred_type=self.export_expr(t), name=None,
+        return self._ensure_sort_handle(
+            self.arena.import_expr(expr), expr, None, -1,
         )
 
-    def ensure_sort_dag(self, dag, type_id):
-        """Verify `FlatDAG` node ``type_id`` has a `Sort` type."""
-        arena = self.arena
-        t = self.infer(arena.import_dag(dag, type_id), True)
-        if arena.sort_leaf(t) is not None or arena.sort_leaf(self.whnf(t)) is not None:
-            return None
-        return NotASort(
-            self.declarations,
-            dag.materialize(type_id),
-            inferred_type=self.export_expr(t),
-            name=None,
-        )
+    def ensure_sort_decl(self, decl):
+        """Verify ``decl``'s type (in `FlatDAG` or AST) has a `Sort` type."""
+        if decl.type is None and decl.type_id >= 0:
+            dag = self.env.dag
+            assert dag is not None
+            return self._ensure_sort_handle(
+                self.arena.import_dag(dag, decl.type_id), None, dag, decl.type_id,
+            )
+        return self.ensure_sort_expr(decl.type)
 
     def def_eq_expr(self, expr1, expr2):
         """Whether ``expr1`` and ``expr2`` are definitionally equal."""
@@ -681,6 +685,39 @@ class KernelChecker(object):
         """Type-check ``decl``; returns a `CheckError` or ``None``."""
         return check_declaration(decl, self)
 
+    def _check_value_imported(
+        self, ty, val, prop, type_expr, value_expr, dag, type_id, value_id,
+    ):
+        arena = self.arena
+        ty_ty = self.infer(ty, True)
+        ty_ty_whnf = self.whnf(ty_ty)
+        sort = arena.sort_leaf(ty_ty_whnf)
+        if sort is None:
+            err_ty = type_expr if type_expr is not None else dag.materialize(type_id)
+            return NotASort(
+                self.declarations, err_ty,
+                inferred_type=self.export_expr(ty_ty), name=None,
+            )
+        if prop and not sort.level.eq(LEVEL_ZERO):
+            err_ty = type_expr if type_expr is not None else dag.materialize(type_id)
+            return NotAProp(
+                self.declarations, err_ty, inferred_sort=sort, name=None,
+            )
+        val_ty = self.infer_expected(val, ty)
+        if self.tracer.recording:
+            self.tracer.phase("infer value")
+        ok = self.def_eq(ty, val_ty)
+        if self.tracer.recording:
+            self.tracer.phase("def_eq type")
+        if not ok:
+            err_ty = type_expr if type_expr is not None else dag.materialize(type_id)
+            err_val = value_expr if value_expr is not None else dag.materialize(value_id)
+            return TypeMismatch(
+                self.declarations, err_val, err_ty,
+                inferred_type=self.export_expr(val_ty),
+            )
+        return None
+
     def check_value(self, type, value, prop):
         """
         Check a definition-like declaration: ``type`` must be a sort (a
@@ -693,30 +730,9 @@ class KernelChecker(object):
             raise LooseBoundVariable(value.loose_bvar_range() - 1)
         ty = arena.import_expr(type)
         val = arena.import_expr(value)
-        ty_ty = self.infer(ty, True)
-        ty_ty_whnf = self.whnf(ty_ty)
-        sort = arena.sort_leaf(ty_ty_whnf)
-        if sort is None:
-            return NotASort(
-                self.declarations, type,
-                inferred_type=self.export_expr(ty_ty), name=None,
-            )
-        if prop and not sort.level.eq(LEVEL_ZERO):
-            return NotAProp(
-                self.declarations, type, inferred_sort=sort, name=None,
-            )
-        val_ty = self.infer_expected(val, ty)
-        if self.tracer.recording:
-            self.tracer.phase("infer value")
-        ok = self.def_eq(ty, val_ty)
-        if self.tracer.recording:
-            self.tracer.phase("def_eq type")
-        if not ok:
-            return TypeMismatch(
-                self.declarations, value, type,
-                inferred_type=self.export_expr(val_ty),
-            )
-        return None
+        return self._check_value_imported(
+            ty, val, prop, type, value, None, -1, -1,
+        )
 
     def _check_value_joint_dag(self, dag, type_id, value_id, prop):
         """Fast path for `check_value_dag` when ``type_id`` is a `DAG_FORALL`
@@ -828,32 +844,9 @@ class KernelChecker(object):
                 return None
         ty = arena.import_dag(dag, type_id)
         val = arena.import_dag(dag, value_id)
-        ty_ty = self.infer(ty, True)
-        ty_ty_whnf = self.whnf(ty_ty)
-        sort = arena.sort_leaf(ty_ty_whnf)
-        if sort is None:
-            return NotASort(
-                self.declarations, dag.materialize(type_id),
-                inferred_type=self.export_expr(ty_ty), name=None,
-            )
-        if prop and not sort.level.eq(LEVEL_ZERO):
-            return NotAProp(
-                self.declarations, dag.materialize(type_id),
-                inferred_sort=sort, name=None,
-            )
-        val_ty = self.infer_expected(val, ty)
-        if self.tracer.recording:
-            self.tracer.phase("infer value")
-        ok = self.def_eq(ty, val_ty)
-        if self.tracer.recording:
-            self.tracer.phase("def_eq type")
-        if not ok:
-            return TypeMismatch(
-                self.declarations, dag.materialize(value_id),
-                dag.materialize(type_id),
-                inferred_type=self.export_expr(val_ty),
-            )
-        return None
+        return self._check_value_imported(
+            ty, val, prop, None, None, dag, type_id, value_id,
+        )
 
 
 _install_infer_lambda_expected(KernelChecker)
