@@ -9,25 +9,14 @@ from rpython.rlib.objectmodel import (
     dont_inline,
     try_inline,
     import_from_mixin,
-    newlist_hint,
 )
 from rpython.rlib.rarithmetic import intmask, r_uint
 from rpython.rtyper.lltypesystem import lltype
 
-from rpylean._objects._exprs import (
-    _mk_const1,
-    _mk_const2,
-)
 from rpylean._objects._names import _next_cache_gen
 from rpylean.objects import (
     Name,
     PROP,
-    BVar,
-    Const,
-    FVar,
-    LitNat,
-    LitStr,
-    Sort,
     name_dict,
 )
 
@@ -52,7 +41,6 @@ from rpylean._kernel._ll import (
     SubstMemo,
     U32Map,
     _ANON_BINDER,
-    _ANON_FVAR,
     _APP_PACK_LIMIT,
     _APP_SLOT_MASK,
     _BVAR_ARR_LEN,
@@ -60,7 +48,6 @@ from rpylean._kernel._ll import (
     _I32_ARRAY,
     _INFO_MASK,
     _KIND_MASK,
-    _LF_CLASSIFIED,
     _LGEN_SIZE,
     _NO_INFO,
     _OTHER_PACK_LIMIT,
@@ -83,7 +70,6 @@ from rpylean._kernel._ll import (
     _free_i32,
     _free_u32,
     _free_words,
-    _grow_i32,
     _grow_u32,
     _grow_u32_uninit,
     _grow_words,
@@ -95,7 +81,6 @@ from rpylean._kernel._ll import (
     _zero_u32,
     _zero_words,
     is_leaf,
-    leaf_id,
     leaf_index,
     rec_id,
     rec_index,

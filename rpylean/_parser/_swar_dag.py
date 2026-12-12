@@ -8,15 +8,53 @@ from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean._objects import _dag, _exprs
-from rpylean import objects
 from rpylean._parser._refcount import _PrescanOverflow, _RC_SAT
-from rpylean._parser._swar_ops import *  # noqa: F401,F403
+from rpylean._parser._swar_ops import (
+    _MASK48,
+    _W2_CLOSE2,
+    _W2_COLON,
+    _W2_COL_Q,
+    _W4_BVAR_IE0,
+    _W4_IN_NUM_1,
+    _W4_PRE_0,
+    _W4_PRE_1,
+    _W4_US_0,
+    _W4_US_1,
+    _W6_FN,
+    _W6_IE,
+    _W6_IL,
+    _W6_IN,
+    _W8_APP_0,
+    _W8_APP_1,
+    _W8_BVAR_0,
+    _W8_CONST_0,
+    _W8_CONST_1,
+    _W8_FORALL_0,
+    _W8_FORALL_1,
+    _W8_FORALL_2,
+    _W8_IN_NUM_0,
+    _W8_IN_STR_0,
+    _W8_IN_STR_1,
+    _W8_IN_STR_2,
+    _W8_LAM_0,
+    _W8_LAM_1,
+    _W8_LAM_2,
+    _W8_SORT,
+    _at_eol_pos,
+    _find_nl,
+    _match_binder_fields_prescan_swar,
+    _match_binfo_at,
+    _match_close2_eol,
+    _match_close_ie_eol,
+    _match_close_ie_eol_swar,
+    _read_uint,
+    _read_uint_swar,
+)
 from rpylean._rlib.rraw import (
     load_u8 as _load_u8,
     load_u16 as _load_u16,
     load_u32 as _load_u32,
     load_u64 as _load_u64,
-    slice_buf as _slice_buf,
 )
 
 

@@ -8,7 +8,7 @@ from rpython.rlib.debug import make_sure_not_resized
 from rpython.rlib.jit import unroll_safe
 from rpython.rlib.objectmodel import always_inline, not_rpython
 
-from rpylean._objects._exprs import Const, ForAll, _mk_const1, _mk_const2
+from rpylean._objects._exprs import ForAll, _mk_const1, _mk_const2
 from rpylean._objects._levels import LEVEL_ZERO
 from rpylean._objects._names import (
     Name,

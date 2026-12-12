@@ -931,7 +931,7 @@ class _DefEqMixin(object):
                     assert isinstance(e1, Sort)
                     assert isinstance(e2, Sort)
                     return e1.level.eq(e2.level)
-                elif cls1 is Const:
+                if cls1 is Const:
                     assert isinstance(e1, Const)
                     assert isinstance(e2, Const)
                     if e1.name.syntactic_eq(e2.name) and e1.def_eq(e2):

@@ -32,7 +32,7 @@ reconstructs standard `Expr` AST nodes on demand (for diagnostics, analyses,
 and legacy AST paths).
 """
 
-from rpython.rlib.objectmodel import always_inline, dont_inline, instantiate, r_dict, specialize
+from rpython.rlib.objectmodel import always_inline, dont_inline, instantiate, r_dict
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 

@@ -29,11 +29,11 @@ def _heat_level(elapsed):
     """Pick an index into ``_HEAT_LEVELS`` from one decl's elapsed wall time."""
     if elapsed < 0.001:
         return 0
-    elif elapsed < 0.01:
+    if elapsed < 0.01:
         return 1
-    elif elapsed < 0.1:
+    if elapsed < 0.1:
         return 2
-    elif elapsed < 1.0:
+    if elapsed < 1.0:
         return 3
     return 4
 
@@ -68,18 +68,17 @@ class Printer(object):
         """Construct a Printer from a CLI string, or return None for 'none'."""
         if pp_str == "all" or pp_str == "decls" or pp_str == "declarations":
             return _DeclPrinter(writer)
-        elif pp_str == "name" or pp_str == "names":
+        if pp_str == "name" or pp_str == "names":
             return _NamePrinter(writer)
-        elif pp_str == "dots":
+        if pp_str == "dots":
             return _DotPrinter(writer)
-        elif pp_str == "timing":
+        if pp_str == "timing":
             return _TimingPrinter(writer)
-        elif pp_str == "jsonl":
+        if pp_str == "jsonl":
             return _JSONLPrinter(writer)
-        elif pp_str is None or pp_str == "none":
+        if pp_str is None or pp_str == "none":
             return None
-        else:
-            raise UsageError("Unknown pretty print choice: %s" % (pp_str,))
+        raise UsageError("Unknown pretty print choice: %s" % (pp_str,))
 
 
 class _DeclPrinter(Printer):

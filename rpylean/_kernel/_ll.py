@@ -3,17 +3,11 @@ Low-level handle layout, unmanaged C array primitives, level helpers,
 COW caches, and open-addressed hash tables for `rpylean._kernel`.
 """
 
-from rpython.rlib.debug import make_sure_not_resized
-from rpython.rlib.objectmodel import (
-    always_inline,
-    dont_inline,
-    r_dict,
-)
+from rpython.rlib.objectmodel import always_inline
 from rpython.rlib.rarithmetic import intmask, r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
-from rpylean._objects._ir import (
-    INVALID,
+from rpylean._objects._ir import (  # noqa: F401
     KIND_APP,
     KIND_FORALL,
     KIND_LAMBDA,
@@ -26,7 +20,7 @@ from rpylean._objects._ir import (
     rec_id,
     rec_index,
 )
-from rpylean._rlib.rraw import (
+from rpylean._rlib.rraw import (  # noqa: F401
     I32_ARRAY as _I32_ARRAY,
     SIGNED_ARRAY as _SIGNED_ARRAY,
     U32_ARRAY as _U32_ARRAY,
@@ -49,14 +43,14 @@ from rpylean._rlib.rraw import (
     zero_u32 as _zero_u32,
     zero_words as _zero_words,
 )
-from rpylean._rlib.rrawmap import (
+from rpylean._rlib.rrawmap import (  # noqa: F401
     IntMap,
     IntSet,
     PairMap,
     U32Map,
     mix_int as _spread,
 )
-from rpylean._objects._exprs import (
+from rpylean._objects._exprs import (  # noqa: F401
     _canonical_const,
     _canonical_sort,
 )

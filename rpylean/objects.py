@@ -7,8 +7,8 @@ everything from `rpylean.objects`:
   `_objects._names` -> `_objects._levels` -> `_objects._exprs` -> `_objects._decls` -> `objects`
 """
 
-from rpylean._objects._dag import FlatDAG  # noqa: F401
-from rpylean._objects._names import (  # noqa: F401
+from rpylean._objects._dag import FlatDAG
+from rpylean._objects._names import (
     Name,
     NumName,
     SAFETY_PARTIAL,
@@ -20,7 +20,7 @@ from rpylean._objects._names import (  # noqa: F401
     names,
     syntactic_eq,
 )
-from rpylean._objects._levels import (  # noqa: F401
+from rpylean._objects._levels import (
     LEVEL_ONE,
     LEVEL_ZERO,
     Level,
@@ -32,7 +32,7 @@ from rpylean._objects._levels import (  # noqa: F401
     level_imax,
     level_max,
 )
-from rpylean._objects._exprs import (  # noqa: F401
+from rpylean._objects._exprs import (
     BOOL,
     BOOL_FALSE,
     BOOL_TRUE,
@@ -72,7 +72,7 @@ from rpylean._objects._exprs import (  # noqa: F401
     Sort,
     expr_id_dict,
 )
-from rpylean._objects._nat import (  # noqa: F401
+from rpylean._objects._nat import (
     NAT_OP_ADD,
     NAT_OP_BEQ,
     NAT_OP_BLE,
@@ -93,7 +93,7 @@ from rpylean._objects._nat import (  # noqa: F401
     nat_op_bigint,
     nat_op_id,
 )
-from rpylean._objects._builders import (  # noqa: F401
+from rpylean._objects._builders import (
     Telescope,
     arrow,
     forall,
@@ -101,7 +101,7 @@ from rpylean._objects._builders import (  # noqa: F401
     fun,
     fun_fvars,
 )
-from rpylean._objects._decls import (  # noqa: F401
+from rpylean._objects._decls import (
     Axiom,
     Constructor,
     DeclKindVisitor,

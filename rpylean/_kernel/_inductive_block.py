@@ -45,14 +45,12 @@ from rpylean.exceptions import (
     UniverseTooHigh,
 )
 from rpylean.objects import (
-    BVar,
     Const,
     Constructor,
     Definition,
     ForAll,
     Inductive,
     LEVEL_ZERO,
-    Lambda,
     Name,
     name_dict,
 )

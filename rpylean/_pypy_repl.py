@@ -8,8 +8,8 @@ from __future__ import print_function
 from pprint import pprint as pp  # noqa: F401
 import os
 
-from rpylean import objects as o  # noqa: F401
-from rpylean.ffi import FFI  # noqa: F401
+from rpylean import objects as o
+from rpylean.ffi import FFI
 from rpylean.parser import from_export
 
 Name = o.Name

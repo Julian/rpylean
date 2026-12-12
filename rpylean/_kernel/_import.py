@@ -2,11 +2,9 @@
 AST import/export mixin for `ExprArena`.
 """
 
-from rpython.rlib.debug import make_sure_not_resized
 from rpython.rlib.objectmodel import (
     always_inline,
     dont_inline,
-    we_are_translated,
 )
 from rpython.rlib.rstack import stack_almost_full
 

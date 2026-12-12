@@ -54,8 +54,8 @@ from rpylean._parser._swar import (  # noqa: F401
 )
 from rpylean._rlib.rjson import Cursor
 from rpylean._rlib.rraw import load_u8 as _load_u8, slice_buf as _slice_buf
-from rpylean.environment import NO_GROUP, DeclarationHook, Environment
-from rpylean.exceptions import ExportVersionError, UnknownQuotient
+from rpylean.environment import DeclarationHook, Environment  # noqa: F401
+from rpylean.exceptions import ExportVersionError, UnknownQuotient  # noqa: F401
 
 
 # ---- EnvironmentBuilder & public entry points ----------------------------
@@ -164,10 +164,6 @@ class EnvironmentBuilder(object):
         """Configure this builder as the reference-counting pre-pass."""
         self._scanning = True
         self._refcount = RefCountTable(4096)
-
-    def clear_refcount(self):
-        """Detach any attached `RefCountTable`."""
-        self._refcount = None
 
     def release_pools(self):
         """Drop all temporary parse-time index tables (`names`, `levels`,

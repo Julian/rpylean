@@ -24,7 +24,6 @@ from rpylean._objects._names import (
     _mix1,
     _next_uid,
     name_dict,
-    name_eq,
     syntactic_eq,
 )
 from rpylean._rlib import count
@@ -50,23 +49,6 @@ def _level_pair(l0, l1):
     return pair
 
 
-def _freeze_levels(levels):
-    """Copy a resizable `list[Level]` into a fixed-size RPython `GcArray`
-    so `Const.levels` avoids `listStruct` indirection and extra GC headers."""
-    n = len(levels)
-    if n == 0:
-        return _EMPTY_LEVELS
-    if n == 1:
-        return levels[0]._singleton_list
-    if n == 2:
-        return _level_pair(levels[0], levels[1])
-    out = [LEVEL_ZERO] * n
-    i = 0
-    while i < n:
-        out[i] = levels[i]
-        i += 1
-    make_sure_not_resized(out)
-    return out
 _CONST_CACHE_SIZE = 1 << 16
 _CONST_CACHE_MASK = _CONST_CACHE_SIZE - 1
 _CONST_CACHE = [None] * _CONST_CACHE_SIZE

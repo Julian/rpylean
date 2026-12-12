@@ -22,7 +22,6 @@ from rpylean.ffi import FFI, read_constant_info, read_name
 from rpylean.objects import (
     DeclKindWalker,
     FlatDAG,
-    Name,
     name_dict,
 )
 

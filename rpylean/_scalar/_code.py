@@ -478,9 +478,8 @@ class _ConstCompiler(DeclKindWalker):
                 is_simple = False
             else:
                 ckind = cdecl.kind
-                if not isinstance(ckind, Constructor):
-                    is_simple = False
-                elif (ckind.cidx != i
+                if (not isinstance(ckind, Constructor)
+                        or ckind.cidx != i
                         or cache._intern_id(cache._induct_ids, ckind.induct) != ind_id):
                     is_simple = False
             rules_ctor_ids[i] = cache._intern_id(cache._ctor_ids, r.ctor_name)

@@ -13,10 +13,6 @@ from rpylean._objects._dag import (
     DAG_SHARED_BIT,
     DAG_TAG_MASK,
 )
-from rpylean.objects import (
-    BVar,
-    ForAll,
-)
 
 from rpylean._kernel._ll import (
     KIND_APP,
@@ -30,7 +26,6 @@ from rpylean._kernel._ll import (
     _KIND_MASK,
     _LEAF_INFER_SEEN,
     _OPEN_RECORDS,
-    _TABLE_SLOT_MASK,
     _s32,
     _u32,
     is_leaf,

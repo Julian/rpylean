@@ -11,8 +11,7 @@ from rpython.rlib.objectmodel import (
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
-from rpylean._objects import _dag, _exprs
-from rpylean import objects
+from rpylean._objects import _dag
 from rpylean._parser._compact import (  # noqa: F401
     _match_def_hint,
     _match_def_safety,
@@ -24,8 +23,6 @@ from rpylean._parser._compact import (  # noqa: F401
     _try_prescan_compact_rare,
 )
 from rpylean._parser._refcount import (
-    _PrescanOverflow,
-    _get_name,
     _raise_bad_index,
 )
 from rpylean._parser._swar_dag import (  # noqa: F401
@@ -35,13 +32,42 @@ from rpylean._parser._swar_dag import (  # noqa: F401
     _prescan_dag_non_app_raw,
     _prescan_record2,
 )
-from rpylean._parser._swar_ops import *  # noqa: F401,F403
+from rpylean._parser._swar_ops import (  # noqa: F401
+    _MASK48,
+    _MASK56,
+    _STREAM_BUF_CAP,
+    _USE_FAST_WORDS,
+    _W2_CLOSE_NL,
+    _W2_COL_Q,
+    _W6_FN,
+    _W6_IE,
+    _W6_IL,
+    _W6_IN,
+    _W7_IE,
+    _W8_APP_0,
+    _W8_APP_1,
+    _W8_FORALL_0,
+    _W8_FORALL_1,
+    _W8_FORALL_2,
+    _W8_LAM_0,
+    _W8_LAM_1,
+    _W8_LAM_2,
+    _find_nl,
+    _match_binder_fields_prescan_swar,
+    _match_binder_fields_swar,
+    _match_binfo_at,
+    _match_close2_eol,
+    _match_close_ie_eol_swar,
+    _read_uint,
+    _read_uint_swar,
+    _read_uint_swar_u64,
+    _rfind_nl,
+    _skip_uint,
+    _skip_uint_swar,
+)
 from rpylean._rlib.rraw import (
-    load_u8 as _load_u8,
     load_u16 as _load_u16,
-    load_u32 as _load_u32,
     load_u64 as _load_u64,
-    slice_buf as _slice_buf,
 )
 
 _CHUNK_PLAIN = 1
@@ -148,7 +174,6 @@ def _parse_non_app_dag(line, pos, end, target, stop_on_decl):
     dag_cap = dag.cap
     s_base = dag.scratch_base
     s_ie = dag.scratch_ie_base
-    names = target.names
     while pos + 8 <= end:
         w0 = _load_u64(line, pos)
         if w0 == _W8_APP_0:
@@ -236,7 +261,6 @@ def _parse_non_app_dag(line, pos, end, target, stop_on_decl):
             pos = rr >> 1
             dag_nodes = dag.nodes
             dag_cap = dag.cap
-            names = target.names
             if (rr & 1) and stop_on_decl:
                 return (pos << 1) | 1
             continue

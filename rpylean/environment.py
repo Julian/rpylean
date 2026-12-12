@@ -33,7 +33,6 @@ from rpylean.kernel import acquire, recursors_of
 from rpylean._objects._dag import FlatDAG
 from rpylean._objects._decls import NO_GROUP
 from rpylean.objects import (
-    LEVEL_ZERO,
     Constructor,
     Inductive,
     Name,

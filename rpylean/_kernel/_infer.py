@@ -59,11 +59,6 @@ class _InferMixin(object):
 
     # ---- inference -------------------------------------------------------
 
-    def fvar_for(self, h):
-        """The canonical free variable opening the binder record ``h``,
-        whose domain is closed."""
-        return self.fvar_for_domain(h, self.arena.field_a(h))
-
     def fvar_for_domain(self, h, domain):
         """Non-scoped lookup/creation of the canonical FVar for ``(h, domain)``."""
         fv = self._open_fvar(h, domain)

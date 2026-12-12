@@ -178,7 +178,6 @@ class Level(_Item):
             parts.append(text)
         if balance:
             parts.append(str(balance))
-        # FIXME: Actually get rid of this and implement it on each level type
         return " + ".join(parts)
 
     def eq(self, other):

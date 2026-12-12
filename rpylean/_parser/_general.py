@@ -686,7 +686,6 @@ def _name_idxs_match(builder, idxs, expected):
 def _register_inductive_block(
     builder, types, ctor_records, rec_records, block,
 ):
-    names = builder.names
     ntypes = len(types)
     if ntypes == 0:
         raise MalformedLine("inductive record has empty `types`")

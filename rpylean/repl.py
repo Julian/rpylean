@@ -60,7 +60,7 @@ def command(names, nargs=0, help=None):
                             ),
                         ],
                     )
-                    return
+                    return None
             elif len(args) != nargs:
                 stderrw.write(
                     [
@@ -74,7 +74,7 @@ def command(names, nargs=0, help=None):
                         ),
                     ],
                 )
-                return
+                return None
 
             return fn(env, args, stdin, stdoutw, stderrw)
 

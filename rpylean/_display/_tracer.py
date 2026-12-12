@@ -332,7 +332,7 @@ def _write_by_name(writer, label, counts):
         writer.write_plain("%s: 0\n" % label)
         return
     total = 0
-    for name, count in counts.iteritems():
+    for count in counts.itervalues():
         total += count
     writer.write_plain("%s: %d total\n" % (label, total))
     for name, count in counts.iteritems():

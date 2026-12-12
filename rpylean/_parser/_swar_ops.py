@@ -7,12 +7,9 @@ from rpython.rlib.objectmodel import always_inline, dont_inline
 from rpython.rlib.rarithmetic import intmask, r_uint
 
 from rpylean._objects import _decls, _exprs
-from rpylean import objects
 from rpylean._parser._refcount import (
     _MAX_DIV10,
     _MAX_MOD10,
-    _get_name,
-    _raise_bad_index,
 )
 from rpylean._rlib.rraw import (
     IS_64BIT as _IS_64BIT,

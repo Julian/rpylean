@@ -22,18 +22,8 @@ from rpylean._objects._dag import (
     DAG_SUB_SHIFT,
     DAG_TAG_MASK,
 )
-from rpylean._objects._exprs import _CLOSED_GROUND_MASK
 from rpylean.objects import (
-    App,
-    BVar,
     Const,
-    ForAll,
-    FunBase,
-    Lambda,
-    Let,
-    LitNat,
-    LitStr,
-    Proj,
     Sort,
 )
 
