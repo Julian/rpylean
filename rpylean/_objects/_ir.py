@@ -5,13 +5,10 @@ and `ScalarVM` (`rpylean._scalar`).
 A handle is a tagged machine int:
   - bit 0 set: a leaf, index ``h >> 1`` into the leaf table.
   - bit 0 clear and non-zero: a record, index ``(h >> 1) - 1``.
-  - zero (`INVALID`): empty sentinel for every table.
+  - zero: empty sentinel for every table.
 """
 
 from rpython.rlib.objectmodel import always_inline
-
-
-INVALID = 0
 
 
 @always_inline

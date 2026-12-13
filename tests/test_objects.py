@@ -1037,3 +1037,30 @@ def test_bvar_bounds():
         BVar(_LOOSE_MASK)
     with pytest.raises(ValueError):
         BVar(_LOOSE_MASK + 100)
+
+
+def test_sort_format_level_matches_sort_str():
+    for lvl in [LEVEL_ZERO, LEVEL_ONE, LEVEL_ONE.succ(), u, u.succ(), u.succ().succ()]:
+        assert Sort.format_level(lvl) == Sort(lvl).str()
+
+
+def test_drop_checked_value_swaps_to_shared_singleton():
+    thm1 = Name.simple("t1").theorem(type=PROP, value=PROP)
+    thm2 = Name.simple("t2").theorem(type=PROP, value=PROP)
+    thm1.drop_checked_value()
+    thm2.drop_checked_value()
+    assert thm1.kind is thm2.kind
+    assert thm1.kind.get_value() is None
+
+    op1 = Name.simple("o1").opaque(type=NAT, value=NAT_ZERO)
+    op2 = Name.simple("o2").opaque(type=NAT, value=NAT_ZERO)
+    op1.drop_checked_value()
+    op2.drop_checked_value()
+    assert op1.kind is op2.kind
+    assert op1.kind.get_value() is None
+
+    defn = Name.simple("d").definition(type=NAT, value=NAT_ZERO)
+    orig_kind = defn.kind
+    defn.drop_checked_value()
+    assert defn.kind is orig_kind
+    assert defn.kind.get_value() == NAT_ZERO

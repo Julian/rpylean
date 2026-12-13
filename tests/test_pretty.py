@@ -1064,11 +1064,13 @@ class TestWaveB2PrettyFixes(object):
 
     def test_format_decl_handles_dropped_theorem_and_opaque(self):
         thm = Name.simple("t").theorem(type=PROP, value=PROP)
-        thm.kind.drop_checked_value()
+        thm.drop_checked_value()
+        assert thm.kind.get_value() is None
         assert pretty(thm) == "theorem t : Prop"
 
         op = Name.simple("o").opaque(type=NAT, value=NAT_ZERO)
-        op.kind.drop_checked_value()
+        op.drop_checked_value()
+        assert op.kind.get_value() is None
         assert pretty(op) == "def o : Nat"
 
     def test_mark_top_level_expr_and_binder(self):

@@ -32,6 +32,7 @@ from rpylean.objects import (
     Inductive,
     LEVEL_ZERO,
     Name,
+    Sort,
     name_dict,
     syntactic_eq,
 )
@@ -205,24 +206,6 @@ def _prec_of(dag, nid):
     if tag == _TAG_LAM:
         return _P_APP_HEAD | _P_APP_MID
     return 0
-
-
-def _sort_level_str(level):
-    """Pretty format a universe `Level` as a `Sort`/`Type`/`Prop` string."""
-    text, balance = level.pretty_parts()
-    if balance == 0:
-        if not text:
-            return "Prop"
-        prefix = "Sort"
-    else:
-        prefix, balance = "Type", balance - 1
-    if not text:
-        if balance == 0:
-            return "Type"
-        return "%s %s" % (prefix, balance)
-    if balance == 0:
-        return "%s %s" % (prefix, text)
-    return "%s (%s + %s)" % (prefix, text, balance)
 
 
 def name_with_levels(name, levels):
@@ -736,7 +719,7 @@ class _ExprFormatter(object):
         if tag == _TAG_LAM:
             return self._format_lambda(nid)
         if tag == _TAG_SORT:
-            return _format.text(SORT, _sort_level_str(dag.node_sort_level(nid)))
+            return _format.text(SORT, Sort.format_level(dag.node_sort_level(nid)))
         if tag == _TAG_LET:
             return self._format_let(nid)
         if tag == _TAG_PROJ:
@@ -759,7 +742,7 @@ class _ExprFormatter(object):
         if trunc is not None:
             return trunc
         if self.marker.try_claim_node(self.dag, nid, self.bvar_env):
-            return _format.tag(_format.MARK_TAG, self.format_one(nid))
+            return _format.tag(self.format_one(nid))
         return self.format_one(nid)
 
     def sub_binder_slot(self, slot):
@@ -767,7 +750,7 @@ class _ExprFormatter(object):
         if trunc is not None:
             return trunc
         if self.marker.try_claim_binder(slot.node_id):
-            return _format.tag(_format.MARK_TAG, self.format_binder_slot(slot))
+            return _format.tag(self.format_binder_slot(slot))
         return self.format_binder_slot(slot)
 
     def _ensure_bvar_env(self):
@@ -895,7 +878,7 @@ class _ExprFormatter(object):
                     if explicit_mask is not None:
                         head_fmt = _format.text(DECL_NAME, cname.str())
                         if self.marker.try_claim_node(dag, current, self.bvar_env):
-                            head_fmt = _format.tag(_format.MARK_TAG, head_fmt)
+                            head_fmt = _format.tag(head_fmt)
 
         if head_fmt is None:
             wrap_fn = (_prec_of(dag, current) & _P_APP_HEAD) != 0
@@ -914,7 +897,7 @@ class _ExprFormatter(object):
                 claimed = self.marker.try_claim_node(dag, arg, self.bvar_env)
                 lam_fmt = self.format_lambda_splice(arg)
                 if claimed:
-                    lam_fmt = _format.tag(_format.MARK_TAG, lam_fmt)
+                    lam_fmt = _format.tag(lam_fmt)
                 parts.append(_format.append(_format.LINE, lam_fmt))
                 continue
             paren_bit = _P_APP_LAST if idx == 0 else _P_APP_MID
@@ -1031,7 +1014,7 @@ class _ExprFormatter(object):
             _format.text(DECL_NAME, field_name),
         ])
         if mark_whole:
-            result = _format.tag(_format.MARK_TAG, result)
+            result = _format.tag(result)
         return result
 
 
@@ -1185,7 +1168,7 @@ def binder_tokens(binder, constants=None, mark=None, span_holder=None):
         )
         doc = fmt.format_binder_slot(slot)
         if mark is binder:
-            doc = _format.tag(_format.MARK_TAG, doc)
+            doc = _format.tag(doc)
         return _tokens_from_format(doc, span_holder)
     finally:
         tmp.free()

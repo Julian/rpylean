@@ -216,7 +216,6 @@ _STYLE_SHIFT = 60
 _CANON_BIT = 1 << 59
 _LOOSE_MASK = 0x03FFFFFF
 _LOOSE_SHIFTED_MASK = _LOOSE_MASK << 33
-_CLOSED_GROUND_MASK = _LOOSE_SHIFTED_MASK | _LP_BIT
 _NON_STYLE_UPPER_MASK = _LOOSE_SHIFTED_MASK | (1 << 32) | _LP_BIT
 
 _BINDER_DEFAULT = 0
@@ -565,9 +564,10 @@ class Sort(Expr):
         return "<%s>" % (self.str(),)
 
 
-    def str(self):
-        """Pretty format this Sort."""
-        text, balance = self.level.pretty_parts()
+    @staticmethod
+    def format_level(level):
+        """Pretty format a universe `Level` as a `Sort`/`Type`/`Prop` string."""
+        text, balance = level.pretty_parts()
 
         if balance == 0:
             if not text:
@@ -584,6 +584,10 @@ class Sort(Expr):
         if balance == 0:
             return "%s %s" % (prefix, text)
         return "%s (%s + %s)" % (prefix, text, balance)
+
+    def str(self):
+        """Pretty format this Sort."""
+        return Sort.format_level(self.level)
 
     def subst_levels(self, substs):
         new_level = self.level.subst_levels(substs)

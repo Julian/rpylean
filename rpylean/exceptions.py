@@ -197,11 +197,10 @@ class UnknownQuotient(ExportError):
     with Lean's type theory.
     """
 
-    _attrs_ = ['name', 'type']
+    _attrs_ = ['name']
 
-    def __init__(self, name, type):
+    def __init__(self, name, type=None):
         self.name = name
-        self.type = type
 
     def tokens(self):
         return [
@@ -215,6 +214,15 @@ def _render_budgeted(err):
         return err.as_diagnostic()
 
 
+def _decl_diagnostic(declaration, declarations, mark, message):
+    """Render ``declaration`` with ``mark`` span-marked as a ``Diagnostic``."""
+    span_holder = [NO_SPAN]
+    result = decl_tokens(
+        declaration, declarations, mark=mark, span_holder=span_holder,
+    )
+    return Diagnostic(result, span_holder[0], message)
+
+
 def _error_diagnostic(declaration, name, expr, prefix, message, declarations):
     """
     Build a ``Diagnostic`` for a type-checking error.
@@ -224,11 +232,7 @@ def _error_diagnostic(declaration, name, expr, prefix, message, declarations):
     showing ``prefix``, ``name``, and ``expr`` inline is used.
     """
     if declaration is not None:
-        span_holder = [NO_SPAN]
-        result = decl_tokens(
-            declaration, declarations, mark=expr, span_holder=span_holder,
-        )
-        return Diagnostic(result, span_holder[0], message)
+        return _decl_diagnostic(declaration, declarations, expr, message)
     if name is None:
         name = Name.ANONYMOUS
     result = [PLAIN.emit(prefix)]
@@ -390,26 +394,22 @@ class InvalidProjection(KernelError):
 
     def diagnostic_in(self, declaration, declarations):
         if self.expr is not None:
-            span_holder = [NO_SPAN]
-            tokens = decl_tokens(
-                declaration, declarations, mark=self.expr,
-                span_holder=span_holder,
+            diag = _decl_diagnostic(
+                declaration, declarations, self.expr,
+                [MESSAGE.emit("\n")] + self._suffix,
             )
-            if span_holder[0] != NO_SPAN:
-                message = [MESSAGE.emit("\n")] + self._suffix
-                return Diagnostic(tokens, span_holder[0], message)
+            if diag.span != NO_SPAN:
+                return diag
             # Exact subexpression not found (e.g. nested lambdas);
             # fall back to marking the whole declaration value.
             value = declaration.kind.get_value()
             if value is not None:
-                span_holder = [NO_SPAN]
-                tokens = decl_tokens(
-                    declaration, declarations, mark=value,
-                    span_holder=span_holder,
+                diag = _decl_diagnostic(
+                    declaration, declarations, value,
+                    [MESSAGE.emit("\n")] + self.tokens(),
                 )
-                if span_holder[0] != NO_SPAN:
-                    message = [MESSAGE.emit("\n")] + self.tokens()
-                    return Diagnostic(tokens, span_holder[0], message)
+                if diag.span != NO_SPAN:
+                    return diag
         return KernelError.diagnostic_in(self, declaration, declarations)
 
     @staticmethod
@@ -511,25 +511,49 @@ class CheckError(_DiagnosticError):
     Base class for type-checking errors returned by declaration checking.
     """
 
-    _attrs_ = ['name', 'declaration', 'declarations']
+    _attrs_ = ['name', 'declaration', 'declarations', '_mark']
+    _prefix = ""
 
     name = None
     declaration = None
     declarations = None
+    _mark = None
 
-    def __init__(self, declarations, name=None):
+    def __init__(self, declarations, name=None, mark=None):
         self.declarations = declarations
         self.name = name
+        self._mark = mark
 
-    def _diag(self, prefix, message, expr=None):
+    def _message_text(self):
+        raise NotImplementedError
+
+    def _message_tokens(self):
+        return [MESSAGE.emit("\n" + self._message_text())]
+
+    def _expr_message(self, lead, expr, tail=None):
+        message = [MESSAGE.emit(lead)] + expr_tokens(expr, self.declarations)
+        if tail is not None:
+            message.append(MESSAGE.emit(tail))
+        return message
+
+    def as_diagnostic(self):
         return _error_diagnostic(
-            self.declaration, self.name, expr, prefix, message, self.declarations,
+            self.declaration,
+            self.name,
+            self._mark,
+            self._prefix,
+            self._message_tokens(),
+            self.declarations,
         )
 
-    def _msg_diag(self, prefix, text, expr=None):
-        return self._diag(prefix, [MESSAGE.emit("\n" + text)], expr)
 
-    def _named_diag(self, text):
+class _NamedCheckError(CheckError):
+    """A `CheckError` rendered without declaration source context."""
+
+    _attrs_ = []
+
+    def as_diagnostic(self):
+        text = self._message_text()
         if self.name is not None:
             return Diagnostic(
                 [PLAIN.emit("in "), DECL_NAME.emit(self.name.str())],
@@ -545,20 +569,21 @@ class TypeMismatch(CheckError):
     """
 
     _attrs_ = ['term', 'expected_type', 'inferred_type']
+    _prefix = "Type mismatch in "
 
     def __init__(self, declarations, term, expected_type, inferred_type, name=None):
-        CheckError.__init__(self, declarations, name)
+        CheckError.__init__(self, declarations, name, mark=term)
         self.term = term
         self.expected_type = expected_type
         self.inferred_type = inferred_type
 
-    def as_diagnostic(self):
-        declarations = self.declarations
-        message = [MESSAGE.emit("\nhas type\n  ")]
-        message += expr_tokens(self.inferred_type, declarations)
-        message += [MESSAGE.emit("\nbut is expected to have type\n  ")]
-        message += expr_tokens(self.expected_type, declarations)
-        return self._diag("Type mismatch in ", message, self.term)
+    def _message_tokens(self):
+        return (
+            self._expr_message("\nhas type\n  ", self.inferred_type)
+            + self._expr_message(
+                "\nbut is expected to have type\n  ", self.expected_type,
+            )
+        )
 
 
 class InvalidConstructorResult(CheckError):
@@ -567,15 +592,14 @@ class InvalidConstructorResult(CheckError):
     """
 
     _attrs_ = ['ctor_type']
+    _prefix = "Invalid constructor "
 
     def __init__(self, declarations, ctor_type, name=None):
-        CheckError.__init__(self, declarations, name)
+        CheckError.__init__(self, declarations, name, mark=ctor_type)
         self.ctor_type = ctor_type
 
-    def as_diagnostic(self):
-        return self._msg_diag(
-            "Invalid constructor ", "invalid return type", self.ctor_type,
-        )
+    def _message_text(self):
+        return "invalid return type"
 
 
 class InvalidQuotient(CheckError):
@@ -585,14 +609,15 @@ class InvalidQuotient(CheckError):
     """
 
     _attrs_ = ['reason', 'quot_type']
+    _prefix = "Invalid quotient "
 
     def __init__(self, declarations, reason, quot_type, name=None):
-        CheckError.__init__(self, declarations, name)
+        CheckError.__init__(self, declarations, name, mark=quot_type)
         self.reason = reason
         self.quot_type = quot_type
 
-    def as_diagnostic(self):
-        return self._msg_diag("Invalid quotient ", self.reason, self.quot_type)
+    def _message_text(self):
+        return self.reason
 
 
 class ConstructorFieldCountMismatch(CheckError):
@@ -601,35 +626,31 @@ class ConstructorFieldCountMismatch(CheckError):
     """
 
     _attrs_ = ['ctor_type', 'declared', 'actual']
+    _prefix = "Invalid constructor "
 
     def __init__(self, declarations, ctor_type, declared, actual, name=None):
-        CheckError.__init__(self, declarations, name)
+        CheckError.__init__(self, declarations, name, mark=ctor_type)
         self.ctor_type = ctor_type
         self.declared = declared
         self.actual = actual
 
-    def as_diagnostic(self):
-        return self._msg_diag(
-            "Invalid constructor ",
-            "constructor declares %d field%s but type has %d" % (
-                self.declared,
-                "s" if self.declared != 1 else "",
-                self.actual,
-            ),
-            self.ctor_type,
+    def _message_text(self):
+        return "constructor declares %d field%s but type has %d" % (
+            self.declared,
+            "s" if self.declared != 1 else "",
+            self.actual,
         )
 
 
 class _SummaryCheckError(CheckError):
     _attrs_ = ['summary']
-    _prefix = ""
 
     def __init__(self, declarations, summary, name=None):
         CheckError.__init__(self, declarations, name)
         self.summary = summary
 
-    def as_diagnostic(self):
-        return self._msg_diag(self._prefix, self.summary)
+    def _message_text(self):
+        return self.summary
 
 
 class InvalidRecursorRule(_SummaryCheckError):
@@ -659,17 +680,14 @@ class NotYetDeclared(CheckError):
     """
 
     _attrs_ = ['const']
+    _prefix = "Invalid declaration "
 
     def __init__(self, declarations, const, name=None):
-        CheckError.__init__(self, declarations, name)
+        CheckError.__init__(self, declarations, name, mark=const)
         self.const = const
 
-    def as_diagnostic(self):
-        return self._msg_diag(
-            "Invalid declaration ",
-            "`%s` is not yet declared" % (self.const.name.str(),),
-            self.const,
-        )
+    def _message_text(self):
+        return "`%s` is not yet declared" % (self.const.name.str(),)
 
 
 class UnsafeReference(CheckError):
@@ -680,25 +698,24 @@ class UnsafeReference(CheckError):
     """
 
     _attrs_ = ['const', 'target_safety']
+    _prefix = "Invalid declaration "
 
     def __init__(self, declarations, const, target_safety, name=None):
-        CheckError.__init__(self, declarations, name)
+        CheckError.__init__(self, declarations, name, mark=const)
         self.const = const
         self.target_safety = target_safety
 
-    def as_diagnostic(self):
+    def _message_text(self):
         target = self.const.name.str()
         if self.target_safety == SAFETY_UNSAFE:
-            summary = (
+            return (
                 "`%s` is unsafe; only an unsafe declaration may use it"
                 % (target,)
             )
-        else:
-            summary = (
-                "`%s` is partial; a safe declaration may not use it"
-                % (target,)
-            )
-        return self._msg_diag("Invalid declaration ", summary, self.const)
+        return (
+            "`%s` is partial; a safe declaration may not use it"
+            % (target,)
+        )
 
 
 class NonPositiveOccurrence(CheckError):
@@ -707,18 +724,17 @@ class NonPositiveOccurrence(CheckError):
     """
 
     _attrs_ = ['field_type', 'field_number']
+    _prefix = "Invalid constructor "
 
     def __init__(self, declarations, field_type, field_number, name=None):
-        CheckError.__init__(self, declarations, name)
+        CheckError.__init__(self, declarations, name, mark=field_type)
         self.field_type = field_type
         self.field_number = field_number
 
-    def as_diagnostic(self):
-        return self._msg_diag(
-            "Invalid constructor ",
+    def _message_text(self):
+        return (
             "arg #%d has a non-positive occurrence of the datatype"
-            " being declared" % self.field_number,
-            self.field_type,
+            " being declared" % self.field_number
         )
 
 
@@ -728,17 +744,19 @@ class NotASort(CheckError):
     """
 
     _attrs_ = ['expr', 'inferred_type']
+    _prefix = "in "
 
     def __init__(self, declarations, expr, inferred_type, name=None):
-        CheckError.__init__(self, declarations, name)
+        CheckError.__init__(self, declarations, name, mark=expr)
         self.expr = expr
         self.inferred_type = inferred_type
 
-    def as_diagnostic(self):
-        message = [MESSAGE.emit("\nhas type\n  ")]
-        message += expr_tokens(self.inferred_type, self.declarations)
-        message += [MESSAGE.emit("\nbut is expected to be a Sort (Type or Prop)")]
-        return self._diag("in ", message, self.expr)
+    def _message_tokens(self):
+        return self._expr_message(
+            "\nhas type\n  ",
+            self.inferred_type,
+            "\nbut is expected to be a Sort (Type or Prop)",
+        )
 
 
 class NotAProp(CheckError):
@@ -747,19 +765,19 @@ class NotAProp(CheckError):
     """
 
     _attrs_ = ['expr', 'inferred_sort']
+    _prefix = "in "
 
     def __init__(self, declarations, expr, inferred_sort, name=None):
-        CheckError.__init__(self, declarations, name)
+        CheckError.__init__(self, declarations, name, mark=expr)
         self.expr = expr
         self.inferred_sort = inferred_sort
 
-    def as_diagnostic(self):
-        message = [MESSAGE.emit("\nhas sort\n  ")]
-        message += expr_tokens(self.inferred_sort, self.declarations)
-        message += [MESSAGE.emit(
+    def _message_tokens(self):
+        return self._expr_message(
+            "\nhas sort\n  ",
+            self.inferred_sort,
             "\nbut the type of a theorem must be a proposition (Prop)",
-        )]
-        return self._diag("in ", message, self.expr)
+        )
 
 
 class NotAFunction(CheckError):
@@ -768,19 +786,20 @@ class NotAFunction(CheckError):
     """
 
     _attrs_ = ['expr', 'inferred_type']
+    _prefix = "in "
 
     def __init__(self, declarations, expr, inferred_type, name=None):
-        CheckError.__init__(self, declarations, name)
+        CheckError.__init__(self, declarations, name, mark=expr)
         self.expr = expr
         self.inferred_type = inferred_type
 
-    def as_diagnostic(self):
-        message = [MESSAGE.emit("\nfunction expected, term has type\n  ")]
-        message += expr_tokens(self.inferred_type, self.declarations)
-        return self._diag("in ", message, self.expr)
+    def _message_tokens(self):
+        return self._expr_message(
+            "\nfunction expected, term has type\n  ", self.inferred_type,
+        )
 
 
-class DeepRecursion(CheckError):
+class DeepRecursion(_NamedCheckError):
     """
     Checking the declaration nested deeper than the stack allows.
     """
@@ -792,13 +811,11 @@ class DeepRecursion(CheckError):
         self.operation = operation
         self.name = name
 
-    def as_diagnostic(self):
-        return self._named_diag(
-            "deep recursion detected (in %s)" % self.operation,
-        )
+    def _message_text(self):
+        return "deep recursion detected (in %s)" % self.operation
 
 
-class WallTimeExceeded(CheckError):
+class WallTimeExceeded(_NamedCheckError):
     """
     The per-declaration wall-time limit was exceeded. Sampled from `def_eq`
     every 1024 calls, so the actual elapsed time at raise may overshoot the
@@ -813,14 +830,14 @@ class WallTimeExceeded(CheckError):
         self.elapsed = elapsed
         self.max_wall_time = max_wall_time
 
-    def as_diagnostic(self):
-        return self._named_diag(
+    def _message_text(self):
+        return (
             "wall-time limit exceeded (%fs elapsed, limit %fs)"
-            % (self.elapsed, self.max_wall_time),
+            % (self.elapsed, self.max_wall_time)
         )
 
 
-class MemoryExceeded(CheckError):
+class MemoryExceeded(_NamedCheckError):
     """
     The per-declaration memory limit was exceeded — either the live heap or
     the declaration's growth of the process footprint high-water mark crossed
@@ -836,11 +853,11 @@ class MemoryExceeded(CheckError):
         self.used = used
         self.max_memory = max_memory
 
-    def as_diagnostic(self):
-        return self._named_diag(
+    def _message_text(self):
+        return (
             "memory limit exceeded (%d MB, limit %d MB)"
             % (self.used // (1024 * 1024),
-               self.max_memory // (1024 * 1024)),
+               self.max_memory // (1024 * 1024))
         )
 
 
@@ -853,27 +870,25 @@ class UniverseTooHigh(CheckError):
         'ctor_type', 'field_type',
         'field_level', 'inductive_level',
     ]
+    _prefix = "Invalid constructor "
 
     def __init__(
         self, declarations, ctor_type, field_type,
         field_level, inductive_level, name=None,
     ):
-        CheckError.__init__(self, declarations, name)
+        CheckError.__init__(self, declarations, name, mark=ctor_type)
         self.ctor_type = ctor_type
         self.field_type = field_type
         self.field_level = field_level
         self.inductive_level = inductive_level
 
-    def as_diagnostic(self):
-        message = [MESSAGE.emit("\nhas field of type\n  ")]
-        message += expr_tokens(self.field_type, self.declarations)
-        message += [
-            MESSAGE.emit(
-                "\nat universe level %s, but the inductive is at"
-                " universe level %s" % (
-                    self.field_level.str(),
-                    self.inductive_level.str(),
-                ),
+    def _message_tokens(self):
+        return self._expr_message(
+            "\nhas field of type\n  ",
+            self.field_type,
+            "\nat universe level %s, but the inductive is at"
+            " universe level %s" % (
+                self.field_level.str(),
+                self.inductive_level.str(),
             ),
-        ]
-        return self._diag("Invalid constructor ", message, self.ctor_type)
+        )

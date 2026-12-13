@@ -381,16 +381,6 @@ class DeclarationKind(_Item):
     def intern_into(self, dag):
         """Intern any AST value/rule expressions into ``dag``."""
 
-    def drop_checked_value(self):
-        """
-        Release any value expression that is dead once this declaration
-        has been type-checked, so its (often large) sub-tree can be
-        reclaimed mid-run. No-op by default; only kinds that are never
-        delta-unfolded — whose value the checker therefore never touches
-        again — override it (see ``Theorem``). A no-op for definitions,
-        whose value must survive for delta-reduction.
-        """
-
     def allows_warm_cache(self):
         """Whether checking a declaration of this kind may reuse a warm
         `KernelChecker` across consecutive declarations (the declaration only
@@ -537,12 +527,12 @@ class Opaque(DeclarationKind):
     An Opaque definition.
 
     Like a definition with hint 'opaque', except the kernel will never unfold
-    it — so just like `Theorem`, its value is dead once checked and can be
-    dropped via `drop_checked_value`.
+    it — so just like `Theorem`, its value is dead once checked and the kind
+    is swapped for a shared empty singleton via `Declaration.drop_checked_value`.
     """
 
     _attrs_ = ['value', 'value_id']
-    _immutable_fields_ = ['value?']
+    _immutable_fields_ = ['value']
 
     def __init__(self, value, value_id=-1):
         self.value = value
@@ -572,23 +562,16 @@ class Opaque(DeclarationKind):
         if self.value is not None:
             self.value_id = dag.intern_expr(self.value)
 
-    def drop_checked_value(self):
-        self.value = None
-        self.value_id = -1
-
     def allows_warm_cache(self):
         return True
 
 
 class Theorem(DeclarationKind):
-    # `value` is `None` once `drop_checked_value` has run: a theorem is
-    # never delta-unfolded, so nothing reads its proof term after its own
-    # check, and `None` (impossible for a real expr) is a value the reader
-    # sites below must — and do — prove absent before use. It is also
-    # quasi-immutable (`?`): set once, read only during this theorem's
-    # check, then dropped.
+    # A theorem is never delta-unfolded, so once checked
+    # `Declaration.drop_checked_value` swaps `kind` for `_CHECKED_THEOREM`
+    # (whose `value` is `None`) so the proof term can be collected.
     _attrs_ = ['value', 'value_id']
-    _immutable_fields_ = ['value?']
+    _immutable_fields_ = ['value']
 
     def __init__(self, value, value_id=-1):
         self.value = value
@@ -614,15 +597,6 @@ class Theorem(DeclarationKind):
     def intern_into(self, dag):
         if self.value is not None:
             self.value_id = dag.intern_expr(self.value)
-
-    def drop_checked_value(self):
-        # The proof term is dead now: a theorem is never a delta-reduce
-        # target, so no later declaration's check can reach it. Drop the
-        # reference so its sub-tree becomes collectable. `None` — not a
-        # stand-in expr — so that any read after the drop is a loud crash
-        # (or the assertions below), never a silently-wrong expression.
-        self.value = None
-        self.value_id = -1
 
     def allows_warm_cache(self):
         return True

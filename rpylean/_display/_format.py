@@ -23,9 +23,8 @@ The building blocks:
   spaces (if the whole group fits) or each is laid out per the group's
   behavior.
 * :func:`fill` -- a group that breaks as few soft lines as possible.
-* :func:`tag` -- associate a numeric tag with a sub-document; :func:`render`
-  reports the token-index range the tagged sub-document occupied (used to
-  place diagnostic carets).
+* :func:`tag` -- mark a sub-document so :func:`render` reports the
+  token-index range it occupied (used to place diagnostic carets).
 
 The renderer returns a *token list* -- a list of ``(tag, text)`` pairs, the
 same representation the rest of rpylean already consumes -- so nothing
@@ -38,10 +37,6 @@ from rpylean._rlib.rutf8 import codepoint_count
 #: ``group`` behaviors, mirroring Lean's ``Format.FlattenBehavior``.
 ALL_OR_NONE = 0  # every soft line in the group breaks, or none do
 FILL = 1         # break as few soft lines as possible
-
-#: The only tag id we use: marks the sub-document whose output token range
-#: should be reported as a diagnostic span.
-MARK_TAG = 0
 
 #: Default line width for rendering, used when no terminal width is known.
 #: Matches Lean's ``Std.Format.defWidth``.
@@ -302,11 +297,10 @@ class _Group(Format):
 
 
 class _Tag(Format):
-    _attrs_ = ['tag_id', 'inner']
-    _immutable_fields_ = ['tag_id', 'inner']
+    _attrs_ = ['inner']
+    _immutable_fields_ = ['inner']
 
-    def __init__(self, tag_id, inner):
-        self.tag_id = tag_id
+    def __init__(self, inner):
         self.inner = inner
 
     def space_step(self, fl, stack, state, w):
@@ -364,9 +358,9 @@ def fill(inner):
     return _Group(inner, FILL)
 
 
-def tag(tag_id, inner):
-    """Associate ``tag_id`` with ``inner`` for span reporting."""
-    return _Tag(tag_id, inner)
+def tag(inner):
+    """Mark ``inner`` for span reporting."""
+    return _Tag(inner)
 
 
 # -- Fitting measurement -----------------------------------------------------

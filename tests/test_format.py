@@ -114,7 +114,7 @@ class TestTagSpans(object):
     def test_span_reports_token_range(self):
         f = _format.concat([
             t("a "),
-            _format.tag(_format.MARK_TAG, t("MARKED")),
+            _format.tag(t("MARKED")),
             t(" b"),
         ])
         tokens, span = _format.render(f, width=80)
@@ -124,7 +124,7 @@ class TestTagSpans(object):
 
     def test_span_over_multiple_tokens(self):
         marked = _format.concat([t("x", KEYWORD), t("y", PUNCT)])
-        f = _format.concat([t("("), _format.tag(_format.MARK_TAG, marked), t(")")])
+        f = _format.concat([t("("), _format.tag(marked), t(")")])
         tokens, span = _format.render(f, width=80)
         start, end = span
         assert FORMAT_PLAIN(tokens[start:end]) == "xy"
