@@ -47,21 +47,7 @@ def command(names, nargs=0, help=None):
             """
             Run the command after checking the number of arguments.
             """
-            if nargs == OPTIONAL:
-                if len(args) > 1:
-                    stderrw.write(
-                        [
-                            ERROR.emit(
-                                "%s takes 0 or 1 arguments, got %d.\n"
-                                % (
-                                    names[0],
-                                    len(args),
-                                ),
-                            ),
-                        ],
-                    )
-                    return None
-            elif len(args) != nargs:
+            if nargs != OPTIONAL and len(args) != nargs:
                 stderrw.write(
                     [
                         ERROR.emit(

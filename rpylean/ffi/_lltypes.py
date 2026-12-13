@@ -53,6 +53,8 @@ from rpython.rtyper.lltypesystem.lltype import FuncType, Ptr, Struct, Void
 from rpython.rtyper.lltypesystem import rffi, lltype
 from rpython.translator.tool.cbuild import ExternalCompilationInfo
 
+from rpylean._rlib.rraw import load_u32
+
 
 class FFIError(Exception):
     """An error raised by the FFI when Lean returns a failure or unexpected layout."""
@@ -172,15 +174,13 @@ def ctor_get_byte(o, num_objs, byte_offset):
 
 
 def ctor_get_uint32(o, num_objs, byte_offset):
-    """Read a 4-byte little-endian uint32 from a ctor's scalar area."""
-    p = rffi.cast(
-        rffi.UINTP,
-        rffi.ptradd(
+    """Read a 4-byte native-endian uint32 from a ctor's scalar area."""
+    return intmask(
+        load_u32(
             rffi.cast(rffi.CCHARP, o),
             OBJ_HDR_SIZE + 8 * num_objs + byte_offset,
         ),
     )
-    return intmask(p[0])
 
 
 def ctor_set_byte(o, num_objs, byte_offset, value):

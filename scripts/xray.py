@@ -40,15 +40,29 @@ import json
 import os
 import platform
 import re
-import resource
 import shutil
 import subprocess
+import sys
 import tempfile
 
 from rich import box
 from rich.console import Console
 from rich.table import Table
 import click
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from _common import (  # noqa: E402
+    binary_supports_jobs,
+    find_tests_dir,
+    grow_stack_preexec,
+    parse_darwin_time_l,
+    parse_jit_summary_text,
+    repo_root,
+    resolve_corpus as _resolve_corpus,
+)
 
 _term = shutil.get_terminal_size((156, 25))
 console = Console(
@@ -58,50 +72,18 @@ console = Console(
 )
 
 
-def repo_root() -> Path:
-    return Path(__file__).resolve().parent.parent
-
-
-def find_tests_dir(explicit: Path | None) -> Path | None:
-    candidates: list[Path] = []
-    if explicit is not None:
-        candidates.append(explicit)
-    for var, suffix in (
-        ("LEAN_KERNEL_ARENA_TESTS", ()),
-        ("LEAN_KERNEL_ARENA", ("_build", "tests")),
-    ):
-        val = os.environ.get(var)
-        if val:
-            candidates.append(Path(val).joinpath(*suffix))
-    candidates.append(repo_root().parent / "lean-kernel-arena" / "_build" / "tests")
-    for path in candidates:
-        if path.is_dir():
-            return path
-    return None
-
-
 def resolve_corpus(spec: str, tests_dir: Path | None) -> tuple[str, Path]:
-    direct = Path(spec)
-    if direct.is_file():
-        return direct.stem, direct.resolve()
-    if tests_dir is None:
-        raise click.ClickException(
-            f"Corpus '{spec}' is not a file path and lean-kernel-arena `_build/tests` "
-            "was not found. Pass --tests-dir PATH or set LEAN_KERNEL_ARENA_TESTS."
-        )
-    candidate = tests_dir / (spec if spec.endswith(".ndjson") else f"{spec}.ndjson")
-    if not candidate.is_file():
-        raise click.ClickException(f"Corpus not found: {candidate}")
-    return candidate.stem, candidate
+    return _resolve_corpus(spec, tests_dir, error_cls=click.ClickException)
 
 
 def find_pypy_repo(explicit: Path | None) -> Path | None:
     candidates: list[Path] = []
     if explicit is not None:
         candidates.append(explicit)
-    env_pypy = os.environ.get("PYPY_REPO")
-    if env_pypy:
-        candidates.append(Path(env_pypy))
+    for var in ("PYPY_CHECKOUT", "PYPY_REPO"):
+        env_pypy = os.environ.get(var)
+        if env_pypy:
+            candidates.append(Path(env_pypy))
     candidates.append(repo_root().parent / "pypy")
     for p in candidates:
         if (p / "rpython").is_dir():
@@ -115,10 +97,10 @@ CALLGRAPH_TARGETS = [
     "pypy_g_ExprArena_cons_app",
     "pypy_g_ExprArena__cons_app_miss",
     "pypy_g_ExprArena__cons_app_wide",
-    "pypy_g_ExprArena__import_with_levels",
-    "pypy_g_ExprArena__import_rec",
-    "pypy_g_ExprArena__import_fvars_rec",
-    "pypy_g_ExprArena__import_const_subst_rec",
+    "pypy_g_ExprArena__import_dag_with_levels",
+    "pypy_g_ExprArena__import_dag_rec",
+    "pypy_g__import_dag_fvars_d0_rec",
+    "pypy_g__import_dag_const_subst_d0_rec",
     "pypy_g_ExprArena__inst_multi_buf_d0",
     "pypy_g_ExprArena__inst_multi_buf_closed",
     "pypy_g_ExprArena__inst_multi_rev_d0",
@@ -126,20 +108,6 @@ CALLGRAPH_TARGETS = [
     "pypy_g_ExprArena__inst_d0",
     "pypy_g_KernelChecker__infer_app",
     "pypy_g_KernelChecker_try_unfold_head",
-    "pypy_g_TermStore_cons_app",
-    "pypy_g_TermStore__cons_app_miss",
-    "pypy_g_TermStore__cons_app_wide",
-    "pypy_g_TermStore__import_with_levels",
-    "pypy_g_TermStore__import_rec",
-    "pypy_g_TermStore__import_fvars_rec",
-    "pypy_g_TermStore__import_const_subst_rec",
-    "pypy_g_TermStore__inst_multi_buf_d0",
-    "pypy_g_TermStore__inst_multi_buf_closed",
-    "pypy_g_TermStore__inst_multi_rev_d0",
-    "pypy_g_TermStore__inst_multi_rev_closed",
-    "pypy_g_TermStore__inst_d0",
-    "pypy_g_Machine__infer_app",
-    "pypy_g_Machine_try_unfold_head",
     "pypy_g_IncrementalMiniMarkGC_collect_and_reserve",
     "pypy_g_ArenaCollection_malloc",
 ]
@@ -174,7 +142,6 @@ def _classify_sym(sym: str) -> str:
             "cons_general",
             "_new_rec",
             "unapp_push",
-            "TermStore_head",
             "ExprArena_head",
             "IntMap",
             "IntSet",
@@ -316,9 +283,7 @@ def _parse_sample_output(
                     if pfn.startswith(
                         (
                             "pypy_g_KernelChecker_",
-                            "pypy_g_Machine_",
                             "pypy_g_Environment",
-                            "pypy_g_W_",
                             "pypy_g_Expr_",
                             "pypy_g_Declaration_",
                             "pypy_g_Level_",
@@ -334,19 +299,7 @@ def _parse_sample_output(
 def _single_thread_args(binary: Path) -> tuple[str, ...]:
     """Return `('-j', '1')` if `binary` supports `--jobs`, so single-PID
     profilers (`sample`, `lldb`, `perf`, `PYPYLOG`) measure one process cleanly."""
-    try:
-        r = subprocess.run(
-            [str(binary), "check", "--help"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if "--jobs" in (r.stdout or "") + (r.stderr or ""):
-            return ("-j", "1")
-    except OSError, subprocess.SubprocessError:
-        return ()
-    return ()
+    return ("-j", "1") if binary_supports_jobs(binary) else ()
 
 
 def _run_native_sample(
@@ -369,6 +322,7 @@ def _run_native_sample(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=env,
+            preexec_fn=grow_stack_preexec,
         )
         sample_res = subprocess.run(
             [
@@ -543,9 +497,10 @@ def hook_arena_op(method_name, cat):
 
 for mname, cat in [
     ("import_expr", "import_expr"),
-    ("import_expr_fvars", "import_fvars"),
-    ("import_const_expr", "import_const"),
-    ("import_const_subst_buf", "import_const_subst"),
+    ("import_dag", "import_dag"),
+    ("import_dag_fvars_buf", "import_dag_fvars"),
+    ("import_const_dag", "import_const_dag"),
+    ("import_const_dag_subst_buf", "import_const_dag_subst"),
     ("instantiate_multi_buf", "inst_multi_buf"),
     ("instantiate_multi_rev", "inst_multi_rev"),
     ("instantiate", "instantiate"),
@@ -587,7 +542,7 @@ def shape_of_def(d, store):
     if cb is None:
         cb = init_ctor_body(d.kind, store)
     if cb.m >= 0:
-        return "DelegateCB" if getattr(cb, "delegate_const", None) is not None else "DirectCB"
+        return "DelegateCB" if getattr(cb, "delegate_const_id", -1) >= 0 else "DirectCB"
     cur = d.kind.value
     while isinstance(cur, Lambda):
         cur = cur.body
@@ -660,22 +615,33 @@ if orig_ie is not None:
         return ok
     ExprArena.inst_eq_buf = wrap_ie
 
-orig_iwl = getattr(ExprArena, "_import_with_levels", None)
+from rpython.rlib.rarithmetic import intmask
+from rpylean._kernel._import_dag import _DAG_P_BASE_MASK
+from rpylean._kernel._ll import _s32
+from rpylean._objects._dag import DAG_LP_BIT, DAG_SHARED_BIT
+
+orig_iwl = getattr(ExprArena, "_import_dag_with_levels", None)
 if orig_iwl is not None:
-    def wrap_iwl(self, e, params, clevels, lgen):
-        if e.has_level_param():
-            g = e._cache >> 32
-            if g == lgen: caches["iwl_lgen_hit"] += 1
-            elif g == 0: caches["iwl_lgen_zero"] += 1
-            else: caches["iwl_lgen_evict"] += 1
-        return orig_iwl(self, e, params, clevels, lgen)
-    ExprArena._import_with_levels = wrap_iwl
+    def wrap_iwl(self, dag, eidx, params, clevels, lgen):
+        hdr = _s32(dag.nodes[eidx * 3])
+        if (hdr & DAG_LP_BIT) != 0 and (hdr & DAG_SHARED_BIT) != 0 and self._dag_p:
+            if self._dag_p_get(eidx, lgen) != 0:
+                caches["iwl_lgen_hit"] += 1
+            else:
+                base = (intmask(eidx * 2654435761) >> 16) & _DAG_P_BASE_MASK
+                p = self._dag_p
+                if (p[base] >> 32) < self._arena_gen or (p[base + 2] >> 32) < self._arena_gen:
+                    caches["iwl_lgen_zero"] += 1
+                else:
+                    caches["iwl_lgen_evict"] += 1
+        return orig_iwl(self, dag, eidx, params, clevels, lgen)
+    ExprArena._import_dag_with_levels = wrap_iwl
 
 orig_tf = getattr(KernelChecker, "_top_fvar", None)
 if orig_tf is not None:
-    def wrap_tf(self, idx, binder, dom):
+    def wrap_tf(self, idx, dom):
         s0 = self._top_fvars.size
-        r = orig_tf(self, idx, binder, dom)
+        r = orig_tf(self, idx, dom)
         if self._top_fvars.size == s0: caches["top_fvar_hit"] += 1
         else: caches["top_fvar_miss"] += 1
         return r
@@ -843,7 +809,7 @@ def _render_allocs_report(corpus_name: str, data: dict, top_n: int) -> None:
     )
     iwl_tot = c["iwl_lgen_hit"] + c["iwl_lgen_zero"] + c["iwl_lgen_evict"]
     cache_tbl.add_row(
-        "_import_with_levels _cache",
+        "_import_dag_with_levels _dag_p",
         f"{c['iwl_lgen_hit']:,} hit ({pct(c['iwl_lgen_hit'], iwl_tot)}), "
         f"{c['iwl_lgen_zero']:,} cold, {c['iwl_lgen_evict']:,} evicted",
     )
@@ -1006,6 +972,7 @@ quit
             ["lldb", "--no-lldbinit", "--batch", "-s", cmd_file, str(binary)],
             capture_output=True,
             text=True,
+            preexec_fn=grow_stack_preexec,
             check=False,
         )
         stacks: list[list[tuple[str, str]]] = []
@@ -1114,6 +1081,7 @@ def _run_gc_allocs_linux(
             capture_output=True,
             text=True,
             env=env,
+            preexec_fn=grow_stack_preexec,
             check=False,
         )
         if rec.returncode != 0:
@@ -1157,32 +1125,6 @@ DEFAULT_JIT_CORPORA = (
     "perf/magma-list-deep-n36",
 )
 
-_RE_TIME = re.compile(
-    r"^\s*([\d.]+)\s+real\s+([\d.]+)\s+user\s+([\d.]+)\s+sys", re.MULTILINE
-)
-_RE_INST = re.compile(r"^\s*(\d+)\s+instructions retired", re.MULTILINE)
-_RE_CYC = re.compile(r"^\s*(\d+)\s+cycles elapsed", re.MULTILINE)
-_RE_ICX = re.compile(r"^\s*(\d+)\s+involuntary context switches", re.MULTILINE)
-_RE_JIT_TRACING = re.compile(r"^Tracing:\s+\d+\s+([\d.]+)", re.MULTILINE)
-_RE_JIT_BACKEND = re.compile(r"^Backend:\s+\d+\s+([\d.]+)", re.MULTILINE)
-_RE_JIT_LOOPS = re.compile(r"^Total # of loops:\s*(\d+)", re.MULTILINE)
-_RE_JIT_BRIDGES = re.compile(r"^Total # of bridges:\s*(\d+)", re.MULTILINE)
-_RE_JIT_ABORT = re.compile(r"^abort:[^:]+:\s*(\d+)", re.MULTILINE)
-_RE_JIT_OPT_OPS = re.compile(r"^opt ops:\s*(\d+)", re.MULTILINE)
-_RE_JIT_NVIRT = re.compile(r"^nvirtuals:\s*(\d+)", re.MULTILINE)
-_RE_JIT_GUARDS = re.compile(r"^opt guards:\s*(\d+)", re.MULTILINE)
-
-
-def _grow_stack_preexec() -> None:
-    try:
-        soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
-        target = hard if hard != resource.RLIM_INFINITY else 1024 * 1024 * 1024
-        if target > soft:
-            resource.setrlimit(resource.RLIMIT_STACK, (target, hard))
-    except ValueError, OSError:
-        pass
-
-
 def _measure_jit_run(
     binary: Path,
     corpus_path: Path,
@@ -1192,7 +1134,6 @@ def _measure_jit_run(
     env = os.environ.copy()
     env["RPYLEAN_STACK_GROWN"] = "1"
     log_path: str | None = None
-    preexec = _grow_stack_preexec
     if pypylog_prefix is not None:
         fd, log_path = tempfile.mkstemp(prefix="rpylean-xray-jit-", suffix=".log")
         os.close(fd)
@@ -1211,22 +1152,18 @@ def _measure_jit_run(
                 capture_output=True,
                 text=True,
                 env=env,
-                preexec_fn=preexec,
+                preexec_fn=grow_stack_preexec,
                 check=False,
             )
             if r.returncode != 0:
                 raise click.ClickException(
                     f"{binary.name} failed on {corpus_path.name} (rc={r.returncode})"
                 )
-            err = r.stderr
-            m_t = _RE_TIME.search(err)
-            real_s = float(m_t.group(1)) if m_t else 0.0
-            m_i = _RE_INST.search(err)
-            m_c = _RE_CYC.search(err)
-            m_x = _RE_ICX.search(err)
-            inst = int(m_i.group(1)) if m_i else None
-            cyc = int(m_c.group(1)) if m_c else None
-            icx = int(m_x.group(1)) if m_x else None
+            dm = parse_darwin_time_l(r.stderr)
+            real_s = dm.real_s if dm.real_s is not None else 0.0
+            inst = dm.inst
+            cyc = dm.cyc
+            icx = dm.icx
         else:
             import time
 
@@ -1236,7 +1173,7 @@ def _measure_jit_run(
                 capture_output=True,
                 text=True,
                 env=env,
-                preexec_fn=preexec,
+                preexec_fn=grow_stack_preexec,
                 check=False,
             )
             real_s = time.perf_counter() - t0
@@ -1254,26 +1191,6 @@ def _measure_jit_run(
     finally:
         if log_path and os.path.exists(log_path):
             os.unlink(log_path)
-
-
-def _parse_jit_metrics(txt: str) -> dict[str, float | int]:
-    m_tr = _RE_JIT_TRACING.search(txt)
-    m_be = _RE_JIT_BACKEND.search(txt)
-    m_lp = _RE_JIT_LOOPS.search(txt)
-    m_br = _RE_JIT_BRIDGES.search(txt)
-    m_op = _RE_JIT_OPT_OPS.search(txt)
-    m_nv = _RE_JIT_NVIRT.search(txt)
-    m_gd = _RE_JIT_GUARDS.search(txt)
-    return {
-        "tracing_s": float(m_tr.group(1)) if m_tr else 0.0,
-        "backend_s": float(m_be.group(1)) if m_be else 0.0,
-        "loops": int(m_lp.group(1)) if m_lp else 0,
-        "bridges": int(m_br.group(1)) if m_br else 0,
-        "aborts": sum(int(m.group(1)) for m in _RE_JIT_ABORT.finditer(txt)),
-        "opt_ops": int(m_op.group(1)) if m_op else 0,
-        "nvirtuals": int(m_nv.group(1)) if m_nv else 0,
-        "opt_guards": int(m_gd.group(1)) if m_gd else 0,
-    }
 
 
 _RE_TRACE_OFF = re.compile(r"^\+\d+:\s*")
@@ -1539,7 +1456,7 @@ def allocs(
     pypy_dir = find_pypy_repo(pypy_repo)
     if pypy_dir is None:
         raise click.ClickException(
-            "PyPy/RPython source tree not found (pass --pypy-repo or set PYPY_REPO)."
+            "PyPy/RPython source tree not found (pass --pypy-repo or set PYPY_CHECKOUT)."
         )
     tdir = find_tests_dir(tests_dir)
     name, path = resolve_corpus(corpus, tdir)
@@ -1709,8 +1626,8 @@ def jit_cmd(
         r_on, i_on, c_on, x_on, log_txt = _measure_jit_run(
             bin_path, path, on_args, log_prefix
         )
-        jm = _parse_jit_metrics(log_txt)
-        if traces and (jm["loops"] or jm["bridges"]):
+        jm = parse_jit_summary_text(log_txt)
+        if traces and (jm.loops or jm.bridges):
             trace_logs.append((name, log_txt))
 
         def _fmt_d(old: float | None, new: float | None, deadband: float = 0.5) -> str:
@@ -1724,7 +1641,7 @@ def jit_cmd(
                 return f"[red]{txt}[/red]"
             return f"[dim]{txt}[/dim]"
 
-        compile_ms = round((float(jm["tracing_s"]) + float(jm["backend_s"])) * 1000)
+        compile_ms = round(jm.compile_s * 1000)
         tbl.add_row(
             name,
             f"{i_off / 1e9:6.2f}G" if i_off is not None else "n/a",
@@ -1733,9 +1650,9 @@ def jit_cmd(
             _fmt_d(c_off, c_on, 0.5),
             f"{r_off:5.2f}→{r_on:5.2f}s",
             _fmt_d(r_off, r_on, 1.0),
-            f"{jm['loops']}/{jm['bridges']}/{jm['aborts']}",
+            f"{jm.loops}/{jm.bridges}/{jm.aborts}",
             f"{compile_ms}ms",
-            f"{int(jm['opt_ops']):,}",
+            f"{jm.opt_ops:,}",
             f"{x_off}/{x_on}" if x_off is not None and x_on is not None else "n/a",
         )
 

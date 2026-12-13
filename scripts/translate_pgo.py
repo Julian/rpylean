@@ -15,29 +15,15 @@ import shutil
 import subprocess
 import sys
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
 
-def repo_root() -> Path:
-    return Path(__file__).resolve().parent.parent
-
-
-def find_arena_tests_dir() -> Path | None:
-    candidates: list[Path] = []
-    for var, suffix in (
-        ("LEAN_KERNEL_ARENA_TESTS", ()),
-        ("LEAN_KERNEL_ARENA", ("_build", "tests")),
-    ):
-        val = os.environ.get(var)
-        if val:
-            candidates.append(Path(val).joinpath(*suffix))
-    candidates.append(repo_root().parent / "lean-kernel-arena" / "_build" / "tests")
-    for path in candidates:
-        if path.is_dir():
-            return path
-    return None
+from _common import find_tests_dir, repo_root  # noqa: E402
 
 
 def default_training_corpora() -> list[Path]:
-    tests_dir = find_arena_tests_dir()
+    tests_dir = find_tests_dir()
     found: list[Path] = []
     if tests_dir is not None:
         for name in ("init.ndjson", "cedar.ndjson"):
@@ -152,6 +138,10 @@ def clean_build_dir(build_dir: Path, target_name: str) -> None:
     (build_dir / "rpylean.profdata").unlink(missing_ok=True)
 
 
+def _join_flags(*flags: str) -> str:
+    return " ".join(f for f in flags if f)
+
+
 def run_make(
     build_dir: Path,
     jobs: int,
@@ -257,22 +247,34 @@ def main(argv: list[str] | None = None) -> int:
     clean_build_dir(build_dir, target_name)
     exe = build_dir / target_name
 
+    train_env = os.environ.copy()
     if compiler == "clang":
         profdata = build_dir / "rpylean.profdata"
-        gen_cflags = " ".join(
-            f
-            for f in (base_cflags, lto_flags, arch_flags, "-fprofile-instr-generate")
-            if f
+        gen_flag = "-fprofile-instr-generate"
+        use_flag = f"-fprofile-instr-use={profdata}"
+        use_extra_cflags = (
+            "-Wno-profile-instr-out-of-date",
+            "-Wno-profile-instr-unprofiled",
         )
-        gen_ldflags = " ".join(
-            f for f in (base_ldflags, lto_flags, "-fprofile-instr-generate") if f
-        )
-        run_make(build_dir, args.jobs, gen_cflags, gen_ldflags)
-
-        train_env = os.environ.copy()
         train_env["LLVM_PROFILE_FILE"] = str(build_dir / "train_%p.profraw")
-        run_training(exe, corpora, train_env)
+    else:
+        profdir = build_dir / "pgo_data"
+        shutil.rmtree(profdir, ignore_errors=True)
+        profdir.mkdir(exist_ok=True)
+        gen_flag = f"-fprofile-generate={profdir}"
+        use_flag = f"-fprofile-use={profdir}"
+        use_extra_cflags = ("-fprofile-correction",)
 
+    # Pass 1: build instrumented binary and collect training profiles.
+    run_make(
+        build_dir,
+        args.jobs,
+        _join_flags(base_cflags, lto_flags, arch_flags, gen_flag),
+        _join_flags(base_ldflags, lto_flags, gen_flag),
+    )
+    run_training(exe, corpora, train_env)
+
+    if compiler == "clang":
         profraws = sorted(build_dir.glob("train_*.profraw"))
         if not profraws:
             raise SystemExit("error: no .profraw files produced during PGO training")
@@ -287,66 +289,17 @@ def main(argv: list[str] | None = None) -> int:
         )
         subprocess.run(merge_cmd, check=True)
 
-        for p in build_dir.glob("*.o"):
-            p.unlink(missing_ok=True)
-        exe.unlink(missing_ok=True)
+    # Pass 2: rebuild with collected profile data.
+    for p in build_dir.glob("*.o"):
+        p.unlink(missing_ok=True)
+    exe.unlink(missing_ok=True)
 
-        use_cflags = " ".join(
-            f
-            for f in (
-                base_cflags,
-                lto_flags,
-                arch_flags,
-                f"-fprofile-instr-use={profdata}",
-                "-Wno-profile-instr-out-of-date",
-                "-Wno-profile-instr-unprofiled",
-            )
-            if f
-        )
-        use_ldflags = " ".join(
-            f for f in (base_ldflags, lto_flags, f"-fprofile-instr-use={profdata}") if f
-        )
-        run_make(build_dir, args.jobs, use_cflags, use_ldflags)
-    else:
-        profdir = build_dir / "pgo_data"
-        shutil.rmtree(profdir, ignore_errors=True)
-        profdir.mkdir(exist_ok=True)
-        gen_cflags = " ".join(
-            f
-            for f in (
-                base_cflags,
-                lto_flags,
-                arch_flags,
-                f"-fprofile-generate={profdir}",
-            )
-            if f
-        )
-        gen_ldflags = " ".join(
-            f for f in (base_ldflags, lto_flags, f"-fprofile-generate={profdir}") if f
-        )
-        run_make(build_dir, args.jobs, gen_cflags, gen_ldflags)
-
-        run_training(exe, corpora, os.environ.copy())
-
-        for p in build_dir.glob("*.o"):
-            p.unlink(missing_ok=True)
-        exe.unlink(missing_ok=True)
-
-        use_cflags = " ".join(
-            f
-            for f in (
-                base_cflags,
-                lto_flags,
-                arch_flags,
-                f"-fprofile-use={profdir}",
-                "-fprofile-correction",
-            )
-            if f
-        )
-        use_ldflags = " ".join(
-            f for f in (base_ldflags, lto_flags, f"-fprofile-use={profdir}") if f
-        )
-        run_make(build_dir, args.jobs, use_cflags, use_ldflags)
+    run_make(
+        build_dir,
+        args.jobs,
+        _join_flags(base_cflags, lto_flags, arch_flags, use_flag, *use_extra_cflags),
+        _join_flags(base_ldflags, lto_flags, use_flag),
+    )
 
     tmp_out = output.with_name(output.name + ".pgo.tmp")
     shutil.copy2(exe, tmp_out)

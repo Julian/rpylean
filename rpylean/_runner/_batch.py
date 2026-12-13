@@ -288,7 +288,7 @@ class ParallelRunner(BaseRunner):
             self._batch_size = batch_size
             self._max_batch_size = batch_size
         else:
-            # Ramp batch size 8K -> 16K -> 32K -> 64K -> 96K so worker children
+            # Ramp batch size 8K -> 16K -> 32K -> 64K -> 128K so worker children
             # start quickly while later batches amortize fork/COW cost.
             self._batch_size = INITIAL_BATCH_SIZE
             self._max_batch_size = DEFAULT_BATCH_SIZE

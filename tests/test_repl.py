@@ -171,3 +171,30 @@ class TestDispatch(object):
         assert dispatch(env, "names 99999999999999999999999999999", BytesIO(), out, err) == 0
         assert "loop" in out.getvalue().decode("utf-8")
         assert err.getvalue() == ""
+
+    def test_arity_checks_for_optional_and_fixed_commands(self):
+        a_decl = Name.simple("a").axiom(type=NAT)
+        env = Environment.having([a_decl])
+
+        # Fixed nargs=0 rejects an argument.
+        out, err = _writers()
+        assert dispatch(env, "dump extra", BytesIO(), out, err) == 0
+        assert "dump takes no arguments, got 1." in err.getvalue()
+        assert out.getvalue() == ""
+
+        # Fixed nargs=1 rejects missing argument.
+        out, err = _writers()
+        assert dispatch(env, "print", BytesIO(), out, err) == 0
+        assert "print takes 1 arguments, got 0." in err.getvalue()
+        assert out.getvalue() == ""
+
+        # OPTIONAL commands accept both 0 and 1 arguments.
+        out, err = _writers()
+        assert dispatch(env, "names", BytesIO(), out, err) == 0
+        assert out.getvalue().decode("utf-8") == "a\n"
+        assert err.getvalue() == ""
+
+        out, err = _writers()
+        assert dispatch(env, "names a", BytesIO(), out, err) == 0
+        assert out.getvalue().decode("utf-8") == "a\n"
+        assert err.getvalue() == ""

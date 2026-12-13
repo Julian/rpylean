@@ -125,7 +125,7 @@ class FFI(object):
 
     _attrs_ = [
         'prefix', 'Init_shared', 'leanshared', 'leanshared_1',
-        '_close', '_deep_self_test_done', '_tm_started',
+        '_close', '_deep_self_test_done', '_tm_started', '_walk',
         '_alloc_object', '_mk_string_from_bytes', '_name_mk_string',
         '_name_mk_numeral',
         '_array_empty', '_empty_array', '_array_push',
@@ -178,6 +178,7 @@ class FFI(object):
         self._close = close
         self._deep_self_test_done = False
         self._tm_started = False
+        self._walk = _runtime._WalkState()
 
     def __enter__(self):
         """
@@ -188,6 +189,7 @@ class FFI(object):
         and `elaborate_source` (`Lean.Elab.runFrontend`) are callable.
         """
         ok = False
+        self._walk.reset()
         try:
             S = self.leanshared
             rffi.cast(_lean.initialize_lean, dlsym(S, "lean_initialize"))()
@@ -279,7 +281,7 @@ class FFI(object):
                 self.__exit__(None, None, None)
 
     def __exit__(self, *args):
-        _runtime.reset_walk_caches()
+        self._walk.reset()
         if self._tm_started:
             self._finalize_tm()
             self._tm_started = False
@@ -409,31 +411,31 @@ class FFI(object):
         res = self._enable_init()
         self.release(res)
 
-    def _is_empty_imported_consts(self, kenv):
-        """Return True iff `kenv.constants.map₁` has no imported constants."""
-        cmap = _lean.ctor_get(kenv, 0)
-        imported = _lean.ctor_get(cmap, 0)
-        tree = _lean.ctor_get(imported, 1)
-        if _lean.is_scalar(tree):
-            return True
-        tag = _lean.ptr_tag(tree)
-        if tag == 0:  # mod(modIdx, ConstTrie)
-            ct = _lean.ctor_get(tree, 1)
-            return (
-                _lean.ptr_tag(ct) == 1
-                and _lean.array_size(_lean.ctor_get(ct, 1)) == 0
-            )
-        if tag == 1:  # merged(key, entry?, children)
-            return (
-                _lean.obj_tag(_lean.ctor_get(tree, 1)) == 0
-                and _lean.array_size(_lean.ctor_get(tree, 2)) == 0
-            )
-        if tag == 2:  # lazy(key, entry?, Thunk children)
-            if _lean.obj_tag(_lean.ctor_get(tree, 1)) != 0:
-                return False
-            children = self._thunk_get(_lean.ctor_get(tree, 2))
-            return _lean.array_size(children) == 0
-        return False
+    def _raise_io_error(self, result, action):
+        """Release a failed Lean `IO` result (`Except.error e`) and raise `FFIError`."""
+        err = _lean.ctor_get(result, 0)
+        if not _lean.is_scalar(err) and _lean.ptr_tag(err) == IO_ERROR_USER:
+            msg = action + " failed: " + _lean.string_cstr(_lean.ctor_get(err, 0))
+        else:
+            msg = "%s failed (IO.Error tag=%d)" % (action, _lean.obj_tag(err))
+        self.release(result)
+        raise FFIError(msg)
+
+    def _maybe_deep_self_test(self, kenv, require_nat=True):
+        """Run `_deep_self_test` once per session, releasing `kenv` on failure."""
+        if self._deep_self_test_done:
+            return
+        if not require_nat and _runtime.is_empty_imported_consts(
+            kenv, self._thunk_get_core,
+        ):
+            return
+        try:
+            ran = self._deep_self_test(kenv, require_nat=require_nat)
+        except Exception:
+            self.release(kenv)
+            raise
+        if ran:
+            self._deep_self_test_done = True
 
     def _build_skip_kernel_options(self):
         """Return a Lean `Options` with `debug.skipKernelTC := true`."""
@@ -523,7 +525,7 @@ class FFI(object):
         """
         # Any Expr/Level pointers cached from a previous env are now
         # invalid; their addresses may be reused by this fresh env.
-        _runtime.reset_walk_caches()
+        self._walk.reset()
         arr = self._array_empty()
         for m in modules:
             arr = self._array_push(arr, self._build_import(m))
@@ -543,27 +545,12 @@ class FFI(object):
                             # Lean's compiled C output for importModules.
         )
         if _lean.obj_tag(result) != 0:
-            err = _lean.ctor_get(result, 0)
-            if not _lean.is_scalar(err) and _lean.ptr_tag(err) == IO_ERROR_USER:
-                msg = (
-                    "import failed: "
-                    + _lean.string_cstr(_lean.ctor_get(err, 0))
-                )
-            else:
-                msg = "import failed (IO.Error tag=%d)" % _lean.obj_tag(err)
-            self.release(result)
-            raise FFIError(msg)
+            self._raise_io_error(result, "import")
         elab_env = _lean.ctor_get(result, 0)
         self.inc(elab_env)
         self.release(result)
         kenv = self._to_kernel_env(elab_env)
-        if not self._deep_self_test_done:
-            try:
-                self._deep_self_test(kenv)
-            except Exception:
-                self.release(kenv)
-                raise
-            self._deep_self_test_done = True
+        self._maybe_deep_self_test(kenv, require_nat=True)
         return kenv
 
     def elaborate_source(self, source, file_name="<stdin>",
@@ -582,7 +569,7 @@ class FFI(object):
         `debug.skipKernelTC := true` and `TRUST_LEVEL_BELIEVER` so Lean
         skips its own C++ kernel and rpylean is the sole type checker.
         """
-        _runtime.reset_walk_caches()
+        self._walk.reset()
         # `importModules (loadExts := true)` inside `runFrontend` resets the
         # initializer-execution flag via `withImporting`, so re-enable it
         # before each call to support elaborating multiple files in one session.
@@ -617,16 +604,7 @@ class FFI(object):
                 none_opt,                    # incrHeaderSaveFileName?
             )
         if _lean.obj_tag(result) != 0:
-            err = _lean.ctor_get(result, 0)
-            if not _lean.is_scalar(err) and _lean.ptr_tag(err) == IO_ERROR_USER:
-                msg = (
-                    "elaboration failed: "
-                    + _lean.string_cstr(_lean.ctor_get(err, 0))
-                )
-            else:
-                msg = "elaboration failed (IO.Error tag=%d)" % _lean.obj_tag(err)
-            self.release(result)
-            raise FFIError(msg)
+            self._raise_io_error(result, "elaboration")
         opt_env = _lean.ctor_get(result, 0)
         if _lean.obj_tag(opt_env) == 0:
             self.release(result)
@@ -635,14 +613,7 @@ class FFI(object):
         self.inc(elab_env)
         self.release(result)
         kenv = self._to_kernel_env(elab_env)
-        if not self._deep_self_test_done and not self._is_empty_imported_consts(kenv):
-            try:
-                ran = self._deep_self_test(kenv, require_nat=False)
-            except Exception:
-                self.release(kenv)
-                raise
-            if ran:
-                self._deep_self_test_done = True
+        self._maybe_deep_self_test(kenv, require_nat=False)
         return kenv
 
     def find_constant(self, env, dotted_name):
@@ -665,18 +636,26 @@ class FFI(object):
         self.inc(env)
         return self._env_find(env, self._build_lean_name(name))
 
-    def read_constant_named(self, env, name, dag=None, materialize=True):
+    def read_name(self, o):
+        """Convert a `Lean.Name` runtime object using this session's walk cache."""
+        return self._walk.read_name(o)
+
+    def read_constant_info(self, ci, dag):
+        """Convert a `Lean.ConstantInfo` runtime object into a `Declaration`
+        interned into ``dag``, using this session's walk cache."""
+        return self._walk.read_constant_info(ci, dag)
+
+    def read_constant_named(self, env, name, dag):
         """
-        Look up ``name`` in ``env`` and walk it into a `Declaration`,
-        returning ``None`` when absent. Releases the Lean `Option` box.
+        Look up ``name`` in ``env`` and walk it into a `Declaration`
+        interned into ``dag``, returning ``None`` when absent. Releases
+        the Lean `Option` box.
         """
         opt = self.find_constant_named(env, name)
         try:
             if _lean.obj_tag(opt) == 0:
                 return None
-            return _runtime.read_constant_info(
-                _lean.ctor_get(opt, 0), dag=dag, materialize=materialize,
-            )
+            return self._walk.read_constant_info(_lean.ctor_get(opt, 0), dag)
         finally:
             self.release(opt)
 
@@ -712,100 +691,6 @@ class FFI(object):
             # rc == 1 (ST) or rc < 0 (MT): let Lean's runtime handle it.
             self._dec_ref_cold(o)
 
-    def _thunk_get(self, thunk):
-        """Force a Lean `Thunk` if needed and return its borrowed value."""
-        val = _lean.thunk_get_val(thunk)
-        if not val:
-            val = self._thunk_get_core(thunk)
-        return val
-
-    def _walk_const_trie(self, root, callback):
-        """Walk a `Lean.ConstTrie ConstantInfo`, returning True if stopped early."""
-        stack = [root]
-        while stack:
-            node = stack.pop()
-            tag = _lean.ptr_tag(node)
-            if tag == 0:  # leaf(key, val)
-                if callback.on_constant(_lean.ctor_get(node, 0),
-                                        _lean.ctor_get(node, 1)):
-                    return True
-            elif tag == 1:  # inner(key, children)
-                children = _lean.ctor_get(node, 1)
-                for i in range(_lean.array_size(children) - 1, -1, -1):
-                    stack.append(_lean.array_get(children, i))
-            elif tag == 2:  # node(key, val, children)
-                if callback.on_constant(_lean.ctor_get(node, 0),
-                                        _lean.ctor_get(node, 1)):
-                    return True
-                children = _lean.ctor_get(node, 2)
-                for i in range(_lean.array_size(children) - 1, -1, -1):
-                    stack.append(_lean.array_get(children, i))
-            else:
-                raise FFIError("unexpected ConstTrie tag=%d" % tag)
-        return False
-
-    def _walk_imported_consts(self, imported, callback):
-        """Walk a `Lean.ImportedConsts ConstantInfo`, returning True if stopped early."""
-        # ImportedConsts: [0]=cache?, [1]=tree : ImportedTree ConstantInfo
-        stack = [_lean.ctor_get(imported, 1)]
-        while stack:
-            node = stack.pop()
-            tag = _lean.ptr_tag(node)
-            if tag == 0:  # mod(modIdx, tree)
-                if self._walk_const_trie(_lean.ctor_get(node, 1), callback):
-                    return True
-            elif tag == 1 or tag == 2:  # merged / lazy
-                entry_opt = _lean.ctor_get(node, 1)
-                if _lean.obj_tag(entry_opt) != 0:
-                    # Option.some (val, modIdx)
-                    pair = _lean.ctor_get(entry_opt, 0)
-                    if callback.on_constant(_lean.ctor_get(node, 0),
-                                            _lean.ctor_get(pair, 0)):
-                        return True
-                children = _lean.ctor_get(node, 2)
-                if tag == 2:  # lazy: Thunk (Array (ImportedTree α))
-                    children = self._thunk_get(children)
-                for i in range(_lean.array_size(children) - 1, -1, -1):
-                    stack.append(_lean.array_get(children, i))
-            else:
-                raise FFIError("unexpected ImportedTree tag=%d" % tag)
-        return False
-
-    def _walk_phashmap(self, phm, callback):
-        """Walk a `Lean.PHashMap Name ConstantInfo`, returning True if stopped early."""
-        # PHashMap is a 1-field structure unboxed directly to its root Node.
-        stack = [phm]
-        while stack:
-            node = stack.pop()
-            tag = _lean.ptr_tag(node)
-            if tag == 0:  # Node.entries(es)
-                es = _lean.ctor_get(node, 0)
-                n = _lean.array_size(es)
-                for i in range(n):
-                    e = _lean.array_get(es, i)
-                    if _lean.is_scalar(e):
-                        continue  # Entry.null
-                    etag = _lean.ptr_tag(e)
-                    if etag == 0:  # Entry.entry(key, val)
-                        if callback.on_constant(_lean.ctor_get(e, 0),
-                                                _lean.ctor_get(e, 1)):
-                            return True
-                    elif etag == 1:  # Entry.ref(subnode)
-                        stack.append(_lean.ctor_get(e, 0))
-                    else:
-                        raise FFIError("unexpected PHashMap.Entry tag=%d" % etag)
-            elif tag == 1:  # Node.collision(ks, vs)
-                ks = _lean.ctor_get(node, 0)
-                vs = _lean.ctor_get(node, 1)
-                n = _lean.array_size(ks)
-                for i in range(n):
-                    if callback.on_constant(_lean.array_get(ks, i),
-                                            _lean.array_get(vs, i)):
-                        return True
-            else:
-                raise FFIError("unexpected PHashMap.Node tag=%d" % tag)
-        return False
-
     def each_constant(self, env, callback):
         """
         Walk every (Name, ConstantInfo) pair in `env` (`Kernel.Environment`) —
@@ -814,11 +699,7 @@ class FFI(object):
         entry. A truthy return from the callback ends the walk early; returns
         True iff stopped early.
         """
-        # `Kernel.Environment` slot 0 is `constants : ConstMap` (borrowed).
-        cmap = _lean.ctor_get(env, 0)
-        if self._walk_imported_consts(_lean.ctor_get(cmap, 0), callback):
-            return True
-        return self._walk_phashmap(_lean.ctor_get(cmap, 1), callback)
+        return _runtime.walk_each_constant(env, self._thunk_get_core, callback)
 
     def each_local_constant(self, env, callback):
         """
@@ -827,8 +708,7 @@ class FFI(object):
         ``callback.on_constant(name_obj, ci_obj)`` per entry. A truthy return
         from the callback ends the walk early; returns True iff stopped early.
         """
-        cmap = _lean.ctor_get(env, 0)
-        return self._walk_phashmap(_lean.ctor_get(cmap, 1), callback)
+        return _runtime.walk_each_local_constant(env, callback)
 
 
 # Matches `checkComponentPortability` in `Lean/Elab/Import.lean`.

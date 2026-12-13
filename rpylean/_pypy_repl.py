@@ -27,8 +27,11 @@ else:
 
 
 def ffi():
-    from subprocess import check_output
-    prefix = check_output(["lean", "--print-prefix"]).strip()
+    from rpylean.ffi import FFIError, detect_prefix
+
+    prefix = detect_prefix()
+    if prefix is None:
+        raise FFIError("no $LEAN_PREFIX and `lean` not on PATH")
     return FFI.from_prefix(prefix)
 
 

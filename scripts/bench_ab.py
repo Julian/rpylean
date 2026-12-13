@@ -53,7 +53,6 @@ import math
 import os
 import platform
 import re
-import resource
 import shutil
 import statistics
 import subprocess
@@ -66,6 +65,20 @@ from rich.console import Console
 from rich.table import Table
 import click
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from _common import (  # noqa: E402
+    binary_supports_jobs,
+    find_tests_dir,
+    grow_stack_preexec,
+    parse_darwin_time_l,
+    parse_jit_summary_text,
+    repo_root,
+    resolve_corpus as _resolve_corpus,
+)
+
 DEFAULT_CORPORA = ("init", "std", "cedar", "cslib", "navier-stokes-euler")
 DEFAULT_PARALLEL_CORPORA = ("cslib", "navier-stokes-euler")
 JIT_PERF_FIXTURES = (
@@ -73,16 +86,6 @@ JIT_PERF_FIXTURES = (
     "magma-list-deep-n21.ndjson",
     "magma-list-deep-n36.ndjson",
 )
-
-RE_DARWIN_TIME = re.compile(
-    r"^\s*([\d.]+)\s+real\s+([\d.]+)\s+user\s+([\d.]+)\s+sys", re.MULTILINE
-)
-RE_DARWIN_RSS = re.compile(r"^\s*(\d+)\s+maximum resident set size", re.MULTILINE)
-RE_DARWIN_INST = re.compile(r"^\s*(\d+)\s+instructions retired", re.MULTILINE)
-RE_DARWIN_CYC = re.compile(r"^\s*(\d+)\s+cycles elapsed", re.MULTILINE)
-RE_DARWIN_FOOT = re.compile(r"^\s*(\d+)\s+peak memory footprint", re.MULTILINE)
-RE_DARWIN_ICX = re.compile(r"^\s*(\d+)\s+involuntary context switches", re.MULTILINE)
-RE_DARWIN_RECLAIMS = re.compile(r"^\s*(\d+)\s+page reclaims", re.MULTILINE)
 
 RE_LINUX_PERF_INST = re.compile(r"^\s*([\d,]+)\s+instructions(?::\S*)?", re.MULTILINE)
 RE_LINUX_PERF_CYC = re.compile(r"^\s*([\d,]+)\s+cycles(?::\S*)?", re.MULTILINE)
@@ -93,12 +96,6 @@ RE_LINUX_RSS_KB = re.compile(r"Maximum resident set size \(kbytes\):\s*(\d+)")
 RE_LINUX_ICX = re.compile(r"Involuntary context switches:\s*(\d+)")
 RE_LINUX_MINFLT = re.compile(r"Minor \(reclaiming a frame\) page faults:\s*(\d+)")
 
-RE_JIT_TRACING = re.compile(r"^Tracing:\s+\d+\s+([\d.]+)", re.MULTILINE)
-RE_JIT_BACKEND = re.compile(r"^Backend:\s+\d+\s+([\d.]+)", re.MULTILINE)
-RE_JIT_LOOPS = re.compile(r"^Total # of loops:\s*(\d+)", re.MULTILINE)
-RE_JIT_BRIDGES = re.compile(r"^Total # of bridges:\s*(\d+)", re.MULTILINE)
-RE_JIT_ABORT = re.compile(r"^abort:[^:]+:\s*(\d+)", re.MULTILINE)
-RE_JIT_OPT_OPS = re.compile(r"^opt ops:\s*(\d+)", re.MULTILINE)
 RE_SUMMARY = re.compile(
     r"summary:\s*(\d+)/(\d+)\s+decls\s+checked(?:,\s*peak\s+(\d+)\s+MB,\s*allocated\s+(\d+)\s+MB)?"
 )
@@ -216,41 +213,8 @@ class AggregateMetrics:
         return 100.0 * (max(vals) - min(vals)) / self.median.reclaims
 
 
-def repo_root() -> Path:
-    return Path(__file__).resolve().parent.parent
-
-
-def find_tests_dir(explicit: Path | None) -> Path | None:
-    candidates: list[Path] = []
-    if explicit is not None:
-        candidates.append(explicit)
-    for var, suffix in (
-        ("LEAN_KERNEL_ARENA_TESTS", ()),
-        ("LEAN_KERNEL_ARENA", ("_build", "tests")),
-    ):
-        val = os.environ.get(var)
-        if val:
-            candidates.append(Path(val).joinpath(*suffix))
-    candidates.append(repo_root().parent / "lean-kernel-arena" / "_build" / "tests")
-    for path in candidates:
-        if path.is_dir():
-            return path
-    return None
-
-
 def resolve_corpus(spec: str, tests_dir: Path | None) -> tuple[str, Path]:
-    direct = Path(spec)
-    if direct.is_file():
-        return direct.stem, direct.resolve()
-    if tests_dir is None:
-        raise click.ClickException(
-            f"Corpus '{spec}' is not a file path and lean-kernel-arena `_build/tests` "
-            "was not found. Pass --tests-dir PATH or set LEAN_KERNEL_ARENA_TESTS."
-        )
-    candidate = tests_dir / (spec if spec.endswith(".ndjson") else f"{spec}.ndjson")
-    if not candidate.is_file():
-        raise click.ClickException(f"Corpus not found: {candidate}")
-    return candidate.stem, candidate
+    return _resolve_corpus(spec, tests_dir, error_cls=click.ClickException)
 
 
 def binary_sha256(path: Path) -> str:
@@ -278,20 +242,6 @@ def binary_version(path: Path) -> str:
     return ""
 
 
-def binary_supports_jobs(path: Path) -> bool:
-    try:
-        r = subprocess.run(
-            [str(path), "check", "--help"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        return "--jobs" in (r.stdout or "") + (r.stderr or "")
-    except OSError, subprocess.SubprocessError:
-        return False
-
-
 def _extract_stats(stdout: str, stderr: str) -> list[str]:
     return [
         line.strip()
@@ -314,16 +264,6 @@ def _parse_summary_metrics(
     return None, None, None, None
 
 
-def _grow_stack_preexec() -> None:
-    try:
-        soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
-        target = hard if hard != resource.RLIM_INFINITY else 1024 * 1024 * 1024
-        if target > soft:
-            resource.setrlimit(resource.RLIMIT_STACK, (target, hard))
-    except ValueError, OSError:
-        pass
-
-
 def _parse_jit_summary(
     path: str,
 ) -> tuple[int | None, int | None, int | None, float | None, int | None]:
@@ -332,19 +272,8 @@ def _parse_jit_summary(
     txt = Path(path).read_text(errors="replace")
     if not txt.strip():
         return 0, 0, 0, 0.0, 0
-    m_loops = RE_JIT_LOOPS.search(txt)
-    m_bridges = RE_JIT_BRIDGES.search(txt)
-    m_tr = RE_JIT_TRACING.search(txt)
-    m_be = RE_JIT_BACKEND.search(txt)
-    m_ops = RE_JIT_OPT_OPS.search(txt)
-    loops = int(m_loops.group(1)) if m_loops else 0
-    bridges = int(m_bridges.group(1)) if m_bridges else 0
-    aborts = sum(int(m.group(1)) for m in RE_JIT_ABORT.finditer(txt))
-    compile_s = (float(m_tr.group(1)) if m_tr else 0.0) + (
-        float(m_be.group(1)) if m_be else 0.0
-    )
-    opt_ops = int(m_ops.group(1)) if m_ops else 0
-    return loops, bridges, aborts, compile_s, opt_ops
+    js = parse_jit_summary_text(txt)
+    return js.loops, js.bridges, js.aborts, js.compile_s, js.opt_ops
 
 
 def _run_darwin(
@@ -357,7 +286,6 @@ def _run_darwin(
     env = os.environ.copy()
     env["RPYLEAN_STACK_GROWN"] = "1"
     jit_log: str | None = None
-    preexec = _grow_stack_preexec
     if track_jit and "--jit" not in pre_args:
         fd, jit_log = tempfile.mkstemp(prefix="rpylean-jit-", suffix=".log")
         os.close(fd)
@@ -376,7 +304,7 @@ def _run_darwin(
             capture_output=True,
             text=True,
             env=env,
-            preexec_fn=preexec,
+            preexec_fn=grow_stack_preexec,
             check=False,
         )
         if r.returncode != 0:
@@ -385,37 +313,31 @@ def _run_darwin(
                 f"{r.stderr[-600:]}"
             )
         err = r.stderr
-        m_time = RE_DARWIN_TIME.search(err)
-        if not m_time:
+        dm = parse_darwin_time_l(err)
+        if dm.real_s is None or dm.user_s is None or dm.sys_s is None:
             raise click.ClickException(
                 f"Could not parse `/usr/bin/time -l` output:\n{err[-400:]}"
             )
-        m_rss = RE_DARWIN_RSS.search(err)
-        m_inst = RE_DARWIN_INST.search(err)
-        m_cyc = RE_DARWIN_CYC.search(err)
-        m_foot = RE_DARWIN_FOOT.search(err)
-        m_icx = RE_DARWIN_ICX.search(err)
-        m_recl = RE_DARWIN_RECLAIMS.search(err)
         jl, jb, ja, jc, jo = (
             _parse_jit_summary(jit_log) if jit_log else (None, None, None, None, None)
         )
         summary_lines = _extract_stats(r.stdout, err)
         dc, dt, gp, ga = _parse_summary_metrics(summary_lines)
         return RunMetrics(
-            real_s=float(m_time.group(1)),
-            user_s=float(m_time.group(2)),
-            sys_s=float(m_time.group(3)),
-            inst=int(m_inst.group(1)) if m_inst else None,
-            cyc=int(m_cyc.group(1)) if m_cyc else None,
-            foot_mib=int(m_foot.group(1)) / (1024 * 1024) if m_foot else None,
-            rss_mib=int(m_rss.group(1)) / (1024 * 1024) if m_rss else None,
+            real_s=dm.real_s,
+            user_s=dm.user_s,
+            sys_s=dm.sys_s,
+            inst=dm.inst,
+            cyc=dm.cyc,
+            foot_mib=dm.foot_bytes / (1024 * 1024) if dm.foot_bytes is not None else None,
+            rss_mib=dm.rss_bytes / (1024 * 1024) if dm.rss_bytes is not None else None,
             summary_lines=summary_lines,
             decls_checked=dc,
             decls_total=dt,
             gc_peak_mb=gp,
             gc_alloc_mb=ga,
-            icx=int(m_icx.group(1)) if m_icx else None,
-            reclaims=int(m_recl.group(1)) if m_recl else None,
+            icx=dm.icx,
+            reclaims=dm.reclaims,
             jit_loops=jl,
             jit_bridges=jb,
             jit_aborts=ja,
@@ -438,7 +360,7 @@ def _run_linux(
     env = os.environ.copy()
     env["RPYLEAN_STACK_GROWN"] = "1"
     jit_log: str | None = None
-    preexec = _grow_stack_preexec
+    preexec = grow_stack_preexec
     if track_jit and "--jit" not in pre_args:
         fd, jit_log = tempfile.mkstemp(prefix="rpylean-jit-", suffix=".log")
         os.close(fd)
@@ -664,7 +586,7 @@ def _check_gc_stats(
     max_gc_peak_reg: float | None,
     max_gc_alloc_reg: float | None,
     *,
-    abs_floor_mb: int = 2,
+    abs_floor_mb: int = 4,
     require_present: bool = False,
 ) -> None:
     if require_present and old.gc_peak_mb is not None and new.gc_peak_mb is None:
@@ -1247,7 +1169,7 @@ def render_summary(
     max_reclaims_reg: float | None = None,
     max_gc_peak_reg: float | None = None,
     max_gc_alloc_reg: float | None = None,
-    gc_abs_floor_mb: int = 2,
+    gc_abs_floor_mb: int = 4,
     require_gc_present: bool = False,
     check_jit_drop: bool = False,
     parallel_mode: bool = False,
@@ -1823,7 +1745,7 @@ def _caffeinate_guard(enabled: bool) -> Iterator[None]:
     type=float,
     default=None,
     metavar="PCT",
-    help="Exit 2 if any corpus regresses monotonic GC peak MB (`rgc.PEAK_MEMORY`) by more than PCT% (with >4 MB floor).",
+    help="Exit 2 if any corpus regresses monotonic GC peak MB (`rgc.PEAK_MEMORY`) by more than PCT% (with >4 MB floor; >16 MB in parallel mode).",
 )
 @click.option(
     "--max-gc-alloc-regression",

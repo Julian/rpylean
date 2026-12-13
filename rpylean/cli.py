@@ -21,19 +21,16 @@ from rpylean._runner import _parallel
 from rpylean._runner._batch import MIN_FORK_DECLS, CheckRun
 from rpylean._runner._ffi import (  # noqa: F401
     _FFICollector,
-    _FFILoader,
-    _FFIResolver,
     _ffi_check_files,
     _ffi_check_modules,
     _ffi_export_load,
+    _ffi_repl_file,
     _ffi_repl_modules,
 )
 from rpylean.display import Printer, decl_tokens, writer_from_arg
-from rpylean.environment import Environment, using_resolver
 from rpylean.exceptions import ExportError
 from rpylean.exporter import Exporter
 from rpylean.ffi import (
-    FFI,
     FFIError,
     detect_prefix,
     module_name_from_path as _module_name_from_path,
@@ -215,7 +212,7 @@ CHECK_OPTIONS = [
         "max-wall-time-per-decl",
         (
             "maximum wall-clock seconds per declaration before giving up "
-            "(suffixes: s/ms/m, default seconds; sampled every 1024 def_eq calls)"
+            "(suffixes: s/ms/m, default seconds; sampled every 1024 reduction steps)"
         ),
     ),
     (
@@ -311,13 +308,12 @@ def check(self, args, stdin, stdout, stderr):
     failures = 0
     for path in args.varargs:
         start = time()
-        # ``abort_at_for`` clamps to >= 1 when ``max_fail > 0``, preserving
-        # the quirk that subsequent files still parse and emit a single error
-        # each before aborting once ``max_fail`` has been reached.
         abort_at = run.abort_at_for(failures)
         failures += _check_one_file(path, stdin, stderr, run, abort_at)
         elapsed = time() - start
         stderr.write("checked in %fs\n" % (elapsed,))
+        if 0 < run.max_fail <= failures:
+            break
     return 1 if failures else 0
 
 
@@ -722,22 +718,6 @@ def _report_ffi_error(msg, stderr, dlopen=False):
     return 1
 
 
-def _ffi_repl_file(prefix, source, file_name, module_name, args, stdin, stdout, stderr):
-    with FFI.from_prefix(prefix) as ffi_obj:
-        env_obj = ffi_obj.elaborate_source(
-            source, file_name=file_name, module_name=module_name,
-        )
-        if not env_obj:
-            return 1
-        env = Environment()
-        try:
-            ffi_obj.each_local_constant(env_obj, _FFILoader(env))
-            with using_resolver(_FFIResolver(ffi_obj, env_obj, env)):
-                return _run_repl(env, args, stdin, stdout, stderr)
-        finally:
-            ffi_obj.release(env_obj)
-
-
 @ffi.subcommand(
     ["*TARGETS"],
     name="repl",
@@ -766,14 +746,17 @@ def ffi_repl(self, args, stdin, stdout, stderr):
             env = _ffi_repl_modules(prefix, targets)
         else:
             return _ffi_repl_file(
-                prefix, source, file_name, module_name, args,
-                stdin, stdout, stderr,
+                prefix, source, file_name, module_name,
+                _run_repl, args, stdin, stdout, stderr,
             )
     except DLOpenError as err:
         return _report_ffi_error(err.msg, stderr, dlopen=True)
     except FFIError as err:
         return _report_ffi_error(err.msg, stderr)
-    return _run_repl(env, args, stdin, stdout, stderr)
+    try:
+        return _run_repl(env, args, stdin, stdout, stderr)
+    finally:
+        env.close()
 
 
 @ffi.subcommand(

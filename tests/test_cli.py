@@ -730,6 +730,307 @@ class TestCheckCLI(object):
         assert not collector.handle(decl_a)
         assert runner.n_seen == 2 and runner.n_checked == 2
 
+    def test_check_multi_file_max_fail_stops_before_remaining_files(self, tmpdir):
+        bad1 = tmpdir.join("bad1.ndjson")
+        bad1.write(exporter.to_str([
+            Name.simple("Bad1").definition(type=PROP, value=TYPE, hint=HINT_OPAQUE),
+            Name.simple("Ok1").definition(type=TYPE, value=PROP, hint=HINT_OPAQUE),
+        ]))
+        bad2 = tmpdir.join("bad2.ndjson")
+        bad2.write(exporter.to_str([
+            Name.simple("Bad2").definition(type=PROP, value=TYPE, hint=HINT_OPAQUE),
+            Name.simple("Ok2").definition(type=TYPE, value=PROP, hint=HINT_OPAQUE),
+        ]))
+        good3 = tmpdir.join("good3.ndjson")
+        good3.write(exporter.to_str([
+            Name.simple("Ok3").definition(type=TYPE, value=PROP, hint=HINT_OPAQUE),
+        ]))
+
+        for jobs in ["1", "4"]:
+            # --max-fail 1 stops after file 1 without parsing or checking file 2/3.
+            out, err = run(
+                rpylean_cli,
+                [
+                    "rpylean", "check", "--color=no", "-j", jobs,
+                    "--max-fail", "1", "--print=name",
+                    str(bad1), str(bad2), str(good3),
+                ],
+                exit=1,
+            )
+            assert "Bad1 ... FAIL" in out
+            assert "Bad2" not in out and "Bad2" not in err
+            assert "Ok2" not in out and "Ok3" not in out
+
+            # --max-fail 2 consumes 1 failure from file 1 + 1 from file 2, then skips file 3.
+            out2, err2 = run(
+                rpylean_cli,
+                [
+                    "rpylean", "check", "--color=no", "-j", jobs,
+                    "--max-fail", "2", "--print=name",
+                    str(bad1), str(bad2), str(good3),
+                ],
+                exit=1,
+            )
+            assert "Bad1 ... FAIL" in out2
+            assert "Bad2 ... FAIL" in out2
+            assert "Ok3" not in out2
+
+        # Without --max-fail, all files are checked.
+        out_all, _ = run(
+            rpylean_cli,
+            [
+                "rpylean", "check", "--color=no", "-j", "1", "--print=name",
+                str(bad1), str(bad2), str(good3),
+            ],
+            exit=1,
+        )
+        assert "Bad1 ... FAIL" in out_all
+        assert "Bad2 ... FAIL" in out_all
+        assert "Ok3 ... OK" in out_all
+
+    def test_ffi_repl_closes_env_in_module_and_file_modes(self, monkeypatch):
+        import rpylean.cli as cli_mod
+        from rpylean._runner import _ffi as runner_ffi
+
+        # 1. Module mode: `ffi_repl` must close the env returned by `_ffi_repl_modules`.
+        mod_env = Environment()
+        mod_env.ensure_dag()
+        assert mod_env.dag is not None
+        monkeypatch.setattr(cli_mod, "_ffi_repl_modules", lambda prefix, targets: mod_env)
+        out, err = run(
+            rpylean_cli,
+            ["rpylean", "ffi", "--prefix", "/fake", "repl", "-m", "--command", "help", "Init"],
+            exit=0,
+        )
+        assert mod_env.dag is None
+        assert "help:" in out
+
+        # Module mode still closes `env` even when `_run_repl` raises.
+        mod_env2 = Environment()
+        mod_env2.ensure_dag()
+        monkeypatch.setattr(cli_mod, "_ffi_repl_modules", lambda prefix, targets: mod_env2)
+
+        def boom_repl(env, args, stdin, stdout, stderr):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(cli_mod, "_run_repl", boom_repl)
+        try:
+            run(
+                rpylean_cli,
+                ["rpylean", "ffi", "--prefix", "/fake", "repl", "-m", "--command", "help", "Init"],
+                exit=0,
+            )
+        except RuntimeError:
+            pass
+        else:
+            assert False, "expected RuntimeError"
+        assert mod_env2.dag is None
+
+        # 2. File mode: `_ffi_repl_file` closes `env` and releases `env_obj`.
+        released = []
+        captured_envs = []
+
+        class FakeFFI(object):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def elaborate_source(self, source, file_name, module_name):
+                return object()
+
+            def each_local_constant(self, env_obj, collector):
+                return False
+
+            def release(self, env_obj):
+                released.append(env_obj)
+
+        monkeypatch.setattr(runner_ffi.FFI, "from_prefix", staticmethod(lambda p: FakeFFI()))
+
+        def ok_repl(env, args, stdin, stdout, stderr):
+            assert env.dag is not None
+            captured_envs.append(env)
+            return 0
+
+        rc = runner_ffi._ffi_repl_file(
+            "/fake", "def x := 1", "x.lean", "x", ok_repl, None, None, None, None,
+        )
+        assert rc == 0
+        assert len(captured_envs) == 1
+        assert captured_envs[0].dag is None
+        assert len(released) == 1
+
+        # Also verify file-mode cleanup on exception.
+        captured_envs[:] = []
+        released[:] = []
+
+        def fail_repl(env, args, stdin, stdout, stderr):
+            assert env.dag is not None
+            captured_envs.append(env)
+            raise RuntimeError("repl error")
+
+        try:
+            runner_ffi._ffi_repl_file(
+                "/fake", "def x := 1", "x.lean", "x", fail_repl, None, None, None, None,
+            )
+        except RuntimeError:
+            pass
+        else:
+            assert False, "expected RuntimeError"
+        assert len(captured_envs) == 1
+        assert captured_envs[0].dag is None
+        assert len(released) == 1
+
+        # 3. Module-mode loader `_ffi_repl_modules` closes `env` if `each_constant` raises.
+        mod_released = []
+        mod_envs = []
+
+        class FailingModuleFFI(object):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def import_modules(self, targets):
+                return object()
+
+            def each_constant(self, env_obj, collector):
+                mod_envs.append(collector.env)
+                assert collector.env.dag is not None
+                raise RuntimeError("import walk boom")
+
+            def release(self, env_obj):
+                mod_released.append(env_obj)
+
+        monkeypatch.setattr(
+            runner_ffi.FFI, "from_prefix", staticmethod(lambda p: FailingModuleFFI()),
+        )
+        try:
+            runner_ffi._ffi_repl_modules("/fake", ["Init"])
+        except RuntimeError:
+            pass
+        else:
+            assert False, "expected RuntimeError"
+        assert len(mod_envs) == 1
+        assert mod_envs[0].dag is None
+        assert len(mod_released) == 1
+
+    def test_ffi_check_env_obeys_runner_finish_and_abort_lifecycle(self):
+        from rpylean._runner import _ffi as runner_ffi
+        from rpylean._runner._batch import CheckRun, StreamingRunner
+
+        events = []
+
+        class RecordingRunner(StreamingRunner):
+            def finish(self):
+                events.append("finish")
+                return False
+
+            def abort(self):
+                events.append("abort")
+
+        class StubCheckRun(CheckRun):
+            def start(self, abort_at):
+                env = Environment()
+                runner = RecordingRunner(
+                    env=env, stdoutw=self.stdoutw, stderrw=self.stderrw,
+                    printer=None, slow_secs=-1.0, filter_match=None,
+                    filter_names=None, abort_at=abort_at, break_at=None,
+                )
+                self.last_env = env
+                return env, runner, None
+
+        class FakeFFI(object):
+            def __init__(self, should_fail=False):
+                self.should_fail = should_fail
+                self.released = []
+
+            def each_constant(self, env_obj, collector):
+                if self.should_fail:
+                    raise RuntimeError("walk boom")
+                return False
+
+            def release(self, env_obj):
+                self.released.append(env_obj)
+
+        outw, errw = BufferTokenWriter(), BufferTokenWriter()
+        stub_run = StubCheckRun(
+            outw, errw, 0, 0.0, 0, None, None, -1.0, None, None, None, False, False, 1, 0,
+        )
+
+        # Normal completion calls finish() and not abort().
+        ffi_ok = FakeFFI(should_fail=False)
+        token_ok = object()
+        failures = runner_ffi._run_ffi_check_env(
+            ffi_ok, token_ok, stub_run, 0, False, False, BytesIO(),
+        )
+        assert failures == 0
+        assert events == ["finish"]
+        assert ffi_ok.released == [token_ok]
+        assert stub_run.last_env.dag is None
+
+        # Unexpected exception calls abort() and still releases env_obj + closes env.
+        events[:] = []
+        ffi_err = FakeFFI(should_fail=True)
+        token_err = object()
+        try:
+            runner_ffi._run_ffi_check_env(
+                ffi_err, token_err, stub_run, 0, False, False, BytesIO(),
+            )
+        except RuntimeError:
+            pass
+        else:
+            assert False, "expected RuntimeError"
+        assert events == ["abort"]
+        assert ffi_err.released == [token_err]
+        assert stub_run.last_env.dag is None
+
+    def test_ffi_mpz_divide_and_conquer_and_ctor_get_uint32(self):
+        from rpython.rlib.rarithmetic import r_uint
+        from rpython.rtyper.lltypesystem import lltype, rffi
+        from rpylean._rlib import rraw
+        from rpylean.ffi._lltypes import OBJ_HDR_SIZE, Object, ctor_get_uint32
+        from rpylean.ffi._runtime import _mpz_limbs_to_bigint
+
+        # 1. Divide-and-conquer GMP limb assembly across 1..10 limbs (64-bit ABI).
+        if rraw.IS_64BIT:
+            cases = [
+                [0],
+                [42],
+                [1 << 32],
+                [(1 << 64) - 1],
+                [0, 1],  # 2^64 (UInt64.size)
+                [0x123456789ABCDEF0, 0xFEDCBA9876543210, 0x0000000100000002],
+                [i * 0x0102030405060708 + 1 for i in range(10)],
+            ]
+            for limb_vals in cases:
+                n = len(limb_vals)
+                expected = 0
+                for idx in range(n - 1, -1, -1):
+                    expected = (expected << 64) + limb_vals[idx]
+                arr = lltype.malloc(rffi.ULONGP.TO, n, flavor='raw')
+                try:
+                    for idx, val in enumerate(limb_vals):
+                        arr[idx] = rffi.cast(rffi.ULONG, r_uint(val))
+                    got = _mpz_limbs_to_bigint(arr, 0, n)
+                    assert got.str() == str(expected)
+                finally:
+                    lltype.free(arr, flavor='raw')
+
+        # 2. ctor_get_uint32 via unaligned load_u32.
+        if rraw.IS_64BIT and rraw.IS_LITTLE_ENDIAN:
+            raw = lltype.malloc(rffi.CCHARP.TO, OBJ_HDR_SIZE + 16, flavor='raw')
+            try:
+                for offset, expected in ((0, 0x12345678), (1, 0x80000001), (4, 0xDEADBEEF)):
+                    packed = rraw.pack_u32_le(expected)
+                    rraw.copy_str_to_raw_buf(raw, OBJ_HDR_SIZE + offset, packed)
+                    obj = rffi.cast(Object, raw)
+                    assert ctor_get_uint32(obj, 0, offset) == expected
+            finally:
+                lltype.free(raw, flavor='raw')
+
 
 class TestPrinter(object):
     decl = Name.simple("Foo").axiom(type=TYPE)
