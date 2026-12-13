@@ -27,6 +27,7 @@ from rpylean._objects._dag import (
 )
 from rpylean._objects._ir import (
     KIND_APP,
+    KIND_APPS,
     KIND_LAMBDA,
     KIND_LET,
     KIND_PROJ,
@@ -920,18 +921,14 @@ class CodeCache(object):
                         memo[h] = self._compile_leaf(arena.leaf(h))
                         continue
                     kind = arena.kind(h)
-                    if kind == KIND_APP:
-                        cur = h
-                        del rev_args[:]
-                        while arena.kind(cur) == KIND_APP:
-                            rev_args.append(arena.field_b(cur))
-                            cur = arena.field_a(cur)
+                    if kind == KIND_APP or kind == KIND_APPS:
+                        cur, rev_args_cur = arena.unapp(h)
                         stack_h.append(h)
                         stack_st.append(1)
                         if cur not in memo:
                             stack_h.append(cur)
                             stack_st.append(0)
-                        for a in rev_args:
+                        for a in rev_args_cur:
                             if a not in memo:
                                 stack_h.append(a)
                                 stack_st.append(0)
@@ -970,17 +967,13 @@ class CodeCache(object):
                         and arena.loose_bvar_range(h) == 0
                         and not arena.has_fvar(h)
                     )
-                    if kind == KIND_APP:
-                        cur = h
-                        del rev_args[:]
-                        while arena.kind(cur) == KIND_APP:
-                            rev_args.append(arena.field_b(cur))
-                            cur = arena.field_a(cur)
+                    if kind == KIND_APP or kind == KIND_APPS:
+                        cur, rev_args_cur = arena.unapp(h)
                         fn_node = memo[cur]
-                        n = len(rev_args)
+                        n = len(rev_args_cur)
                         cargs = [None] * n
                         for i in range(n):
-                            cargs[i] = memo[rev_args[n - 1 - i]]
+                            cargs[i] = memo[rev_args_cur[n - 1 - i]]
                         if isinstance(fn_node, CCtor) and n == fn_node.total_arity:
                             fields_closed = True
                             np = fn_node.num_params
@@ -989,7 +982,7 @@ class CodeCache(object):
                                 fi = i - np
                                 if fi < 61 and (pmask & (1 << fi)) != 0:
                                     continue
-                                ah = rev_args[n - 1 - i]
+                                ah = rev_args_cur[n - 1 - i]
                                 if (arena.loose_bvar_range(ah) != 0
                                         or arena.has_fvar(ah)):
                                     fields_closed = False

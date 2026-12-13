@@ -16,6 +16,7 @@ from rpylean.objects import Const
 
 from rpylean._kernel._ll import (
     KIND_APP,
+    KIND_APPS,
     KIND_FORALL,
     KIND_LAMBDA,
     KIND_LET,
@@ -71,8 +72,8 @@ class _InferAppMixin(object):
 
     def _infer_app(self, h, check, expected=0, exp_start=0, exp_n=0):
         arena = self.arena
-        fn = arena.field_a(h)
-        if arena.kind(fn) != KIND_APP:
+        if arena.kind(h) == KIND_APP:
+            fn = arena.field_a(h)
             arg = arena.field_b(h)
             if is_leaf(fn):
                 j = leaf_index(fn)
@@ -237,7 +238,7 @@ class _InferAppMixin(object):
             else:
                 if not self.def_eq_hooked and not is_leaf(arg):
                     ak = _s32(arena.recs[rec_index(arg) << 2]) & _KIND_MASK
-                    if ak == KIND_APP:
+                    if ak <= KIND_APPS:
                         arg_type = self._infer_app_expected_pat(
                             arg, domain, mark + i + 1, plen,
                         )

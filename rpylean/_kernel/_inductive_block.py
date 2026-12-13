@@ -9,6 +9,7 @@ from rpython.rlib.objectmodel import import_from_mixin
 from rpylean._env._lookup import _decl_visible, find_decl, get_decl
 from rpylean._kernel._ll import (
     KIND_APP,
+    KIND_APPS,
     KIND_FORALL,
     KIND_LAMBDA,
     KIND_LET,
@@ -119,10 +120,12 @@ def _is_verified_type_annotation(head, arity, declarations, current, dag=None):
 def _consume_type_annotations_id(arena, h, declarations, current, dag=None):
     """``h`` without any verified `optParam`, `autoParam`, `outParam`,
     or `semiOutParam` identity wrapper at its head."""
-    while not is_leaf(h) and arena.kind(h) == KIND_APP:
-        fn = arena.field_a(h)
-        if not is_leaf(fn) and arena.kind(fn) == KIND_APP:
-            head = arena.field_a(fn)
+    while not is_leaf(h):
+        hk = arena.kind(h)
+        if hk == KIND_APPS:
+            if arena.info(h) != 2:
+                return h
+            head = arena.field_a(h)
             if is_leaf(head):
                 he = arena.leaves[leaf_index(head)]
                 if (isinstance(he, Const)
@@ -131,9 +134,12 @@ def _consume_type_annotations_id(arena, h, declarations, current, dag=None):
                         and _is_verified_type_annotation(
                             he, 2, declarations, current, dag,
                         )):
-                    h = arena.field_b(fn)
+                    h = _s32(arena.app_args[arena.field_b(h) + 1])
                     continue
             return h
+        if hk != KIND_APP:
+            return h
+        fn = arena.field_a(h)
         if is_leaf(fn):
             fe = arena.leaves[leaf_index(fn)]
             if (isinstance(fe, Const)
@@ -223,7 +229,18 @@ class _Block(object):
                 found = self.is_declared_name(e.name)
         else:
             k = arena.kind(h)
-            if k == KIND_APP or k == KIND_LAMBDA or k == KIND_FORALL:
+            if k == KIND_APPS:
+                found = self.has_occurrence(arena.field_a(h))
+                if not found:
+                    off = arena.field_b(h)
+                    n = arena.info(h)
+                    i = 0
+                    while i < n:
+                        if self.has_occurrence(_s32(arena.app_args[off + i])):
+                            found = True
+                            break
+                        i += 1
+            elif k == KIND_APP or k == KIND_LAMBDA or k == KIND_FORALL:
                 found = (
                     self.has_occurrence(arena.field_a(h))
                     or self.has_occurrence(arena.field_b(h))
@@ -460,7 +477,7 @@ class _Block(object):
                     )
             return
         k = arena.kind(h)
-        if k == KIND_APP:
+        if k == KIND_APP or k == KIND_APPS:
             head_h, args = _args_of_id(arena, h)
             if is_leaf(head_h):
                 he = arena.leaves[leaf_index(head_h)]
@@ -510,6 +527,16 @@ class _Block(object):
                 return
             self.find_nested(arena.field_a(h))
             self.find_nested(arena.field_b(h))
+        elif k == KIND_APPS:
+            if self.add_if_nested(h):
+                return
+            self.find_nested(arena.field_a(h))
+            off = arena.field_b(h)
+            n = arena.info(h)
+            i = 0
+            while i < n:
+                self.find_nested(_s32(arena.app_args[off + i]))
+                i += 1
         elif k == KIND_LAMBDA or k == KIND_FORALL:
             self.find_nested(arena.field_a(h))
             self.find_nested(arena.field_b(h))

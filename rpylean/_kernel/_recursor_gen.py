@@ -99,12 +99,9 @@ def _mk_app_id(arena, fn_h, args):
 
 def _args_of_id(arena, h):
     """The head `ExprId` and (in order) the argument `ExprId`s of an app."""
-    args = []
-    while not is_leaf(h) and arena.kind(h) == KIND_APP:
-        args.append(arena.field_b(h))
-        h = arena.field_a(h)
+    head, args = arena.unapp(h)
     args.reverse()
-    return h, args
+    return head, args
 
 
 def _take(args, n):

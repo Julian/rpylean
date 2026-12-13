@@ -9,6 +9,7 @@ from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean._objects._ir import (  # noqa: F401
     KIND_APP,
+    KIND_APPS,
     KIND_FORALL,
     KIND_LAMBDA,
     KIND_LET,

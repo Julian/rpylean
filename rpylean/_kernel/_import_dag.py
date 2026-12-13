@@ -279,18 +279,20 @@ class _ImportDagMixin(object):
                     spine[top] = _u32(cur)
                     top += 1
                     cur = _s32(nodes[cbase + 1])
-                while top > mark:
-                    top -= 1
-                    app_id = _s32(self._dag_spine[top])
-                    app_base = app_id * 3
-                    arg_id = _s32(nodes[app_base + 2])
+                self._dag_spine_len = top
+                k = top - 1
+                while k >= mark:
+                    app_id = _s32(self._dag_spine[k])
+                    arg_id = _s32(nodes[app_id * 3 + 2])
                     arg_h = _import_dag_closed_child(
                         self, dag, nodes, arg_id, _s32(nodes[arg_id * 3]),
                         sgen, top,
                     )
-                    head = self._cons_app_fast(head, arg_h)
-                    if (_s32(nodes[app_base]) & DAG_SHARED_BIT) != 0:
-                        self._dag_p_put(app_id, sgen, head)
+                    self._dag_spine[k] = _u32(arg_h)
+                    k -= 1
+                head = self.cons_apps_buf(head, self._dag_spine, mark, top - mark)
+                if (hdr & DAG_SHARED_BIT) != 0:
+                    self._dag_p_put(eidx, sgen, head)
                 self._dag_spine_len = mark
                 return head
         else:
@@ -455,11 +457,11 @@ class _ImportDagMixin(object):
                     spine[top] = _u32(cur)
                     top += 1
                     cur = _s32(nodes[cbase + 1])
-                while top > mark:
-                    top -= 1
-                    app_id = _s32(self._dag_spine[top])
-                    app_base = app_id * 3
-                    arg_id = _s32(nodes[app_base + 2])
+                self._dag_spine_len = top
+                k = top - 1
+                while k >= mark:
+                    app_id = _s32(self._dag_spine[k])
+                    arg_id = _s32(nodes[app_id * 3 + 2])
                     arghdr = _s32(nodes[arg_id * 3])
                     if (arghdr & DAG_LP_BIT) == 0:
                         arg_h = _import_dag_closed_child(
@@ -470,9 +472,11 @@ class _ImportDagMixin(object):
                             self, dag, nodes, arg_id, arghdr,
                             params, clevels, lgen, top,
                         )
-                    head = self._cons_app_fast(head, arg_h)
-                    if (_s32(nodes[app_base]) & DAG_SHARED_BIT) != 0:
-                        self._dag_p_put(app_id, lgen, head)
+                    self._dag_spine[k] = _u32(arg_h)
+                    k -= 1
+                head = self.cons_apps_buf(head, self._dag_spine, mark, top - mark)
+                if (hdr & DAG_SHARED_BIT) != 0:
+                    self._dag_p_put(eidx, lgen, head)
                 self._dag_spine_len = mark
                 return head
         else:
@@ -781,11 +785,11 @@ def _install_import_dag_subst(arena_cls):
                                     self, dag, cur, chdr, depth, dgen, lgen,
                                 )
                             break
-                        while top > mark:
-                            top -= 1
-                            app_id = _s32(self._dag_spine[top])
-                            app_base = app_id * 3
-                            arg_id = _s32(nodes[app_base + 2])
+                        self._dag_spine_len = top
+                        k = top - 1
+                        while k >= mark:
+                            app_id = _s32(self._dag_spine[k])
+                            arg_id = _s32(nodes[app_id * 3 + 2])
                             arghdr = _s32(nodes[arg_id * 3])
                             if _is_closed(arghdr, depth):
                                 arg_h = _closed_sub(
@@ -813,9 +817,13 @@ def _install_import_dag_subst(arena_cls):
                                             self, dag, arg_id, arghdr,
                                             depth, dgen, lgen,
                                         )
-                            head = self._cons_app_fast(head, arg_h)
-                            if (_s32(nodes[app_base]) & DAG_SHARED_BIT) != 0:
-                                self._dag_t_put(app_id, dgen, head)
+                            self._dag_spine[k] = _u32(arg_h)
+                            k -= 1
+                        head = self.cons_apps_buf(
+                            head, self._dag_spine, mark, top - mark,
+                        )
+                        if (hdr & DAG_SHARED_BIT) != 0:
+                            self._dag_t_put(eidx, dgen, head)
                         self._dag_spine_len = mark
                         return head
                 elif (fn_hdr & DAG_TAG_MASK) == DAG_BVAR:

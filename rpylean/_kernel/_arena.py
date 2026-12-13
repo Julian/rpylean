@@ -31,6 +31,7 @@ from rpylean._kernel._ll import (
     F_INFO,
     IntMap,
     KIND_APP,
+    KIND_APPS,
     KIND_FORALL,
     KIND_LAMBDA,
     KIND_LET,
@@ -112,6 +113,37 @@ def _spread_app(k):
     return intmask(x ^ (x >> 27))
 
 
+@always_inline
+def _hash_apps(head, buf, start, n):
+    """64-bit hash for a flat-spine `KIND_APPS(head, buf[start:start+n])`."""
+    if n == 2:
+        x = (r_uint(head) * r_uint(0x9e3779b97f4a7c15)) ^ (
+            (r_uint(_s32(buf[start])) << 32) | r_uint(_s32(buf[start + 1]))
+        )
+        x *= r_uint(0xbf58476d1ce4e5b9)
+    elif n == 3:
+        x = (r_uint(head) * r_uint(0x9e3779b97f4a7c15)) ^ (
+            (r_uint(_s32(buf[start])) << 32) | r_uint(_s32(buf[start + 1]))
+        )
+        x = (x * r_uint(0xbf58476d1ce4e5b9)) ^ r_uint(_s32(buf[start + 2]))
+        x *= r_uint(0x94d049bb133111eb)
+    else:
+        x = (r_uint(head) * r_uint(0x9e3779b97f4a7c15)) ^ r_uint(n)
+        k = 0
+        limit = n - 1
+        while k < limit:
+            pair = (
+                (r_uint(_s32(buf[start + k])) << 32)
+                | r_uint(_s32(buf[start + k + 1]))
+            )
+            x = (x ^ pair) * r_uint(0xbf58476d1ce4e5b9)
+            k += 2
+        if k < n:
+            x = (x ^ r_uint(_s32(buf[start + k]))) * r_uint(0x94d049bb133111eb)
+    x ^= x >> 32
+    return intmask(x)
+
+
 class ExprArena(object):
     """
     The record arena for one declaration's check: records, the consing
@@ -123,6 +155,8 @@ class ExprArena(object):
         # Core arena records & hash-consing tables (ExprArena)
         'recs', 'memos', 'nrecs', 'cap',
         'app_table', 'app_mask', 'napps', '_app_limit', 'app_wide', 'app_wide_mask',
+        'app_args', 'app_args_len', 'app_args_cap',
+        'apps_table', 'apps_mask', 'napps_multi',
         'table', 'tmask', 'nother', '_other_limit',
         'call_slot', '_call_epoch',
         '_spine_buf', '_spine_cap', '_spine_top',
@@ -261,6 +295,8 @@ class ExprArena(object):
         self._freed = False
         self.nrecs = 0
         self.napps = 0
+        self.napps_multi = 0
+        self.app_args_len = 0
         self.nother = 0
         self.nleaves = 0
         leaves = [PROP] * self.leaf_cap
@@ -335,12 +371,26 @@ class ExprArena(object):
         #: Dedicated single-word `(fn:21 | arg:21 | slot:21)` hash table for
         #: `KIND_APP` records (8 bytes/slot, zero `recs[]` loads on hit),
         #: promoted to interleaved 16-byte `app_wide` if handles exceed 2^21.
-        app_cap = cap * 2
+        app_cap = cap >> 1
+        if app_cap < 64:
+            app_cap = 64
         self.app_table = _alloc_words(app_cap)
         self.app_mask = app_cap - 1
         self._app_limit = _APP_PACK_LIMIT
         self.app_wide = lltype.nullptr(_SIGNED_ARRAY)
         self.app_wide_mask = 0
+        #: Flat reversed argument pool and hash table for multi-arg `KIND_APPS`
+        #: records (`n >= 2`), eliminating intermediate binary `App` conses.
+        args_cap = cap * 2
+        self.app_args = _alloc_u32_uninit(args_cap)
+        self.app_args_len = 0
+        self.app_args_cap = args_cap
+        apps_cap = cap
+        if apps_cap < 64:
+            apps_cap = 64
+        self.apps_table = _alloc_words(apps_cap)
+        self.apps_mask = apps_cap - 1
+        self.napps_multi = 0
         #: Hash table for non-`KIND_APP` records (lambda/forall/proj/let/pair),
         #: single-word packed `(kind:3 | a:20 | b:20 | slot:20)` below 2^20.
         other_cap = cap >> 1
@@ -370,6 +420,12 @@ class ExprArena(object):
         if self.app_wide:
             _free_words(self.app_wide)
             self.app_wide = lltype.nullptr(_SIGNED_ARRAY)
+        if self.app_args:
+            _free_u32(self.app_args)
+            self.app_args = lltype.nullptr(_U32_ARRAY)
+        if self.apps_table:
+            _free_words(self.apps_table)
+            self.apps_table = lltype.nullptr(_SIGNED_ARRAY)
         if self.table:
             _free_words(self.table)
             self.table = lltype.nullptr(_SIGNED_ARRAY)
@@ -478,6 +534,8 @@ class ExprArena(object):
         self._pe_clevels = None
         self.nrecs = 0
         self.napps = 0
+        self.napps_multi = 0
+        self.app_args_len = 0
         self.nother = 0
         self.nleaves = 0
 
@@ -493,12 +551,15 @@ class ExprArena(object):
         if (self._app_limit == 0
                 or self._other_limit == 0
                 or self.cap > keep_cap
-                or self.app_mask + 1 > keep_cap * 2):
+                or self.app_mask + 1 > keep_cap * 2
+                or self.apps_mask + 1 > keep_cap * 2
+                or self.app_args_cap > keep_cap * 4):
             self._free_records()
             self._alloc_records(keep_cap)
             self._call_epoch = 1
         else:
             self._clear_app_table(n)
+            self._clear_apps_table(n)
             self._clear_table(n)
             _zero_u32(self.memos, n * MEMO_SLOTS)
             if self._rec_node_dirty:
@@ -603,6 +664,31 @@ class ExprArena(object):
                 app_table[i] = 0
             idx -= 1
 
+    def _clear_apps_table(self, n):
+        if self.napps_multi == 0:
+            return
+        apps_table = self.apps_table
+        amask = self.apps_mask
+        if self.napps_multi * 16 > amask:
+            _zero_words(apps_table, amask + 1)
+            return
+        recs = self.recs
+        app_args = self.app_args
+        idx = n - 1
+        while idx >= 0:
+            base = idx << 2
+            if (_s32(recs[base]) & _KIND_MASK) == KIND_APPS:
+                head = _s32(recs[base + F_A])
+                off = _s32(recs[base + F_B])
+                arity = _s32(recs[base + F_INFO]) & _INFO_MASK
+                h64 = _hash_apps(head, app_args, off, arity)
+                expected = (((h64 >> 32) & _TABLE_TAG_MASK) << 32) | (idx + 1)
+                i = h64 & amask
+                while apps_table[i] != expected:
+                    i = (i + 1) & amask
+                apps_table[i] = 0
+            idx -= 1
+
     def _clear_table(self, n):
         table = self.table
         tmask = self.tmask
@@ -614,7 +700,7 @@ class ExprArena(object):
         while idx >= 0:
             base = idx << 2
             kind = _s32(recs[base]) & _KIND_MASK
-            if kind != KIND_APP:
+            if kind > KIND_APPS:
                 key = (
                     (kind << 40)
                     | (_s32(recs[base + F_A]) << 20)
@@ -720,6 +806,25 @@ class ExprArena(object):
         return (self.meta(h) & 1) != 0
 
     @always_inline
+    def is_app(self, h):
+        return (
+            not is_leaf(h)
+            and (_s32(self.recs[rec_index(h) << 2]) & _KIND_MASK) <= KIND_APPS
+        )
+
+    @always_inline
+    def app_arity(self, h):
+        if is_leaf(h):
+            return 0
+        base = rec_index(h) << 2
+        k = _s32(self.recs[base]) & _KIND_MASK
+        if k == KIND_APP:
+            return 1
+        if k == KIND_APPS:
+            return _s32(self.recs[base + F_INFO]) & _INFO_MASK
+        return 0
+
+    @always_inline
     def info(self, h):
         return _s32(self.recs[(rec_index(h) << 2) + F_INFO]) & _INFO_MASK
 
@@ -811,10 +916,11 @@ class ExprArena(object):
 
     @try_inline
     def _cons_app_fast(self, fn, arg):
-        """Inlineable fast path of `cons_app` for the hot substitution and
-        `FlatDAG` import spine loops (eliminating call/return overhead and
-        allowing the compiler to hoist `app_table`, `app_mask`, and the hash
-        multiplier outside the loop)."""
+        """Inlineable fast path of `cons_app` for 1-arg applications; flattens
+        automatically into `KIND_APPS` if ``fn`` is already an application."""
+        if not is_leaf(fn):
+            if (_s32(self.recs[rec_index(fn) << 2]) & _KIND_MASK) <= KIND_APPS:
+                return self._cons_app_extend(fn, arg)
         if (fn | arg) >= self._app_limit:
             return self._cons_app_wide(fn, arg)
         pair = (fn << 21) | arg
@@ -830,9 +936,12 @@ class ExprArena(object):
             i = (i + 1) & amask
 
     def cons_app(self, fn, arg):
-        """Dedicated fast path for `KIND_APP` records with single-word packed
-        `(fn:21 | arg:21 | slot:21)` lookup (8 bytes/slot, zero `recs[]` load
-        on hit), promoting losslessly to 16-byte `app_wide` above 2^21."""
+        """Canonical application of ``fn`` to ``arg``: 1-arg `KIND_APP` in
+        `app_table` when ``fn`` is non-application, or flattened `KIND_APPS`
+        when ``fn`` is already `KIND_APP`/`KIND_APPS`."""
+        if not is_leaf(fn):
+            if (_s32(self.recs[rec_index(fn) << 2]) & _KIND_MASK) <= KIND_APPS:
+                return self._cons_app_extend(fn, arg)
         if (fn | arg) >= self._app_limit:
             return self._cons_app_wide(fn, arg)
         pair = (fn << 21) | arg
@@ -846,6 +955,228 @@ class ExprArena(object):
             if entry == 0:
                 return self._cons_app_miss(fn, arg, pair, i)
             i = (i + 1) & amask
+
+    @dont_inline
+    def _cons_app_extend(self, fn, arg):
+        """Flatten ``cons_app(fn, arg)`` when ``fn`` is `KIND_APP` or `KIND_APPS`."""
+        fbase = rec_index(fn) << 2
+        fk = _s32(self.recs[fbase]) & _KIND_MASK
+        head = _s32(self.recs[fbase + F_A])
+        smark = self._spine_top
+        if fk == KIND_APP:
+            self.ensure_spine_room(2)
+            buf = self._spine_buf
+            buf[smark] = _u32(arg)
+            buf[smark + 1] = self.recs[fbase + F_B]
+            self._spine_top = smark + 2
+            res = self._cons_apps_flat(head, buf, smark, 2)
+            self._spine_top = smark
+            return res
+        assert fk == KIND_APPS
+        off = _s32(self.recs[fbase + F_B])
+        n = _s32(self.recs[fbase + F_INFO]) & _INFO_MASK
+        self.ensure_spine_room(n + 1)
+        buf = self._spine_buf
+        buf[smark] = _u32(arg)
+        app_args = self.app_args
+        k = 0
+        while k < n:
+            buf[smark + 1 + k] = app_args[off + k]
+            k += 1
+        self._spine_top = smark + n + 1
+        res = self._cons_apps_flat(head, buf, smark, n + 1)
+        self._spine_top = smark
+        return res
+
+    def cons_apps_buf(self, head, buf, start, n):
+        """Canonical application of ``head`` to ``n`` arguments stored reversed
+        in ``buf[start : start + n]`` (`buf[start]` = last arg, `buf[start+n-1]`
+        = first arg)."""
+        if n <= 0:
+            return head
+        if n == 1:
+            return self.cons_app(head, _s32(buf[start]))
+        if not is_leaf(head):
+            hbase = rec_index(head) << 2
+            hk = _s32(self.recs[hbase]) & _KIND_MASK
+            if hk <= KIND_APPS:
+                return self._cons_apps_flatten_head(head, hbase, hk, buf, start, n)
+        return self._cons_apps_flat(head, buf, start, n)
+
+    @dont_inline
+    def _cons_apps_flatten_head(self, head, hbase, hk, buf, start, n):
+        real_head = _s32(self.recs[hbase + F_A])
+        smark = self._spine_top
+        if hk == KIND_APP:
+            total = n + 1
+            same_buf = (buf == self._spine_buf)
+            self.ensure_spine_room(total)
+            dst = self._spine_buf
+            src = dst if same_buf else buf
+            k = 0
+            while k < n:
+                dst[smark + k] = src[start + k]
+                k += 1
+            dst[smark + n] = self.recs[hbase + F_B]
+            self._spine_top = smark + total
+            res = self._cons_apps_flat(real_head, dst, smark, total)
+            self._spine_top = smark
+            return res
+        off = _s32(self.recs[hbase + F_B])
+        hn = _s32(self.recs[hbase + F_INFO]) & _INFO_MASK
+        total = n + hn
+        same_buf = (buf == self._spine_buf)
+        self.ensure_spine_room(total)
+        dst = self._spine_buf
+        src = dst if same_buf else buf
+        k = 0
+        while k < n:
+            dst[smark + k] = src[start + k]
+            k += 1
+        app_args = self.app_args
+        k = 0
+        while k < hn:
+            dst[smark + n + k] = app_args[off + k]
+            k += 1
+        self._spine_top = smark + total
+        res = self._cons_apps_flat(real_head, dst, smark, total)
+        self._spine_top = smark
+        return res
+
+    @try_inline
+    def _cons_apps_flat(self, head, buf, start, n):
+        """Hash-cons a canonical `KIND_APPS` (`n >= 2`, ``head`` non-app) from
+        reversed args ``buf[start : start + n]``."""
+        h64 = _hash_apps(head, buf, start, n)
+        tag = (h64 >> 32) & _TABLE_TAG_MASK
+        apps_table = self.apps_table
+        amask = self.apps_mask
+        recs = self.recs
+        app_args = self.app_args
+        i = h64 & amask
+        while True:
+            entry = apps_table[i]
+            if entry == 0:
+                return self._cons_apps_miss(head, buf, start, n, tag, i)
+            if ((entry >> 32) & _TABLE_TAG_MASK) == tag:
+                ri = (entry & _TABLE_SLOT_MASK) - 1
+                base = ri << 2
+                if (_s32(recs[base + F_A]) == head
+                        and (_s32(recs[base + F_INFO]) & _INFO_MASK) == n):
+                    off = _s32(recs[base + F_B])
+                    if n == 2:
+                        if (_s32(app_args[off]) == _s32(buf[start])
+                                and _s32(app_args[off + 1]) == _s32(buf[start + 1])):
+                            return rec_id(ri)
+                    elif n == 3:
+                        if (_s32(app_args[off]) == _s32(buf[start])
+                                and _s32(app_args[off + 1]) == _s32(buf[start + 1])
+                                and _s32(app_args[off + 2]) == _s32(buf[start + 2])):
+                            return rec_id(ri)
+                    else:
+                        k = 0
+                        while k < n:
+                            if _s32(app_args[off + k]) != _s32(buf[start + k]):
+                                break
+                            k += 1
+                        if k == n:
+                            return rec_id(ri)
+            i = (i + 1) & amask
+
+    @dont_inline
+    def _grow_app_args(self, need):
+        old_cap = self.app_args_cap
+        cap = old_cap * 2
+        while cap < need:
+            cap *= 2
+        self.app_args = _grow_u32_uninit(self.app_args, self.app_args_len, cap)
+        self.app_args_cap = cap
+        return self.app_args
+
+    @dont_inline
+    def _rehash_apps_multi(self, ret=0):
+        if self.apps_table:
+            _free_words(self.apps_table)
+            self.apps_table = lltype.nullptr(_SIGNED_ARRAY)
+        cap = (self.apps_mask + 1) * 2
+        apps_table = _alloc_words(cap)
+        amask = cap - 1
+        self.apps_table = apps_table
+        self.apps_mask = amask
+        recs = self.recs
+        app_args = self.app_args
+        idx = 0
+        n = self.nrecs
+        while idx < n:
+            base = idx << 2
+            if (_s32(recs[base]) & _KIND_MASK) == KIND_APPS:
+                head = _s32(recs[base + F_A])
+                off = _s32(recs[base + F_B])
+                arity = _s32(recs[base + F_INFO]) & _INFO_MASK
+                h64 = _hash_apps(head, app_args, off, arity)
+                i = h64 & amask
+                while apps_table[i] != 0:
+                    i = (i + 1) & amask
+                apps_table[i] = (((h64 >> 32) & _TABLE_TAG_MASK) << 32) | (idx + 1)
+            idx += 1
+        return ret
+
+    @dont_inline
+    def _cons_apps_miss(self, head, buf, start, n, tag, i):
+        idx = self.nrecs
+        if idx == self.cap:
+            self._grow_records()
+        recs = self.recs
+        leaf_meta = self.leaf_meta
+        if is_leaf(head):
+            mh = _s32(leaf_meta[leaf_index(head)])
+            sz = 0
+        else:
+            hbase = rec_index(head) << 2
+            mh = _s32(recs[hbase]) >> 3
+            sz = _s32(recs[hbase + F_INFO]) >> _SIZE_SHIFT
+        max_meta = mh
+        fv_bit = mh
+        off = self.app_args_len
+        if off + n > self.app_args_cap:
+            same_buf = (buf == self.app_args)
+            app_args = self._grow_app_args(off + n)
+            if same_buf:
+                buf = app_args
+        else:
+            app_args = self.app_args
+        k = 0
+        while k < n:
+            ah = _s32(buf[start + k])
+            app_args[off + k] = _u32(ah)
+            if is_leaf(ah):
+                ma = _s32(leaf_meta[leaf_index(ah)])
+            else:
+                abase = rec_index(ah) << 2
+                ma = _s32(recs[abase]) >> 3
+                sz += _s32(recs[abase + F_INFO]) >> _SIZE_SHIFT
+            if ma > max_meta:
+                max_meta = ma
+            fv_bit |= ma
+            k += 1
+        self.app_args_len = off + n
+        sz += n * 2
+        if sz > _HEAVY_ENC:
+            sz = _HEAVY_ENC
+        meta = (max_meta & ~1) | (fv_bit & 1)
+        base = idx << 2
+        recs[base] = _u32((meta << 3) | KIND_APPS)
+        recs[base + F_A] = _u32(head)
+        recs[base + F_B] = _u32(off)
+        recs[base + F_INFO] = _u32((sz << _SIZE_SHIFT) | n)
+        self.nrecs = idx + 1
+        nm = self.napps_multi + 1
+        self.napps_multi = nm
+        h = rec_id(idx)
+        if nm * 2 > self.apps_mask + 1:
+            return self._rehash_apps_multi(h)
+        self.apps_table[i] = (tag << 32) | (idx + 1)
+        return h
 
     @dont_inline
     def _cons_app_miss(self, fn, arg, pair, i):
@@ -1099,7 +1430,7 @@ class ExprArena(object):
         while idx < n:
             base = idx << 2
             kind = _s32(recs[base]) & _KIND_MASK
-            if kind != KIND_APP:
+            if kind > KIND_APPS:
                 hh = _hash_rec(
                     kind, _s32(recs[base + F_A]), _s32(recs[base + F_B]),
                 )
@@ -1206,7 +1537,7 @@ class ExprArena(object):
         while idx < n:
             base = idx << 2
             kind = _s32(recs[base]) & _KIND_MASK
-            if kind != KIND_APP:
+            if kind > KIND_APPS:
                 key = (
                     (kind << 40)
                     | (_s32(recs[base + F_A]) << 20)

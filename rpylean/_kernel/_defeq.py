@@ -24,6 +24,7 @@ from rpylean.objects import (
 
 from rpylean._kernel._ll import (
     KIND_APP,
+    KIND_APPS,
     KIND_FORALL,
     KIND_LAMBDA,
     KIND_PROJ,
@@ -118,24 +119,31 @@ class _DefEqMixin(object):
 
     def _spine_cheap_eq(self, h1, h2):
         arena = self.arena
-        while True:
+        k1 = arena.kind(h1)
+        if k1 == KIND_APP:
             a1 = arena.field_b(h1)
             a2 = arena.field_b(h2)
             if a1 != a2 and self._find(a1) != self._find(a2):
                 return False
             f1 = arena.field_a(h1)
             f2 = arena.field_a(h2)
-            if f1 == f2:
-                return True
-            app1 = arena.kind(f1) == KIND_APP
-            app2 = arena.kind(f2) == KIND_APP
-            if app1 and app2:
-                h1 = f1
-                h2 = f2
-                continue
-            if app1 or app2:
+            return f1 == f2 or self._find(f1) == self._find(f2)
+        n1 = arena.info(h1)
+        if arena.info(h2) != n1:
+            return False
+        off1 = arena.field_b(h1)
+        off2 = arena.field_b(h2)
+        app_args = arena.app_args
+        i = 0
+        while i < n1:
+            a1 = _s32(app_args[off1 + i])
+            a2 = _s32(app_args[off2 + i])
+            if a1 != a2 and self._find(a1) != self._find(a2):
                 return False
-            return self._find(f1) == self._find(f2)
+            i += 1
+        f1 = arena.field_a(h1)
+        f2 = arena.field_a(h2)
+        return f1 == f2 or self._find(f1) == self._find(f2)
 
     def _head_label(self, h):
         """A short label for a comparison histogram: the head constant's
@@ -179,7 +187,7 @@ class _DefEqMixin(object):
         arena = self.arena
         ev = arena.memo(h, M_WHNF)
         if ev == 0:
-            if arena.kind(h) == KIND_APP:
+            if arena.kind(h) == KIND_APPS:
                 ev = self.try_reduce_nat_cheap(h)
             if ev == 0:
                 ev = eval_closed_scalar(self, h)
@@ -418,7 +426,7 @@ class _DefEqMixin(object):
                     return True
                 self._cache_failure(h1, h2)
             return False
-        if k1 == KIND_APP and k2 == KIND_APP:
+        if (k1 == KIND_APP or k1 == KIND_APPS) and (k2 == KIND_APP or k2 == KIND_APPS):
             head1 = arena.head(h1)
             head2 = arena.head(h2)
             if (arena.kind(head1) == KIND_PROJ
@@ -491,7 +499,7 @@ class _DefEqMixin(object):
     def _unfold_or_nat(self, h):
         """Try native Nat arithmetic before delta-unfolding a closed Nat op."""
         arena = self.arena
-        if arena.kind(h) == KIND_APP and not arena.has_fvar(h):
+        if arena.kind(h) == KIND_APPS and not arena.has_fvar(h):
             reduced = self.try_reduce_nat(h)
             if reduced != 0:
                 if not self.tracer.recording:
@@ -521,17 +529,17 @@ class _DefEqMixin(object):
                 budget -= 1
                 continue
             kind = arena.kind(h)
-            if kind == KIND_APP:
-                fn = arena.field_a(h)
-                if arena.kind(fn) == KIND_APP:
-                    head = arena.field_a(fn)
+            if kind == KIND_APP or kind == KIND_APPS:
+                if kind == KIND_APPS and arena.info(h) == 2:
+                    head = arena.field_a(h)
                     if (self._leaf_flags(head) & _LF_NAT_BINOP) != 0:
                         if budget < 2:
                             return None
-                        v1 = self._cheap_nat_val(arena.field_b(fn), budget - 2)
+                        off = arena.field_b(h)
+                        v1 = self._cheap_nat_val(_s32(arena.app_args[off + 1]), budget - 2)
                         if v1 is None:
                             return None
-                        v2 = self._cheap_nat_val(arena.field_b(h), budget - 2)
+                        v2 = self._cheap_nat_val(_s32(arena.app_args[off]), budget - 2)
                         if v2 is None:
                             return None
                         const = arena.leaves[leaf_index(head)]
@@ -583,7 +591,7 @@ class _DefEqMixin(object):
         instance argument is closed (no free variables), so unfolding it
         can take a branch without reducing an open condition."""
         arena = self.arena
-        if arena.kind(h) != KIND_APP:
+        if arena.kind(h) != KIND_APPS:
             return False
         mark = arena._spine_top
         arena.unapp_push(h)
@@ -598,11 +606,11 @@ class _DefEqMixin(object):
             arena.unapp_pop(mark)
 
     @dont_inline
-    def _bool_arg0_reducible(self, fn):
-        """Whether the first argument of a 2-arg boolean op ``(op a) b``
+    def _bool_arg0_reducible(self, h):
+        """Whether the first argument of a 2-arg boolean op ``op a b``
         is a concrete Bool constructor or a reducible boolean combinator."""
         arena = self.arena
-        arg0 = arena.field_b(fn)
+        arg0 = _s32(arena.app_args[arena.field_b(h) + 1])
         if arg0 == self.h_true or arg0 == self.h_false:
             return True
         return (self._leaf_flags(arena.head(arg0)) & _LF_BOOL_ARG0) != 0
@@ -616,20 +624,19 @@ class _DefEqMixin(object):
         if self._nat_binop_depth >= _NAT_BINOP_DEPTH_LIMIT:
             return False
         arena = self.arena
-        if arena.kind(h1) != KIND_APP or arena.kind(h2) != KIND_APP:
+        if (arena.kind(h1) != KIND_APPS or arena.kind(h2) != KIND_APPS
+                or arena.info(h1) != 2 or arena.info(h2) != 2):
             return False
-        fn1 = arena.field_a(h1)
-        fn2 = arena.field_a(h2)
-        if arena.kind(fn1) != KIND_APP or arena.kind(fn2) != KIND_APP:
-            return False
-        if not is_leaf(arena.field_a(fn1)) or not is_leaf(arena.field_a(fn2)):
+        if not is_leaf(arena.field_a(h1)) or not is_leaf(arena.field_a(h2)):
             return False
         if self._failed_before(h1, h2):
             return False
-        a1 = arena.field_b(fn1)
-        a2 = arena.field_b(fn2)
-        b1 = arena.field_b(h1)
-        b2 = arena.field_b(h2)
+        off1 = arena.field_b(h1)
+        off2 = arena.field_b(h2)
+        a1 = _s32(arena.app_args[off1 + 1])
+        a2 = _s32(arena.app_args[off2 + 1])
+        b1 = _s32(arena.app_args[off1])
+        b2 = _s32(arena.app_args[off2])
         if self._nat_binop_args_unequal(a1, a2, b1, b2):
             self._cache_failure(h1, h2)
             return False
@@ -691,15 +698,13 @@ class _DefEqMixin(object):
         # is already a concrete Bool or boolean combinator, instead of
         # comparing potentially expensive discarded second arguments.
         if ((f1 & _LF_SHORT_BOOL) != 0
-                and arena.kind(h1) == KIND_APP
-                and arena.kind(h2) == KIND_APP):
-            fn1 = arena.field_a(h1)
-            fn2 = arena.field_a(h2)
-            if (arena.kind(fn1) == KIND_APP
-                    and arena.kind(fn2) == KIND_APP
-                    and (self._bool_arg0_reducible(fn1)
-                         or self._bool_arg0_reducible(fn2))):
-                return False
+                and arena.kind(h1) == KIND_APPS
+                and arena.kind(h2) == KIND_APPS
+                and arena.info(h1) == 2
+                and arena.info(h2) == 2
+                and (self._bool_arg0_reducible(h1)
+                     or self._bool_arg0_reducible(h2))):
+            return False
         if ((f1 & _LF_NAT_BINOP) != 0
                 and not self.tracer.recording
                 and not arena.has_fvar(h1)
@@ -789,12 +794,12 @@ class _DefEqMixin(object):
 
             if ((f1 | f2) & _LF_NAT_BINOP) != 0:
                 if not arena.has_fvar(h1) and not arena.has_fvar(h2):
-                    if (f1 & _LF_NAT_BINOP) != 0 and arena.kind(h1) == KIND_APP:
+                    if (f1 & _LF_NAT_BINOP) != 0 and arena.kind(h1) == KIND_APPS:
                         reduced = self.try_reduce_nat_cheap(h1)
                         if reduced != 0:
                             h1 = reduced
                             continue
-                    if (f2 & _LF_NAT_BINOP) != 0 and arena.kind(h2) == KIND_APP:
+                    if (f2 & _LF_NAT_BINOP) != 0 and arena.kind(h2) == KIND_APPS:
                         reduced = self.try_reduce_nat_cheap(h2)
                         if reduced != 0:
                             h2 = reduced
@@ -937,11 +942,11 @@ class _DefEqMixin(object):
                     if e1.name.syntactic_eq(e2.name) and e1.def_eq(e2):
                         return True
                 # Free variables are canonical by identity: unequal.
+        elif (kind1 == KIND_APP or kind1 == KIND_APPS) and (kind2 == KIND_APP or kind2 == KIND_APPS):
+            if self._def_eq_app(h1, h2, kind1, kind2):
+                return True
         elif kind1 == kind2:
-            if kind1 == KIND_APP:
-                if self._def_eq_app(h1, h2):
-                    return True
-            elif kind1 == KIND_LAMBDA or kind1 == KIND_FORALL:
+            if kind1 == KIND_LAMBDA or kind1 == KIND_FORALL:
                 return self._def_eq_binders(h1, h2)
             elif kind1 == KIND_PROJ:
                 if (arena.field_b(h1) == arena.field_b(h2)
@@ -987,11 +992,11 @@ class _DefEqMixin(object):
                 )
         return False
 
-    def _def_eq_app(self, h1, h2):
+    def _def_eq_app(self, h1, h2, kind1, kind2):
         arena = self.arena
-        fn1 = arena.field_a(h1)
-        fn2 = arena.field_a(h2)
-        if arena.kind(fn1) != KIND_APP or arena.kind(fn2) != KIND_APP:
+        if kind1 == KIND_APP and kind2 == KIND_APP:
+            fn1 = arena.field_a(h1)
+            fn2 = arena.field_a(h2)
             if not self.def_eq(fn1, fn2):
                 return False
             a1 = arena.field_b(h1)
@@ -1006,39 +1011,28 @@ class _DefEqMixin(object):
             if self.def_eq_hooked:
                 return self.def_eq(a1, a2)
             return True
-        mark = arena._spine_top
-        top = mark
-        buf = arena._spine_buf
-        cap = arena._spine_cap
-        try:
-            while arena.kind(h1) == KIND_APP and arena.kind(h2) == KIND_APP:
-                if top + 2 > cap:
-                    new_cap = cap * 2
-                    buf = _grow_u32(buf, top, new_cap)
-                    arena._spine_buf = buf
-                    arena._spine_cap = new_cap
-                    cap = new_cap
-                buf[top] = _u32(arena.field_b(h1))
-                buf[top + 1] = _u32(arena.field_b(h2))
-                top += 2
-                h1 = arena.field_a(h1)
-                h2 = arena.field_a(h2)
-            arena._spine_top = top
-            if not self.def_eq(h1, h2):
+        n1 = 1 if kind1 == KIND_APP else arena.info(h1)
+        n2 = 1 if kind2 == KIND_APP else arena.info(h2)
+        if n1 == n2:
+            head1 = arena.field_a(h1)
+            head2 = arena.field_a(h2)
+            if not self.def_eq(head1, head2):
                 return False
+            off1 = arena.field_b(h1)
+            off2 = arena.field_b(h2)
             pmask = -1
-            i = top - 2
+            j = n1 - 1
             k = 0
-            while i >= mark:
-                a1 = arena.spine_arg(i)
-                a2 = arena.spine_arg(i + 1)
+            while j >= 0:
+                a1 = _s32(arena.app_args[off1 + j])
+                a2 = _s32(arena.app_args[off2 + j])
                 if a1 != a2:
                     if pmask == -1:
-                        pmask = self._prop_mask_for(h1)
-                        if pmask == 0 and is_leaf(h2):
-                            pmask = self._prop_mask_for(h2)
+                        pmask = self._prop_mask_for(head1)
+                        if pmask == 0 and is_leaf(head2):
+                            pmask = self._prop_mask_for(head2)
                     if k < 62 and (pmask & (1 << k)) != 0:
-                        i -= 2
+                        j -= 1
                         k += 1
                         continue
                     if not self.def_eq(a1, a2):
@@ -1046,11 +1040,31 @@ class _DefEqMixin(object):
                 elif self.def_eq_hooked:
                     if not self.def_eq(a1, a2):
                         return False
-                i -= 2
+                j -= 1
                 k += 1
             return True
-        finally:
-            arena.unapp_pop(mark)
+        m = n1 if n1 < n2 else n2
+        if n1 > m:
+            p1 = arena.cons_apps_buf(
+                arena.field_a(h1), arena.app_args, arena.field_b(h1) + m, n1 - m,
+            )
+            p2 = arena.field_a(h2)
+        else:
+            p1 = arena.field_a(h1)
+            p2 = arena.cons_apps_buf(
+                arena.field_a(h2), arena.app_args, arena.field_b(h2) + m, n2 - m,
+            )
+        if not self.def_eq(p1, p2):
+            return False
+        j = m - 1
+        while j >= 0:
+            a1 = arena.field_b(h1) if kind1 == KIND_APP else _s32(arena.app_args[arena.field_b(h1) + j])
+            a2 = arena.field_b(h2) if kind2 == KIND_APP else _s32(arena.app_args[arena.field_b(h2) + j])
+            if a1 != a2 or self.def_eq_hooked:
+                if not self.def_eq(a1, a2):
+                    return False
+            j -= 1
+        return True
 
     def _def_eq_binders(self, h1, h2):
         arena = self.arena
@@ -1251,16 +1265,16 @@ def _install_def_eq_slow(checker_cls):
                     return self._traced_result(False)
                 return False
             arena = self.arena
-            if (self._eqv_count > 0
-                    and arena.kind(h1) == KIND_APP
-                    and arena.kind(h2) == KIND_APP):
-                if self._spine_cheap_eq(h1, h2):
-                    self._union(h1, h2)
-                    if hooked and tracing:
-                        assert tracer is not None
-                        tracer.eqv_hit()
-                        return self._traced_result(True)
-                    return True
+            if self._eqv_count > 0:
+                k1 = arena.kind(h1)
+                if (k1 == KIND_APP or k1 == KIND_APPS) and arena.kind(h2) == k1:
+                    if self._spine_cheap_eq(h1, h2):
+                        self._union(h1, h2)
+                        if hooked and tracing:
+                            assert tracer is not None
+                            tracer.eqv_hit()
+                            return self._traced_result(True)
+                        return True
             result = self._def_eq_uncached(h1, h2)
             if result:
                 self._union(h1, h2)

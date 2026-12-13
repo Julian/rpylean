@@ -24,6 +24,7 @@ from rpylean.objects import (
 
 from rpylean._kernel._ll import (
     KIND_APP,
+    KIND_APPS,
     KIND_LET,
     KIND_PROJ,
     M_WHNF,
@@ -293,14 +294,7 @@ class _ProjMixin(object):
                 arena.unapp_pop(amark)
             else:
                 if cm > 0:
-                    if is_leaf(cur):
-                        break
-                    na = 0
-                    t = cur
-                    while na < cm and arena.kind(t) == KIND_APP:
-                        t = arena.field_a(t)
-                        na += 1
-                    if na < cm:
+                    if arena.app_arity(cur) < cm:
                         break
                 base = arena.spine_arg(mark + cur_extra - 1 - rule.target_extra)
             cur_extra -= rule.tail_start
@@ -639,7 +633,7 @@ class _ProjMixin(object):
                 lit = e
         if lit is not None:
             struct = self.whnf(arena.import_expr(lit.build_str_expr()))
-        if arena.kind(struct) != KIND_APP:
+        if not arena.is_app(struct):
             return 0
         head = arena.head(struct)
         if (self._leaf_flags(head) & _LF_CTOR) == 0:
@@ -775,7 +769,7 @@ class _ProjMixin(object):
                 if k == KIND_LET:
                     cur = self.whnf_core(cur)
                     continue
-                if k == KIND_APP:
+                if k == KIND_APP or k == KIND_APPS:
                     ch = arena.head(cur)
                     if not is_leaf(ch):
                         if cached == 0:
@@ -826,11 +820,10 @@ class _ProjMixin(object):
                                 else:
                                     pm = (packed >> 32) & 0xFFFFFFF
                                     pb = packed & 0xFFFFFFFF
-                                fn = arena.field_a(cur)
                                 parg = 0
-                                if pm == 2 and arena.kind(fn) == KIND_APP and arena.field_a(fn) == ch:
-                                    parg = arena.field_b(cur) if pb == 0 else arena.field_b(fn)
-                                elif pm == 1 and fn == ch:
+                                if pm == 2 and k == KIND_APPS and arena.info(cur) == 2:
+                                    parg = _s32(arena.app_args[arena.field_b(cur) + pb])
+                                elif pm == 1 and k == KIND_APP:
                                     parg = arena.field_b(cur)
                                 else:
                                     parg = self._proj_unapp_pick(cur, pm, pb)

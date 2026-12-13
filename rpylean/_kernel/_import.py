@@ -30,6 +30,7 @@ from rpylean.objects import (
 
 from rpylean._kernel._ll import (
     KIND_APP,
+    KIND_APPS,
     KIND_FORALL,
     KIND_LAMBDA,
     KIND_LET,
@@ -245,26 +246,21 @@ class _ImportMixin(object):
             raise DeepRecursion("export_expr")
         kind = self.kind(h)
         if kind == KIND_APP:
-            args = []
-            cur = h
-            head = None
-            while True:
-                if self.kind(cur) != KIND_APP:
-                    head = self.export_expr(cur)
-                    break
-                cached = self.node_of(cur)
-                if cached is not None:
-                    head = cached
-                    break
-                args.append(cur)
-                cur = self.field_a(cur)
-            assert head is not None
-            i = len(args) - 1
+            head = App(
+                self.export_expr(self.field_a(h)),
+                self.export_expr(self.field_b(h)),
+            )
+            self.set_node(h, head)
+            return head
+        if kind == KIND_APPS:
+            head = self.export_expr(self.field_a(h))
+            off = self.field_b(h)
+            n = self.info(h)
+            i = n - 1
             while i >= 0:
-                app = args[i]
-                head = App(head, self.export_expr(self.field_b(app)))
-                self.set_node(app, head)
+                head = App(head, self.export_expr(_s32(self.app_args[off + i])))
                 i -= 1
+            self.set_node(h, head)
             return head
         if kind == KIND_LAMBDA or kind == KIND_FORALL:
             b = self.binder_of(h)
@@ -355,15 +351,26 @@ class _ImportMixin(object):
                 cur = cur.fn
             else:
                 head = self._import_rec(cur)
-            i = len(spine) - 1
-            while i >= 0:
-                app = spine[i]
-                i -= 1
-                arg_h = self._import_rec(app.arg)
+            n = len(spine)
+            if n == 1:
+                arg_h = self._import_rec(e.arg)
                 head = self._cons_app_fast(head, arg_h)
-                self._ec_put(app, head)
-                if self.record_nodes:
-                    self.set_node(head, app)
+            else:
+                smark = self._spine_top
+                self.ensure_spine_room(n)
+                self._spine_top = smark + n
+                try:
+                    i = n - 1
+                    while i >= 0:
+                        arg_h = self._import_rec(spine[i].arg)
+                        self._spine_buf[smark + i] = _u32(arg_h)
+                        i -= 1
+                    head = self.cons_apps_buf(head, self._spine_buf, smark, n)
+                finally:
+                    self._spine_top = smark
+            self._ec_put(e, head)
+            if self.record_nodes:
+                self.set_node(head, e)
             return head
         if isinstance(e, Const):
             return self.leaf_for(e)

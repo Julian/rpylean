@@ -7,6 +7,7 @@ import pytest
 
 from rpylean._kernel._ll import (
     KIND_APP,
+    KIND_APPS,
     KIND_FORALL,
     KIND_LAMBDA,
     KIND_LET,
@@ -170,9 +171,10 @@ class TestRecords(object):
         h1 = roundtrip(store, e1)
         h2 = roundtrip(store, e2)
         assert h1 == h2
-        assert store.kind(h1) == KIND_APP
-        assert store.field_b(h1) == store.import_expr(y.const())
-        assert store.field_a(h1) == store.import_expr(f.const().app(x.const()))
+        assert store.kind(h1) == KIND_APPS
+        head, rev_args = store.unapp(h1)
+        assert head == store.import_expr(f.const())
+        assert rev_args == [store.import_expr(y.const()), store.import_expr(x.const())]
 
     def test_lambda_forall_roundtrip(self, store):
         lam = fun(x.binder(type=NAT))(f.const().app(b0))
@@ -224,8 +226,9 @@ class TestRecords(object):
         shared = f.const().app(x.const())
         e = g.const().app(shared, shared)
         h = store.import_expr(e)
-        assert store.field_b(h) == store.field_b(store.field_a(h))
-        assert store.nrecs == 3  # f x, g (f x), g (f x) (f x)
+        _, rev_args = store.unapp(h)
+        assert rev_args[0] == rev_args[1]
+        assert store.nrecs == 2  # f x, g (f x) (f x)
 
     def test_export_memo(self, store):
         e = fun(x.binder(type=NAT))(f.const().app(b0, b0))
@@ -240,11 +243,12 @@ class TestRecords(object):
             for i in range(20000):
                 e = e.app(y.const())
             h = store.import_expr(e)
-            assert store.nrecs == 20000
+            assert store.nrecs == 1
+            assert store.app_arity(h) == 20000
             # Consing still finds every existing record after the grows.
             h2 = store.import_expr(e)
             assert h == h2
-            assert store.nrecs == 20000
+            assert store.nrecs == 1
             back = store.export_expr(h)
             depth = 0
             cur = back
@@ -252,6 +256,19 @@ class TestRecords(object):
                 cur = cur.fn
                 depth += 1
             assert depth == 20000
+
+    def test_rehash_app_wide_preserves_apps_table(self):
+        with ExprArena(capacity=4) as store:
+            fh = store.leaf_for(f.const())
+            xh = store.leaf_for(x.const())
+            yh = store.leaf_for(y.const())
+            # Create a KIND_APPS record and promote app_table to app_wide.
+            h_apps = store.cons_app(store.cons_app(fh, xh), yh)
+            store._promote_apps_to_wide()
+            store._rehash_app_wide()
+            # Multi-arg apps_table and app_args must survive wide rehash intact.
+            assert store.cons_app(store.cons_app(fh, xh), yh) == h_apps
+            assert store.export_expr(h_apps) == f.const().app(x.const()).app(y.const())
 
     def test_free_is_idempotent(self):
         store = ExprArena()
@@ -368,8 +385,8 @@ class TestSubstitution(object):
         before = store.nrecs
         h = store.import_expr(e)
         store.instantiate(h, store.import_expr(x.const()), 0)
-        # g x, f (g x), f (g x) (g x), f (g x) (g x) (g x): four new records.
-        assert store.nrecs - before == 4 + 4
+        # g b0, f (g b0) (g b0) (g b0) -> g x, f (g x) (g x) (g x): two new records.
+        assert store.nrecs - before == 2 + 2
 
 
 class TestProjectionIdentity(object):
@@ -2671,7 +2688,8 @@ class TestJointCheckAndInferExpected(object):
             store.napps = _ARENA_KEEP_CAP
             store.reset()
             assert store.cap == _ARENA_KEEP_CAP
-            assert store.app_mask + 1 == _ARENA_KEEP_CAP * 2
+            assert store.app_mask + 1 == _ARENA_KEEP_CAP >> 1
+            assert store.apps_mask + 1 == _ARENA_KEEP_CAP
 
             # Oversized leaf_cap > _WARM_MAX_LEAVES also shrinks back on reset.
             store._shrink_leaves(_WARM_MAX_LEAVES * 2)

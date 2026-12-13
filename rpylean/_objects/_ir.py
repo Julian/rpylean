@@ -39,9 +39,10 @@ def leaf_id(j):
     return (j << 1) | 1
 
 
-KIND_APP = 1      # a = fn, b = arg
-KIND_LAMBDA = 2   # a = binder type, b = body; info = 1-based Binder index
-KIND_FORALL = 3   # a = binder type, b = body; info = 1-based Binder index
-KIND_PROJ = 4     # a = struct, b = packed (name_id, field_index); info = name_id
-KIND_LET = 5      # a = type, b = PAIR(value, body); info = name_id
-KIND_PAIR = 6     # a = value, b = body (auxiliary to KIND_LET)
+KIND_APP = 1      # 1-arg: a = fn, b = arg (fn is never KIND_APP/KIND_APPS)
+KIND_APPS = 2     # n-arg (n >= 2): a = head, b = off in app_args, info = (sz << 24) | n
+KIND_LAMBDA = 3   # a = binder type, b = body; info = 1-based Binder index
+KIND_FORALL = 4   # a = binder type, b = body; info = 1-based Binder index
+KIND_PROJ = 5     # a = struct, b = packed (name_id, field_index); info = name_id
+KIND_LET = 6      # a = type, b = PAIR(value, body); info = name_id
+KIND_PAIR = 7     # a = value, b = body (auxiliary to KIND_LET)

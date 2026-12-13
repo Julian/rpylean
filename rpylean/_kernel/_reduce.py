@@ -35,6 +35,7 @@ from rpylean.objects import (
 
 from rpylean._kernel._ll import (
     KIND_APP,
+    KIND_APPS,
     KIND_LAMBDA,
     M_WHNF,
     _LF_CTOR,
@@ -223,7 +224,7 @@ class _ReduceMixin(object):
                 cached = arena.memo(arg, M_WHNF)
                 if cached != 0:
                     return cached
-                if arena.kind(arg) == KIND_APP:
+                if arena.kind(arg) == KIND_APPS:
                     cheap = self.try_reduce_nat_cheap(arg)
                     if cheap != 0:
                         arena.set_memo(arg, M_WHNF, cheap)
@@ -307,11 +308,9 @@ class _ReduceMixin(object):
                 pred = arena.leaf_for(
                     _mk_litnat(lit.val.sub(_BIG_ONE)),
                 )
-                rec_prefix = arena.field_a(h)
-                step = major_idx
-                while step > 0:
-                    rec_prefix = arena.field_a(rec_prefix)
-                    step -= 1
+                rec_prefix = arena.cons_apps_buf(
+                    target, arena._spine_buf, mark + major_idx + 1, n_args - major_idx - 1,
+                )
                 rec_at_pred = arena.cons_app(rec_prefix, pred)
                 if (arena.kind(succ_case) == KIND_LAMBDA
                         and not (tracer.recording and tracer.writes)):
@@ -421,12 +420,10 @@ class _ReduceMixin(object):
                         i -= 1
                     return arena.apply_buf_rev(res, mark, major_idx - 1)
                 # Standard non-indexed recursive rule (e.g. List.cons, Nat.succ,
-                # Poly.add, Expr.add): reuse `rec_prefix` directly from `h`!
-                rec_prefix = arena.field_a(h)
-                step = major_idx
-                while step > 0:
-                    rec_prefix = arena.field_a(rec_prefix)
-                    step -= 1
+                # Poly.add, Expr.add): build `rec_prefix` from the spine!
+                rec_prefix = arena.cons_apps_buf(
+                    target, arena._spine_buf, mark + major_idx + 1, n_args - major_idx - 1,
+                )
                 nr = len(rec_fields)
                 if (arena.kind(minor) == KIND_LAMBDA
                         and not (tracer.recording and tracer.writes)):
@@ -656,24 +653,26 @@ def _install_nat_reducers(checker_cls):
     def _make_try_reduce(eval_args):
         def _fn(self, h):
             arena = self.arena
-            fn = arena.field_a(h)
-            if arena.kind(fn) != KIND_APP:
+            if arena.kind(h) != KIND_APPS or arena.info(h) != 2:
                 return 0
-            head = arena.field_a(fn)
+            head = arena.field_a(h)
             if (self._leaf_flags(head) & _LF_NAT_BINOP) == 0:
                 return 0
             const = arena.leaves[leaf_index(head)]
             assert isinstance(const, Const)
+            off = arena.field_b(h)
+            a1 = _s32(arena.app_args[off + 1])
+            a2 = _s32(arena.app_args[off])
             if eval_args:
-                v1 = self._nat_value(self._whnf_nat_arg(arena.field_b(fn)))
+                v1 = self._nat_value(self._whnf_nat_arg(a1))
             else:
-                v1 = self._nat_value_cheap(arena.field_b(fn))
+                v1 = self._nat_value_cheap(a1)
             if v1 is None:
                 return 0
             if eval_args:
-                v2 = self._nat_value(self._whnf_nat_arg(arena.field_b(h)))
+                v2 = self._nat_value(self._whnf_nat_arg(a2))
             else:
-                v2 = self._nat_value_cheap(arena.field_b(h))
+                v2 = self._nat_value_cheap(a2)
             if v2 is None:
                 return 0
             result = nat_binop_value(const.name, v1, v2)

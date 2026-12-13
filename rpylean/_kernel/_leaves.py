@@ -29,9 +29,12 @@ from rpylean.objects import (
 from rpylean._kernel._ll import (
     F_A,
     F_B,
+    F_INFO,
     KIND_APP,
+    KIND_APPS,
     _ANON_FVAR,
     _BVAR_ARR_LEN,
+    _INFO_MASK,
     _KIND_MASK,
     _LF_CLASSIFIED,
     _TABLE_SLOT_MASK,
@@ -299,13 +302,11 @@ class _LeavesMixin(object):
 
     @always_inline
     def head(self, h):
-        """The head of the application spine ``h``."""
-        recs = self.recs
-        while (h & 1) == 0:
+        """The head of the application spine ``h`` (O(1) with canonical `KIND_APPS`)."""
+        if (h & 1) == 0:
             base = rec_index(h) << 2
-            if (_s32(recs[base]) & _KIND_MASK) != KIND_APP:
-                break
-            h = _s32(recs[base + F_A])
+            if (_s32(self.recs[base]) & _KIND_MASK) <= KIND_APPS:
+                return _s32(self.recs[base + F_A])
         return h
 
     def unapp(self, h):
@@ -313,15 +314,25 @@ class _LeavesMixin(object):
         ``(head, args)`` for the spine ``h``, args outermost-first (the
         last argument first), as `Expr.unapp` returns them.
         """
-        args = newlist_hint(4)
+        if (h & 1) != 0:
+            return h, []
         recs = self.recs
-        while (h & 1) == 0:
-            base = rec_index(h) << 2
-            if (_s32(recs[base]) & _KIND_MASK) != KIND_APP:
-                break
-            args.append(_s32(recs[base + F_B]))
-            h = _s32(recs[base + F_A])
-        return h, args
+        base = rec_index(h) << 2
+        k = _s32(recs[base]) & _KIND_MASK
+        if k == KIND_APP:
+            return _s32(recs[base + F_A]), [_s32(recs[base + F_B])]
+        if k == KIND_APPS:
+            head = _s32(recs[base + F_A])
+            off = _s32(recs[base + F_B])
+            n = _s32(recs[base + F_INFO]) & _INFO_MASK
+            app_args = self.app_args
+            args = newlist_hint(n)
+            i = 0
+            while i < n:
+                args.append(_s32(app_args[off + i]))
+                i += 1
+            return head, args
+        return h, []
 
     @dont_inline
     def _grow_spine(self, top):
@@ -332,22 +343,20 @@ class _LeavesMixin(object):
         return buf
 
     @dont_inline
-    def _unapp_push_grow(self, h, top):
+    def _unapp_push_multi(self, base, top):
         recs = self.recs
-        buf = self._grow_spine(top)
-        cap = self._spine_cap
-        while (h & 1) == 0:
-            base = rec_index(h) << 2
-            if (_s32(recs[base]) & _KIND_MASK) != KIND_APP:
-                break
-            if top == cap:
-                buf = self._grow_spine(top)
-                cap = self._spine_cap
-            buf[top] = recs[base + F_B]
-            top += 1
-            h = _s32(recs[base + F_A])
-        self._spine_top = top
-        return h
+        off = _s32(recs[base + F_B])
+        n = _s32(recs[base + F_INFO]) & _INFO_MASK
+        while top + n > self._spine_cap:
+            self._grow_spine(top)
+        buf = self._spine_buf
+        app_args = self.app_args
+        i = 0
+        while i < n:
+            buf[top + i] = app_args[off + i]
+            i += 1
+        self._spine_top = top + n
+        return _s32(recs[base + F_A])
 
     @try_inline
     def unapp_push(self, h):
@@ -355,20 +364,34 @@ class _LeavesMixin(object):
         and return the head handle. Caller captures ``mark = arena._spine_top``
         before calling, reads ``count = arena._spine_top - mark``, and restores
         via ``unapp_pop(mark)``."""
+        if (h & 1) != 0:
+            return h
         recs = self.recs
-        top = self._spine_top
-        buf = self._spine_buf
-        cap = self._spine_cap
-        while (h & 1) == 0:
-            base = rec_index(h) << 2
-            if (_s32(recs[base]) & _KIND_MASK) != KIND_APP:
-                break
-            if top == cap:
-                return self._unapp_push_grow(h, top)
+        base = rec_index(h) << 2
+        k = _s32(recs[base]) & _KIND_MASK
+        if k == KIND_APPS:
+            top = self._spine_top
+            n = _s32(recs[base + F_INFO]) & _INFO_MASK
+            if top + n > self._spine_cap:
+                return self._unapp_push_multi(base, top)
+            off = _s32(recs[base + F_B])
+            buf = self._spine_buf
+            app_args = self.app_args
+            i = 0
+            while i < n:
+                buf[top + i] = app_args[off + i]
+                i += 1
+            self._spine_top = top + n
+            return _s32(recs[base + F_A])
+        if k == KIND_APP:
+            top = self._spine_top
+            if top == self._spine_cap:
+                buf = self._grow_spine(top)
+            else:
+                buf = self._spine_buf
             buf[top] = recs[base + F_B]
-            top += 1
-            h = _s32(recs[base + F_A])
-        self._spine_top = top
+            self._spine_top = top + 1
+            return _s32(recs[base + F_A])
         return h
 
     @always_inline
@@ -395,12 +418,7 @@ class _LeavesMixin(object):
 
     def apply_buf_rev(self, fn, mark, hi):
         """``fn`` applied to `_spine_buf[mark + hi]`, …, `_spine_buf[mark]`."""
-        buf = self._spine_buf
-        i = hi
-        while i >= 0:
-            fn = self._cons_app_fast(fn, _s32(buf[mark + i]))
-            i -= 1
-        return fn
+        return self.cons_apps_buf(fn, self._spine_buf, mark, hi + 1)
 
     def const_leaf(self, h):
         """The `Const` a leaf handle names, or ``None``."""

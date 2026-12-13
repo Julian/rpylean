@@ -24,6 +24,7 @@ from rpylean._kernel._ll import (
     F_A,
     F_B,
     KIND_APP,
+    KIND_APPS,
     KIND_LAMBDA,
     KIND_LET,
     KIND_PROJ,
@@ -237,28 +238,16 @@ class _WhnfMixin(object):
         recs = arena.recs
         base = rec_index(h) << 2
         kind = _s32(recs[base]) & _KIND_MASK
-        if kind == KIND_APP:
-            fn = _s32(recs[base + F_A])
-            if (fn & 1) == 0:
-                fbase = rec_index(fn) << 2
-                fk = _s32(recs[fbase]) & _KIND_MASK
-                if fk == KIND_LAMBDA:
+        if kind <= KIND_APPS:
+            head = _s32(recs[base + F_A])
+            if kind == KIND_APP and (head & 1) == 0:
+                hbase = rec_index(head) << 2
+                if (_s32(recs[hbase]) & _KIND_MASK) == KIND_LAMBDA:
                     if self.tracer.recording:
                         self.tracer.beta()
                     return arena.instantiate(
-                        _s32(recs[fbase + F_B]), _s32(recs[base + F_B]), 0,
+                        _s32(recs[hbase + F_B]), _s32(recs[base + F_B]), 0,
                     )
-                if fk == KIND_APP:
-                    head = _s32(recs[fbase + F_A])
-                    while (head & 1) == 0:
-                        hbase = rec_index(head) << 2
-                        if (_s32(recs[hbase]) & _KIND_MASK) != KIND_APP:
-                            break
-                        head = _s32(recs[hbase + F_A])
-                else:
-                    head = fn
-            else:
-                head = fn
             if (head & 1) != 0:
                 flags = self._leaf_flags(head)
                 if (flags & (_LF_RECURSOR | _LF_QUOT_LIFT)) == 0:
@@ -295,7 +284,7 @@ class _WhnfMixin(object):
             if has_limits:
                 self.tick_wall_time()
             h = self.whnf_core(h)
-            if arena.kind(h) == KIND_APP:
+            if arena.kind(h) == KIND_APPS:
                 reduced = self.try_reduce_nat(h)
                 if reduced != 0:
                     h = reduced
@@ -346,7 +335,7 @@ class _WhnfMixin(object):
         arena = self.arena
         if not is_leaf(h):
             ri = rec_index(h)
-            if (_s32(arena.recs[ri << 2]) & _KIND_MASK) != KIND_APP:
+            if (_s32(arena.recs[ri << 2]) & _KIND_MASK) > KIND_APPS:
                 return 0
             if not self.tracer.recording:
                 cached = _s32(arena.memos[ri * MEMO_SLOTS + M_WHNF_CORE_CHEAP])
@@ -378,7 +367,7 @@ class _WhnfMixin(object):
             val = self._delta_value(head, const)
             if val == 0:
                 return 0
-            if arena.field_a(h) == head:
+            if arena.kind(h) == KIND_APP:
                 return arena.cons_app(val, arena.field_b(h))
             mark = arena._spine_top
             arena.unapp_push(h)
@@ -402,7 +391,7 @@ class _WhnfMixin(object):
             return self._unfold_fast(h, head, const, packed, tag)
         m = packed >> 32
         body_h = packed & 0xFFFFFFFF
-        if arena.field_a(h) == head:
+        if arena.kind(h) == KIND_APP:
             if m == 0:
                 return arena.cons_app(body_h, arena.field_b(h))
             if m == 1:
@@ -505,7 +494,7 @@ class _WhnfMixin(object):
                 if res != 0:
                     return res
         if m > 0 and (chdr >> DAG_LBR_SHIFT) > 0:
-            if arena.field_a(h) == head:
+            if arena.kind(h) == KIND_APP:
                 arena.leaf_delta_body[j] = _DB_SEEN_TAG
                 if self.tracer.recording:
                     self.tracer.delta(const.name)
@@ -560,7 +549,7 @@ class _WhnfMixin(object):
             arena.leaf_delta[j] = _i32(body_h)
         packed = (m << 32) | body_h
         arena.leaf_delta_body[j] = packed
-        if arena.field_a(h) == head:
+        if arena.kind(h) == KIND_APP:
             if m == 0:
                 return arena.cons_app(body_h, arena.field_b(h))
             if m == 1:
@@ -620,7 +609,7 @@ class _WhnfMixin(object):
             return self._unfold_fast(h, head, const, packed, tag)
         m = packed >> 32
         body_h = packed & 0xFFFFFFFF
-        if arena.field_a(h) == head:
+        if arena.kind(h) == KIND_APP:
             if m == 0:
                 return arena.cons_app(body_h, arena.field_b(h))
             if m == 1:
@@ -731,16 +720,16 @@ def _install_unfold_fast(checker_cls):
                 b = (packed >> 44) & 0xFF
                 name_id = (packed >> 24) & 0xFFFFF
                 proj_packed = packed & 0xFFFFFF
-            fn = arena.field_a(h)
-            if m == 2 and arena.kind(fn) == KIND_APP and arena.field_a(fn) == head:
+            hk = arena.kind(h)
+            if m == 2 and hk == KIND_APPS and arena.info(h) == 2:
                 if self.tracer.recording:
                     self.tracer.beta()
                     self.tracer.beta()
-                arg = arena.field_b(h) if b == 0 else arena.field_b(fn)
+                arg = _s32(arena.app_args[arena.field_b(h) + b])
                 if not is_proj:
                     return arg
                 return arena._cons_general(KIND_PROJ, arg, proj_packed, name_id)
-            if m == 1 and fn == head:
+            if m == 1 and hk == KIND_APP:
                 if self.tracer.recording:
                     self.tracer.beta()
                 arg = arena.field_b(h)

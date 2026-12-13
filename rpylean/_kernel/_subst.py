@@ -12,11 +12,13 @@ from rpylean._kernel._ll import (
     F_B,
     F_INFO,
     KIND_APP,
+    KIND_APPS,
     KIND_FORALL,
     KIND_LAMBDA,
     KIND_LET,
     KIND_PAIR,
     KIND_PROJ,
+    _INFO_MASK,
     _KIND_MASK,
     _TABLE_SLOT_MASK,
     _grow_u32_uninit,
@@ -246,6 +248,21 @@ class _SubstMixin(object):
             else:
                 nb = self.shift(b, count, depth)
             r = self.cons_app(na, nb)
+        elif kind == KIND_APPS:
+            na = a if self.loose_bvar_range(a) <= depth else self.shift(a, count, depth)
+            arity = info & _INFO_MASK
+            smark = self._subst_top
+            while smark + arity > self._subst_cap:
+                self._grow_subst_stack(smark)
+            self._subst_top = smark + arity
+            k = 0
+            while k < arity:
+                ah = _s32(self.app_args[b + k])
+                nah = ah if self.loose_bvar_range(ah) <= depth else self.shift(ah, count, depth)
+                self._subst_stack[smark + k] = _u32(nah)
+                k += 1
+            r = self.cons_apps_buf(na, self._subst_stack, smark, arity)
+            self._subst_top = smark
         elif kind == KIND_LAMBDA or kind == KIND_FORALL:
             na = a if self.loose_bvar_range(a) <= depth else self.shift(a, count, depth)
             nb = b if self.loose_bvar_range(b) <= depth + 1 else self.shift(b, count, depth + 1)
@@ -578,186 +595,65 @@ def _install_inst_family(arena_cls):
 
         @always_inline
         def _dispatch_open_miss(self, x, xri, xhdr, sub, buf, n, tag):
-            if (xhdr & _KIND_MASK) != KIND_APP:
+            if (xhdr & _KIND_MASK) > KIND_APPS:
                 return _non_app_rec(self, x, sub, buf, n, tag)
             return _app_rec(self, x, xri, sub, buf, n, tag)
+
+        @always_inline
+        def _subst_child(self, x, sub, buf, n, tag, depth, gen, all_closed):
+            if is_leaf(x):
+                return _leaf_subst(self, x, sub, buf, n, depth, all_closed)
+            xri = rec_index(x)
+            xhdr = _s32(self.recs[xri << 2])
+            if _is_closed_hdr(xhdr, depth):
+                return x
+            if not is_oneshot:
+                xentry = self.call_slot[xri]
+                if (xentry >> 32) == tag:
+                    return xentry & _TABLE_SLOT_MASK
+                if is_closed and (xentry >> 40) == (tag >> 8):
+                    xr = self._call_memo.get((x << 16) | depth, 0)
+                    if xr != 0:
+                        return xr
+                return _dispatch_open_miss(self, x, xri, xhdr, sub, buf, n, tag)
+            if tag != 0:
+                xentry = self.call_slot[xri]
+                if (xentry >> 32) == tag:
+                    return xentry & _TABLE_SLOT_MASK
+            return _rec(self, x, sub, buf, n, tag, depth, gen, all_closed)
 
         @always_inline
         def _app_core(self, h, ri, sub, buf, n, tag, depth, gen, all_closed):
             recs = self.recs
             base = ri << 2
+            kind = _s32(recs[base]) & _KIND_MASK
             a = _s32(recs[base + F_A])
             b = _s32(recs[base + F_B])
-            call_slot = self.call_slot
-            if is_leaf(a):
-                na = _leaf_subst(self, a, sub, buf, n, depth, all_closed)
-            else:
-                ari = rec_index(a)
-                ahdr = _s32(recs[ari << 2])
-                if _is_closed_hdr(ahdr, depth):
-                    na = a
-                elif (ahdr & _KIND_MASK) != KIND_APP:
-                    if not is_oneshot:
-                        aentry = call_slot[ari]
-                        if (aentry >> 32) == tag:
-                            na = aentry & _TABLE_SLOT_MASK
-                        else:
-                            na = 0
-                            if is_closed and (aentry >> 40) == (tag >> 8):
-                                na = self._call_memo.get((a << 16) | depth, 0)
-                            if na == 0:
-                                na = _non_app_rec(self, a, sub, buf, n, tag)
-                    else:
-                        aentry = call_slot[ari] if tag != 0 else 0
-                        if tag != 0 and (aentry >> 32) == tag:
-                            na = aentry & _TABLE_SLOT_MASK
-                        else:
-                            na = _rec(self, a, sub, buf, n, tag, depth, gen, all_closed)
-                else:
-                    smark = self._subst_top
-                    stop = smark
-                    cur = a
-                    while True:
-                        if is_leaf(cur):
-                            na = _leaf_subst(self, cur, sub, buf, n, depth, all_closed)
-                            break
-                        cri = rec_index(cur)
-                        chdr = _s32(recs[cri << 2])
-                        if _is_closed_hdr(chdr, depth):
-                            na = cur
-                            break
-                        if is_d0:
-                            centry = call_slot[cri]
-                            if (centry >> 32) == tag:
-                                na = centry & _TABLE_SLOT_MASK
-                                break
-                        elif is_closed:
-                            centry = call_slot[cri]
-                            if (centry >> 32) == tag:
-                                na = centry & _TABLE_SLOT_MASK
-                                break
-                            if (centry >> 40) == (tag >> 8):
-                                cr = self._call_memo.get((cur << 16) | depth, 0)
-                                if cr != 0:
-                                    na = cr
-                                    break
-                        else:
-                            if tag != 0:
-                                centry = call_slot[cri]
-                                if (centry >> 32) == tag:
-                                    na = centry & _TABLE_SLOT_MASK
-                                    break
-                                if (centry >> 40) == gen:
-                                    cr = self._call_memo.get((cur << 16) | depth, 0)
-                                    if cr != 0:
-                                        na = cr
-                                        break
-                            elif depth < (1 << 16):
-                                cr = self._call_memo.get((cur << 16) | depth, 0)
-                                if cr != 0:
-                                    na = cr
-                                    break
-                        if (chdr & _KIND_MASK) != KIND_APP:
-                            self._subst_top = stop
-                            if not is_oneshot:
-                                na = _non_app_rec(self, cur, sub, buf, n, tag)
-                            else:
-                                na = _rec(self, cur, sub, buf, n, tag, depth, gen, all_closed)
-                            break
-                        if stop == self._subst_cap:
-                            self._grow_subst_stack(stop)
-                        self._subst_stack[stop] = _u32(cur if is_oneshot else cri)
-                        stop += 1
-                        cur = _s32(recs[(cri << 2) + F_A])
-                    while stop > smark:
-                        stop -= 1
-                        if is_oneshot:
-                            node = _s32(self._subst_stack[stop])
-                            nri = rec_index(node)
-                            recs = self.recs
-                            nbase = nri << 2
-                            old_a = _s32(recs[nbase + F_A])
-                            old_b = _s32(recs[nbase + F_B])
-                        else:
-                            nri = _s32(self._subst_stack[stop])
-                            recs = self.recs
-                            old_b = _s32(recs[(nri << 2) + F_B])
-                        if is_leaf(old_b):
-                            nb2 = _leaf_subst(self, old_b, sub, buf, n, depth, all_closed)
-                        else:
-                            bri2 = rec_index(old_b)
-                            bhdr2 = _s32(recs[bri2 << 2])
-                            if _is_closed_hdr(bhdr2, depth):
-                                nb2 = old_b
-                            else:
-                                if not is_oneshot:
-                                    bentry2 = self.call_slot[bri2]
-                                    if (bentry2 >> 32) == tag:
-                                        nb2 = bentry2 & _TABLE_SLOT_MASK
-                                    else:
-                                        nb2 = 0
-                                        if is_closed and (bentry2 >> 40) == (tag >> 8):
-                                            nb2 = self._call_memo.get((old_b << 16) | depth, 0)
-                                        if nb2 == 0:
-                                            self._subst_top = stop
-                                            nb2 = _dispatch_open_miss(
-                                                self, old_b, bri2, bhdr2, sub, buf, n, tag,
-                                            )
-                                else:
-                                    bentry2 = self.call_slot[bri2] if tag != 0 else 0
-                                    if tag != 0 and (bentry2 >> 32) == tag:
-                                        nb2 = bentry2 & _TABLE_SLOT_MASK
-                                    else:
-                                        self._subst_top = stop
-                                        nb2 = _rec(self, old_b, sub, buf, n, tag, depth, gen, all_closed)
-                        if is_oneshot:
-                            na = node if (na == old_a and nb2 == old_b) else self._cons_app_fast(na, nb2)
-                            if tag != 0:
-                                call_slot = self.call_slot
-                                if (call_slot[nri] >> 40) != gen:
-                                    call_slot[nri] = (tag << 32) | na
-                                else:
-                                    self._call_memo.set((node << 16) | depth, na)
-                            elif depth < (1 << 16):
-                                self._call_memo.set((node << 16) | depth, na)
-                        elif is_d0:
-                            na = self._cons_app_fast(na, nb2)
-                            self.call_slot[nri] = (tag << 32) | na
-                        else:
-                            na = self._cons_app_fast(na, nb2)
-                            call_slot = self.call_slot
-                            if (call_slot[nri] >> 40) != (tag >> 8):
-                                call_slot[nri] = (tag << 32) | na
-                            else:
-                                self._call_memo.set((rec_id(nri) << 16) | depth, na)
-                    self._subst_top = smark
-            if is_leaf(b):
-                nb = _leaf_subst(self, b, sub, buf, n, depth, all_closed)
-            else:
-                bri = rec_index(b)
-                bhdr = _s32(self.recs[bri << 2])
-                if _is_closed_hdr(bhdr, depth):
-                    nb = b
-                else:
-                    if not is_oneshot:
-                        bentry = self.call_slot[bri]
-                        if (bentry >> 32) == tag:
-                            nb = bentry & _TABLE_SLOT_MASK
-                        else:
-                            nb = 0
-                            if is_closed and (bentry >> 40) == (tag >> 8):
-                                nb = self._call_memo.get((b << 16) | depth, 0)
-                            if nb == 0:
-                                nb = _dispatch_open_miss(
-                                    self, b, bri, bhdr, sub, buf, n, tag,
-                                )
-                    else:
-                        bentry = self.call_slot[bri] if tag != 0 else 0
-                        if tag != 0 and (bentry >> 32) == tag:
-                            nb = bentry & _TABLE_SLOT_MASK
-                        else:
-                            nb = _rec(self, b, sub, buf, n, tag, depth, gen, all_closed)
-            r = (h if (na == a and nb == b) else self._cons_app_fast(na, nb)) if is_oneshot else self._cons_app_fast(na, nb)
+            if kind == KIND_APP:
+                na = _subst_child(self, a, sub, buf, n, tag, depth, gen, all_closed)
+                nb = _subst_child(self, b, sub, buf, n, tag, depth, gen, all_closed)
+                r = (h if (na == a and nb == b) else self._cons_app_fast(na, nb)) if is_oneshot else self._cons_app_fast(na, nb)
+                _store_slot(self, ri, h, tag, depth, gen, r)
+                return r
+            arity = _s32(recs[base + F_INFO]) & _INFO_MASK
+            na = _subst_child(self, a, sub, buf, n, tag, depth, gen, all_closed)
+            smark = self._subst_top
+            while smark + arity > self._subst_cap:
+                self._grow_subst_stack(smark)
+            self._subst_top = smark + arity
+            changed = (na != a) if is_oneshot else True
+            k = 0
+            while k < arity:
+                old_arg = _s32(self.app_args[b + k])
+                new_arg = _subst_child(
+                    self, old_arg, sub, buf, n, tag, depth, gen, all_closed,
+                )
+                self._subst_stack[smark + k] = _u32(new_arg)
+                if is_oneshot and new_arg != old_arg:
+                    changed = True
+                k += 1
+            r = (h if not changed else self.cons_apps_buf(na, self._subst_stack, smark, arity)) if is_oneshot else self.cons_apps_buf(na, self._subst_stack, smark, arity)
+            self._subst_top = smark
             _store_slot(self, ri, h, tag, depth, gen, r)
             return r
 
@@ -816,10 +712,10 @@ def _install_inst_family(arena_cls):
                             return r
             kind = hdr & _KIND_MASK
             if not is_oneshot:
-                if kind != KIND_APP:
+                if kind > KIND_APPS:
                     return _non_app_rec(self, h, sub, buf, n, tag)
                 return _app_rec(self, h, ri, sub, buf, n, tag)
-            if kind == KIND_APP:
+            if kind <= KIND_APPS:
                 return _app_core(self, h, ri, sub, buf, n, tag, depth, gen, all_closed)
             a = _s32(recs[base + F_A])
             b = _s32(recs[base + F_B])
@@ -946,81 +842,12 @@ def _install_bind_fvar_family(arena_cls):
                     na = _leaf_bind(self, a, fvar, fvars, n, depth, bind_lo, bind_span)
                 else:
                     ari = rec_index(a)
-                    ahdr = _s32(recs[ari << 2])
-                    if (ahdr & 8) == 0:
+                    if (_s32(recs[ari << 2]) & 8) == 0:
                         na = a
-                    elif (ahdr & _KIND_MASK) != KIND_APP:
-                        if multi and tag != 0 and (self.call_slot[ari] >> 32) == tag:
-                            na = self.call_slot[ari] & _TABLE_SLOT_MASK
-                        else:
-                            na = _rec(self, a, fvar, fvars, n, depth, gen)
+                    elif tag != 0 and (self.call_slot[ari] >> 32) == tag:
+                        na = self.call_slot[ari] & _TABLE_SLOT_MASK
                     else:
-                        smark = self._subst_top
-                        stop = smark
-                        cur = a
-                        call_slot = self.call_slot
-                        while True:
-                            if is_leaf(cur):
-                                na = _leaf_bind(self, cur, fvar, fvars, n, depth, bind_lo, bind_span)
-                                break
-                            cri = rec_index(cur)
-                            chdr = _s32(recs[cri << 2])
-                            if (chdr & 8) == 0:
-                                na = cur
-                                break
-                            if tag != 0:
-                                centry = call_slot[cri]
-                                if (centry >> 32) == tag:
-                                    na = centry & _TABLE_SLOT_MASK
-                                    break
-                                if (centry >> 40) == gen:
-                                    cr = self._call_memo.get((cur << 16) | depth, 0)
-                                    if cr != 0:
-                                        na = cr
-                                        break
-                            elif depth < (1 << 16):
-                                cr = self._call_memo.get((cur << 16) | depth, 0)
-                                if cr != 0:
-                                    na = cr
-                                    break
-                            if (chdr & _KIND_MASK) != KIND_APP:
-                                self._subst_top = stop
-                                na = _rec(self, cur, fvar, fvars, n, depth, gen)
-                                break
-                            if stop == self._subst_cap:
-                                self._grow_subst_stack(stop)
-                            self._subst_stack[stop] = _u32(cur)
-                            stop += 1
-                            cur = _s32(recs[(cri << 2) + F_A])
-                        self._subst_top = stop
-                        while stop > smark:
-                            stop -= 1
-                            node = _s32(self._subst_stack[stop])
-                            self._subst_top = stop
-                            nri = rec_index(node)
-                            recs = self.recs
-                            nbase = nri << 2
-                            old_a = _s32(recs[nbase + F_A])
-                            old_b = _s32(recs[nbase + F_B])
-                            if is_leaf(old_b):
-                                nb2 = _leaf_bind(self, old_b, fvar, fvars, n, depth, bind_lo, bind_span)
-                            else:
-                                bri2 = rec_index(old_b)
-                                if (_s32(recs[bri2 << 2]) & 8) == 0:
-                                    nb2 = old_b
-                                elif tag != 0 and (self.call_slot[bri2] >> 32) == tag:
-                                    nb2 = self.call_slot[bri2] & _TABLE_SLOT_MASK
-                                else:
-                                    nb2 = _rec(self, old_b, fvar, fvars, n, depth, gen)
-                            na = node if (na == old_a and nb2 == old_b) else self.cons_app(na, nb2)
-                            if tag != 0:
-                                call_slot = self.call_slot
-                                if (call_slot[nri] >> 40) != gen:
-                                    call_slot[nri] = (tag << 32) | na
-                                else:
-                                    self._call_memo.set((node << 16) | depth, na)
-                            elif depth < (1 << 16):
-                                self._call_memo.set((node << 16) | depth, na)
+                        na = _rec(self, a, fvar, fvars, n, depth, gen)
                 if is_leaf(b):
                     nb = _leaf_bind(self, b, fvar, fvars, n, depth, bind_lo, bind_span)
                 else:
@@ -1032,6 +859,46 @@ def _install_bind_fvar_family(arena_cls):
                     else:
                         nb = _rec(self, b, fvar, fvars, n, depth, gen)
                 r = h if (na == a and nb == b) else self.cons_app(na, nb)
+            elif kind == KIND_APPS:
+                bind_lo = self._bind_lo if multi else 0
+                bind_span = self._bind_span if multi else r_uint(0)
+                if is_leaf(a):
+                    na = _leaf_bind(self, a, fvar, fvars, n, depth, bind_lo, bind_span)
+                else:
+                    ari = rec_index(a)
+                    if (_s32(recs[ari << 2]) & 8) == 0:
+                        na = a
+                    elif tag != 0 and (self.call_slot[ari] >> 32) == tag:
+                        na = self.call_slot[ari] & _TABLE_SLOT_MASK
+                    else:
+                        na = _rec(self, a, fvar, fvars, n, depth, gen)
+                arity = info & _INFO_MASK
+                smark = self._subst_top
+                while smark + arity > self._subst_cap:
+                    self._grow_subst_stack(smark)
+                self._subst_top = smark + arity
+                changed = (na != a)
+                k = 0
+                while k < arity:
+                    old_arg = _s32(self.app_args[b + k])
+                    if is_leaf(old_arg):
+                        new_arg = _leaf_bind(
+                            self, old_arg, fvar, fvars, n, depth, bind_lo, bind_span,
+                        )
+                    else:
+                        bri = rec_index(old_arg)
+                        if (_s32(self.recs[bri << 2]) & 8) == 0:
+                            new_arg = old_arg
+                        elif tag != 0 and (self.call_slot[bri] >> 32) == tag:
+                            new_arg = self.call_slot[bri] & _TABLE_SLOT_MASK
+                        else:
+                            new_arg = _rec(self, old_arg, fvar, fvars, n, depth, gen)
+                    self._subst_stack[smark + k] = _u32(new_arg)
+                    if new_arg != old_arg:
+                        changed = True
+                    k += 1
+                r = h if not changed else self.cons_apps_buf(na, self._subst_stack, smark, arity)
+                self._subst_top = smark
             elif kind == KIND_LAMBDA or kind == KIND_FORALL:
                 na = a if not self.has_fvar(a) else _rec(self, a, fvar, fvars, n, depth, gen)
                 nb = b if not self.has_fvar(b) else _rec(self, b, fvar, fvars, n, depth + 1, gen)

@@ -16,6 +16,7 @@ from rpylean._objects._dag import (
 
 from rpylean._kernel._ll import (
     KIND_APP,
+    KIND_APPS,
     KIND_FORALL,
     KIND_LAMBDA,
     KIND_LET,
@@ -66,7 +67,7 @@ class _InferPatMixin(object):
             return self._infer_miss(h, ri, mbase, False)
         if expected != 0 and not is_leaf(expected) and not self.def_eq_hooked:
             hk = _s32(arena.recs[ri << 2]) & _KIND_MASK
-            if hk == KIND_APP:
+            if hk <= KIND_APPS:
                 return self._infer_app_miss_expected(h, ri, mbase, expected)
             if hk == KIND_LET:
                 if not (arena.nrecs - self._decl_start_recs >= _OPEN_RECORDS
@@ -262,7 +263,7 @@ class _InferPatMixin(object):
             body = arena.instantiate(body, value, 0)
         if not is_leaf(body):
             bk = _s32(arena.recs[rec_index(body) << 2]) & _KIND_MASK
-            if bk == KIND_APP:
+            if bk <= KIND_APPS:
                 t = self._infer_app_expected_pat(body, exp_pat, exp_start, exp_n)
             elif bk == KIND_LAMBDA and arena.kind(exp_pat) == KIND_FORALL:
                 t = self._infer_lambda_expected_pat(body, exp_pat, exp_start, exp_n)
@@ -419,7 +420,7 @@ def _install_infer_lambda_expected(checker_cls):
                         else:
                             if not is_leaf(vc):
                                 vk = _s32(arena.recs[rec_index(vc) << 2]) & _KIND_MASK
-                                if vk == KIND_APP:
+                                if vk <= KIND_APPS:
                                     r = self._infer_app_expected_pat(vc, tc, smark, total)
                                 elif vk == KIND_LET:
                                     r = self._infer_let_expected_pat(vc, tc, smark, total)
@@ -579,7 +580,7 @@ def _install_infer_lambda_expected(checker_cls):
                     else:
                         if not is_leaf(vcur):
                             vk = _s32(arena.recs[rec_index(vcur) << 2]) & _KIND_MASK
-                            if vk == KIND_APP:
+                            if vk <= KIND_APPS:
                                 r = self._infer_app_expected_pat(vcur, tcur, cur_start, cur_n)
                             elif vk == KIND_LET:
                                 r = self._infer_let_expected_pat(vcur, tcur, cur_start, cur_n)

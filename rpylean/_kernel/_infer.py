@@ -32,6 +32,7 @@ from rpylean.objects import (
 
 from rpylean._kernel._ll import (
     KIND_APP,
+    KIND_APPS,
     KIND_FORALL,
     KIND_LAMBDA,
     KIND_LET,
@@ -208,7 +209,7 @@ class _InferMixin(object):
         prev_np = self._saw_nonperm
         if check:
             self._saw_nonperm = False
-        if kind == KIND_APP:
+        if kind <= KIND_APPS:
             t = self._infer_app(h, check)
         elif kind == KIND_LAMBDA:
             if (arena.nrecs - self._decl_start_recs >= _OPEN_RECORDS
@@ -299,7 +300,7 @@ class _InferMixin(object):
             if t != 0:
                 return t
         kind = arena.kind(h)
-        if kind == KIND_APP:
+        if kind <= KIND_APPS:
             t = self._infer_open_app(h, ctx, chain, check)
         elif kind == KIND_LAMBDA:
             t = self._infer_open_lambda(h, ctx, chain, check)
@@ -676,7 +677,7 @@ class _InferMixin(object):
         one of them.
         """
         arena = self.arena
-        if arena.kind(h) != KIND_APP:
+        if not arena.is_app(h):
             return h
         head = arena.head(h)
         if arena.kind(head) != KIND_LAMBDA:
