@@ -353,7 +353,7 @@ def _try_ddict_from_bytes(data, dict_id):
     if data is None or len(data) < 8:
         return None
     try:
-        dd = rzstd.ZstdDDict.from_bytes(data)
+        dd = rzstd.ZstdDDict.from_bytes(data, env_var="RPYLEAN_LIBZSTD")
     except rzstd.ZstdError:
         return None
     if dd.dict_id == dict_id:
@@ -381,7 +381,7 @@ def load_zstd_dict(dict_id, dict_path=None):
         data = _read_file_bytes(explicit)
         if data is None:
             raise LtarError("could not read zstd dictionary at %s" % explicit)
-        dd = rzstd.ZstdDDict.from_bytes(data)
+        dd = rzstd.ZstdDDict.from_bytes(data, env_var="RPYLEAN_LIBZSTD")
         if dd.dict_id != r_uint(0) and dd.dict_id != dict_id:
             got = dd.dict_id
             dd.free()
@@ -541,7 +541,9 @@ class _FdReader(object):
         handing off any already-buffered bytes without seeking."""
         avail = self.end - self.pos
         take = avail if avail < comp_size else comp_size
-        zr = rzstd.ZstdStreamReader(self.fd, comp_size=comp_size - take)
+        zr = rzstd.ZstdStreamReader(
+            self.fd, comp_size=comp_size - take, env_var="RPYLEAN_LIBZSTD",
+        )
         if take > 0:
             zr.prefill_raw(self.buf, self.pos, take)
             self.pos += take

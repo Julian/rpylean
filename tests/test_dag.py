@@ -1,5 +1,6 @@
 """Unit tests for `rpylean._objects._dag.FlatDAG`."""
 
+import pytest
 from rpython.rlib.rbigint import rbigint
 
 from rpylean._objects._dag import (
@@ -8,6 +9,7 @@ from rpylean._objects._dag import (
     DAG_SHARED_BIT,
     FlatDAG,
 )
+from rpylean._objects._flat_names import FlatNames, OutOfOrderDAG
 from rpylean._objects._exprs import (
     _BINDER_DEFAULT,
     _BINDER_IMPLICIT,
@@ -573,3 +575,49 @@ class TestFlatDAG(object):
         finally:
             rc.free()
             builder.env.close()
+
+    def test_flat_names_deep_materialize_iterative_and_cycle_guard(self):
+        depth = 5500
+        fn = FlatNames(64)
+        try:
+            fn.set_str(1, 0, "root", 0, 4)
+            for i in range(2, depth + 1):
+                if i % 2 == 0:
+                    fn.set_num(i, i - 1, i)
+                else:
+                    fn.set_str(i, i - 1, "s", 0, 1)
+            names = [Name.ANONYMOUS]
+            leaf = fn.materialize(depth, names)
+            assert len(names) == depth + 1
+            assert names[depth] is leaf
+            assert names[1] is Name.simple("root")
+            cur = leaf
+            steps = 0
+            while not cur.is_anonymous():
+                cur = cur.parent
+                steps += 1
+            assert steps == depth
+
+            # Out-of-order parent (parent_id > nidx) materializes cleanly.
+            fn2 = FlatNames(64)
+            try:
+                fn2.set_str(10, 0, "Root", 0, 4)
+                fn2.set_str(4, 10, "Child", 0, 5)
+                names2 = [Name.ANONYMOUS]
+                assert fn2.materialize(4, names2) == Name.simple("Root").child("Child")
+                assert names2[10] == Name.simple("Root")
+
+                # Self-loop, 2-cycle, and negative index raise OutOfOrderDAG.
+                fn2.set_str(1, 1, "self", 0, 4)
+                with pytest.raises(OutOfOrderDAG):
+                    fn2.materialize(1, names2)
+                fn2.set_str(2, 3, "a", 0, 1)
+                fn2.set_str(3, 2, "b", 0, 1)
+                with pytest.raises(OutOfOrderDAG):
+                    fn2.materialize(2, names2)
+                with pytest.raises(OutOfOrderDAG):
+                    fn2.materialize(-1, names2)
+            finally:
+                fn2.free()
+        finally:
+            fn.free()

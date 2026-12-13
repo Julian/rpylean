@@ -3,8 +3,8 @@ Unmanaged C-array helpers, raw-buffer utilities, unaligned loads, and
 little-endian integer packing for RPython.
 
 Each helper uses fast C/low-level primitives (``c_memset``, ``c_memcpy``,
-``llop.raw_load``) when translated and falls back to safe pure-Python
-equivalents when running untranslated on PyPy.
+``memmove``, ``llop.raw_load``) when translated and falls back to safe
+pure-Python equivalents when running untranslated on PyPy.
 """
 
 from __future__ import absolute_import
@@ -115,267 +115,45 @@ def sat_add_u8(dst, src, count):
         i += 1
 
 
-_propagate_dag_eci = ExternalCompilationInfo(
-    includes=["stdint.h", "stddef.h"],
-    post_include_bits=[
-        "RPY_EXTERN intptr_t rlib_propagate_dag_run("
-        "uint32_t *nodes, uint8_t *rc_data, intptr_t rc_len, "
-        "const uint8_t *level_lp, intptr_t levels_len, "
-        "const uint8_t *name_ok, intptr_t name_ok_len, "
-        "intptr_t start, intptr_t limit);",
-    ],
-    separate_module_sources=["""
-#include <stdint.h>
-#include <stddef.h>
-
-/* Tag constants must match rpylean._objects._dag:
- * 0=DEAD, 1=BVAR, 2=SORT, 3=CONST, 4=APP, 5=LAM, 6=FORALL.
- * Header bits: 0..3=tag, 4=LP(16), 5=SHARED(32), 6..7=sub, 8..31=lbr.
- *
- * In-place 1-byte child metadata encoding stored into rc_data[i] once node i
- * is finalized (12x smaller random-access working set than 12-byte nodes[]):
- *   0          : DAG_DEAD (slow path checks nodes[a*3] for out-of-order defs)
- *   bit 7      : DAG_LP_BIT
- *   bits 0..6  : 1..126 => exact lbr = val - 1; 127 => overflow (read nodes[])
- *
- * Returns:
- *   limit + 1 : range [start .. limit] fully finalized
- *   i         : DAG_CONST at i needs name materialization/validation
- *               (rc_data[i] is left untouched so resume reads original rc)
- *   -1        : OutOfOrderDAG
- */
-RPY_EXTERN intptr_t rlib_propagate_dag_run(
-    uint32_t *nodes,
-    uint8_t *rc_data, intptr_t rc_len,
-    const uint8_t *level_lp, intptr_t levels_len,
-    const uint8_t *name_ok, intptr_t name_ok_len,
-    intptr_t start, intptr_t limit
-) {
-    intptr_t i = start;
-    intptr_t fast_end = limit < rc_len ? limit : (rc_len - 1);
-    uint32_t *cur = nodes + (size_t)start * 3;
-    for (; i <= fast_end; i++, cur += 3) {
-        uint32_t w0 = cur[0];
-        uint32_t tag = w0 & 0xFu;
-        if (tag == 0u) {
-            if (__builtin_expect(rc_data[i] != 0u, 0)) {
-                return -2 - i;
-            }
-            continue;
-        }
-        uint32_t sbit = (rc_data[i] != 1u) ? 32u : 0u;
-        if (tag == 4u) {
-            uint32_t a = cur[1];
-            uint32_t b = cur[2];
-            if ((uint64_t)a >= (uint64_t)i || (uint64_t)b >= (uint64_t)i) {
-                return -1;
-            }
-            uint8_t ma = rc_data[a];
-            uint8_t mb = rc_data[b];
-            uint32_t ma7 = ma & 0x7Fu;
-            uint32_t mb7 = mb & 0x7Fu;
-            if (__builtin_expect(ma != 0u && mb != 0u && ma7 < 127u && mb7 < 127u, 1)) {
-                uint32_t m7 = ma7 >= mb7 ? ma7 : mb7;
-                uint32_t lp8 = (ma | mb) & 0x80u;
-                rc_data[i] = (uint8_t)(lp8 | m7);
-                cur[0] = 4u | (lp8 >> 3) | sbit | ((m7 - 1u) << 8);
-            } else {
-                uint32_t ha = nodes[(size_t)a * 3];
-                uint32_t hb = nodes[(size_t)b * 3];
-                if ((ha & 0xFu) == 0u || (hb & 0xFu) == 0u) {
-                    return -1;
-                }
-                uint32_t lbr_a = ha >> 8;
-                uint32_t lbr_b = hb >> 8;
-                uint32_t lbr = lbr_a >= lbr_b ? lbr_a : lbr_b;
-                uint32_t lp = (ha | hb) & 16u;
-                rc_data[i] = (uint8_t)((lp << 3) | (lbr < 126u ? (lbr + 1u) : 127u));
-                cur[0] = 4u | lp | sbit | (lbr << 8);
-            }
-        } else if (tag == 5u || tag == 6u) {
-            uint32_t a = cur[1];
-            uint32_t b = cur[2];
-            if ((uint64_t)a >= (uint64_t)i || (uint64_t)b >= (uint64_t)i) {
-                return -1;
-            }
-            uint8_t ma = rc_data[a];
-            uint8_t mb = rc_data[b];
-            uint32_t ma7 = ma & 0x7Fu;
-            uint32_t mb7 = mb & 0x7Fu;
-            if (__builtin_expect(ma != 0u && mb != 0u && ma7 < 127u && mb7 < 127u, 1)) {
-                uint32_t lb1 = mb7 > 1u ? (mb7 - 1u) : 1u;
-                uint32_t m7 = ma7 >= lb1 ? ma7 : lb1;
-                uint32_t lp8 = (ma | mb) & 0x80u;
-                rc_data[i] = (uint8_t)(lp8 | m7);
-                cur[0] = (w0 & 0xCFu) | (lp8 >> 3) | sbit | ((m7 - 1u) << 8);
-            } else {
-                uint32_t ha = nodes[(size_t)a * 3];
-                uint32_t hb = nodes[(size_t)b * 3];
-                if ((ha & 0xFu) == 0u || (hb & 0xFu) == 0u) {
-                    return -1;
-                }
-                int32_t lbr_a = (int32_t)(ha >> 8);
-                int32_t lbr_b = (int32_t)(hb >> 8) - 1;
-                uint32_t lbr = (uint32_t)(lbr_a >= lbr_b ? lbr_a : lbr_b);
-                uint32_t lp = (ha | hb) & 16u;
-                rc_data[i] = (uint8_t)((lp << 3) | (lbr < 126u ? (lbr + 1u) : 127u));
-                cur[0] = (w0 & 0xCFu) | lp | sbit | (lbr << 8);
-            }
-        } else if (tag == 3u) {
-            uint32_t sub = (w0 >> 6) & 3u;
-            if (sub <= 1u) {
-                uint32_t nidx = cur[1];
-                if (nidx != 0u) {
-                    if ((uint64_t)nidx >= (uint64_t)name_ok_len || name_ok[nidx] == 0u) {
-                        return i;
-                    }
-                }
-                if (sub == 0u) {
-                    rc_data[i] = 1u;
-                    cur[0] = 3u | sbit;
-                } else {
-                    uint32_t l0 = cur[2];
-                    if ((uint64_t)l0 >= (uint64_t)levels_len) {
-                        return -1;
-                    }
-                    uint32_t lp = level_lp[l0] ? 16u : 0u;
-                    rc_data[i] = (uint8_t)((lp << 3) | 1u);
-                    cur[0] = 3u | 64u | lp | sbit;
-                }
-            } else {
-                rc_data[i] = (uint8_t)(((w0 & 16u) << 3) | 1u);
-            }
-        } else if (tag == 1u) {
-            uint32_t bid = cur[1];
-            uint32_t lbr = (bid >= 0xFFFFFFu) ? 0xFFFFFFu : (bid + 1u);
-            rc_data[i] = (uint8_t)(lbr < 126u ? (lbr + 1u) : 127u);
-            cur[0] = 1u | sbit | (lbr << 8);
-        } else if (tag == 2u) {
-            uint32_t lidx = cur[1];
-            if ((uint64_t)lidx >= (uint64_t)levels_len) {
-                return -1;
-            }
-            uint32_t lp = level_lp[lidx] ? 16u : 0u;
-            rc_data[i] = (uint8_t)((lp << 3) | 1u);
-            cur[0] = 2u | lp | sbit;
-        } else {
-            uint32_t lbr = w0 >> 8;
-            rc_data[i] = (uint8_t)(((w0 & 16u) << 3) | (lbr < 126u ? (lbr + 1u) : 127u));
-        }
-    }
-    for (; i <= limit; i++, cur += 3) {
-        uint32_t w0 = cur[0];
-        uint32_t tag = w0 & 0xFu;
-        if (tag == 0u) {
-            continue;
-        }
-        if (tag == 4u) {
-            uint32_t a = cur[1];
-            uint32_t b = cur[2];
-            if ((uint64_t)a >= (uint64_t)i || (uint64_t)b >= (uint64_t)i) {
-                return -1;
-            }
-            uint32_t ha = nodes[(size_t)a * 3];
-            uint32_t hb = nodes[(size_t)b * 3];
-            if ((ha & 0xFu) == 0u || (hb & 0xFu) == 0u) {
-                return -1;
-            }
-            uint32_t lbr_a = ha >> 8;
-            uint32_t lbr_b = hb >> 8;
-            uint32_t lbr = lbr_a >= lbr_b ? lbr_a : lbr_b;
-            uint32_t lp = (ha | hb) & 16u;
-            cur[0] = 4u | lp | (lbr << 8);
-        } else if (tag == 5u || tag == 6u) {
-            uint32_t a = cur[1];
-            uint32_t b = cur[2];
-            if ((uint64_t)a >= (uint64_t)i || (uint64_t)b >= (uint64_t)i) {
-                return -1;
-            }
-            uint32_t ha = nodes[(size_t)a * 3];
-            uint32_t hb = nodes[(size_t)b * 3];
-            if ((ha & 0xFu) == 0u || (hb & 0xFu) == 0u) {
-                return -1;
-            }
-            int32_t lbr_a = (int32_t)(ha >> 8);
-            int32_t lbr_b = (int32_t)(hb >> 8) - 1;
-            uint32_t lbr = (uint32_t)(lbr_a >= lbr_b ? lbr_a : lbr_b);
-            uint32_t lp = (ha | hb) & 16u;
-            cur[0] = (w0 & 0xCFu) | lp | (lbr << 8);
-        } else if (tag == 3u) {
-            uint32_t sub = (w0 >> 6) & 3u;
-            if (sub <= 1u) {
-                uint32_t nidx = cur[1];
-                if (nidx != 0u) {
-                    if ((uint64_t)nidx >= (uint64_t)name_ok_len || name_ok[nidx] == 0u) {
-                        return i;
-                    }
-                }
-                if (sub == 0u) {
-                    cur[0] = 3u;
-                } else {
-                    uint32_t l0 = cur[2];
-                    if ((uint64_t)l0 >= (uint64_t)levels_len) {
-                        return -1;
-                    }
-                    uint32_t lp = level_lp[l0] ? 16u : 0u;
-                    cur[0] = 3u | 64u | lp;
-                }
-            }
-        } else if (tag == 1u) {
-            uint32_t bid = cur[1];
-            uint32_t lbr = (bid >= 0xFFFFFFu) ? 0xFFFFFFu : (bid + 1u);
-            cur[0] = 1u | (lbr << 8);
-        } else if (tag == 2u) {
-            uint32_t lidx = cur[1];
-            if ((uint64_t)lidx >= (uint64_t)levels_len) {
-                return -1;
-            }
-            uint32_t lp = level_lp[lidx] ? 16u : 0u;
-            cur[0] = 2u | lp;
-        }
-    }
-    return limit + 1;
-}
-"""],
-)
-
-_c_propagate_dag_run = rffi.llexternal(
-    "rlib_propagate_dag_run",
-    [
-        rffi.UINTP, rffi.UCHARP, lltype.Signed,
-        rffi.UCHARP, lltype.Signed,
-        rffi.UCHARP, lltype.Signed,
-        lltype.Signed, lltype.Signed,
-    ],
-    lltype.Signed,
-    compilation_info=_propagate_dag_eci,
+_c_memmove = rffi.llexternal(
+    "memmove",
+    [rffi.VOIDP, rffi.CONST_VOIDP, rffi.SIZE_T],
+    rffi.VOIDP,
+    compilation_info=ExternalCompilationInfo(includes=["string.h"]),
     _nowrapper=True,
     releasegil=False,
+    sandboxsafe=True,
 )
 
 
-def propagate_dag_run(
-    nodes, rc_data, rc_len, level_lp, levels_len, name_ok, name_ok_len,
-    start, limit,
-):
-    """C-accelerated, software-prefetched bulk loop for `FlatDAG.propagate_up_to`.
+def _make_grow(alloc_fn, free_fn, elem_size, name):
+    @dont_inline
+    def grow(arr, used, cap):
+        new = alloc_fn(cap)
+        if used > 0:
+            if we_are_translated():
+                rffi.c_memcpy(
+                    rffi.cast(rffi.VOIDP, new),
+                    rffi.cast(rffi.CONST_VOIDP, arr),
+                    used * elem_size,
+                )
+            else:
+                i = 0
+                while i < used:
+                    new[i] = arr[i]
+                    i += 1
+        free_fn(arr)
+        return new
 
-    Returns ``limit + 1`` when ``[start .. limit]`` is complete, ``i`` when a
-    ``DAG_CONST`` node at ``i`` needs name materialization, or ``-1`` on
-    out-of-order / missing reference.
-    """
-    return _c_propagate_dag_run(
-        rffi.cast(rffi.UINTP, nodes),
-        rffi.cast(rffi.UCHARP, rc_data), rc_len,
-        rffi.cast(rffi.UCHARP, level_lp), levels_len,
-        rffi.cast(rffi.UCHARP, name_ok), name_ok_len,
-        start, limit,
-    )
+    grow.__name__ = name
+    return grow
 
 
 def make_raw_array_ops(arr_type, elem_type, zero_val, suffix, with_uninit=False):
     """Build typed ``(alloc, [alloc_uninit,] free, zero, grow [, grow_uninit])``
     helpers for unmanaged ``flavor='raw'`` arrays of ``arr_type``."""
+    elem_size = rffi.sizeof(elem_type)
+
     def alloc(n):
         return lltype.malloc(arr_type, n, flavor='raw', zero=True)
 
@@ -387,7 +165,7 @@ def make_raw_array_ops(arr_type, elem_type, zero_val, suffix, with_uninit=False)
             return
         if we_are_translated():
             rffi.c_memset(
-                rffi.cast(rffi.VOIDP, arr), 0, n * rffi.sizeof(elem_type),
+                rffi.cast(rffi.VOIDP, arr), 0, n * elem_size,
             )
         else:
             i = 0
@@ -395,52 +173,21 @@ def make_raw_array_ops(arr_type, elem_type, zero_val, suffix, with_uninit=False)
                 arr[i] = zero_val
                 i += 1
 
-    def grow(arr, used, cap):
-        new = alloc(cap)
-        if used > 0:
-            if we_are_translated():
-                rffi.c_memcpy(
-                    rffi.cast(rffi.VOIDP, new),
-                    rffi.cast(rffi.CONST_VOIDP, arr),
-                    used * rffi.sizeof(elem_type),
-                )
-            else:
-                i = 0
-                while i < used:
-                    new[i] = arr[i]
-                    i += 1
-        free(arr)
-        return new
+    grow = _make_grow(alloc, free, elem_size, "grow_" + suffix)
 
     alloc.__name__ = "alloc_" + suffix
     free.__name__ = "free_" + suffix
     zero.__name__ = "zero_" + suffix
-    grow.__name__ = "grow_" + suffix
     if not with_uninit:
         return alloc, free, zero, grow
 
     def alloc_uninit(n):
         return lltype.malloc(arr_type, n, flavor='raw', zero=False)
 
-    def grow_uninit(arr, used, cap):
-        new = alloc_uninit(cap)
-        if used > 0:
-            if we_are_translated():
-                rffi.c_memcpy(
-                    rffi.cast(rffi.VOIDP, new),
-                    rffi.cast(rffi.CONST_VOIDP, arr),
-                    used * rffi.sizeof(elem_type),
-                )
-            else:
-                i = 0
-                while i < used:
-                    new[i] = arr[i]
-                    i += 1
-        free(arr)
-        return new
-
+    grow_uninit = _make_grow(
+        alloc_uninit, free, elem_size, "grow_" + suffix + "_uninit",
+    )
     alloc_uninit.__name__ = "alloc_" + suffix + "_uninit"
-    grow_uninit.__name__ = "grow_" + suffix + "_uninit"
     return alloc, alloc_uninit, free, zero, grow, grow_uninit
 
 
@@ -506,25 +253,19 @@ def make_mmap_array_ops(arr_type, elem_type, alloc_fn, free_fn, grow_fn, suffix)
     return alloc_mmap, free_mmap, grow_mmap
 
 
-@dont_inline
-def grow_raw_buf(buf, used, cap):
-    """Allocate a new raw ``CCHARP`` buffer of ``cap`` bytes, copy ``used``
-    bytes from ``buf``, free ``buf``, and return the new buffer."""
-    new_buf = lltype.malloc(rffi.CCHARP.TO, cap, flavor='raw')
-    if used > 0:
-        if we_are_translated():
-            rffi.c_memcpy(
-                rffi.cast(rffi.VOIDP, new_buf),
-                rffi.cast(rffi.CONST_VOIDP, buf),
-                used,
-            )
-        else:
-            i = 0
-            while i < used:
-                new_buf[i] = buf[i]
-                i += 1
+def _alloc_raw_buf(n):
+    return lltype.malloc(rffi.CCHARP.TO, n, flavor='raw')
+
+
+def _free_raw_buf(buf):
     lltype.free(buf, flavor='raw')
-    return new_buf
+
+
+grow_raw_buf = _make_grow(_alloc_raw_buf, _free_raw_buf, 1, "grow_raw_buf")
+grow_raw_buf.__doc__ = (
+    "Allocate a new raw ``CCHARP`` buffer of ``cap`` bytes, copy ``used``\n"
+    "bytes from ``buf``, free ``buf``, and return the new buffer."
+)
 
 
 def move_raw_buf(buf, dst_off, src_off, count):
@@ -532,13 +273,11 @@ def move_raw_buf(buf, dst_off, src_off, count):
     ``dst_off``, handling overlapping ranges safely."""
     if count <= 0 or dst_off == src_off:
         return
-    if we_are_translated() and (
-        dst_off + count <= src_off or src_off + count <= dst_off
-    ):
-        rffi.c_memcpy(
+    if we_are_translated():
+        _c_memmove(
             rffi.cast(rffi.VOIDP, rffi.ptradd(buf, dst_off)),
             rffi.cast(rffi.CONST_VOIDP, rffi.ptradd(buf, src_off)),
-            count,
+            rffi.cast(rffi.SIZE_T, count),
         )
         return
     if dst_off < src_off:
@@ -714,11 +453,23 @@ def i32(x):
 
 @always_inline
 def s32(x):
+    """Widen an unsigned 32-bit ``rffi.UINT`` element to ``lltype.Signed``.
+
+    Kept distinct from :func:`si32` so RPython's annotator preserves
+    monomorphic ``rffi.UINT`` (zero-extending) vs ``rffi.INT`` (sign-extending)
+    call sites without widening or unifying signedness.
+    """
     return rffi.cast(lltype.Signed, x)
 
 
 @always_inline
 def si32(x):
+    """Widen a signed 32-bit ``rffi.INT`` element to ``lltype.Signed``.
+
+    Kept distinct from :func:`s32` so RPython's annotator preserves
+    sign-extension of ``rffi.INT`` separately from zero-extension of
+    ``rffi.UINT``.
+    """
     return rffi.cast(lltype.Signed, x)
 
 
@@ -732,9 +483,10 @@ alloc_i32, free_i32, zero_i32, grow_i32 = make_raw_array_ops(
 alloc_words, free_words, zero_words, grow_words = make_raw_array_ops(
     SIGNED_ARRAY, lltype.Signed, 0, "words",
 )
-alloc_u8, free_u8, zero_u8, grow_u8 = make_raw_array_ops(
+alloc_u8, free_u8, _zero_u8, grow_u8 = make_raw_array_ops(
     U8_ARRAY, rffi.UCHAR, rffi.cast(rffi.UCHAR, 0), "u8",
 )
+del _zero_u8
 alloc_u32_mmap, free_u32_mmap, grow_u32_mmap = make_mmap_array_ops(
     U32_ARRAY, rffi.UINT, alloc_u32, free_u32, grow_u32, "u32",
 )

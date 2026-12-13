@@ -465,6 +465,35 @@ class TestRRaw(object):
         finally:
             lltype.free(buf, flavor='raw')
 
+    def test_move_raw_buf_overlap_and_edge_cases(self):
+        buf = lltype.malloc(rffi.CCHARP.TO, 16, flavor='raw')
+        try:
+            # Backward overlap (dst < src)
+            rraw.copy_str_to_raw_buf(buf, 0, "0123456789abcdef")
+            rraw.move_raw_buf(buf, 1, 3, 10)
+            assert rraw.slice_buf(buf, 0, 16) == "03456789abcbcdef"
+
+            # Forward overlap (dst > src)
+            rraw.copy_str_to_raw_buf(buf, 0, "0123456789abcdef")
+            rraw.move_raw_buf(buf, 5, 2, 9)
+            assert rraw.slice_buf(buf, 0, 16) == "0123423456789aef"
+
+            # Non-overlapping left and right
+            rraw.copy_str_to_raw_buf(buf, 0, "0123456789abcdef")
+            rraw.move_raw_buf(buf, 0, 12, 4)
+            assert rraw.slice_buf(buf, 0, 16) == "cdef456789abcdef"
+            rraw.move_raw_buf(buf, 8, 0, 4)
+            assert rraw.slice_buf(buf, 0, 16) == "cdef4567cdefcdef"
+
+            # No-op edge cases: count <= 0 and dst == src
+            snap = rraw.slice_buf(buf, 0, 16)
+            rraw.move_raw_buf(buf, 0, 4, 0)
+            rraw.move_raw_buf(buf, 0, 4, -5)
+            rraw.move_raw_buf(buf, 3, 3, 6)
+            assert rraw.slice_buf(buf, 0, 16) == snap
+        finally:
+            lltype.free(buf, flavor='raw')
+
     def test_unaligned_loads_on_str_and_raw_buf(self):
         data = "\x01\x02\x03\x04\x05\x06\x07\x08"
         raw = lltype.malloc(rffi.CCHARP.TO, 8, flavor='raw')
@@ -561,15 +590,89 @@ class TestRRawMap(object):
             assert m.get(big_key, -1) == -1
 
     def test_pair_map_basic_grow_clear_and_limit(self):
-        with rrawmap.PairMap(capacity=4) as m:
+        with rrawmap.PairMap(capacity=4, keep_cap=4) as m:
             assert m.get(1, 2, -1) == -1
-            for i in range(1, 12):
+            # k2 == 0 and updates to existing keys
+            m.set(1, 0, 77)
+            assert m.get(1, 0, -1) == 77
+            m.set(1, 0, 88)
+            assert m.get(1, 0, -1) == 88
+            assert m.size == 1
+            # Sparse dirty-list clear (no resize yet)
+            assert m._dirty_count == 1
+            m.clear()
+            assert m.size == 0
+            assert m._dirty_count == 0
+            assert m.get(1, 0, -1) == -1
+
+            # Resize preserving all pairs, then shrink back to keep_cap
+            for i in range(1, 16):
                 m.set(i, i * 3, i * 100)
-            for i in range(1, 12):
+                m.set(i, 0, i * 10)
+            assert m.mask + 1 >= 64
+            for i in range(1, 16):
                 assert m.get(i, i * 3, -1) == i * 100
+                assert m.get(i, 0, -1) == i * 10
             m.clear()
             assert m.size == 0
             assert m.get(1, 3, -1) == -1
+            # Sparse population clear shrinks back to keep_cap
+            m.set(1, 9, 42)
+            assert m._dirty_count == 1
+            m.clear()
+            assert m.mask + 1 == 4
+            assert m.get(1, 9, -1) == -1
+
+        # Full clear when dirty list overflows _DIRTY_CAP without resizing
+        cap = 16384
+        assert rrawmap._DIRTY_CAP * 2 < cap
+        with rrawmap.PairMap(capacity=cap, keep_cap=cap) as big:
+            n = rrawmap._DIRTY_CAP + 5
+            for i in range(1, n + 1):
+                big.set(i, i + 1, i * 7)
+            assert big._dirty_count == -1
+            assert big.get(1, 2, -1) == 7
+            assert big.get(n, n + 1, -1) == n * 7
+            big.clear()
+            assert big.size == 0
+            assert big._dirty_count == 0
+            assert big.get(1, 2, -1) == -1
+            assert big.get(n // 2, n // 2 + 1, -1) == -1
+            assert big.get(n, n + 1, -1) == -1
+
+        # Limit enforcement caps capacity and resets dirty tracking
+        with rrawmap.PairMap(capacity=4, keep_cap=4, limit=8) as bounded:
+            for i in range(1, 20):
+                bounded.set(i, i + 100, i)
+            assert bounded.mask + 1 <= 8
+            assert bounded.get(19, 119, -1) == 19
+        # capacity=1, limit=1 still keeps >= 2 slots
+        with rrawmap.PairMap(capacity=1, keep_cap=1, limit=1) as tiny:
+            assert tiny.mask + 1 >= 2
+            tiny.set(1, 2, 10)
+            tiny.set(3, 4, 20)
+            assert tiny.get(99, 100, -1) == -1
+
+        # Non-power-of-two keep_cap rounds up to power of two on shrink
+        with rrawmap.PairMap(capacity=4, keep_cap=10) as non_pow2:
+            assert non_pow2.keep_cap == 16
+            for i in range(1, 20):
+                non_pow2.set(i, i, i * 2)
+            non_pow2.clear()
+            non_pow2.set(1, 1, 9)
+            non_pow2.clear()
+            assert non_pow2.mask + 1 == 16
+            assert non_pow2.get(1, 1, -1) == -1
+
+        # Context manager frees on both normal exit and exception
+        with rrawmap.PairMap(capacity=4) as cm:
+            cm.set(1, 2, 3)
+        assert cm.mask == -1
+        with pytest.raises(RuntimeError):
+            with rrawmap.PairMap(capacity=4) as cm2:
+                cm2.set(1, 2, 3)
+                raise RuntimeError("boom")
+        assert cm2.mask == -1
 
 
 # ---- rutf8 ----------------------------------------------------------------
@@ -669,12 +772,63 @@ class TestMiscRlib(object):
         assert rlineedit._resolve_history_path("/tmp/h", "ignored") == "/tmp/h"
         assert rlineedit._resolve_history_path("", None) == ""
 
+    def test_rlineedit_close_resets_completion_and_guards_double_close(self):
+        editor = rlineedit.try_open()
+        if editor is not None:
+            editor.enable_completion(lambda prefix: [prefix + "_x"])
+            rlineedit._completion.matches = ["stale"]
+            editor.close()
+            assert editor._closed is True
+            assert rlineedit._completion.matcher is rlineedit._no_matches
+            assert rlineedit._completion.matches == []
+            # Calling close() twice must be a safe no-op.
+            editor.close()
+
     def test_rcli_default_version_isolated(self):
         cli = rcli.CLI()
         stderr = BytesIO()
         rc = cli.main(["prog", "--version"], (BytesIO(), BytesIO(), stderr))
         assert rc == 0
         assert stderr.getvalue() == "cli unknown\n"
+
+    def test_rcli_usage_error_formats_executable_and_help_returns(self):
+        cli = rcli.CLI(executable="mytool")
+        grp = cli.subcli("grp", help="Group help.")
+
+        @cli.subcommand(["ARG"], help="Check help.")
+        def check(self, args, stdin, stdout, stderr):
+            self.usage_error("Bad arg")
+
+        @grp.subcommand([], help="Leaf help.")
+        def leaf(self, args, stdin, stdout, stderr):
+            return 0
+
+        # Command.help / SubCLI.help return UsageError instead of raising directly.
+        cmd_help = check.help("mytool/__main__.py")
+        assert isinstance(cmd_help, rcli.UsageError)
+        assert cmd_help.exit_code == 0
+        assert "pypy -m mytool check ARG" in cmd_help.message
+        grp_help = grp.help("/usr/local/bin/mytool")
+        assert isinstance(grp_help, rcli.UsageError)
+        assert grp_help.exit_code == 0
+        assert "mytool grp <subcommand>" in grp_help.message
+
+        # usage_error formats invoked executable via _format_executable.
+        stderr = BytesIO()
+        rc = cli.main(
+            ["mytool/__main__.py", "check", "x"],
+            (BytesIO(), BytesIO(), stderr),
+        )
+        assert rc == 1
+        assert "pypy -m mytool check ARG" in stderr.getvalue()
+
+        stderr2 = BytesIO()
+        rc2 = cli.main(
+            ["/usr/local/bin/mytool", "check"],
+            (BytesIO(), BytesIO(), stderr2),
+        )
+        assert rc2 == 1
+        assert "  mytool check ARG" in stderr2.getvalue()
 
     def test_count_and_r_dict_eq(self):
         c = count()
@@ -810,3 +964,10 @@ class TestRZstd(object):
         comp = rzstd.compress_bytes("hello " * 1000)
         with pytest.raises(rzstd.ZstdError):
             rzstd.decompress_bytes(comp[:len(comp) // 2])
+
+    def test_candidate_library_paths_env_var(self, monkeypatch):
+        monkeypatch.setenv("RPYLEAN_LIBZSTD", "/should/not/be/read")
+        monkeypatch.setenv("CUSTOM_LIBZSTD_PATH", "/custom/libzstd.so")
+        assert "/should/not/be/read" not in rzstd._candidate_library_paths()
+        paths = rzstd._candidate_library_paths(env_var="CUSTOM_LIBZSTD_PATH")
+        assert paths[0] == "/custom/libzstd.so"

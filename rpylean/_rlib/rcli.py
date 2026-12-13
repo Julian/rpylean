@@ -128,7 +128,7 @@ class _CommandLike(object):
 class Command(_CommandLike):
     _attrs_ = [
         '_help', '_metavars', '_options', '_short_options',
-        '_long_to_short', '_run', '_flags',
+        '_long_to_short', '_run', '_flags', '_invoked_executable',
     ]
 
     def __init__(
@@ -139,16 +139,13 @@ class Command(_CommandLike):
         options,
         flags,
         run,
-        short_help=None,
         executable="cli",
         short_options=None,
     ):
-        if short_help is None:
-            short_help = help.strip().split("\n", 1)[0]
-
         self.name = name
-        self.short_help = short_help
+        self.short_help = help.strip().split("\n", 1)[0]
         self._executable = executable
+        self._invoked_executable = ""
         self._help = help
         self._metavars = metavars
         self._options = dict(options)
@@ -167,6 +164,7 @@ class Command(_CommandLike):
         self._run = run
 
     def run(self, executable, args, stdin, stdout, stderr):
+        self._invoked_executable = executable
         expected, parsed_args, varargs = len(self._metavars), [], []
 
         options = {}
@@ -292,13 +290,15 @@ class Command(_CommandLike):
             " ".join(self._metavars),
             "\n\nOPTIONS\n\n%s" % "\n".join(options),
         )
-        raise UsageError(message, exit_code=0)
+        return UsageError(message, exit_code=0)
 
     def usage_error(self, message):
+        executable = self._invoked_executable or self._executable
+        formatted = _format_executable(executable, self._executable)
         message = USAGE_ERROR % (
             message,
             self._help,
-            self._executable,
+            formatted,
             self.name,
             " ".join(self._metavars),
         )
@@ -510,7 +510,7 @@ class SubCLI(_CommandLike):
         lines.append("")
         for k, cmd in self._commands.iteritems():
             lines.append("  %s: %s" % (k, cmd.short_help))
-        raise UsageError("\n".join(lines), exit_code=0)
+        return UsageError("\n".join(lines), exit_code=0)
 
 
 class Args(object):

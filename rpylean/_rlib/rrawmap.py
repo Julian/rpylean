@@ -12,14 +12,11 @@ from __future__ import absolute_import
 
 from rpython.rlib.objectmodel import always_inline, dont_inline, we_are_translated
 from rpython.rlib.rarithmetic import intmask, r_uint
-from rpython.rtyper.lltypesystem import lltype, rffi
 
-from rpylean._rlib.rraw import make_raw_array_ops
-
-
-_SIGNED_ARRAY = rffi.CArray(lltype.Signed)
-_alloc_words, _free_words, _zero_words, _ = make_raw_array_ops(
-    _SIGNED_ARRAY, lltype.Signed, 0, "rawmap_words",
+from rpylean._rlib.rraw import (
+    alloc_words as _alloc_words,
+    free_words as _free_words,
+    zero_words as _zero_words,
 )
 
 #: Maximum entries cleared via the sparse dirty list in ``_RawOpenTable``
@@ -40,7 +37,8 @@ def mix_int(k):
 
 class _RawOpenTable(object):
     """Shared unmanaged open-addressed hash table storage with sparse dirty
-    clearing for :class:`IntMap`, :class:`IntSet`, and :class:`U32Map`."""
+    clearing for :class:`IntMap`, :class:`IntSet`, :class:`U32Map`, and
+    :class:`PairMap`."""
 
     _attrs_ = ['entries', 'dirty', '_dirty_count', 'mask', 'size', 'keep_cap']
 
@@ -375,61 +373,36 @@ class U32Map(_RawOpenTable):
         _RawOpenTable.free(self)
 
 
-class PairMap(object):
+class PairMap(_RawOpenTable):
     """
     An open-addressed ``(int, int) -> int`` map in unmanaged memory. The
-    first half of a key must be non-zero (zero marks an empty slot).
+    first half of a key must be non-zero (zero marks an empty slot). Keys
+    and value are interleaved (3 words per slot) in a single array so probes
+    touch one cache line, and small populations clear via a dirty-offset
+    list without ``memset`` or shrink/grow churn.
     """
 
-    _attrs_ = ['keys', 'vals', 'mask', 'size', 'initial', 'limit']
+    _attrs_ = ['limit']
 
-    def __init__(self, capacity=1 << 10, limit=0):
-        cap = 2
-        while cap < capacity:
-            cap <<= 1
-        self.initial = cap
+    def __init__(self, capacity=1 << 10, keep_cap=1 << 15, limit=0):
+        self._init_raw(capacity, keep_cap, 3)
         self.limit = limit
-        keys = _alloc_words(cap * 2)
-        try:
-            vals = _alloc_words(cap)
-        except MemoryError:
-            _free_words(keys)
-            raise
-        self.keys = keys
-        self.vals = vals
-        self.mask = cap - 1
-        self.size = 0
 
     def clear(self):
-        """Forget every entry, shrinking back to ``initial`` if sparse."""
-        cap = self.mask + 1
-        if cap > self.initial and self.size * 8 < cap:
-            new_cap = self.initial
-            new_keys = _alloc_words(new_cap * 2)
-            try:
-                new_vals = _alloc_words(new_cap)
-            except MemoryError:
-                _free_words(new_keys)
-                raise
-            _free_words(self.keys)
-            _free_words(self.vals)
-            self.keys = new_keys
-            self.vals = new_vals
-            self.mask = new_cap - 1
-        elif self.size > 0:
-            _zero_words(self.keys, cap * 2)
-        self.size = 0
+        self._clear_raw(3)
 
+    @always_inline
     def get(self, k1, k2, default):
         if not we_are_translated():
             assert k1 != 0
         mask = self.mask
-        keys = self.keys
+        entries = self.entries
         i = mix_int(k1 ^ mix_int(k2)) & mask
         while True:
-            k = keys[i * 2]
-            if k == k1 and keys[i * 2 + 1] == k2:
-                return self.vals[i]
+            off = i * 3
+            k = entries[off]
+            if k == k1 and entries[off + 1] == k2:
+                return entries[off + 2]
             if k == 0:
                 return default
             i = (i + 1) & mask
@@ -440,64 +413,49 @@ class PairMap(object):
         if (self.size + 1) * 2 > self.mask + 1:
             self._grow()
         mask = self.mask
-        keys = self.keys
+        entries = self.entries
         i = mix_int(k1 ^ mix_int(k2)) & mask
         while True:
-            k = keys[i * 2]
-            if k == k1 and keys[i * 2 + 1] == k2:
-                self.vals[i] = val
+            off = i * 3
+            k = entries[off]
+            if k == k1 and entries[off + 1] == k2:
+                entries[off + 2] = val
                 return
             if k == 0:
-                keys[i * 2] = k1
-                keys[i * 2 + 1] = k2
-                self.vals[i] = val
+                entries[off] = k1
+                entries[off + 1] = k2
+                entries[off + 2] = val
+                self._record_dirty(off)
                 self.size += 1
                 return
             i = (i + 1) & mask
 
     def _grow(self):
-        if self.limit > 0 and self.mask + 1 >= self.limit:
-            _zero_words(self.keys, (self.mask + 1) * 2)
-            self.size = 0
-            return
-        old_keys = self.keys
-        old_vals = self.vals
         old_cap = self.mask + 1
+        if self.limit > 0 and old_cap >= self.limit:
+            _zero_words(self.entries, old_cap * 3)
+            self.size = 0
+            self._dirty_count = 0
+            return
+        old_entries = self.entries
         cap = old_cap * 2
-        keys = _alloc_words(cap * 2)
-        try:
-            vals = _alloc_words(cap)
-        except MemoryError:
-            _free_words(keys)
-            raise
+        entries = _alloc_words(cap * 3)
         mask = cap - 1
         i = 0
-        while i < old_cap:
-            k1 = old_keys[i * 2]
+        end = old_cap * 3
+        while i < end:
+            k1 = old_entries[i]
             if k1 != 0:
-                k2 = old_keys[i * 2 + 1]
+                k2 = old_entries[i + 1]
                 j = mix_int(k1 ^ mix_int(k2)) & mask
-                while keys[j * 2] != 0:
+                while entries[j * 3] != 0:
                     j = (j + 1) & mask
-                keys[j * 2] = k1
-                keys[j * 2 + 1] = k2
-                vals[j] = old_vals[i]
-            i += 1
-        self.keys = keys
-        self.vals = vals
+                off = j * 3
+                entries[off] = k1
+                entries[off + 1] = k2
+                entries[off + 2] = old_entries[i + 2]
+            i += 3
+        self.entries = entries
         self.mask = mask
-        _free_words(old_keys)
-        _free_words(old_vals)
-
-    def free(self):
-        if self.mask >= 0:
-            _free_words(self.keys)
-            _free_words(self.vals)
-            self.mask = -1
-            self.size = 0
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        self.free()
+        self._dirty_count = -1
+        _free_words(old_entries)

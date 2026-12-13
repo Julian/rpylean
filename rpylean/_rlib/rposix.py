@@ -402,6 +402,7 @@ def waitpid(pid, options=0):
 
 
 _HAVE_KILL = hasattr(os, "kill")
+_SIGTERM = 15
 
 
 def reap_children(pids, rfds, send_sigterm=False):
@@ -415,7 +416,7 @@ def reap_children(pids, rfds, send_sigterm=False):
             pid = pids[i]
             if pid > 0:
                 try:
-                    os.kill(pid, 15)
+                    os.kill(pid, _SIGTERM)
                 except OSError:
                     pass
     for i in range(len(pids)):

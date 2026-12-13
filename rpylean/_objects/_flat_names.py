@@ -218,21 +218,56 @@ class FlatNames(object):
         ``names`` and return the resulting `Name`."""
         if nidx == 0:
             return Name.ANONYMOUS
+        if nidx < 0:
+            raise OutOfOrderDAG()
         if nidx < len(names):
             existing = names[nidx]
             if existing is not Name.ANONYMOUS:
                 return existing
         parent_id = self.parent_of(nidx)
-        if parent_id < 0:
+        if parent_id < 0 or parent_id == nidx:
             raise OutOfOrderDAG()
         if parent_id == 0:
             parent = Name.ANONYMOUS
         elif parent_id < len(names) and names[parent_id] is not Name.ANONYMOUS:
             parent = names[parent_id]
         else:
-            parent = self.materialize(parent_id, names)
-        nm = self.build_from_parent(nidx, parent)
-        while len(names) <= nidx:
+            parent = None
+        if parent is not None:
+            nm = self.build_from_parent(nidx, parent)
+            while len(names) <= nidx:
+                names.append(Name.ANONYMOUS)
+            names[nidx] = nm
+            return nm
+        # Iterative ancestor walk so arbitrarily deep name chains cannot
+        # overflow the C stack (and cyclic corrupt inputs fail cleanly).
+        chain = [nidx]
+        cur = parent_id
+        max_cid = nidx
+        base_nm = Name.ANONYMOUS
+        cap = self.cap
+        while cur != 0:
+            if cur < len(names):
+                existing = names[cur]
+                if existing is not Name.ANONYMOUS:
+                    base_nm = existing
+                    break
+            if len(chain) >= cap:
+                raise OutOfOrderDAG()
+            chain.append(cur)
+            if cur > max_cid:
+                max_cid = cur
+            nxt = self.parent_of(cur)
+            if nxt < 0 or nxt == cur:
+                raise OutOfOrderDAG()
+            cur = nxt
+        while len(names) <= max_cid:
             names.append(Name.ANONYMOUS)
-        names[nidx] = nm
+        nm = base_nm
+        i = len(chain) - 1
+        while i >= 0:
+            cid = chain[i]
+            nm = self.build_from_parent(cid, nm)
+            names[cid] = nm
+            i -= 1
         return nm

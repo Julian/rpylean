@@ -11,14 +11,15 @@ from rpython.rlib.objectmodel import (
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
-from rpylean._rlib.rraw import make_raw_array_ops
+from rpylean._rlib.rraw import (
+    U8_ARRAY as _RC_U8_ARRAY,  # noqa: F401
+    alloc_u8 as _alloc_u8,
+    free_u8 as _free_u8,
+    grow_u8 as _grow_u8,
+)
 from rpylean.exceptions import MalformedLine
 
 
-_RC_U8_ARRAY = rffi.CArray(rffi.UCHAR)
-_alloc_u8, _free_u8, _, _grow_u8 = make_raw_array_ops(
-    _RC_U8_ARRAY, rffi.UCHAR, rffi.cast(rffi.UCHAR, 0), "u8",
-)
 _RC_SAT = 255
 _MAX_DIV10 = sys.maxint // 10
 _MAX_MOD10 = sys.maxint % 10
@@ -32,7 +33,7 @@ def _bad_index(what, idx):
 
 @dont_inline
 def _raise_bad_index(what, idx):
-    raise MalformedLine("invalid %s index %d" % (what, idx))
+    raise _bad_index(what, idx)
 
 
 @always_inline
@@ -154,14 +155,14 @@ class RefCountTable(object):
     @always_inline
     def dec(self, idx):
         if idx < 0 or idx >= self.length:
-            raise _bad_index("expr", idx)
+            _raise_bad_index("expr", idx)
         c = rffi.cast(lltype.Signed, self.data[idx])
         if r_uint(c - 1) < r_uint(_RC_SAT - 1):
             c -= 1
             self.data[idx] = rffi.cast(rffi.UCHAR, c)
             return c
         if c == 0:
-            raise _bad_index("expr", idx)
+            _raise_bad_index("expr", idx)
         return _RC_SAT
 
     def free(self):
@@ -263,7 +264,7 @@ class ParallelDagTarget(RefCountTable):
 @specialize.call_location()
 def _register_at(table, idx, value, placeholder):
     if idx < 0:
-        raise _bad_index("table", idx)
+        _raise_bad_index("table", idx)
     n = len(table)
     if idx == n:
         table.append(value)

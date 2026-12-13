@@ -2,7 +2,7 @@
 Streaming Zstandard decompression via dynamic ``dlopen``/``dlsym`` of
 ``libzstd`` (no build-time ``-lzstd`` dependency).
 
-Designed for tight byte-oriented decoding (`.ltar` / `LGZ` streams):
+Designed for tight byte-oriented binary stream decoding:
 `ZstdStreamReader` maintains a raw C output buffer so hot single-byte and
 little-endian integer reads stay completely inline without allocating Python
 strings per read.
@@ -85,11 +85,12 @@ _IS_DARWIN = sys.platform == "darwin"
 _IS_WIN32 = sys.platform == "win32"
 
 
-def _candidate_library_paths():
+def _candidate_library_paths(env_var=None):
     paths = []
-    override = os.environ.get("RPYLEAN_LIBZSTD")
-    if override:
-        paths.append(override)
+    if env_var is not None and env_var:
+        override = os.environ.get(env_var)
+        if override:
+            paths.append(override)
     paths.append(shared_library_name("zstd"))
     if _IS_DARWIN:
         paths.append("/opt/homebrew/lib/libzstd.dylib")
@@ -170,13 +171,13 @@ class _LibState(object):
 _STATE = _LibState()
 
 
-def get_lib():
+def get_lib(env_var=None):
     """Return the process-cached `ZstdLib`, dynamically loading ``libzstd``."""
     lib = _STATE.lib
     if lib is not None:
         return lib
     last_err = ""
-    for path in _candidate_library_paths():
+    for path in _candidate_library_paths(env_var):
         try:
             handle = dlopen(path, RTLD_LAZY)
         except DLOpenError as e:
@@ -190,9 +191,12 @@ def get_lib():
             continue
         _STATE.lib = lib
         return lib
+    if env_var is not None and env_var:
+        hint = " (set %s to override)" % env_var
+    else:
+        hint = ""
     raise ZstdError(
-        "could not load libzstd (set RPYLEAN_LIBZSTD to override); "
-        "last error: %s" % last_err
+        "could not load libzstd%s; last error: %s" % (hint, last_err)
     )
 
 
@@ -209,8 +213,8 @@ class ZstdDDict(object):
         self._freed = False
 
     @staticmethod
-    def from_bytes(data):
-        lib = get_lib()
+    def from_bytes(data, env_var=None):
+        lib = get_lib(env_var)
         n = len(data)
         raw = lltype.malloc(rffi.CCHARP.TO, n if n > 0 else 1, flavor='raw')
         try:
@@ -268,6 +272,7 @@ class ZstdStreamReader(object):
         ddict=None,
         in_cap=DEFAULT_IN_BUF_SIZE,
         out_cap=DEFAULT_OUT_BUF_SIZE,
+        env_var=None,
     ):
         self._freed = True
         self._lib = None
@@ -287,7 +292,7 @@ class ZstdStreamReader(object):
         self.eof = False
         self._last_ret = r_uint(0)
 
-        lib = get_lib()
+        lib = get_lib(env_var)
         self._lib = lib
         dstream = lib.create_dstream()
         if not dstream:
@@ -320,11 +325,11 @@ class ZstdStreamReader(object):
 
     @staticmethod
     @not_rpython
-    def from_bytes(data, ddict=None, out_cap=DEFAULT_OUT_BUF_SIZE):
+    def from_bytes(data, ddict=None, out_cap=DEFAULT_OUT_BUF_SIZE, env_var=None):
         n = len(data)
         reader = ZstdStreamReader(
             -1, comp_size=0, ddict=ddict,
-            in_cap=n if n > 64 else 64, out_cap=out_cap,
+            in_cap=n if n > 64 else 64, out_cap=out_cap, env_var=env_var,
         )
         if n > 0:
             rraw.copy_str_to_raw_buf(reader.in_buf, 0, data)
@@ -655,9 +660,9 @@ class ZstdStreamReader(object):
 # ---- Test/utility helpers (not translated into production binary) ---------
 
 @not_rpython
-def compress_bytes(data, level=3, dict_bytes=None):
+def compress_bytes(data, level=3, dict_bytes=None, env_var=None):
     """Compress ``data`` into a Zstandard frame (optionally with ``dict_bytes``)."""
-    lib = get_lib()
+    lib = get_lib(env_var)
     h = lib.handle
     c_bound = rffi.cast(
         lltype.Ptr(lltype.FuncType([rffi.SIZE_T], rffi.SIZE_T)),
@@ -728,7 +733,7 @@ def compress_bytes(data, level=3, dict_bytes=None):
 
 
 @not_rpython
-def decompress_bytes(data, ddict=None):
+def decompress_bytes(data, ddict=None, env_var=None):
     """Decompress a complete Zstandard byte string."""
-    with ZstdStreamReader.from_bytes(data, ddict=ddict) as zr:
+    with ZstdStreamReader.from_bytes(data, ddict=ddict, env_var=env_var) as zr:
         return zr.read_all()

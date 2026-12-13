@@ -178,6 +178,7 @@ class LineEditor(object):
         "_history_path",
         "format_prompt",
         "_last_history",
+        "_closed",
     ]
     _immutable_fields_ = [
         "_handle",
@@ -214,6 +215,16 @@ class LineEditor(object):
         self.format_prompt = format_prompt
         #: The last line added to history, to collapse adjacent duplicates.
         self._last_history = ""
+        self._closed = False
+
+    def close(self):
+        """Release the dlopen'd library handle and reset completion state."""
+        if self._closed:
+            return
+        self._closed = True
+        _completion.matcher = _no_matches
+        _completion.matches = []
+        dlclose(self._handle)
 
     def readline(self, prompt):
         """

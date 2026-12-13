@@ -38,6 +38,7 @@ from rpython.rlib.objectmodel import (
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
+from rpylean._objects._dag_c import propagate_dag_run as _propagate_dag_run
 from rpylean._objects._exprs import (
     App,
     BVar,
@@ -65,30 +66,27 @@ from rpylean._objects._levels import LEVEL_ZERO
 from rpylean._objects._names import Name, name_dict
 from rpylean._rlib import rposix
 from rpylean._rlib.rraw import (
+    SIGNED_ARRAY as _SIGNED_ARRAY,
     U32_ARRAY as _U32_ARRAY,
     U8_ARRAY as _U8_ARRAY,
     alloc_u32 as _alloc_u32,
     alloc_u32_mmap as _alloc_u32_mmap,
     alloc_u32_uninit as _alloc_u32_uninit,
     alloc_u8 as _alloc_u8,
+    alloc_words as _alloc_words,
     free_u32 as _free_u32,
     free_u32_mmap as _free_u32_mmap,
     free_u8 as _free_u8,
+    free_words as _free_words,
     grow_u32 as _grow_u32,
     grow_u32_mmap as _grow_u32_mmap,
     grow_u32_uninit as _grow_u32_uninit,
     grow_u8 as _grow_u8,
-    propagate_dag_run as _propagate_dag_run,
     s32 as _s32,
     u32 as _u32,
     zero_u32 as _zero_u32,
 )
-from rpylean._rlib.rrawmap import (
-    U32Map as _U32Map,
-    _SIGNED_ARRAY,
-    _alloc_words,
-    _free_words,
-)
+from rpylean._rlib.rrawmap import U32Map as _U32Map
 
 
 _U32_PTR = lltype.Ptr(_U32_ARRAY)
@@ -141,7 +139,6 @@ def _mat_get(cache, local, cid):
 class FlatDAG(object):
     """Compact raw-memory expression DAG indexed directly by export `ie` IDs."""
 
-    TAG_DEAD = DAG_DEAD
     TAG_BVAR = DAG_BVAR
     TAG_SORT = DAG_SORT
     TAG_CONST = DAG_CONST
@@ -953,10 +950,6 @@ class FlatDAG(object):
         if r_uint(eidx) >= r_uint(self.cap):
             return False
         return (_s32(self.nodes[eidx * 3]) & DAG_TAG_MASK) != DAG_DEAD
-
-    @always_inline
-    def hdr(self, eidx):
-        return _s32(self.nodes[eidx * 3])
 
     @always_inline
     def tag(self, eidx):
