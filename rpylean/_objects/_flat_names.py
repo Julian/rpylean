@@ -14,16 +14,17 @@ from rpylean._objects._names import (
 from rpylean._rlib import rposix
 from rpylean._rlib.rraw import (
     U32_ARRAY as _U32_ARRAY,
-    alloc_u32 as _alloc_u32,
-    free_u32 as _free_u32,
-    grow_u32 as _grow_u32,
+    alloc_u32_mmap as _alloc_u32_mmap,
+    free_u32_mmap as _free_u32_mmap,
+    grow_u32_mmap as _grow_u32_mmap,
     s32 as _s32,
     u32 as _u32,
 )
 
 
-_U32_PTR = lltype.Ptr(_U32_ARRAY)
-_MMAP_MIN_CAP = 65536
+_MMAP_MIN_BYTES = 65536 * 3 * rffi.sizeof(rffi.UINT)
+_MAX_FLAT_NAME_CAP = 1 << 30
+_MAX_FLAT_STR_CAP = 1 << 30
 
 
 class OutOfOrderDAG(Exception):
@@ -49,23 +50,29 @@ class FlatNames(object):
     ]
 
     def __init__(self, initial_cap, initial_str_cap=65536):
-        cap = initial_cap if initial_cap >= 64 else 64
-        self.cap = cap
-        nbytes = cap * 3 * rffi.sizeof(rffi.UINT)
-        raw = rposix.mmap_private_anon(nbytes) if cap >= _MMAP_MIN_CAP else lltype.nullptr(rffi.VOIDP.TO)
-        if raw:
-            self.nodes = rffi.cast(_U32_PTR, raw)
-            self._mmap_bytes = nbytes
-        else:
-            self.nodes = _alloc_u32(cap * 3)
-            self._mmap_bytes = 0
+        self._freed = True
+        self.nodes = lltype.nullptr(_U32_ARRAY)
+        self.cap = 0
+        self._mmap_bytes = 0
         self._str_mmap = False
-        scap = initial_str_cap if initial_str_cap >= 4096 else 4096
-        sbuf = lltype.malloc(rffi.CCHARP.TO, scap, flavor='raw')
-        self.str_bufs = [sbuf]
-        self.str_caps = [scap]
+        self.str_bufs = []
+        self.str_caps = []
         self.str_len = 0
-        self._freed = False
+        cap = initial_cap if initial_cap >= 64 else 64
+        scap = initial_str_cap if initial_str_cap >= 4096 else 4096
+        try:
+            self.nodes, self._mmap_bytes = _alloc_u32_mmap(
+                cap * 3, _MMAP_MIN_BYTES,
+            )
+            self.cap = cap
+            sbuf = lltype.malloc(rffi.CCHARP.TO, scap, flavor='raw')
+            self.str_bufs = [sbuf]
+            self.str_caps = [scap]
+            self._freed = False
+        except BaseException:
+            self._freed = False
+            self.free()
+            raise
 
     @staticmethod
     def from_mmap(nodes_ptr, cap, mmap_bytes, str_bufs, str_caps):
@@ -85,10 +92,7 @@ class FlatNames(object):
             return
         self._freed = True
         if self.nodes:
-            if self._mmap_bytes > 0:
-                rposix.munmap_raw(rffi.cast(rffi.VOIDP, self.nodes), self._mmap_bytes)
-            else:
-                _free_u32(self.nodes)
+            _free_u32_mmap(self.nodes, self._mmap_bytes)
             self.nodes = lltype.nullptr(_U32_ARRAY)
         bufs = self.str_bufs
         caps = self.str_caps
@@ -109,36 +113,31 @@ class FlatNames(object):
 
     @dont_inline
     def _grow_nodes(self, needed):
+        if needed >= _MAX_FLAT_NAME_CAP:
+            raise MemoryError()
         old_cap = self.cap
-        new_cap = old_cap << 1
+        new_cap = old_cap
         while new_cap <= needed:
+            if new_cap >= (_MAX_FLAT_NAME_CAP >> 1):
+                new_cap = _MAX_FLAT_NAME_CAP
+                break
             new_cap <<= 1
-        if self._mmap_bytes > 0:
-            nbytes = new_cap * 3 * rffi.sizeof(rffi.UINT)
-            raw = rposix.mmap_private_anon(nbytes)
-            if raw:
-                new_nodes = rffi.cast(_U32_PTR, raw)
-                new_mmap = nbytes
-            else:
-                new_nodes = _alloc_u32(new_cap * 3)
-                new_mmap = 0
-            rffi.c_memcpy(
-                rffi.cast(rffi.VOIDP, new_nodes),
-                rffi.cast(rffi.CONST_VOIDP, self.nodes),
-                old_cap * 3 * rffi.sizeof(rffi.UINT),
-            )
-            rposix.munmap_raw(rffi.cast(rffi.VOIDP, self.nodes), self._mmap_bytes)
-            self.nodes = new_nodes
-            self._mmap_bytes = new_mmap
-        else:
-            self.nodes = _grow_u32(self.nodes, old_cap * 3, new_cap * 3)
+        self.nodes, self._mmap_bytes = _grow_u32_mmap(
+            self.nodes, old_cap * 3, self._mmap_bytes, new_cap * 3,
+            _MMAP_MIN_BYTES,
+        )
         self.cap = new_cap
 
     @dont_inline
     def _grow_str_buf(self, needed):
+        if needed > _MAX_FLAT_STR_CAP:
+            raise MemoryError()
         old_cap = self.str_caps[0]
-        new_cap = old_cap << 1
+        new_cap = old_cap
         while new_cap < needed:
+            if new_cap >= (_MAX_FLAT_STR_CAP >> 1):
+                new_cap = _MAX_FLAT_STR_CAP
+                break
             new_cap <<= 1
         new_buf = lltype.malloc(rffi.CCHARP.TO, new_cap, flavor='raw')
         if self.str_len > 0:
@@ -188,6 +187,32 @@ class FlatNames(object):
         nodes[base + 1] = _u32((val >> 32) & 0xFFFFFFFF)
         nodes[base + 2] = _u32(val & 0xFFFFFFFF)
 
+    def parent_of(self, nidx):
+        """Return the parent index stored at ``nidx``, or ``-1`` if unset."""
+        if nidx < 0 or nidx >= self.cap:
+            return -1
+        w0 = _s32(self.nodes[nidx * 3])
+        if w0 == 0:
+            return -1
+        return (w0 >> 1) - 1
+
+    def build_from_parent(self, nidx, parent):
+        """Materialize ``nidx`` given its already-materialized ``parent`` `Name`."""
+        base = nidx * 3
+        nodes = self.nodes
+        w0 = _s32(nodes[base])
+        if (w0 & 1) == 0:
+            w1 = _s32(nodes[base + 1])
+            sidx = (w1 >> 28) & 0xF
+            slen = w1 & 0x0FFFFFFF
+            soff = _s32(nodes[base + 2])
+            s = rffi.charpsize2str(rffi.ptradd(self.str_bufs[sidx], soff), slen)
+            return _mk_str_name(parent, s)
+        hi = _s32(nodes[base + 1])
+        lo = _s32(nodes[base + 2])
+        val = (hi << 32) | (lo & 0xFFFFFFFF)
+        return _mk_num_name_int(parent, val)
+
     def materialize(self, nidx, names):
         """Materialize ``nidx`` (and any unmaterialized ancestor prefixes) into
         ``names`` and return the resulting `Name`."""
@@ -197,33 +222,16 @@ class FlatNames(object):
             existing = names[nidx]
             if existing is not Name.ANONYMOUS:
                 return existing
-        if nidx < 0 or nidx >= self.cap:
+        parent_id = self.parent_of(nidx)
+        if parent_id < 0:
             raise OutOfOrderDAG()
-        base = nidx * 3
-        nodes = self.nodes
-        w0 = _s32(nodes[base])
-        if w0 == 0:
-            raise OutOfOrderDAG()
-        parent_id = (w0 >> 1) - 1
-        is_num = w0 & 1
         if parent_id == 0:
             parent = Name.ANONYMOUS
         elif parent_id < len(names) and names[parent_id] is not Name.ANONYMOUS:
             parent = names[parent_id]
         else:
             parent = self.materialize(parent_id, names)
-        if is_num == 0:
-            w1 = _s32(nodes[base + 1])
-            sidx = (w1 >> 28) & 0xF
-            slen = w1 & 0x0FFFFFFF
-            soff = _s32(nodes[base + 2])
-            s = rffi.charpsize2str(rffi.ptradd(self.str_bufs[sidx], soff), slen)
-            nm = _mk_str_name(parent, s)
-        else:
-            hi = _s32(nodes[base + 1])
-            lo = _s32(nodes[base + 2])
-            val = (hi << 32) | (lo & 0xFFFFFFFF)
-            nm = _mk_num_name_int(parent, val)
+        nm = self.build_from_parent(nidx, parent)
         while len(names) <= nidx:
             names.append(Name.ANONYMOUS)
         names[nidx] = nm

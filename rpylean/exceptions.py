@@ -77,6 +77,44 @@ class MalformedLine(ExportError):
         ]
 
 
+class LtarError(ExportError):
+    """
+    Something is wrong with an `.ltar` archive or its embedded `LGZ` stream.
+    """
+
+    _attrs_ = ['message']
+
+    def __init__(self, message):
+        self.message = message
+
+    def tokens(self):
+        return [
+            ERROR.emit("Invalid ltar archive: "),
+            PLAIN.emit(self.message),
+        ]
+
+
+class CyclicDeclarations(ExportError):
+    """
+    Declarations in an unordered environment contain a dependency cycle.
+    """
+
+    _attrs_ = ['cycle']
+
+    def __init__(self, cycle):
+        self.cycle = cycle
+
+    def tokens(self):
+        parts = [
+            ERROR.emit("Cyclic declaration dependency: "),
+        ]
+        for i, name in enumerate(self.cycle):
+            if i > 0:
+                parts.append(PLAIN.emit(" -> "))
+            parts.append(DECL_NAME.emit(name.str()))
+        return parts
+
+
 class AlreadyDeclared(ExportError):
     """
     A declaration already exists in the environment.

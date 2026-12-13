@@ -624,3 +624,34 @@ def test_level_dependent_prop_mask_distinct_plans_and_parallel(tmpdir):
         out, err = proc.communicate()
         assert proc.returncode != 0, (jobs, out, err)
         assert "badH" in err, (jobs, err)
+
+
+def test_ltar_check_dump_and_export(tmpdir):
+    from tests.test_ltar import _build_valid_ltar_bytes
+
+    p = tmpdir.join("demo.ltar")
+    p.write_binary(_build_valid_ltar_bytes(reverse_order=True))
+
+    for jobs in ["1", "2"]:
+        proc = rpylean("check", "-j", jobs, str(p))
+        out, err = proc.communicate()
+        assert proc.returncode == 0, (jobs, out, err)
+        assert "summary: 4/4 decls checked" in err
+
+    proc = rpylean("dump", "--color", "no", str(p))
+    out, err = proc.communicate()
+    assert proc.returncode == 0, err
+    assert "axiom A" in out
+    assert "def id_prop" in out
+    assert "my_arg" in out
+    assert "theorem thm_a" in out
+
+    proc = rpylean("dump", "--export", str(p))
+    ndjson, err = proc.communicate()
+    assert proc.returncode == 0, err
+    p_ndjson = tmpdir.join("reexported.ndjson")
+    p_ndjson.write(ndjson)
+    proc = rpylean("check", "-j", "1", str(p_ndjson))
+    out, err = proc.communicate()
+    assert proc.returncode == 0, err
+    assert "summary: 4/4 decls checked" in err

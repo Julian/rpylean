@@ -272,7 +272,11 @@ class _Block(object):
         all = self.first_kind.all
         if not all or not all[0].syntactic_eq(self.first.name):
             raise self.fail("the block does not begin with its first type")
+        seen_all = name_dict()
         for name in all:
+            if name in seen_all:
+                raise self.fail("%s appears more than once in its block" % name.str())
+            seen_all[name] = True
             decl = get_decl(declarations, name)
             if not _decl_visible(self.first, decl):
                 raise self.fail("%s is not declared" % name.str())

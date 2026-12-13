@@ -25,6 +25,7 @@ from rpylean._rlib import (
     rstack,
     rterminal,
     rutf8,
+    rzstd,
 )
 from rpylean._rlib.rjson import Cursor, JSONError
 
@@ -684,3 +685,128 @@ class TestMiscRlib(object):
         assert c2.next() == 11
         assert r_dict_eq({"a": 1}, {"a": 1})
         assert not r_dict_eq({"a": 1}, {"a": 2})
+
+
+# ---- rzstd ----------------------------------------------------------------
+
+class TestRZstd(object):
+    def test_compress_decompress_roundtrip_and_stream_primitives(self):
+        import struct
+        from rpython.rlib.rarithmetic import r_uint
+
+        payload = (
+            struct.pack("<BHBhIiQq", 0xAB, 0x1234, 0xFE, -12345, 0xCAFEBABE,
+                        -123456789, 0x0102030405060708, -987654321012345)
+            + "hello world\x00"
+            + ("xyz" * 4000)
+        )
+        comp = rzstd.compress_bytes(payload)
+        assert rzstd.decompress_bytes(comp) == payload
+
+        # Exercise tiny output buffer to test cross-boundary slow paths.
+        with rzstd.ZstdStreamReader.from_bytes(comp, out_cap=19) as zr:
+            assert zr.peek_dict_id() == r_uint(0)
+            assert zr.read_u8() == 0xAB
+            assert zr.read_u16_le() == 0x1234
+            assert zr.read_i8() == -2
+            assert zr.read_i16_le() == -12345
+            assert zr.read_u32_le() == r_uint(0xCAFEBABE)
+            assert zr.read_i32_le() == -123456789
+            assert zr.read_u64_le() == r_uint(0x0102030405060708)
+            assert zr.read_i64_le() == -987654321012345
+            assert zr.read_cstr() == "hello world"
+            zr.skip(3000)
+            assert zr.read_bytes(9000) == "xyz" * 3000
+            zr.refill()
+            assert zr.eof
+            with pytest.raises(rzstd.ZstdError):
+                zr.read_bytes(-1)
+            with pytest.raises(rzstd.ZstdError):
+                zr.skip(-1)
+
+    def test_stream_from_fd_bounded_and_concatenated(self, tmpdir):
+        p1 = "alpha " * 5000
+        p2 = "beta " * 3000
+        c1 = rzstd.compress_bytes(p1)
+        c2 = rzstd.compress_bytes(p2)
+        path = str(tmpdir.join("stream.zst"))
+        with open(path, "wb") as f:
+            f.write(c1)
+            f.write(c2)
+            f.write("TRAILING")
+
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            # Read only frame 1 using bounded comp_size.
+            with rzstd.ZstdStreamReader(fd, comp_size=len(c1), in_cap=64, out_cap=97) as zr:
+                assert zr.read_all() == p1
+            # Next bytes on fd must be frame 2 cleanly aligned.
+            with rzstd.ZstdStreamReader(fd, comp_size=len(c2), in_cap=64, out_cap=64) as zr:
+                assert zr.read_all() == p2
+            assert os.read(fd, 16) == "TRAILING"
+        finally:
+            os.close(fd)
+
+        # Exercise unbounded streaming (comp_size=-1) on a pipe.
+        rfd, wfd = os.pipe()
+        try:
+            rposix.write_all(wfd, c1)
+            rposix.close_quiet(wfd)
+            wfd = -1
+            with rzstd.ZstdStreamReader(rfd, comp_size=-1, in_cap=64, out_cap=67) as zr:
+                assert zr.read_bytes(128) == p1[:128]
+                assert zr.read_all() == p1[128:]
+        finally:
+            rposix.close_quiet(rfd)
+            rposix.close_quiet(wfd)
+
+        # Concatenated frames in a single reader.
+        with rzstd.ZstdStreamReader.from_bytes(c1 + c2, out_cap=128) as zr:
+            assert zr.read_all() == p1 + p2
+
+    def test_stream_with_dictionary_and_short_prefill_peek(self, tmpdir):
+        import struct
+        from rpython.rlib.rarithmetic import r_uint
+
+        # 1. Raw-content dictionary round-trip.
+        dict_data = "Lean.Expr.app Lean.Name.str ConstantInfo " * 64
+        payload = "Lean.Expr.app Lean.Name.str " * 200 + "unique tail"
+        comp = rzstd.compress_bytes(payload, dict_bytes=dict_data)
+        with rzstd.ZstdDDict.from_bytes(dict_data) as ddict:
+            assert rzstd.decompress_bytes(comp, ddict=ddict) == payload
+            with rzstd.ZstdStreamReader.from_bytes(comp, out_cap=64) as zr:
+                zr.set_ddict(ddict)
+                assert zr.read_all() == payload
+
+        # 2. Regression test: zstd frame header with explicit 4-byte dict ID
+        #    prefilled with only 4 bytes (< 18-byte max frame header).
+        #    peek_dict_id() must top up from fd before querying libzstd.
+        expected_did = 0x12345678
+        # Zstd magic (4B) + FHD 0x23 (SingleSegment=1, DictID_Flag=3 -> 4B)
+        # + 4B dictID + 1B FCS (0) + 3B empty last raw block = 13B valid frame.
+        hdr_frame = (
+            "\x28\xb5\x2f\xfd\x23"
+            + struct.pack("<I", expected_did)
+            + "\x00\x01\x00\x00"
+        )
+        p = str(tmpdir.join("short_prefill.zst"))
+        with open(p, "wb") as f:
+            f.write(hdr_frame)
+        fd = os.open(p, os.O_RDONLY)
+        raw = lltype.malloc(rffi.CCHARP.TO, 4, flavor='raw')
+        try:
+            head = os.read(fd, 4)
+            rraw.copy_str_to_raw_buf(raw, 0, head)
+            with rzstd.ZstdStreamReader(fd, comp_size=len(hdr_frame) - 4) as zr:
+                zr.prefill_raw(raw, 0, 4)
+                assert zr.peek_dict_id() == r_uint(expected_did)
+        finally:
+            lltype.free(raw, flavor='raw')
+            os.close(fd)
+
+    def test_corrupted_and_truncated_frames_raise(self):
+        with pytest.raises(rzstd.ZstdError):
+            rzstd.decompress_bytes("not a zstd frame")
+        comp = rzstd.compress_bytes("hello " * 1000)
+        with pytest.raises(rzstd.ZstdError):
+            rzstd.decompress_bytes(comp[:len(comp) // 2])

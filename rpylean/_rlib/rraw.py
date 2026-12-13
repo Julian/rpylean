@@ -17,10 +17,12 @@ from rpython.rlib.objectmodel import (
     specialize,
     we_are_translated,
 )
-from rpython.rlib.rarithmetic import r_uint
+from rpython.rlib.rarithmetic import ovfcheck, r_uint
 from rpython.rtyper.lltypesystem import llmemory, lltype, rffi
 from rpython.rtyper.lltypesystem.lloperation import llop
 from rpython.translator.tool.cbuild import ExternalCompilationInfo
+
+from rpylean._rlib import rposix
 
 
 IS_LITTLE_ENDIAN = sys.byteorder == "little"
@@ -442,6 +444,68 @@ def make_raw_array_ops(arr_type, elem_type, zero_val, suffix, with_uninit=False)
     return alloc, alloc_uninit, free, zero, grow, grow_uninit
 
 
+def make_mmap_array_ops(arr_type, elem_type, alloc_fn, free_fn, grow_fn, suffix):
+    """Build ``(alloc_mmap, free_mmap, grow_mmap)`` helpers for a raw C array
+    that uses anonymous demand-paged ``MAP_PRIVATE`` above ``min_mmap_bytes``
+    and falls back to regular raw ``calloc`` for small buffers."""
+    ptr_type = lltype.Ptr(arr_type)
+    elem_size = rffi.sizeof(elem_type)
+
+    def alloc_mmap(count, min_mmap_bytes=262144, max_fallback_bytes=0):
+        if count <= 0:
+            raise MemoryError()
+        try:
+            nbytes = ovfcheck(count * elem_size)
+        except OverflowError:
+            raise MemoryError()
+        if nbytes >= min_mmap_bytes:
+            raw = rposix.mmap_private_anon(nbytes)
+            if raw:
+                return rffi.cast(ptr_type, raw), nbytes
+            if max_fallback_bytes > 0 and nbytes > max_fallback_bytes:
+                raise MemoryError()
+        return alloc_fn(count), 0
+
+    def free_mmap(arr, mmap_bytes):
+        if not arr:
+            return
+        if mmap_bytes > 0:
+            rposix.munmap_raw(rffi.cast(rffi.VOIDP, arr), mmap_bytes)
+        else:
+            free_fn(arr)
+
+    @dont_inline
+    def grow_mmap(arr, old_count, old_mmap_bytes, new_count, min_mmap_bytes=262144):
+        if new_count <= old_count:
+            return arr, old_mmap_bytes
+        try:
+            new_nbytes = ovfcheck(new_count * elem_size)
+        except OverflowError:
+            raise MemoryError()
+        if old_mmap_bytes > 0 or new_nbytes >= min_mmap_bytes:
+            new_arr, new_mmap = alloc_mmap(new_count, min_mmap_bytes)
+            if old_count > 0:
+                if we_are_translated() or (old_mmap_bytes > 0 and new_mmap > 0):
+                    rffi.c_memcpy(
+                        rffi.cast(rffi.VOIDP, new_arr),
+                        rffi.cast(rffi.CONST_VOIDP, arr),
+                        old_count * elem_size,
+                    )
+                else:
+                    i = 0
+                    while i < old_count:
+                        new_arr[i] = arr[i]
+                        i += 1
+            free_mmap(arr, old_mmap_bytes)
+            return new_arr, new_mmap
+        return grow_fn(arr, old_count, new_count), 0
+
+    alloc_mmap.__name__ = "alloc_" + suffix + "_mmap"
+    free_mmap.__name__ = "free_" + suffix + "_mmap"
+    grow_mmap.__name__ = "grow_" + suffix + "_mmap"
+    return alloc_mmap, free_mmap, grow_mmap
+
+
 @dont_inline
 def grow_raw_buf(buf, used, cap):
     """Allocate a new raw ``CCHARP`` buffer of ``cap`` bytes, copy ``used``
@@ -670,4 +734,10 @@ alloc_words, free_words, zero_words, grow_words = make_raw_array_ops(
 )
 alloc_u8, free_u8, zero_u8, grow_u8 = make_raw_array_ops(
     U8_ARRAY, rffi.UCHAR, rffi.cast(rffi.UCHAR, 0), "u8",
+)
+alloc_u32_mmap, free_u32_mmap, grow_u32_mmap = make_mmap_array_ops(
+    U32_ARRAY, rffi.UINT, alloc_u32, free_u32, grow_u32, "u32",
+)
+alloc_u8_mmap, free_u8_mmap, grow_u8_mmap = make_mmap_array_ops(
+    U8_ARRAY, rffi.UCHAR, alloc_u8, free_u8, grow_u8, "u8",
 )

@@ -68,11 +68,14 @@ from rpylean._rlib.rraw import (
     U32_ARRAY as _U32_ARRAY,
     U8_ARRAY as _U8_ARRAY,
     alloc_u32 as _alloc_u32,
+    alloc_u32_mmap as _alloc_u32_mmap,
     alloc_u32_uninit as _alloc_u32_uninit,
     alloc_u8 as _alloc_u8,
     free_u32 as _free_u32,
+    free_u32_mmap as _free_u32_mmap,
     free_u8 as _free_u8,
     grow_u32 as _grow_u32,
+    grow_u32_mmap as _grow_u32_mmap,
     grow_u32_uninit as _grow_u32_uninit,
     grow_u8 as _grow_u8,
     propagate_dag_run as _propagate_dag_run,
@@ -89,8 +92,9 @@ from rpylean._rlib.rrawmap import (
 
 
 _U32_PTR = lltype.Ptr(_U32_ARRAY)
-_MMAP_MIN_CAP = 65536
-_DAG_PAGE_ALIGN_NODES = 4096  # 4096 * 12 = 49152 bytes = 3 * 16 KiB = 12 * 4 KiB
+_MMAP_MIN_BYTES = 65536 * 3 * rffi.sizeof(rffi.UINT)
+# 16384 * 12 = 196608 bytes: page-aligned on 4 KiB, 16 KiB, and 64 KiB kernels.
+_DAG_PAGE_ALIGN_NODES = 16384
 _IE_CACHE_SIZE = 4096
 _IE_CACHE_MASK = _IE_CACHE_SIZE - 1
 DAG_COMPACT_MIN_NODES = 32 * 1024 * 1024
@@ -167,6 +171,7 @@ class FlatDAG(object):
     ]
 
     def _init_fields(self, nodes, cap, mmap_bytes, names, levels):
+        self._freed = True
         self.nodes = nodes
         self.cap = cap
         self._mmap_bytes = mmap_bytes
@@ -174,14 +179,14 @@ class FlatDAG(object):
         self.levels = levels
         self.lits = []
         self.fvars = None
-        self.let_cap = 256
-        self.let_pairs = _alloc_u32_uninit(self.let_cap << 1)
+        self.let_cap = 0
+        self.let_pairs = lltype.nullptr(_U32_ARRAY)
         self.let_len = 0
-        self.proj_cap = 256
-        self.proj_pairs = _alloc_u32_uninit(self.proj_cap << 1)
+        self.proj_cap = 0
+        self.proj_pairs = lltype.nullptr(_U32_ARRAY)
         self.proj_len = 0
-        self.level_ids_cap = 1024
-        self.level_ids = _alloc_u32_uninit(self.level_ids_cap)
+        self.level_ids_cap = 0
+        self.level_ids = lltype.nullptr(_U32_ARRAY)
         self.level_ids_len = 0
         self.binder_names = lltype.nullptr(_U32_ARRAY)
         self._mat_cache = {}
@@ -190,7 +195,6 @@ class FlatDAG(object):
         self._intern_expr_map = None
         self._intern_binder_fvar_ids = None
         self._intern_mark_binder_nid = -1
-        self._freed = False
         self.prop_hi = 0
         self.preparsed = False
         self._prop_lp = lltype.nullptr(_U8_ARRAY)
@@ -213,17 +217,25 @@ class FlatDAG(object):
         self._promote_stack = None
         self._intern_next = 1
         self._intern_mode = False
+        try:
+            self.let_pairs = _alloc_u32_uninit(256 << 1)
+            self.let_cap = 256
+            self.proj_pairs = _alloc_u32_uninit(256 << 1)
+            self.proj_cap = 256
+            self.level_ids = _alloc_u32_uninit(1024)
+            self.level_ids_cap = 1024
+            self._freed = False
+        except BaseException:
+            self._freed = False
+            self.free()
+            raise
 
-    def __init__(self, initial_cap, names, levels):
+    def __init__(self, initial_cap, names, levels, max_fallback_bytes=0):
+        self._freed = True
         cap = initial_cap if initial_cap >= 16 else 16
-        nbytes = cap * 3 * rffi.sizeof(rffi.UINT)
-        raw = rposix.mmap_private_anon(nbytes) if cap >= _MMAP_MIN_CAP else lltype.nullptr(rffi.VOIDP.TO)
-        if raw:
-            nodes = rffi.cast(_U32_PTR, raw)
-            mmap_bytes = nbytes
-        else:
-            nodes = _alloc_u32(cap * 3)
-            mmap_bytes = 0
+        nodes, mmap_bytes = _alloc_u32_mmap(
+            cap * 3, _MMAP_MIN_BYTES, max_fallback_bytes,
+        )
         self._init_fields(nodes, cap, mmap_bytes, names, levels)
 
     @staticmethod
@@ -337,11 +349,8 @@ class FlatDAG(object):
         self._free_compacting_tables()
         self.compacting = False
         if self.nodes:
-            if self._mmap_bytes > 0:
-                rposix.munmap_raw(rffi.cast(rffi.VOIDP, self.nodes), self._mmap_bytes)
-                self._mmap_bytes = 0
-            else:
-                _free_u32(self.nodes)
+            _free_u32_mmap(self.nodes, self._mmap_bytes)
+            self._mmap_bytes = 0
             self.nodes = lltype.nullptr(_U32_ARRAY)
         if self.let_pairs:
             _free_u32(self.let_pairs)
@@ -677,9 +686,9 @@ class FlatDAG(object):
         tail_bytes = self._mmap_bytes - live_bytes
         if tail_bytes > 0 and self.nodes:
             tail_ptr = rffi.ptradd(self.nodes, self.scratch_base * 3)
-            rposix.munmap_raw(rffi.cast(rffi.VOIDP, tail_ptr), tail_bytes)
-            self._mmap_bytes = live_bytes
-            self.cap = self.scratch_base
+            if rposix.munmap_raw(rffi.cast(rffi.VOIDP, tail_ptr), tail_bytes) == 0:
+                self._mmap_bytes = live_bytes
+                self.cap = self.scratch_base
 
     @dont_inline
     def _materialize_name_slow(self, nidx):
@@ -707,6 +716,8 @@ class FlatDAG(object):
 
     @dont_inline
     def grow_nodes(self, needed):
+        if needed >= (1 << 31):
+            raise MemoryError()
         old_cap = self.cap
         new_cap = old_cap if old_cap >= 16 else 16
         while new_cap < needed:
@@ -714,21 +725,35 @@ class FlatDAG(object):
                 new_cap += new_cap >> 1
             else:
                 new_cap <<= 1
-        if self._mmap_bytes > 0:
-            new_nodes = _alloc_u32(new_cap * 3)
-            rffi.c_memcpy(
-                rffi.cast(rffi.VOIDP, new_nodes),
-                rffi.cast(rffi.CONST_VOIDP, self.nodes),
-                old_cap * 3 * rffi.sizeof(rffi.UINT),
-            )
-            rposix.munmap_raw(rffi.cast(rffi.VOIDP, self.nodes), self._mmap_bytes)
-            self._mmap_bytes = 0
-            self.nodes = new_nodes
-        else:
-            self.nodes = _grow_u32(self.nodes, old_cap * 3, new_cap * 3)
+            if new_cap >= (1 << 31) or new_cap < 0:
+                new_cap = (1 << 31) - 1
+                break
+        self.nodes, self._mmap_bytes = _grow_u32_mmap(
+            self.nodes, old_cap * 3, self._mmap_bytes, new_cap * 3,
+            _MMAP_MIN_BYTES,
+        )
         if self.binder_names:
             self.binder_names = _grow_u32(self.binder_names, old_cap, new_cap)
         self.cap = new_cap
+
+    @dont_inline
+    def trim_mmap_tail(self, used_nodes):
+        """Unmap untouched virtual tail pages beyond ``used_nodes``."""
+        if self._mmap_bytes <= 0 or not self.nodes or self.compacting:
+            return
+        align = _DAG_PAGE_ALIGN_NODES
+        aligned = ((used_nodes + align - 1) // align) * align
+        if aligned < align:
+            aligned = align
+        if aligned >= self.cap:
+            return
+        keep_bytes = aligned * 3 * rffi.sizeof(rffi.UINT)
+        tail_bytes = self._mmap_bytes - keep_bytes
+        if tail_bytes > 0:
+            tail_ptr = rffi.ptradd(self.nodes, aligned * 3)
+            if rposix.munmap_raw(rffi.cast(rffi.VOIDP, tail_ptr), tail_bytes) == 0:
+                self._mmap_bytes = keep_bytes
+                self.cap = aligned
 
     @dont_inline
     def _sync_prop_level_lp(self, levels, llen):
@@ -952,9 +977,7 @@ class FlatDAG(object):
     @always_inline
     def set_bvar(self, eidx, bvar_id, sbit=DAG_SHARED_BIT):
         self.ensure(eidx)
-        lbr = bvar_id + 1
-        if lbr > DAG_LBR_MAX:
-            lbr = DAG_LBR_MAX
+        lbr = DAG_LBR_MAX if bvar_id >= DAG_LBR_MAX else bvar_id + 1
         base = eidx * 3
         nodes = self.nodes
         nodes[base] = _u32(DAG_BVAR | sbit | (lbr << DAG_LBR_SHIFT))

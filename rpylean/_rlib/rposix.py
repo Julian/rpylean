@@ -378,12 +378,16 @@ def release_anon_pages(ptr, size):
 
 @specialize.argtype(0)
 def munmap_raw(ptr, size):
-    """Unmap a region previously returned by ``mmap_shared_anon``."""
+    """Unmap a region previously returned by ``mmap_*_anon``.
+
+    Returns ``0`` on success, ``-1`` on error.
+    """
     if not HAVE_MMAP_SHARED or size <= 0:
-        return
+        return 0
     vptr = rffi.cast(rffi.VOIDP, ptr)
     if vptr:
-        _c_munmap(vptr, size)
+        return rffi.cast(lltype.Signed, _c_munmap(vptr, size))
+    return 0
 
 
 def waitpid(pid, options=0):

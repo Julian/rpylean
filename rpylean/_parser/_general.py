@@ -372,6 +372,8 @@ def _parse_expr_to_dag(cursor, builder, disc, eidx, disc_first):
             key = cursor.read_key()
             if key == "idx":
                 idx = cursor.read_uint()
+                if idx >= (1 << 31):
+                    raise MalformedLine("projection field index out of range: %d" % idx)
             elif key == "struct":
                 struct_eidx = cursor.read_int()
             elif key == "typeName":

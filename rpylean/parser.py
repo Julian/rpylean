@@ -11,6 +11,8 @@ Implementation is split across `rpylean._parser`:
   - `_parser._prescan`:  refcount prescanner
   - `_parser._refcount`: unmanaged refcount & parallel DAG target tables
   - `_parser._parallel`: parallel ``fork()``/``MAP_SHARED`` prescan & DAG preparse
+  - `_parser._ltar`:     streaming `.ltar` / `LGZ` binary decoder
+  - `_parser._topo`:     topological indexer and cycle validator
 """
 
 from __future__ import print_function
@@ -18,7 +20,8 @@ from __future__ import print_function
 from StringIO import StringIO
 from textwrap import dedent
 
-from rpython.rlib.objectmodel import newlist_hint, not_rpython
+from rpython.rlib import rgc
+from rpython.rlib.objectmodel import newlist_hint, not_rpython, we_are_translated
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
@@ -28,6 +31,10 @@ from rpylean._parser._general import (  # noqa: F401
     EXPORT_VERSION,
     parse_cursor_general,
     validate_export_metadata,
+)
+from rpylean._parser._ltar import (  # noqa: F401
+    is_ltar_file,
+    load_ltar_path,
 )
 from rpylean._parser._parallel import (  # noqa: F401
     prescan_refcounts,
@@ -49,10 +56,15 @@ from rpylean._parser._swar import (  # noqa: F401
     _read_uint,
     _skip_uint,
 )
+from rpylean._parser._topo import order_declarations
 from rpylean._rlib.rjson import Cursor
 from rpylean._rlib.rraw import load_u8 as _load_u8, slice_buf as _slice_buf
 from rpylean.environment import DeclarationHook, Environment  # noqa: F401
-from rpylean.exceptions import ExportVersionError, UnknownQuotient  # noqa: F401
+from rpylean.exceptions import (  # noqa: F401
+    ExportVersionError,
+    ReflexiveKError,
+    UnknownQuotient,
+)
 
 
 # ---- EnvironmentBuilder & public entry points ----------------------------
@@ -388,23 +400,7 @@ class EnvironmentBuilder(object):
         _register_at(self.levels, uidx, level, objects.LEVEL_ZERO)
 
     def register_quotient(self, name, type, levels, kind, type_id=-1):
-        # Allowed: Quot, Quot.mk, Quot.ind, Quot.lift (all `Name.str` chains
-        # rooted at the anonymous name).
-        if not isinstance(name, objects.StrName):
-            raise UnknownQuotient(name, type)
-        parent = name.parent
-        if parent.is_anonymous():
-            if name.suffix != "Quot":
-                raise UnknownQuotient(name, type)
-        elif (
-            isinstance(parent, objects.StrName)
-            and parent.parent.is_anonymous()
-            and parent.suffix == "Quot"
-            and name.suffix in ("mk", "ind", "lift")
-        ):
-            pass
-        else:
-            raise UnknownQuotient(name, type)
+        _validate_quotient_name(name, type)
         self.register_declaration(
             name.quotient(type=type, kind=kind, levels=levels, type_id=type_id),
         )
@@ -426,6 +422,109 @@ class EnvironmentBuilder(object):
         Finish building, returning the live environment.
         """
         return self.env
+
+
+def _validate_quotient_name(name, type):
+    # Allowed: Quot, Quot.mk, Quot.ind, Quot.lift (all `Name.str` chains
+    # rooted at the anonymous name).
+    if not isinstance(name, objects.StrName):
+        raise UnknownQuotient(name, type)
+    parent = name.parent
+    if parent.is_anonymous():
+        if name.suffix != "Quot":
+            raise UnknownQuotient(name, type)
+    elif (
+        isinstance(parent, objects.StrName)
+        and parent.parent.is_anonymous()
+        and parent.suffix == "Quot"
+        and name.suffix in ("mk", "ind", "lift")
+    ):
+        pass
+    else:
+        raise UnknownQuotient(name, type)
+
+
+def _link_ltar_inductives(ordered, env):
+    """Populate `Inductive.constructors` and `Inductive.recursors` for
+    inductive blocks loaded from `.ltar` and reject reflexive inductives
+    whose recursor claims K-like reduction."""
+    env_decls = env.declarations
+    for decl in ordered:
+        kind = decl.kind
+        if isinstance(kind, objects.Inductive):
+            if not kind.constructors and kind.ctor_names:
+                ctors = []
+                for cname in kind.ctor_names:
+                    cd = env_decls.get(cname, None)
+                    if cd is not None:
+                        ctors.append(cd)
+                kind.constructors = ctors
+        elif isinstance(kind, objects.Recursor):
+            for ind_name in kind.all:
+                ind_decl = env_decls.get(ind_name, None)
+                if ind_decl is not None:
+                    ind_kind = ind_decl.kind
+                    if isinstance(ind_kind, objects.Inductive):
+                        if ind_kind.is_reflexive and kind.k:
+                            raise ReflexiveKError(ind_decl.name, decl.name)
+                        ind_kind.recursors.append(decl)
+
+
+def consume_ltar(
+    path, env, hook=None, keep_binder_names=False, dict_path=None,
+):
+    """Stream-decode an `.ltar` archive into ``env`` in dependency order.
+
+    Transfers ownership of the decoded `FlatDAG` to ``env``, checks
+    acyclicity and declaration invariants, registers all declarations in
+    topological order, and invokes ``hook.on_declaration`` on each when
+    ``hook`` is given.
+    """
+    res = load_ltar_path(
+        path, keep_binder_names=keep_binder_names, dict_path=dict_path,
+    )
+    dag = res.dag
+    raw_decls = res.declarations
+    num_nodes = res.num_nodes
+    res = None
+    env.release_dag()
+    env.set_dag(dag)
+    ordered, groups = order_declarations(raw_decls, dag, num_nodes)
+    raw_decls = None
+    n = len(ordered)
+    i = 0
+    while i < n:
+        decl = ordered[i]
+        if isinstance(decl.kind, objects.Quotient):
+            _validate_quotient_name(decl.name, decl.type)
+        env.register_declaration(decl, group=groups[i], ordered=True)
+        i += 1
+    groups = None
+    _link_ltar_inductives(ordered, env)
+    # Reclaim temporary decode/toposort garbage before a large parallel fork.
+    if we_are_translated() and n >= 16384:
+        rgc.collect()
+    if hook is not None:
+        for decl in ordered:
+            if hook.on_declaration(decl):
+                break
+    return env
+
+
+def from_ltar(path, keep_binder_names=True, dict_path=None):
+    """
+    Load an environment from a compressed Lean `.ltar` archive.
+    """
+    env = Environment(declarations=objects.name_dict())
+    try:
+        return consume_ltar(
+            path, env, hook=None,
+            keep_binder_names=keep_binder_names,
+            dict_path=dict_path,
+        )
+    except:
+        env.close()
+        raise
 
 
 def from_export(export, materialize_decls=True):

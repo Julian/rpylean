@@ -346,20 +346,20 @@ class _PrescanResources(object):
 
 def _check_one_file(path, stdin, stderr, run, abort_at):
     """
-    Stream-check a single export file, returning the number of new failures.
+    Stream-check a single export file (NDJSON or `.ltar`), returning the
+    number of new failures.
 
     ``abort_at`` is the failure count at which to stop (0 means unlimited).
     """
-    file = _open_export(path, stdin)
+    is_ltar = path != "-" and parser.is_ltar_file(path)
+    file = None if is_ltar else _open_export(path, stdin)
     res = _PrescanResources()
     try:
-        # A reference-counting pre-pass over a seekable stream lets the real
-        # pass free each expr-pool slot the moment its last parse-time
-        # reference is consumed, so proof terms of already-checked theorems
-        # don't pin the heap. Non-seekable streams (stdin, pipes, FIFOs,
-        # `/dev/fd/N`) keep the single-pass path without reopening `path`.
+        # For seekable NDJSON files, a reference-counting pre-pass lets the
+        # real pass reclaim proof terms; non-seekable streams (stdin, pipes,
+        # FIFOs) keep the single-pass path without reopening `path`.
         keep_binder_names = Printer.needs_expr_ast(run.print_mode)
-        if path != "-":
+        if not is_ltar and path != "-":
             try:
                 prescan_jobs = 1 if (run.trace or run.stats) else run.jobs
                 if prescan_jobs > 1 and not keep_binder_names and run.max_memory == 0:
@@ -372,34 +372,46 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
                 _raise_read_error(path, err)
 
         env, runner, tracer = run.start(abort_at)
-        builder = EnvironmentBuilder(
-            env=env, keep_binder_names=keep_binder_names,
-            materialize_decls=False,
-        )
-        if res.preparse is None and res.refcount is not None:
-            builder.set_refcount(
-                res.refcount,
-                compact_proofs=not keep_binder_names,
-                parallel_compact=(not runner.checks_immediately()),
-                keep_binder_names=keep_binder_names,
+        builder = None
+        if not is_ltar:
+            builder = EnvironmentBuilder(
+                env=env, keep_binder_names=keep_binder_names,
+                materialize_decls=False,
             )
+            if res.preparse is None and res.refcount is not None:
+                builder.set_refcount(
+                    res.refcount,
+                    compact_proofs=not keep_binder_names,
+                    parallel_compact=(not runner.checks_immediately()),
+                    keep_binder_names=keep_binder_names,
+                )
         bytes_at_start = rgcstats.bytes_allocated()
         try:
             try:
-                parser.validate_export_metadata(file)
-                if res.preparse is not None:
+                if is_ltar:
                     if abort_at == 0:
                         runner.set_preparsed_batching()
-                    builder.consume_preparsed_dag(res.preparse, hook=runner)
-                    res.release_preparse()
-                    builder.release_pools()
-                    res.release_refcount()
+                    parser.consume_ltar(
+                        path, env, hook=runner,
+                        keep_binder_names=keep_binder_names,
+                    )
                     runner.finish()
                 else:
-                    builder.consume(file, hook=runner)
-                    runner.finish()
-                    builder.release_pools()
-                    res.release_refcount()
+                    assert file is not None and builder is not None
+                    parser.validate_export_metadata(file)
+                    if res.preparse is not None:
+                        if abort_at == 0:
+                            runner.set_preparsed_batching()
+                        builder.consume_preparsed_dag(res.preparse, hook=runner)
+                        res.release_preparse()
+                        builder.release_pools()
+                        res.release_refcount()
+                        runner.finish()
+                    else:
+                        builder.consume(file, hook=runner)
+                        runner.finish()
+                        builder.release_pools()
+                        res.release_refcount()
             except ExportError as err:
                 if runner.finish():
                     return runner.failures
@@ -414,14 +426,15 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
                 raise
         finally:
             runner.abort()
-            builder.release_pools()
+            if builder is not None:
+                builder.release_pools()
             res.close()
             env.close()
             run.summarize(runner, tracer, bytes_at_start)
         return runner.failures
     finally:
         res.close()
-        if path != "-":
+        if file is not None and path != "-":
             file.close()
 
 
@@ -450,27 +463,30 @@ def dump(self, args, stdin, stdout, stderr):
     except ExportError as err:
         _write_export_error(stderrw, err)
         return 1
-    names = (
-        [Name.from_str(each) for each in args.varargs]
-        if args.varargs else None
-    )
-    if names is not None:
-        missing = False
-        for each in names:
-            if each not in env.declarations:
-                stderrw.write_plain(
-                    "%s does not exist in the environment.\n" % each.str(),
-                )
-                missing = True
-        if missing:
-            return 1
-    if args.options["export"]:
-        env.export(stdout, names)
+    try:
+        names = (
+            [Name.from_str(each) for each in args.varargs]
+            if args.varargs else None
+        )
+        if names is not None:
+            missing = False
+            for each in names:
+                if each not in env.declarations:
+                    stderrw.write_plain(
+                        "%s does not exist in the environment.\n" % each.str(),
+                    )
+                    missing = True
+            if missing:
+                return 1
+        if args.options["export"]:
+            env.export(stdout, names)
+            return 0
+        declarations = env.only(names) if names is not None else env.all()
+        for each in declarations:
+            stdoutw.writeline(decl_tokens(each, env.declarations, dag=env.dag))
         return 0
-    declarations = env.only(names) if names is not None else env.all()
-    for each in declarations:
-        stdoutw.writeline(decl_tokens(each, env.declarations, dag=env.dag))
-    return 0
+    finally:
+        env.close()
 
 
 #: The options shared by ``repl`` and ``ffi repl``.
@@ -518,7 +534,10 @@ def repl(self, args, stdin, stdout, stderr):
     except ExportError as err:
         _write_export_error(writer_from_arg(args.options["color"], stderr), err)
         return 1
-    return _run_repl(environment, args, stdin, stdout, stderr)
+    try:
+        return _run_repl(environment, args, stdin, stdout, stderr)
+    finally:
+        environment.close()
 
 
 ffi = cli.subcli(
@@ -833,6 +852,11 @@ def _open_export(path, stdin):
 
 
 def environment_from(path, stdin):
+    if path != "-" and parser.is_ltar_file(path):
+        try:
+            return parser.from_ltar(path, keep_binder_names=True)
+        except OSError as err:
+            _raise_read_error(path, err)
     file = _open_export(path, stdin)
     try:
         try:
