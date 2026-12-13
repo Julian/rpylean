@@ -3,7 +3,6 @@ General whitespace/key-order-agnostic NDJSON expression reference-count
 pre-scanner (fallback when SWAR compact matching misses).
 """
 
-from rpylean._parser._swar import _prescan_chunk_fast
 from rpylean._rlib.rjson import JSONError
 from rpylean.exceptions import MalformedLine
 
@@ -215,16 +214,6 @@ def _prescan_inductive(cursor, counts):
             cursor.expect('}')
             return
         cursor.expect(',')
-
-
-def _prescan_line(cursor, counts):
-    start = cursor.pos
-    res = _prescan_chunk_fast(cursor.line, start, cursor.length, counts)
-    if res >= 0:
-        cursor.pos = res
-        return
-    cursor.pos = start
-    _prescan_line_general(cursor, counts)
 
 
 def _prescan_line_general(cursor, counts):

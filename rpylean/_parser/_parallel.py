@@ -17,7 +17,6 @@ from rpylean._parser._refcount import (
     RefCountTable,
     _MAX_CAP,
     _PrescanOverflow,
-    _RC_U8_ARRAY,
 )
 from rpylean._parser._stream import _prescan_stream
 from rpylean._parser._swar import (
@@ -30,15 +29,17 @@ from rpylean._parser._swar import (
 from rpylean._rlib import rposix
 from rpylean._rlib.rjson import Cursor
 from rpylean._rlib.rraw import (
-    IS_64BIT as _IS_64BIT,
+    U8_ARRAY as _U8_ARRAY,
     U32_ARRAY as _U32_ARRAY,
     grow_raw_buf as _grow_raw_buf,
     load_u8 as _load_u8,
     move_raw_buf as _move_raw_buf,
     pack_u32_le as _pack_u32,
+    pack_u64_le as _pack_u64,
     sat_add_u8 as _sat_add_u8,
     slice_buf as _slice_buf,
     unpack_u32_le as _unpack_u32,
+    unpack_u64_le as _unpack_u64,
 )
 from rpylean.exceptions import ExportError, MalformedLine
 
@@ -46,7 +47,12 @@ from rpylean.exceptions import ExportError, MalformedLine
 _HAVE_FORK = hasattr(os, "fork")
 _MIN_PARALLEL_PRESCAN_BYTES = 16 * 1024 * 1024
 _MAX_PRESCAN_WORKERS = 4
-_RC_U8_PTR = lltype.Ptr(_RC_U8_ARRAY)
+# Above 8 GiB (or when `--max-memory-per-decl` is set), fall back to parallel
+# refcount prescan + two-slab compacting FlatDAG so proof pages are reclaimed
+# between waves instead of holding the entire file's proof nodes in MAP_SHARED.
+_MAX_PREPARSE_DAG_BYTES = 8 * 1024 * 1024 * 1024
+_U8_PTR = lltype.Ptr(_U8_ARRAY)
+_U32_PTR = lltype.Ptr(_U32_ARRAY)
 _PRESCAN_STATUS_OK = 0
 _PRESCAN_STATUS_EXPORT_ERR = 1
 _PRESCAN_STATUS_FALLBACK = 2
@@ -65,19 +71,6 @@ def _merge_child_refcounts(counts, child_bufs, child_lens):
         clen = child_lens[i]
         if clen > 0:
             _sat_add_u8(dst, child_bufs[i], clen)
-
-
-def _pack_u64(v):
-    lo = intmask(v & 0xFFFFFFFF)
-    hi = intmask((v >> 32) & 0xFFFFFFFF) if _IS_64BIT else 0
-    return _pack_u32(lo) + _pack_u32(hi)
-
-
-def _unpack_u64(buf, pos):
-    lo = _unpack_u32(buf, pos)
-    if _IS_64BIT:
-        return lo | (_unpack_u32(buf, pos + 4) << 32)
-    return lo
 
 
 def _make_prescan_fd_range(is_dag):
@@ -208,237 +201,6 @@ def _find_line_splits(fd, body_start, total_end, nchunks):
     return starts, ends
 
 
-def _prescan_parallel(fd, body_start, total_end, size_hint, jobs):
-    """Parallel refcount prescan over seekable ``fd`` using ``pread`` and
-    per-worker ``MAP_SHARED`` byte tables merged via saturating byte add.
-
-    Partitions the file into ``nworkers`` contiguous newline-aligned slices.
-    Children scan the earlier slices (touching only the low prefix of the
-    expression index range) while the parent scans the final slice directly
-    into its own ``RefCountTable``, minimizing shared-buffer page faults and
-    merge work.
-
-    Returns a ``RefCountTable`` on success, raises ``MalformedLine`` if any
-    slice encounters an ``ExportError``, or returns ``None`` if parallel setup
-    fails / overflows ``size_hint`` (caller falls back to serial prescan).
-    """
-    nworkers = jobs if jobs < _MAX_PRESCAN_WORKERS else _MAX_PRESCAN_WORKERS
-    if nworkers <= 1 or body_start >= total_end:
-        return None
-    starts, ends = _find_line_splits(fd, body_start, total_end, nworkers)
-    nslices = len(starts)
-    if nslices <= 1:
-        return None
-    nchildren = nslices - 1
-    cap = size_hint if size_hint >= 64 else 64
-
-    child_bufs = []
-    pids = []
-    res_rfds = []
-    counts = None
-    try:
-        for _ in range(nchildren):
-            raw_ptr = rposix.mmap_shared_anon(cap)
-            if not raw_ptr:
-                return None
-            child_bufs.append(rffi.cast(_RC_U8_PTR, raw_ptr))
-
-        forked = 0
-        for w in range(nchildren):
-            try:
-                res_r, res_w = os.pipe()
-            except OSError:
-                break
-            try:
-                pid = os.fork()
-            except OSError:
-                rposix.close_quiet(res_r)
-                rposix.close_quiet(res_w)
-                break
-            if pid == 0:
-                status = _PRESCAN_STATUS_FALLBACK
-                rc_len = 0
-                try:
-                    rposix.close_quiet(res_r)
-                    for rfd in res_rfds:
-                        rposix.close_quiet(rfd)
-                    local_rc = RefCountTable.from_fixed_buffer(
-                        child_bufs[w], cap,
-                    )
-                    cursor = Cursor("")
-                    _prescan_fd_range(
-                        fd, starts[w], ends[w], local_rc, cursor,
-                    )
-                    rc_len = local_rc.length
-                    status = _PRESCAN_STATUS_OK
-                except ExportError:
-                    status = _PRESCAN_STATUS_EXPORT_ERR
-                except _PrescanOverflow:
-                    status = _PRESCAN_STATUS_FALLBACK
-                except Exception:
-                    status = _PRESCAN_STATUS_FALLBACK
-                finally:
-                    try:
-                        rposix.write_all(
-                            res_w, _pack_u32(status) + _pack_u64(rc_len),
-                        )
-                    except OSError:
-                        pass
-                    rposix.close_quiet(res_w)
-                    os._exit(0)
-            else:
-                rposix.close_quiet(res_w)
-                pids.append(pid)
-                res_rfds.append(res_r)
-                forked += 1
-
-        counts = RefCountTable(cap)
-        parent_status = _PRESCAN_STATUS_OK
-        cursor = Cursor("")
-        try:
-            # Parent scans the final slice (and any slices whose fork failed).
-            sidx = forked
-            while sidx < nslices:
-                _prescan_fd_range(
-                    fd, starts[sidx], ends[sidx], counts, cursor,
-                )
-                sidx += 1
-        except ExportError:
-            parent_status = _PRESCAN_STATUS_EXPORT_ERR
-        except OSError:
-            parent_status = _PRESCAN_STATUS_FALLBACK
-
-        child_lens = []
-        any_export_err = parent_status == _PRESCAN_STATUS_EXPORT_ERR
-        any_fallback = parent_status == _PRESCAN_STATUS_FALLBACK
-        for i in range(len(pids)):
-            rfd = res_rfds[i]
-            res_rfds[i] = -1
-            data = None
-            try:
-                data = rposix.read_exact(rfd, 12)
-            except OSError:
-                any_fallback = True
-            finally:
-                rposix.close_quiet(rfd)
-            _, wstatus = rposix.waitpid(pids[i])
-            pids[i] = -1
-            if not (os.WIFEXITED(wstatus) and os.WEXITSTATUS(wstatus) == 0):
-                any_fallback = True
-                child_lens.append(0)
-                continue
-            if data is None:
-                any_fallback = True
-                child_lens.append(0)
-                continue
-            st = _unpack_u32(data, 0)
-            clen = _unpack_u64(data, 4)
-            if st == _PRESCAN_STATUS_EXPORT_ERR:
-                any_export_err = True
-                child_lens.append(0)
-            elif st != _PRESCAN_STATUS_OK or clen < 0 or clen > cap:
-                any_fallback = True
-                child_lens.append(0)
-            else:
-                child_lens.append(clen)
-
-        if any_export_err:
-            counts.free()
-            counts = None
-            raise MalformedLine("prescan error")
-        if any_fallback:
-            counts.free()
-            counts = None
-            return None
-
-        _merge_child_refcounts(counts, child_bufs, child_lens)
-        result = counts
-        counts = None
-        return result
-    finally:
-        rposix.reap_children(pids, res_rfds)
-        for ptr in child_bufs:
-            rposix.munmap_raw(rffi.cast(rffi.VOIDP, ptr), cap)
-        if counts is not None:
-            counts.free()
-
-
-def prescan_refcounts(stream, size_hint=65536):
-    """Scan an export stream (positioned after its metadata line) at raw-byte
-    level and return a ``RefCountTable`` of parse-time expression reference
-    counts."""
-    counts = RefCountTable(size_hint)
-    try:
-        _prescan_stream(stream, counts)
-        return counts
-    except:
-        counts.free()
-        raise
-
-
-def try_prescan_refcounts(
-    stream, jobs=1, min_parallel_bytes=_MIN_PARALLEL_PRESCAN_BYTES,
-):
-    """
-    Scan seekable ``stream`` once at raw-byte level to tally, per expression
-    index, how many times the real parse will reference it, then rewind
-    ``stream`` back to its starting offset.
-
-    When ``jobs > 1`` on a POSIX ``DiskFile`` at least ``min_parallel_bytes``
-    long, partitions the file at newline boundaries and scans slices in
-    parallel via ``pread`` and ``MAP_SHARED`` tables before merging with
-    saturating byte addition.
-
-    Returns the ``RefCountTable``, or ``None`` if the stream is not seekable
-    (e.g. a pipe, FIFO, or ``/dev/fd/N``) or if the metadata line or any
-    record is malformed (the real pass will report the error).
-    """
-    try:
-        start_pos = stream.tell()
-        stream.seek(0, 2)
-        total_end = stream.tell()
-        file_size = total_end - start_pos
-        stream.seek(start_pos, 0)
-    except OSError:
-        return None
-    est = intmask(file_size // 50) + 1024
-    size_hint = est if est > 4096 else 4096
-    counts = None
-    try:
-        validate_export_metadata(stream)
-        body_start = stream.tell()
-        if (jobs > 1
-                and _HAVE_FORK
-                and rposix.HAVE_MMAP_SHARED
-                and file_size >= min_parallel_bytes
-                and isinstance(stream, streamio.DiskFile)
-                and stream.signal_checker is None):
-            counts = _prescan_parallel(
-                stream.fd, body_start, total_end, size_hint, jobs,
-            )
-            if counts is None:
-                stream.seek(body_start, 0)
-        if counts is None:
-            counts = prescan_refcounts(stream, size_hint)
-    except ExportError:
-        if counts is not None:
-            counts.free()
-        # Any malformed line makes the scan's counts unusable; fall
-        # back to the unpruned path and let the real parse surface the
-        # error (it is the authority on both checking and reporting).
-        counts = None
-    try:
-        stream.seek(start_pos, 0)
-    except:
-        if counts is not None:
-            counts.free()
-        raise
-    return counts
-
-
-_U32_PTR = lltype.Ptr(_U32_ARRAY)
-
-
 class ParallelDagPreparse(object):
     """Result of parallel `.ndjson` pre-parsing into a `MAP_SHARED`
     `FlatDAG.nodes` array plus per-slice remainder byte buffers."""
@@ -525,239 +287,409 @@ class ParallelDagPreparse(object):
             self.refcount = None
 
 
-def _prescan_dag_parallel(fd, body_start, total_end, size_hint, dag_cap, jobs):
-    """Fused parallel refcount prescan + `MAP_SHARED` `FlatDAG.nodes`
-    population over seekable ``fd``. Returns `ParallelDagPreparse` or `None`
-    on fallback."""
-    nworkers = jobs if jobs < _MAX_PRESCAN_WORKERS else _MAX_PRESCAN_WORKERS
-    if nworkers <= 1 or body_start >= total_end:
-        return None
-    starts, ends = _find_line_splits(fd, body_start, total_end, nworkers)
-    nslices = len(starts)
-    if nslices <= 1:
-        return None
-    nchildren = nslices - 1
-    cap = size_hint if size_hint >= 64 else 64
-    nodes_mmap_bytes = dag_cap * 3 * rffi.sizeof(rffi.UINT)
-    nodes_raw = rposix.mmap_shared_anon(nodes_mmap_bytes)
-    if not nodes_raw:
-        return None
-    nodes_ptr = rffi.cast(_U32_PTR, nodes_raw)
+def _make_prescan_parallel(is_dag):
+    """Import-time factory generating the monomorphic parallel worker-pool
+    drivers: ``_prescan_parallel`` (returns ``RefCountTable | None``) and
+    ``_prescan_dag_parallel`` (returns ``ParallelDagPreparse | None``).
 
-    total_bytes = total_end - body_start
-    names_cap = (total_bytes // 120) + 4096
-    name_nodes_mmap_bytes = names_cap * 3 * rffi.sizeof(rffi.UINT)
-    name_nodes_raw = rposix.mmap_shared_anon(name_nodes_mmap_bytes)
-    if not name_nodes_raw:
-        rposix.munmap_raw(rffi.cast(rffi.VOIDP, nodes_ptr), nodes_mmap_bytes)
-        return None
-    name_nodes_ptr = rffi.cast(_U32_PTR, name_nodes_raw)
+    Partitions ``[body_start, total_end)`` into contiguous newline-aligned
+    slices: children scan earlier slices into ``MAP_SHARED`` buffers while the
+    parent scans the final slice directly into its own ``RefCountTable``.
+    Raises ``MalformedLine`` if any slice hits an ``ExportError``, or returns
+    ``None`` on setup failure / buffer overflow so callers fall back cleanly.
+    """
+    pkt_size = 20 if is_dag else 12
 
-    child_rc_bufs = []
-    rem_bufs = []
-    rem_caps = []
-    rem_lens = [0] * nslices
-    str_bufs = []
-    str_caps = []
-    pids = []
-    res_rfds = []
-    counts = None
-    ok_result = None
-    try:
-        for _ in range(nchildren):
-            raw_ptr = rposix.mmap_shared_anon(cap)
-            if not raw_ptr:
-                return None
-            child_rc_bufs.append(rffi.cast(_RC_U8_PTR, raw_ptr))
-        for w in range(nslices):
-            slen = ends[w] - starts[w]
-            rcap = (slen >> 2) + 65536
-            if rcap < 65536:
-                rcap = 65536
-            rptr = rposix.mmap_shared_anon(rcap)
-            if not rptr:
-                return None
-            rem_bufs.append(rffi.cast(rffi.CCHARP, rptr))
-            rem_caps.append(rcap)
-            scap = (slen // 10) + 65536
-            if scap < 65536:
-                scap = 65536
-            sptr = rposix.mmap_shared_anon(scap)
-            if not sptr:
-                return None
-            str_bufs.append(rffi.cast(rffi.CCHARP, sptr))
-            str_caps.append(scap)
-
-        forked = 0
-        for w in range(nchildren):
-            try:
-                res_r, res_w = os.pipe()
-            except OSError:
-                break
-            try:
-                pid = os.fork()
-            except OSError:
-                rposix.close_quiet(res_r)
-                rposix.close_quiet(res_w)
-                break
-            if pid == 0:
-                status = _PRESCAN_STATUS_FALLBACK
-                rc_len = 0
-                r_len = 0
-                try:
-                    rposix.close_quiet(res_r)
-                    for rfd in res_rfds:
-                        rposix.close_quiet(rfd)
-                    local_target = ParallelDagTarget.create(
-                        child_rc_bufs[w], cap,
-                        nodes_ptr, dag_cap,
-                        rem_bufs[w], rem_caps[w],
-                        name_nodes_ptr, names_cap,
-                        str_bufs[w], str_caps[w], w,
-                    )
-                    cursor = Cursor("")
-                    _prescan_dag_fd_range(
-                        fd, starts[w], ends[w], local_target, cursor,
-                    )
-                    rc_len = local_target.length
-                    r_len = local_target.rem_len
-                    status = _PRESCAN_STATUS_OK
-                except ExportError:
-                    status = _PRESCAN_STATUS_EXPORT_ERR
-                except _PrescanOverflow:
-                    status = _PRESCAN_STATUS_FALLBACK
-                except Exception:
-                    status = _PRESCAN_STATUS_FALLBACK
-                finally:
-                    try:
-                        rposix.write_all(
-                            res_w,
-                            _pack_u32(status) + _pack_u64(rc_len) + _pack_u64(r_len),
-                        )
-                    except OSError:
-                        pass
-                    rposix.close_quiet(res_w)
-                    os._exit(0)
-            else:
-                rposix.close_quiet(res_w)
-                pids.append(pid)
-                res_rfds.append(res_r)
-                forked += 1
-
-        counts = RefCountTable(cap)
-        parent_status = _PRESCAN_STATUS_OK
-        cursor = Cursor("")
-        try:
-            sidx = forked
-            while sidx < nslices:
-                ptarget = ParallelDagTarget.create(
-                    counts.data, counts.cap,
-                    nodes_ptr, dag_cap,
-                    rem_bufs[sidx], rem_caps[sidx],
-                    name_nodes_ptr, names_cap,
-                    str_bufs[sidx], str_caps[sidx], sidx,
-                )
-                ptarget.length = counts.length
-                ptarget._fixed = False
-                _prescan_dag_fd_range(
-                    fd, starts[sidx], ends[sidx], ptarget, cursor,
-                )
-                counts.data = ptarget.data
-                counts.length = ptarget.length
-                counts.cap = ptarget.cap
-                rem_lens[sidx] = ptarget.rem_len
-                sidx += 1
-        except ExportError:
-            parent_status = _PRESCAN_STATUS_EXPORT_ERR
-        except _PrescanOverflow:
-            parent_status = _PRESCAN_STATUS_FALLBACK
-        except OSError:
-            parent_status = _PRESCAN_STATUS_FALLBACK
-
-        child_lens = []
-        any_export_err = parent_status == _PRESCAN_STATUS_EXPORT_ERR
-        any_fallback = parent_status == _PRESCAN_STATUS_FALLBACK
-        for i in range(len(pids)):
-            rfd = res_rfds[i]
-            res_rfds[i] = -1
-            data = None
-            try:
-                data = rposix.read_exact(rfd, 20)
-            except OSError:
-                any_fallback = True
-            finally:
-                rposix.close_quiet(rfd)
-            _, wstatus = rposix.waitpid(pids[i])
-            pids[i] = -1
-            if not (os.WIFEXITED(wstatus) and os.WEXITSTATUS(wstatus) == 0):
-                any_fallback = True
-                child_lens.append(0)
-                continue
-            if data is None:
-                any_fallback = True
-                child_lens.append(0)
-                continue
-            st = _unpack_u32(data, 0)
-            clen = _unpack_u64(data, 4)
-            rlen = _unpack_u64(data, 12)
-            if st == _PRESCAN_STATUS_EXPORT_ERR:
-                any_export_err = True
-                child_lens.append(0)
-            elif (st != _PRESCAN_STATUS_OK or clen < 0 or clen > cap
-                  or rlen < 0 or rlen > rem_caps[i]):
-                any_fallback = True
-                child_lens.append(0)
-            else:
-                child_lens.append(clen)
-                rem_lens[i] = rlen
-
-        if any_export_err:
-            raise MalformedLine("prescan error")
-        if any_fallback:
+    def _run_parallel(fd, body_start, total_end, size_hint, dag_cap, jobs):
+        nworkers = jobs if jobs < _MAX_PRESCAN_WORKERS else _MAX_PRESCAN_WORKERS
+        if nworkers <= 1 or body_start >= total_end:
             return None
+        starts, ends = _find_line_splits(fd, body_start, total_end, nworkers)
+        nslices = len(starts)
+        if nslices <= 1:
+            return None
+        nchildren = nslices - 1
+        cap = size_hint if size_hint >= 64 else 64
 
-        _merge_child_refcounts(counts, child_rc_bufs, child_lens)
-
-        ok_result = ParallelDagPreparse(
-            counts, nodes_ptr, dag_cap, nodes_mmap_bytes,
-            rem_bufs, rem_lens, rem_caps,
-            name_nodes_ptr, names_cap, name_nodes_mmap_bytes,
-            str_bufs, str_caps,
-        )
+        child_rc_bufs = []
+        pids = []
+        res_rfds = []
         counts = None
-        nodes_ptr = lltype.nullptr(_U32_ARRAY)
-        nodes_mmap_bytes = 0
-        rem_bufs = []
-        rem_caps = []
-        name_nodes_ptr = lltype.nullptr(_U32_ARRAY)
-        name_nodes_mmap_bytes = 0
-        str_bufs = []
-        str_caps = []
-        return ok_result
-    finally:
-        rposix.reap_children(pids, res_rfds)
-        for ptr in child_rc_bufs:
-            rposix.munmap_raw(rffi.cast(rffi.VOIDP, ptr), cap)
-        for i in range(len(rem_bufs)):
-            if rem_bufs[i]:
-                rposix.munmap_raw(rffi.cast(rffi.VOIDP, rem_bufs[i]), rem_caps[i])
-        for i in range(len(str_bufs)):
-            if str_bufs[i]:
-                rposix.munmap_raw(rffi.cast(rffi.VOIDP, str_bufs[i]), str_caps[i])
-        if nodes_ptr and nodes_mmap_bytes > 0:
-            rposix.munmap_raw(rffi.cast(rffi.VOIDP, nodes_ptr), nodes_mmap_bytes)
-        if name_nodes_ptr and name_nodes_mmap_bytes > 0:
-            rposix.munmap_raw(
-                rffi.cast(rffi.VOIDP, name_nodes_ptr), name_nodes_mmap_bytes,
+        if is_dag:
+            nodes_ptr = lltype.nullptr(_U32_ARRAY)
+            nodes_mmap_bytes = 0
+            name_nodes_ptr = lltype.nullptr(_U32_ARRAY)
+            name_nodes_mmap_bytes = 0
+            names_cap = 0
+            rem_bufs = []
+            rem_caps = []
+            rem_lens = [0] * nslices
+            str_bufs = []
+            str_caps = []
+        try:
+            if is_dag:
+                nodes_mmap_bytes = dag_cap * 3 * rffi.sizeof(rffi.UINT)
+                nodes_raw = rposix.mmap_shared_anon(nodes_mmap_bytes)
+                if not nodes_raw:
+                    return None
+                nodes_ptr = rffi.cast(_U32_PTR, nodes_raw)
+
+                total_bytes = total_end - body_start
+                names_cap = (total_bytes // 120) + 4096
+                name_nodes_mmap_bytes = names_cap * 3 * rffi.sizeof(rffi.UINT)
+                name_nodes_raw = rposix.mmap_shared_anon(name_nodes_mmap_bytes)
+                if not name_nodes_raw:
+                    return None
+                name_nodes_ptr = rffi.cast(_U32_PTR, name_nodes_raw)
+
+            for _ in range(nchildren):
+                raw_ptr = rposix.mmap_shared_anon(cap)
+                if not raw_ptr:
+                    return None
+                child_rc_bufs.append(rffi.cast(_U8_PTR, raw_ptr))
+
+            if is_dag:
+                for w in range(nslices):
+                    slen = ends[w] - starts[w]
+                    rcap = (slen >> 2) + 65536
+                    if rcap < 65536:
+                        rcap = 65536
+                    rptr = rposix.mmap_shared_anon(rcap)
+                    if not rptr:
+                        return None
+                    rem_bufs.append(rffi.cast(rffi.CCHARP, rptr))
+                    rem_caps.append(rcap)
+                    scap = (slen // 10) + 65536
+                    if scap < 65536:
+                        scap = 65536
+                    sptr = rposix.mmap_shared_anon(scap)
+                    if not sptr:
+                        return None
+                    str_bufs.append(rffi.cast(rffi.CCHARP, sptr))
+                    str_caps.append(scap)
+
+            forked = 0
+            for w in range(nchildren):
+                try:
+                    res_r, res_w = os.pipe()
+                except OSError:
+                    break
+                try:
+                    pid = os.fork()
+                except OSError:
+                    rposix.close_quiet(res_r)
+                    rposix.close_quiet(res_w)
+                    break
+                if pid == 0:
+                    status = _PRESCAN_STATUS_FALLBACK
+                    rc_len = 0
+                    r_len = 0
+                    try:
+                        rposix.close_quiet(res_r)
+                        for rfd in res_rfds:
+                            rposix.close_quiet(rfd)
+                        cursor = Cursor("")
+                        if is_dag:
+                            local_target = ParallelDagTarget.create(
+                                child_rc_bufs[w], cap,
+                                nodes_ptr, dag_cap,
+                                rem_bufs[w], rem_caps[w],
+                                name_nodes_ptr, names_cap,
+                                str_bufs[w], str_caps[w], w,
+                            )
+                            _prescan_dag_fd_range(
+                                fd, starts[w], ends[w], local_target, cursor,
+                            )
+                            rc_len = local_target.length
+                            r_len = local_target.rem_len
+                        else:
+                            local_rc = RefCountTable.from_fixed_buffer(
+                                child_rc_bufs[w], cap,
+                            )
+                            _prescan_fd_range(
+                                fd, starts[w], ends[w], local_rc, cursor,
+                            )
+                            rc_len = local_rc.length
+                        status = _PRESCAN_STATUS_OK
+                    except ExportError:
+                        status = _PRESCAN_STATUS_EXPORT_ERR
+                    except _PrescanOverflow:
+                        status = _PRESCAN_STATUS_FALLBACK
+                    except Exception:
+                        status = _PRESCAN_STATUS_FALLBACK
+                    finally:
+                        try:
+                            pkt = _pack_u32(status) + _pack_u64(rc_len)
+                            if is_dag:
+                                pkt += _pack_u64(r_len)
+                            rposix.write_all(res_w, pkt)
+                        except OSError:
+                            pass
+                        rposix.close_quiet(res_w)
+                        os._exit(0)
+                else:
+                    rposix.close_quiet(res_w)
+                    pids.append(pid)
+                    res_rfds.append(res_r)
+                    forked += 1
+
+            counts = RefCountTable(cap)
+            parent_status = _PRESCAN_STATUS_OK
+            cursor = Cursor("")
+            try:
+                # Parent scans the final slice (and any slices whose fork failed).
+                sidx = forked
+                while sidx < nslices:
+                    if is_dag:
+                        ptarget = ParallelDagTarget.create(
+                            counts.data, counts.cap,
+                            nodes_ptr, dag_cap,
+                            rem_bufs[sidx], rem_caps[sidx],
+                            name_nodes_ptr, names_cap,
+                            str_bufs[sidx], str_caps[sidx], sidx,
+                        )
+                        ptarget.length = counts.length
+                        ptarget._fixed = False
+                        _prescan_dag_fd_range(
+                            fd, starts[sidx], ends[sidx], ptarget, cursor,
+                        )
+                        counts.data = ptarget.data
+                        counts.length = ptarget.length
+                        counts.cap = ptarget.cap
+                        rem_lens[sidx] = ptarget.rem_len
+                    else:
+                        _prescan_fd_range(
+                            fd, starts[sidx], ends[sidx], counts, cursor,
+                        )
+                    sidx += 1
+            except ExportError:
+                parent_status = _PRESCAN_STATUS_EXPORT_ERR
+            except _PrescanOverflow:
+                parent_status = _PRESCAN_STATUS_FALLBACK
+            except OSError:
+                parent_status = _PRESCAN_STATUS_FALLBACK
+
+            child_lens = []
+            any_export_err = parent_status == _PRESCAN_STATUS_EXPORT_ERR
+            any_fallback = parent_status == _PRESCAN_STATUS_FALLBACK
+            for i in range(len(pids)):
+                rfd = res_rfds[i]
+                res_rfds[i] = -1
+                data = None
+                try:
+                    data = rposix.read_exact(rfd, pkt_size)
+                except OSError:
+                    any_fallback = True
+                finally:
+                    rposix.close_quiet(rfd)
+                _, wstatus = rposix.waitpid(pids[i])
+                pids[i] = -1
+                if not (os.WIFEXITED(wstatus) and os.WEXITSTATUS(wstatus) == 0):
+                    any_fallback = True
+                    child_lens.append(0)
+                    continue
+                if data is None:
+                    any_fallback = True
+                    child_lens.append(0)
+                    continue
+                st = _unpack_u32(data, 0)
+                clen = _unpack_u64(data, 4)
+                rlen = _unpack_u64(data, 12) if is_dag else 0
+                if st == _PRESCAN_STATUS_EXPORT_ERR:
+                    any_export_err = True
+                    child_lens.append(0)
+                elif (st != _PRESCAN_STATUS_OK or clen < 0 or clen > cap
+                      or (is_dag and (rlen < 0 or rlen > rem_caps[i]))):
+                    any_fallback = True
+                    child_lens.append(0)
+                else:
+                    child_lens.append(clen)
+                    if is_dag:
+                        rem_lens[i] = rlen
+
+            if any_export_err:
+                raise MalformedLine("prescan error")
+            if any_fallback:
+                return None
+
+            _merge_child_refcounts(counts, child_rc_bufs, child_lens)
+            if is_dag:
+                ok_result = ParallelDagPreparse(
+                    counts, nodes_ptr, dag_cap, nodes_mmap_bytes,
+                    rem_bufs, rem_lens, rem_caps,
+                    name_nodes_ptr, names_cap, name_nodes_mmap_bytes,
+                    str_bufs, str_caps,
+                )
+                counts = None
+                nodes_ptr = lltype.nullptr(_U32_ARRAY)
+                nodes_mmap_bytes = 0
+                rem_bufs = []
+                rem_caps = []
+                name_nodes_ptr = lltype.nullptr(_U32_ARRAY)
+                name_nodes_mmap_bytes = 0
+                str_bufs = []
+                str_caps = []
+                return ok_result
+            result = counts
+            counts = None
+            return result
+        finally:
+            rposix.reap_children(pids, res_rfds)
+            for ptr in child_rc_bufs:
+                rposix.munmap_raw(rffi.cast(rffi.VOIDP, ptr), cap)
+            if is_dag:
+                for i in range(len(rem_bufs)):
+                    if rem_bufs[i]:
+                        rposix.munmap_raw(
+                            rffi.cast(rffi.VOIDP, rem_bufs[i]), rem_caps[i],
+                        )
+                for i in range(len(str_bufs)):
+                    if str_bufs[i]:
+                        rposix.munmap_raw(
+                            rffi.cast(rffi.VOIDP, str_bufs[i]), str_caps[i],
+                        )
+                if nodes_ptr and nodes_mmap_bytes > 0:
+                    rposix.munmap_raw(
+                        rffi.cast(rffi.VOIDP, nodes_ptr), nodes_mmap_bytes,
+                    )
+                if name_nodes_ptr and name_nodes_mmap_bytes > 0:
+                    rposix.munmap_raw(
+                        rffi.cast(rffi.VOIDP, name_nodes_ptr),
+                        name_nodes_mmap_bytes,
+                    )
+            if counts is not None:
+                counts.free()
+
+    _run_parallel.__name__ = (
+        "_prescan_dag_parallel" if is_dag else "_prescan_parallel"
+    )
+    return _run_parallel
+
+
+_prescan_parallel = _make_prescan_parallel(False)
+_prescan_dag_parallel = _make_prescan_parallel(True)
+
+
+def prescan_refcounts(stream, size_hint=65536):
+    """Scan an export stream (positioned after its metadata line) at raw-byte
+    level and return a ``RefCountTable`` of parse-time expression reference
+    counts."""
+    counts = RefCountTable(size_hint)
+    try:
+        _prescan_stream(stream, counts)
+        return counts
+    except:
+        counts.free()
+        raise
+
+
+def _parallel_disk_fd(stream, jobs):
+    """Return ``stream.fd`` when ``stream`` is eligible for parallel fork/mmap
+    prescan with ``jobs > 1``, or ``-1`` otherwise."""
+    if (jobs > 1
+            and _HAVE_FORK
+            and rposix.HAVE_MMAP_SHARED
+            and isinstance(stream, streamio.DiskFile)
+            and stream.signal_checker is None):
+        return stream.fd
+    return -1
+
+
+def _probe_seekable_stream(stream):
+    """Measure seekable ``stream`` from its current offset to EOF and restore
+    the original offset. Raises ``OSError`` if ``stream`` is not seekable."""
+    start_pos = stream.tell()
+    stream.seek(0, 2)
+    total_end = stream.tell()
+    file_size = total_end - start_pos
+    stream.seek(start_pos, 0)
+    est = intmask(file_size // 50) + 1024
+    size_hint = est if est > 4096 else 4096
+    return start_pos, total_end, file_size, size_hint
+
+
+def _make_try_prescan(is_dag):
+    """Import-time factory sharing seek/size-probe/metadata-validation/rewind
+    between `try_prescan_refcounts` and `try_prescan_dag`."""
+
+    def _try_prescan(stream, jobs, min_parallel_bytes, max_parallel_bytes):
+        fd = _parallel_disk_fd(stream, jobs)
+        if is_dag and fd < 0:
+            return None
+        try:
+            start_pos, total_end, file_size, size_hint = _probe_seekable_stream(
+                stream,
             )
-        if counts is not None:
-            counts.free()
+        except OSError:
+            return None
+        if is_dag:
+            if file_size < min_parallel_bytes:
+                return None
+            if max_parallel_bytes > 0 and file_size >= max_parallel_bytes:
+                return None
+            dag_cap = intmask(file_size // 28) + 4096
+            if dag_cap < size_hint:
+                dag_cap = size_hint
+        result = None
+        try:
+            validate_export_metadata(stream)
+            body_start = stream.tell()
+            if is_dag:
+                result = _prescan_dag_parallel(
+                    fd, body_start, total_end, size_hint, dag_cap, jobs,
+                )
+            else:
+                if fd >= 0 and file_size >= min_parallel_bytes:
+                    result = _prescan_parallel(
+                        fd, body_start, total_end, size_hint, 0, jobs,
+                    )
+                    if result is None:
+                        stream.seek(body_start, 0)
+                if result is None:
+                    result = prescan_refcounts(stream, size_hint)
+        except ExportError:
+            if result is not None:
+                result.free()
+            # Any malformed line makes the scan's counts unusable; fall
+            # back to the unpruned path and let the real parse surface the
+            # error (it is the authority on both checking and reporting).
+            result = None
+        try:
+            stream.seek(start_pos, 0)
+        except:
+            if result is not None:
+                result.free()
+            raise
+        return result
+
+    _try_prescan.__name__ = (
+        "_try_prescan_dag_impl" if is_dag else "_try_prescan_refcounts_impl"
+    )
+    return _try_prescan
 
 
-# Above 8 GiB (or when `--max-memory-per-decl` is set), fall back to parallel
-# refcount prescan + two-slab compacting FlatDAG so proof pages are reclaimed
-# between waves instead of holding the entire file's proof nodes in MAP_SHARED.
-_MAX_PREPARSE_DAG_BYTES = 8 * 1024 * 1024 * 1024
+_try_prescan_refcounts_impl = _make_try_prescan(False)
+_try_prescan_dag_impl = _make_try_prescan(True)
+
+
+def try_prescan_refcounts(
+    stream, jobs=1, min_parallel_bytes=_MIN_PARALLEL_PRESCAN_BYTES,
+):
+    """
+    Scan seekable ``stream`` once at raw-byte level to tally, per expression
+    index, how many times the real parse will reference it, then rewind
+    ``stream`` back to its starting offset.
+
+    When ``jobs > 1`` on a POSIX ``DiskFile`` at least ``min_parallel_bytes``
+    long, partitions the file at newline boundaries and scans slices in
+    parallel via ``pread`` and ``MAP_SHARED`` tables before merging with
+    saturating byte addition.
+
+    Returns the ``RefCountTable``, or ``None`` if the stream is not seekable
+    (e.g. a pipe, FIFO, or ``/dev/fd/N``) or if the metadata line or any
+    record is malformed (the real pass will report the error).
+    """
+    return _try_prescan_refcounts_impl(stream, jobs, min_parallel_bytes, 0)
 
 
 def try_prescan_dag(
@@ -767,44 +699,6 @@ def try_prescan_dag(
     """Fused parallel refcount prescan + `MAP_SHARED` `FlatDAG.nodes` parse
     when ``jobs > 1`` on a seekable POSIX `DiskFile`. Returns a
     `ParallelDagPreparse` (with ``stream`` rewound) or `None` to fall back."""
-    if (jobs <= 1
-            or not _HAVE_FORK
-            or not rposix.HAVE_MMAP_SHARED
-            or not isinstance(stream, streamio.DiskFile)
-            or stream.signal_checker is not None):
-        return None
-    try:
-        start_pos = stream.tell()
-        stream.seek(0, 2)
-        total_end = stream.tell()
-        file_size = total_end - start_pos
-        stream.seek(start_pos, 0)
-    except OSError:
-        return None
-    if file_size < min_parallel_bytes:
-        return None
-    if max_parallel_bytes > 0 and file_size >= max_parallel_bytes:
-        return None
-    est = intmask(file_size // 50) + 1024
-    size_hint = est if est > 4096 else 4096
-    dag_cap = intmask(file_size // 28) + 4096
-    if dag_cap < size_hint:
-        dag_cap = size_hint
-    preparse = None
-    try:
-        validate_export_metadata(stream)
-        body_start = stream.tell()
-        preparse = _prescan_dag_parallel(
-            stream.fd, body_start, total_end, size_hint, dag_cap, jobs,
-        )
-    except ExportError:
-        if preparse is not None:
-            preparse.free()
-        preparse = None
-    try:
-        stream.seek(start_pos, 0)
-    except:
-        if preparse is not None:
-            preparse.free()
-        raise
-    return preparse
+    return _try_prescan_dag_impl(
+        stream, jobs, min_parallel_bytes, max_parallel_bytes,
+    )

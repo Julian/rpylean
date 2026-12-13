@@ -12,10 +12,10 @@ from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean._rlib.rraw import (
-    U8_ARRAY as _RC_U8_ARRAY,  # noqa: F401
     alloc_u8 as _alloc_u8,
     free_u8 as _free_u8,
     grow_u8 as _grow_u8,
+    u32 as _u32,
 )
 from rpylean.exceptions import MalformedLine
 
@@ -27,13 +27,8 @@ _MAX_CAP = sys.maxint >> 1
 
 
 @dont_inline
-def _bad_index(what, idx):
-    return MalformedLine("invalid %s index %d" % (what, idx))
-
-
-@dont_inline
 def _raise_bad_index(what, idx):
-    raise _bad_index(what, idx)
+    raise MalformedLine("invalid %s index %d" % (what, idx))
 
 
 @always_inline
@@ -142,28 +137,10 @@ class RefCountTable(object):
             self._bump_slow(idx)
 
     @always_inline
-    def set_zero(self, idx):
-        self.ensure(idx)
-        self.data[idx] = rffi.cast(rffi.UCHAR, 0)
-
-    @always_inline
     def get(self, idx):
         if r_uint(idx) < r_uint(self.length):
             return rffi.cast(lltype.Signed, self.data[idx])
         return 0
-
-    @always_inline
-    def dec(self, idx):
-        if idx < 0 or idx >= self.length:
-            _raise_bad_index("expr", idx)
-        c = rffi.cast(lltype.Signed, self.data[idx])
-        if r_uint(c - 1) < r_uint(_RC_SAT - 1):
-            c -= 1
-            self.data[idx] = rffi.cast(rffi.UCHAR, c)
-            return c
-        if c == 0:
-            _raise_bad_index("expr", idx)
-        return _RC_SAT
 
     def free(self):
         if not self._freed:
@@ -230,6 +207,36 @@ class ParallelDagTarget(RefCountTable):
         t.str_cap = str_cap
         t.slice_idx = slice_idx
         return t
+
+    @always_inline
+    def try_set_name_str(self, nidx, pre, line, start, slen):
+        """Record a string `Name` into `MAP_SHARED` `FlatNames` layout,
+        returning False if the string exceeds the worker's fixed buffer."""
+        off = self.str_len
+        if slen >= 0x10000000 or off + slen > self.str_cap:
+            return False
+        if slen > 0:
+            rffi.c_memcpy(
+                rffi.cast(rffi.VOIDP, rffi.ptradd(self.str_buf, off)),
+                rffi.cast(rffi.CONST_VOIDP, rffi.ptradd(line, start)),
+                rffi.cast(rffi.SIZE_T, slen),
+            )
+        self.str_len = off + slen
+        base = nidx * 3
+        nn = self.name_nodes
+        nn[base] = _u32((pre + 1) << 1)
+        nn[base + 1] = _u32((self.slice_idx << 28) | slen)
+        nn[base + 2] = _u32(off)
+        return True
+
+    @always_inline
+    def set_name_num(self, nidx, pre, id_val):
+        """Record a numeric `Name` into `MAP_SHARED` `FlatNames` layout."""
+        base = nidx * 3
+        nn = self.name_nodes
+        nn[base] = _u32(((pre + 1) << 1) | 1)
+        nn[base + 1] = _u32((id_val >> 32) & 0xFFFFFFFF)
+        nn[base + 2] = _u32(id_val & 0xFFFFFFFF)
 
     def append_rem_raw(self, buf, start, end):
         n = end - start

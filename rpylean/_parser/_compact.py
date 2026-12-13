@@ -1,7 +1,8 @@
 """
-Compact NDJSON leaf and rare-record parsers (`in`, `il`, `ie` leaves, `def`,
-`thm`, `opaque`, `axiom`, `quot`, `inductive`, `ctor`, `rec`) for lean4export
-streams. Used by the SWAR chunk drivers in `_swar.py`.
+Compact NDJSON leaf and rare-record parsers (`in`, `il`, `ie` leaves
+`bvar`/`sort`/`natVal`/`strVal`, `const`, `letE`, `proj`, `def`, `thm`,
+`opaque`) for lean4export streams. Used by the SWAR chunk drivers in `_swar.py`
+and `_swar_dag.py`.
 """
 
 from rpython.rlib.objectmodel import (
@@ -130,53 +131,78 @@ def _match_def_safety(line, q, end):
     return q, -1
 
 
-@always_inline
-def _parse_compact_in(line, pos, end, builder):
-    # {"in":N,"str":{"pre":P,"str":"..."}} or {"in":N,"num":{"i":I,"pre":P}}
-    nidx, q = _read_uint(line, pos + 6, end)
-    if nidx < 0 or q + 12 > end:
+def _make_compact_in(is_parallel):
+    """Import-time factory generating `_parse_compact_in` (into
+    `EnvironmentBuilder`) and `_prescan_dag_in_raw` (into `ParallelDagTarget`)."""
+
+    @always_inline
+    def _compact_in(line, pos, end, target):
+        # {"in":N,"str":{"pre":P,"str":"..."}} or {"in":N,"num":{"i":I,"pre":P}}
+        nidx, q = _read_uint(line, pos + 6, end)
+        if is_parallel:
+            if nidx <= 0 or nidx >= target.names_cap or q + 12 > end:
+                return -1
+        else:
+            if nidx < 0 or q + 12 > end:
+                return -1
+        dw = _load_u64(line, q)
+        if (dw == _W8_IN_STR_0 and q + 14 <= end
+                and _load_u64(line, q + 6) == _W8_IN_STR_1):
+            pre, q = _read_uint(line, q + 14, end)
+            if pre >= 0 and q + 8 <= end and _load_u64(line, q) == _W8_IN_STR_2:
+                s = q + 8
+                q = _scan_plain_str(line, s, end)
+                if q >= 0 and q + 3 <= end and _load_u16(line, q + 1) == _W2_CLOSE2:
+                    np = _at_eol_pos(line, q + 3, end)
+                    if np >= 0:
+                        assert s >= 0 and q >= s
+                        slen = q - s
+                        if is_parallel:
+                            if target.try_set_name_str(nidx, pre, line, s, slen):
+                                return np
+                        else:
+                            fn = target.flat_names
+                            if fn is not None and nidx > 0 and slen < 0x10000000:
+                                fn.set_str(nidx, pre, line, s, slen)
+                            else:
+                                target.register_name(
+                                    nidx,
+                                    target.get_name(pre).child(
+                                        _slice_buf(line, s, q),
+                                    ),
+                                )
+                            return np << 1
+        elif dw == _W8_IN_NUM_0 and _load_u32(line, q + 8) == _W4_IN_NUM_1:
+            id_val, q = _read_uint(line, q + 12, end)
+            if (id_val >= 0 and q + 7 <= end
+                    and _load_u32(line, q) == _W4_PRE_0
+                    and _load_u32(line, q + 3) == _W4_PRE_1):
+                pre, q = _read_uint(line, q + 7, end)
+                if pre >= 0 and q + 2 <= end and _load_u16(line, q) == _W2_CLOSE2:
+                    np = _at_eol_pos(line, q + 2, end)
+                    if np >= 0:
+                        if is_parallel:
+                            target.set_name_num(nidx, pre, id_val)
+                            return np
+                        fn = target.flat_names
+                        if fn is not None and nidx > 0:
+                            fn.set_num(nidx, pre, id_val)
+                        else:
+                            target.register_name(
+                                nidx,
+                                target.get_name(pre).num_child_int(id_val),
+                            )
+                        return np << 1
         return -1
-    dw = _load_u64(line, q)
-    if (dw == _W8_IN_STR_0 and q + 14 <= end
-            and _load_u64(line, q + 6) == _W8_IN_STR_1):
-        pre, q = _read_uint(line, q + 14, end)
-        if pre >= 0 and q + 8 <= end and _load_u64(line, q) == _W8_IN_STR_2:
-            s = q + 8
-            q = _scan_plain_str(line, s, end)
-            if q >= 0 and q + 3 <= end and _load_u16(line, q + 1) == _W2_CLOSE2:
-                np = _at_eol_pos(line, q + 3, end)
-                if np >= 0:
-                    assert s >= 0 and q >= s
-                    fn = builder.flat_names
-                    if fn is not None and nidx > 0 and (q - s) < 0x10000000:
-                        fn.set_str(nidx, pre, line, s, q - s)
-                    else:
-                        builder.register_name(
-                            nidx,
-                            builder.get_name(pre).child(
-                                _slice_buf(line, s, q),
-                            ),
-                        )
-                    return np << 1
-    elif dw == _W8_IN_NUM_0 and _load_u32(line, q + 8) == _W4_IN_NUM_1:
-        id_val, q = _read_uint(line, q + 12, end)
-        if (id_val >= 0 and q + 7 <= end
-                and _load_u32(line, q) == _W4_PRE_0
-                and _load_u32(line, q + 3) == _W4_PRE_1):
-            pre, q = _read_uint(line, q + 7, end)
-            if pre >= 0 and q + 2 <= end and _load_u16(line, q) == _W2_CLOSE2:
-                np = _at_eol_pos(line, q + 2, end)
-                if np >= 0:
-                    fn = builder.flat_names
-                    if fn is not None and nidx > 0:
-                        fn.set_num(nidx, pre, id_val)
-                    else:
-                        builder.register_name(
-                            nidx,
-                            builder.get_name(pre).num_child_int(id_val),
-                        )
-                    return np << 1
-    return -1
+
+    _compact_in.__name__ = (
+        "_prescan_dag_in_raw" if is_parallel else "_parse_compact_in"
+    )
+    return _compact_in
+
+
+_parse_compact_in = _make_compact_in(False)
+_prescan_dag_in_raw = _make_compact_in(True)
 
 
 @always_inline

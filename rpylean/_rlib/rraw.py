@@ -17,7 +17,7 @@ from rpython.rlib.objectmodel import (
     specialize,
     we_are_translated,
 )
-from rpython.rlib.rarithmetic import ovfcheck, r_uint
+from rpython.rlib.rarithmetic import intmask, ovfcheck, r_uint
 from rpython.rtyper.lltypesystem import llmemory, lltype, rffi
 from rpython.rtyper.lltypesystem.lloperation import llop
 from rpython.translator.tool.cbuild import ExternalCompilationInfo
@@ -433,6 +433,22 @@ def unpack_u32_le(buf, pos=0):
         | (ord(buf[pos + 2]) << 16)
         | (ord(buf[pos + 3]) << 24)
     )
+
+
+def pack_u64_le(v):
+    """Pack an unsigned 64-bit integer into an 8-byte little-endian ``str``."""
+    lo = intmask(v & 0xFFFFFFFF)
+    hi = intmask((v >> 32) & 0xFFFFFFFF) if IS_64BIT else 0
+    return pack_u32_le(lo) + pack_u32_le(hi)
+
+
+def unpack_u64_le(buf, pos=0):
+    """Unpack an 8-byte little-endian unsigned 64-bit integer from ``buf`` at
+    ``pos``."""
+    lo = unpack_u32_le(buf, pos)
+    if IS_64BIT:
+        return lo | (unpack_u32_le(buf, pos + 4) << 32)
+    return lo
 
 
 SIGNED_ARRAY = rffi.CArray(lltype.Signed)

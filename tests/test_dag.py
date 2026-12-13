@@ -194,7 +194,7 @@ class TestFlatDAG(object):
         rc = prescan_refcounts(StringIO(ndjson))
         assert isinstance(rc, RefCountTable)
         builder = EnvironmentBuilder()
-        builder.set_refcount(rc, use_dag=True)
+        builder.set_refcount(rc, keep_binder_names=False)
         try:
             assert builder.dag is not None
             assert builder.exprs == []
@@ -314,7 +314,7 @@ class TestFlatDAG(object):
         ])
         rc = prescan_refcounts(StringIO(ndjson))
         builder = EnvironmentBuilder()
-        builder.set_refcount(rc, use_dag=True)
+        builder.set_refcount(rc, keep_binder_names=False)
         try:
             builder.consume(StringIO(ndjson))
             assert builder.names[3] == Name.simple("Foo").num_child_int(7).child("bar")
@@ -396,7 +396,10 @@ class TestFlatDAG(object):
 
         rc = prescan_refcounts(StringIO(ndjson))
         builder = EnvironmentBuilder()
-        builder.set_refcount(rc, use_dag=True, compact_proofs=True, scratch_threshold=4)
+        builder.set_refcount(
+            rc, compact_proofs=True, scratch_threshold=4,
+            keep_binder_names=False,
+        )
         try:
             dag = builder.dag
             assert dag is not None
@@ -494,8 +497,9 @@ class TestFlatDAG(object):
 
         builder = EnvironmentBuilder()
         builder.set_refcount(
-            rc, use_dag=True, compact_proofs=True,
+            rc, compact_proofs=True,
             scratch_threshold=64, parallel_compact=True,
+            keep_binder_names=False,
         )
         outw = BufferTokenWriter()
         errw = BufferTokenWriter()
@@ -560,7 +564,7 @@ class TestFlatDAG(object):
         ])
         rc = prescan_refcounts(StringIO(ndjson))
         builder = EnvironmentBuilder()
-        builder.set_refcount(rc, use_dag=True)
+        builder.set_refcount(rc, keep_binder_names=False)
         try:
             builder.consume(StringIO(ndjson))
             env = builder.env
@@ -621,3 +625,114 @@ class TestFlatDAG(object):
                 fn2.free()
         finally:
             fn.free()
+
+    def test_parallel_dag_preparse_remainder_record_kinds(self, tmpdir):
+        """Exercise `consume_preparsed_dag` remainder-buffer parsing across
+        compact rare records (`in`, `il`, `const2+`, `letE`, `proj`, `natVal`,
+        `strVal`, `def`, `thm`, `opaque`) and general-fallback lines (escaped
+        names, whitespace/reordered `app`/`lam`/`forallE`, `mdata`, `axiom`,
+        `inductive`), both with and without a `DeclarationHook`."""
+        from StringIO import StringIO
+        from rpython.rlib import streamio
+        from rpylean.parser import (
+            DeclarationHook,
+            EnvironmentBuilder,
+            try_prescan_dag,
+            validate_export_metadata,
+        )
+
+        body_lines = [
+            '{"in":1,"str":{"pre":0,"str":"T"}}',
+            '{"in":2,"str":{"pre":1,"str":"x"}}',
+            '{"in":3,"num":{"i":9,"pre":1}}',
+            '{"in":4,"str":{"pre":0,"str":"esc\\"name"}}',
+            '{"in":5,"str":{"pre":0,"str":"u"}}',
+            '{"in":6,"str":{"pre":0,"str":"v"}}',
+            '{"in":7,"str":{"pre":0,"str":"ax1"}}',
+            '{"in":8,"str":{"pre":0,"str":"d1"}}',
+            '{"in":9,"str":{"pre":0,"str":"t1"}}',
+            '{"in":10,"str":{"pre":0,"str":"op1"}}',
+            '{"in":11,"str":{"pre":0,"str":"t2"}}',
+            '{"il":1,"param":5}',
+            '{"il":2,"param":6}',
+            '{"il":3,"succ":1}',
+            '{"il":4,"max":[1,2]}',
+            '{"il":5,"imax":[3,4]}',
+            '{"ie":0,"sort":0}',
+            '{"ie":1,"sort":5}',
+            '{"bvar":0,"ie":2}',
+            '{"const":{"name":1,"us":[]},"ie":3}',
+            '{"const":{"name":1,"us":[1]},"ie":4}',
+            '{"const":{"name":1,"us":[1,2]},"ie":5}',
+            '{"const":{"name":1,"us":[1,2,3]},"ie":6}',
+            '{"app":{"arg":2,"fn":3},"ie":7}',
+            # Non-canonical whitespace/reordered app, lam, forallE -> rem_buf
+            ' { "ie" : 8 , "app" : { "fn" : 4 , "arg" : 7 } } ',
+            ' { "ie" : 9 , "lam" : { "type" : 0 , "name" : 2 , "body" : 8 , "binderInfo" : "default" } } ',
+            ' { "forallE" : { "type" : 0 , "name" : 2 , "body" : 9 , "binderInfo" : "implicit" } , "ie" : 10 } ',
+            '{"ie":11,"letE":{"body":2,"name":2,"nondep":false,"type":0,"value":3}}',
+            '{"ie":12,"proj":{"idx":0,"struct":7,"typeName":1}}',
+            '{"ie":13,"natVal":"42"}',
+            '{"ie":14,"strVal":"plain_str"}',
+            '{"ie":15,"strVal":"esc \\"str\\""}',
+            '{"ie":16,"mdata":{"data":{"k":1},"expr":10}}',
+            '{"app":{"arg":6,"fn":5},"ie":17}',
+            '{"app":{"arg":13,"fn":17},"ie":18}',
+            '{"axiom":{"isUnsafe":false,"levelParams":[5,6],"name":7,"type":16}}',
+            '{"def":{"all":[8],"hints":"abbrev","levelParams":[5],"name":8,"safety":"safe","type":1,"value":11}}',
+            '{"thm":{"all":[9],"levelParams":[],"name":9,"type":0,"value":12}}',
+            '{"opaque":{"all":[10],"isUnsafe":false,"levelParams":[],"name":10,"type":14,"value":15}}',
+            '{"thm":{"levelParams":[],"name":11,"type":1,"value":18}}',
+        ]
+        body = "\n".join(body_lines) + "\n"
+        full = '{"meta":{"format":{"version":"3.1.0"}}}\n' + body
+        p = tmpdir.join("rem_kinds.ndjson")
+        p.write(full)
+
+        b_serial = EnvironmentBuilder(keep_binder_names=False, materialize_decls=False)
+        b_serial.consume(StringIO(body))
+
+        class CountingHook(DeclarationHook):
+            def __init__(self):
+                self.names = []
+
+            def on_declaration(self, decl):
+                self.names.append(decl.name)
+                return False
+
+        for use_hook in (False, True):
+            f = streamio.open_file_as_stream(str(p), "r", 0)
+            preparse = None
+            b_par = EnvironmentBuilder(keep_binder_names=False, materialize_decls=False)
+            try:
+                preparse = try_prescan_dag(f, jobs=2, min_parallel_bytes=1)
+                assert preparse is not None
+                validate_export_metadata(f)
+                hook = CountingHook() if use_hook else None
+                b_par.consume_preparsed_dag(preparse, hook=hook)
+                preparse.free()
+                preparse = None
+                assert len(b_par.declarations) == len(b_serial.declarations) == 5
+                if hook is not None:
+                    assert hook.names == [d.name for d in b_serial.declarations]
+                assert b_par.levels == b_serial.levels
+                assert b_par.get_name(3) == b_serial.get_name(3)
+                assert b_par.get_name(4) == b_serial.get_name(4)
+                for d_p, d_s in zip(b_par.declarations, b_serial.declarations):
+                    assert d_p.name == d_s.name
+                    assert d_p.levels == d_s.levels
+                    assert syntactic_eq(
+                        b_par.dag.materialize(d_p.type_id),
+                        b_serial.dag.materialize(d_s.type_id),
+                    )
+                    if getattr(d_s.kind, "value_id", -1) >= 0:
+                        assert syntactic_eq(
+                            b_par.dag.materialize(d_p.kind.value_id),
+                            b_serial.dag.materialize(d_s.kind.value_id),
+                        )
+            finally:
+                if preparse is not None:
+                    preparse.free()
+                b_par.env.close()
+                f.close()
+        b_serial.env.close()

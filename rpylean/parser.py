@@ -6,9 +6,12 @@ See https://ammkrn.github.io/type_checking_in_lean4/export_format.html
 
 Implementation is split across `rpylean._parser`:
   - `_parser._general`:  ``rjson.Cursor`` NDJSON record decoder
-  - `_parser._swar`:     SWAR fast-path scanner & compact parsers
+  - `_parser._swar_ops`: SWAR constants and integer/string/EOL/binder primitives
+  - `_parser._compact`:  SWAR leaf & rare-record compact parsers
+  - `_parser._swar_dag`: SWAR prescan & parallel `FlatDAG` non-`App` helpers
+  - `_parser._swar`:     SWAR chunk drivers & `FlatDAG` ingestion loops
   - `_parser._stream`:   256 KB raw-buffer chunk-streaming drivers
-  - `_parser._prescan`:  refcount prescanner
+  - `_parser._prescan`:  general refcount prescanner
   - `_parser._refcount`: unmanaged refcount & parallel DAG target tables
   - `_parser._parallel`: parallel ``fork()``/``MAP_SHARED`` prescan & DAG preparse
   - `_parser._ltar`:     streaming `.ltar` / `LGZ` binary decoder
@@ -42,16 +45,16 @@ from rpylean._parser._parallel import (  # noqa: F401
     try_prescan_refcounts,
 )
 from rpylean._parser._refcount import (
-    RefCountTable,
-    _bad_index,
+    RefCountTable,  # noqa: F401
     _get_name,
+    _raise_bad_index,
     _register_at,
 )
 from rpylean._parser._stream import _consume_stream, _drain_hook
 from rpylean._parser._swar import (  # noqa: F401
     _find_nl,
     _parse_chunk_fast,
-    _parse_chunk_fast_dag_raw,
+    _parse_chunk_rem_dag_raw,
     _prescan_chunk_fast,
     _read_uint,
     _skip_uint,
@@ -80,8 +83,7 @@ class EnvironmentBuilder(object):
 
     _attrs_ = [
         'levels', 'names', 'declarations', 'env',
-        '_refcount', '_scanning', 'ordered', 'dag', 'flat_names',
-        '_keep_binder_names', '_materialize_decls', '_max_eidx',
+        '_refcount', 'dag', 'flat_names', '_materialize_decls',
     ]
 
     def __init__(
@@ -98,16 +100,10 @@ class EnvironmentBuilder(object):
             Environment(declarations=objects.name_dict())
             if env is None else env
         )
-        # Whether registration order is declaration order. True for exports,
-        # which list each declaration after everything it uses.
-        self.ordered = True
         self._refcount = None
-        self._scanning = False
-        self._keep_binder_names = keep_binder_names
         if materialize_decls is None:
             materialize_decls = keep_binder_names
         self._materialize_decls = materialize_decls
-        self._max_eidx = -1
         self.flat_names = None
         dag = _dag.FlatDAG(64, self.names, self.levels)
         if keep_binder_names:
@@ -130,10 +126,20 @@ class EnvironmentBuilder(object):
         if seeded is not None:
             return seeded
         dag = self.dag
-        if dag is None or self._max_eidx < 0:
+        if dag is None:
             return []
+        limit = dag.scratch_hi if dag.compacting else dag.cap
+        max_eidx = limit - 1
+        while max_eidx >= 0:
+            if dag.has_node(dag.resolve_nid(max_eidx)):
+                break
+            max_eidx -= 1
+        if max_eidx < 0:
+            return []
+        if self._refcount is not None and self._refcount.length - 1 > max_eidx:
+            max_eidx = self._refcount.length - 1
         out = []
-        for i in range(self._max_eidx + 1):
+        for i in range(max_eidx + 1):
             nid = dag.resolve_nid(i)
             if dag.has_node(nid):
                 out.append(dag.materialize(nid))
@@ -154,25 +160,20 @@ class EnvironmentBuilder(object):
             try:
                 return fn.materialize(nidx, names)
             except _dag.OutOfOrderDAG:
-                raise _bad_index("name", nidx)
+                _raise_bad_index("name", nidx)
         return _get_name(names, nidx)
 
     def check_name_exists(self, nidx):
         if nidx == 0:
             return
         if nidx < 0:
-            raise _bad_index("name", nidx)
+            _raise_bad_index("name", nidx)
         fn = self.flat_names
         if fn is not None and nidx < fn.cap and rffi.cast(lltype.Signed, fn.nodes[nidx * 3]) != 0:
             return
         if nidx < len(self.names):
             return
-        raise _bad_index("name", nidx)
-
-    def start_scan(self):
-        """Configure this builder as the reference-counting pre-pass."""
-        self._scanning = True
-        self._refcount = RefCountTable(4096)
+        _raise_bad_index("name", nidx)
 
     def release_pools(self):
         """Drop all temporary parse-time index tables (`names`, `levels`,
@@ -201,7 +202,6 @@ class EnvironmentBuilder(object):
         self._refcount = counts
         if keep_binder_names is None:
             keep_binder_names = not use_dag
-        self._keep_binder_names = keep_binder_names
         if not keep_binder_names:
             self._materialize_decls = False
         n = counts.length
@@ -241,10 +241,6 @@ class EnvironmentBuilder(object):
     def ref_dag_id(self, eidx):
         """Validate ``eidx`` in `self.dag`, decrement its parse-time refcount
         when compacting, and return its current `FlatDAG` node ID."""
-        if self._scanning:
-            assert self._refcount is not None
-            self._refcount.bump(eidx)
-            return 0
         dag = self.dag
         assert dag is not None
         if dag.preparsed and eidx >= dag.prop_hi:
@@ -253,10 +249,10 @@ class EnvironmentBuilder(object):
             try:
                 dag.propagate_up_to(eidx, counts.data, counts.length)
             except _dag.OutOfOrderDAG:
-                raise _bad_index("expr", eidx)
+                _raise_bad_index("expr", eidx)
         nid = dag.resolve_nid(eidx)
         if not dag.has_node(nid):
-            raise _bad_index("expr", eidx)
+            _raise_bad_index("expr", eidx)
         if dag.compacting and eidx >= dag.scratch_ie_base:
             counts = self._refcount
             if counts is not None and r_uint(eidx) < r_uint(counts.length):
@@ -269,8 +265,6 @@ class EnvironmentBuilder(object):
         """Validate ``eidx`` in `self.dag` and promote its reachable subgraph
         into the permanent live slab (no-op when not compacting)."""
         nid = self.ref_dag_id(eidx)
-        if self._scanning:
-            return 0
         dag = self.dag
         assert dag is not None
         return dag.promote(nid)
@@ -286,12 +280,6 @@ class EnvironmentBuilder(object):
                 dag.reset_scratch(counts.data, counts.length, release_all=release_all)
 
     def _dag_sbit(self, eidx):
-        if self._scanning:
-            assert self._refcount is not None
-            self._refcount.set_zero(eidx)
-            return -1
-        if eidx > self._max_eidx:
-            self._max_eidx = eidx
         counts = self._refcount
         if counts is not None and eidx < counts.length:
             c = rffi.cast(lltype.Signed, counts.data[eidx])
@@ -342,7 +330,6 @@ class EnvironmentBuilder(object):
         `lit`, and declarations) in exact file order."""
         counts = preparse.refcount
         self._refcount = counts
-        self._keep_binder_names = False
         self._materialize_decls = False
         n = counts.length
         if len(self.names) == 1 and n > 16384:
@@ -368,7 +355,7 @@ class EnvironmentBuilder(object):
             blen = preparse.rem_lens[w]
             pos = 0
             while pos < blen:
-                res = _parse_chunk_fast_dag_raw(
+                res = _parse_chunk_rem_dag_raw(
                     buf, pos, blen, self, stop_on_decl,
                 )
                 if res >= 0:
@@ -400,7 +387,7 @@ class EnvironmentBuilder(object):
         _register_at(self.levels, uidx, level, objects.LEVEL_ZERO)
 
     def register_quotient(self, name, type, levels, kind, type_id=-1):
-        _validate_quotient_name(name, type)
+        _validate_quotient_name(name)
         self.register_declaration(
             name.quotient(type=type, kind=kind, levels=levels, type_id=type_id),
         )
@@ -409,11 +396,9 @@ class EnvironmentBuilder(object):
         self.env.check_name(name)
 
     def register_declaration(self, decl, group=-1):
-        if self._scanning:
-            return decl
         if self._materialize_decls and self.dag is not None:
             decl = decl.materialize(self.dag)
-        self.env.register_declaration(decl, group=group, ordered=self.ordered)
+        self.env.register_declaration(decl, group=group, ordered=True)
         self.declarations.append(decl)
         return decl
 
@@ -424,24 +409,22 @@ class EnvironmentBuilder(object):
         return self.env
 
 
-def _validate_quotient_name(name, type):
+def _validate_quotient_name(name):
     # Allowed: Quot, Quot.mk, Quot.ind, Quot.lift (all `Name.str` chains
     # rooted at the anonymous name).
-    if not isinstance(name, objects.StrName):
-        raise UnknownQuotient(name, type)
-    parent = name.parent
-    if parent.is_anonymous():
-        if name.suffix != "Quot":
-            raise UnknownQuotient(name, type)
-    elif (
-        isinstance(parent, objects.StrName)
-        and parent.parent.is_anonymous()
-        and parent.suffix == "Quot"
-        and name.suffix in ("mk", "ind", "lift")
-    ):
-        pass
-    else:
-        raise UnknownQuotient(name, type)
+    if isinstance(name, objects.StrName):
+        parent = name.parent
+        if parent.is_anonymous():
+            if name.suffix == "Quot":
+                return
+        elif (
+            isinstance(parent, objects.StrName)
+            and parent.parent.is_anonymous()
+            and parent.suffix == "Quot"
+            and name.suffix in ("mk", "ind", "lift")
+        ):
+            return
+    raise UnknownQuotient(name)
 
 
 def _link_ltar_inductives(ordered, env):
@@ -470,9 +453,7 @@ def _link_ltar_inductives(ordered, env):
                         ind_kind.recursors.append(decl)
 
 
-def consume_ltar(
-    path, env, hook=None, keep_binder_names=False, dict_path=None,
-):
+def consume_ltar(path, env, hook=None, keep_binder_names=False):
     """Stream-decode an `.ltar` archive into ``env`` in dependency order.
 
     Transfers ownership of the decoded `FlatDAG` to ``env``, checks
@@ -480,9 +461,7 @@ def consume_ltar(
     topological order, and invokes ``hook.on_declaration`` on each when
     ``hook`` is given.
     """
-    res = load_ltar_path(
-        path, keep_binder_names=keep_binder_names, dict_path=dict_path,
-    )
+    res = load_ltar_path(path, keep_binder_names=keep_binder_names)
     dag = res.dag
     raw_decls = res.declarations
     num_nodes = res.num_nodes
@@ -496,7 +475,7 @@ def consume_ltar(
     while i < n:
         decl = ordered[i]
         if isinstance(decl.kind, objects.Quotient):
-            _validate_quotient_name(decl.name, decl.type)
+            _validate_quotient_name(decl.name)
         env.register_declaration(decl, group=groups[i], ordered=True)
         i += 1
     groups = None
@@ -511,16 +490,14 @@ def consume_ltar(
     return env
 
 
-def from_ltar(path, keep_binder_names=True, dict_path=None):
+def from_ltar(path, keep_binder_names=True):
     """
     Load an environment from a compressed Lean `.ltar` archive.
     """
     env = Environment(declarations=objects.name_dict())
     try:
         return consume_ltar(
-            path, env, hook=None,
-            keep_binder_names=keep_binder_names,
-            dict_path=dict_path,
+            path, env, hook=None, keep_binder_names=keep_binder_names,
         )
     except:
         env.close()

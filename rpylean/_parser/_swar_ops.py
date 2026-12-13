@@ -206,6 +206,13 @@ def _read_uint_tail_val(line, p, end):
 
 
 @always_inline
+def _swar_parse_8(a):
+    v = ((a * r_uint(0x0A01)) >> 8) & _U64_00FF
+    v = ((v * r_uint(0x00640001)) >> 16) & _U64_0000FFFF
+    return intmask((v & r_uint(0xFFFF)) * r_uint(10000) + (v >> 32))
+
+
+@always_inline
 def _read_uint(line, p, end):
     """Parse an unsigned ASCII decimal integer starting at ``p``.
 
@@ -230,9 +237,7 @@ def _read_uint(line, p, end):
         else:
             ok = False
         if ok:
-            v = ((a * r_uint(0x0A01)) >> 8) & _U64_00FF
-            v = ((v * r_uint(0x00640001)) >> 16) & _U64_0000FFFF
-            return intmask((v & r_uint(0xFFFF)) * r_uint(10000) + (v >> 32)), p
+            return _swar_parse_8(a), p
     val = _read_uint_tail_val(line, p, end)
     if val < 0:
         return -1, p
@@ -324,13 +329,6 @@ def _match_close_ie_eol(line, q, end):
     # Include dynamic `q` so RPython doesn't constant-fold the failure tuple
     # (merging a static constant tuple with a fresh one defeats malloc_removal).
     return q, -1
-
-
-@always_inline
-def _swar_parse_8(a):
-    v = ((a * r_uint(0x0A01)) >> 8) & _U64_00FF
-    v = ((v * r_uint(0x00640001)) >> 16) & _U64_0000FFFF
-    return intmask((v & r_uint(0xFFFF)) * r_uint(10000) + (v >> 32))
 
 
 @dont_inline
@@ -456,41 +454,36 @@ def _match_close_ie_eol_swar(line, q, end):
     return q, -1
 
 
-def _make_match_binder_fields(prescan, swar_only=False):
-    """Generate `_match_binder_fields` (reads ``name``) and
-    `_match_binder_fields_prescan` (skips ``name`` digits)."""
-    read_u = _read_uint_swar if swar_only else _read_uint
-    skip_u = _skip_uint_swar if swar_only else _skip_uint
+def _make_match_binder_fields(prescan):
+    """Generate `_match_binder_fields_swar` (reads ``name``) and
+    `_match_binder_fields_prescan_swar` (skips ``name`` digits)."""
 
     @always_inline
     def _match(line, q, end):
         if q + 8 <= end and _load_u64(line, q) == _W8_BODY:
-            body_eidx, q = read_u(line, q + 8, end)
+            body_eidx, q = _read_uint_swar(line, q + 8, end)
             if body_eidx >= 0 and q + 8 <= end and _load_u64(line, q) == _W8_NAME:
                 if prescan:
-                    q = skip_u(line, q + 8, end)
+                    q = _skip_uint_swar(line, q + 8, end)
                     name_idx = 0
                 else:
-                    name_idx, q = read_u(line, q + 8, end)
+                    name_idx, q = _read_uint_swar(line, q + 8, end)
                 if (q >= 0 and name_idx >= 0 and q + 8 <= end
                         and _load_u64(line, q) == _W8_TYPE):
-                    type_eidx, q = read_u(line, q + 8, end)
+                    type_eidx, q = _read_uint_swar(line, q + 8, end)
                     if type_eidx >= 0:
                         return body_eidx, name_idx, type_eidx, q
         return q, -1, -1, -1
 
-    suffix = "_swar" if swar_only else ""
     _match.__name__ = (
-        ("_match_binder_fields_prescan" if prescan else "_match_binder_fields")
-        + suffix
+        "_match_binder_fields_prescan_swar"
+        if prescan else "_match_binder_fields_swar"
     )
     return _match
 
 
-_match_binder_fields = _make_match_binder_fields(False, False)
-_match_binder_fields_prescan = _make_match_binder_fields(True, False)
-_match_binder_fields_swar = _make_match_binder_fields(False, True)
-_match_binder_fields_prescan_swar = _make_match_binder_fields(True, True)
+_match_binder_fields_swar = _make_match_binder_fields(False)
+_match_binder_fields_prescan_swar = _make_match_binder_fields(True)
 
 
 @always_inline

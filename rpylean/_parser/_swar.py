@@ -6,7 +6,7 @@ helpers live in `_swar_dag.py`).
 """
 
 from rpython.rlib.objectmodel import (
-    always_inline, dont_inline, we_are_translated,
+    always_inline, dont_inline, not_rpython,
 )
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
@@ -14,15 +14,14 @@ from rpython.rtyper.lltypesystem import lltype, rffi
 from rpylean._objects import _dag
 from rpylean._parser._compact import (
     _try_parse_compact_rare,
-    _try_prescan_compact_rare,
 )
 from rpylean._parser._refcount import (
     _raise_bad_index,
 )
 from rpylean._parser._swar_dag import (
     _pdag_write_node,
-    _prescan_dag_chunk_tail_raw,
     _prescan_dag_non_app_raw,
+    _prescan_non_app_raw,
     _prescan_record2,
 )
 from rpylean._parser._swar_ops import (  # noqa: F401
@@ -34,8 +33,6 @@ from rpylean._parser._swar_ops import (  # noqa: F401
     _W2_COL_Q,
     _W6_FN,
     _W6_IE,
-    _W6_IL,
-    _W6_IN,
     _W7_IE,
     _W8_APP_0,
     _W8_APP_1,
@@ -46,7 +43,6 @@ from rpylean._parser._swar_ops import (  # noqa: F401
     _W8_LAM_1,
     _W8_LAM_2,
     _find_nl,
-    _match_binder_fields_prescan_swar,
     _match_binder_fields_swar,
     _match_binfo_at,
     _match_close2_eol,
@@ -261,165 +257,112 @@ def _parse_non_app_dag(line, pos, end, target, stop_on_decl):
     return (pos << 1) if pos >= end else ~pos
 
 
-@dont_inline
-def _parse_chunk_tail_dag(line, pos, end, target, stop_on_decl):
-    """Bounded tail/CRLF fallback for `_parse_chunk_fast_dag_raw`."""
-    counts = target._refcount
-    assert counts is not None
-    rc_data = counts.data
-    rc_len = counts.length
-    dag = target.dag
-    assert dag is not None
-    dag_nodes = dag.nodes
-    dag_cap = dag.cap
-    s_base = dag.scratch_base
-    s_ie = dag.scratch_ie_base
-    while pos < end:
-        if pos + 8 > end:
-            break
-        w0 = _load_u64(line, pos)
-        if w0 == _W8_APP_0:
-            if pos + 14 <= end and _load_u64(line, pos + 6) == _W8_APP_1:
-                arg_eidx, q = _read_uint_swar(line, pos + 14, end)
-                if (arg_eidx >= 0 and q + 8 <= end
-                        and (_load_u64(line, q) & _MASK48) == _W6_FN):
-                    fn_eidx, q = _read_uint_swar(line, q + 6, end)
-                    if fn_eidx >= 0:
-                        eidx, np = _match_close_ie_eol_swar(line, q, end)
-                        if np >= 0:
-                            _dag_record_app(
-                                dag, dag_nodes, dag_cap, s_base, s_ie,
-                                rc_data, rc_len, eidx, fn_eidx, arg_eidx,
-                            )
-                            pos = np
-                            continue
-            break
-        nr = _parse_non_app_dag(line, pos, end, target, stop_on_decl)
-        if nr < 0:
-            return nr
-        pos = nr >> 1
-        if nr & 1:
-            return pos
-        dag_nodes = dag.nodes
-        dag_cap = dag.cap
-    return pos if pos >= end else ~pos
+def _make_chunk_tail(mode):
+    """Import-time factory generating the bounded tail/CRLF fallback loops:
+    ``_parse_chunk_tail_dag``, ``_prescan_chunk_tail_raw``, and
+    ``_prescan_dag_chunk_tail_raw``."""
+    is_dag = mode == _CHUNK_DAG
+    is_prescan = mode == _CHUNK_PRESCAN
+    is_prescan_dag = mode == _CHUNK_PRESCAN_DAG
 
-
-@dont_inline
-def _prescan_non_app_raw(line, pos, end, target):
-    """Outlined run handler for non-`App` lines in `_prescan_chunk_fast_raw`
-    (`lam`, `forallE`, `in`/`il` skip, and compact rare records), keeping the
-    73%-common `App` prescan loop tiny and register-resident."""
-    rc_data = target.data
-    rc_len = target.length
-    rc_cap = target.cap
-    while pos + 8 <= end:
-        w0 = _load_u64(line, pos)
-        if w0 == _W8_APP_0:
-            target.length = rc_len
-            return pos
-        w6 = w0 & _MASK48
-        is_binder = 0
-        eidx = -1
-        q = -1
-        if w6 == _W6_IE:
-            eidx, q = _read_uint_swar(line, pos + 6, end)
-            if (eidx >= 0 and q + 22 <= end
-                    and _load_u64(line, q) == _W8_LAM_0
-                    and _load_u64(line, q + 8) == _W8_LAM_1
-                    and _load_u64(line, q + 14) == _W8_LAM_2):
-                q += 22
-                is_binder = 1
-        elif w0 == _W8_FORALL_0:
-            if (pos + 26 <= end
-                    and _load_u64(line, pos + 8) == _W8_FORALL_1
-                    and _load_u64(line, pos + 16) == _W8_FORALL_2
-                    and _load_u16(line, pos + 24) == _W2_COL_Q):
-                q = pos + 26
-                is_binder = 2
+    @dont_inline
+    def _chunk_tail(line, pos, end, target, stop_on_decl=False):
+        if is_dag:
+            counts = target._refcount
+            assert counts is not None
+            rc_data = counts.data
+            rc_len = counts.length
+            dag = target.dag
+            assert dag is not None
+            dag_nodes = dag.nodes
+            dag_cap = dag.cap
+            s_base = dag.scratch_base
+            s_ie = dag.scratch_ie_base
+        else:
+            rc_data = target.data
+            rc_len = target.length
+            rc_cap = target.cap
+        if is_prescan_dag:
+            dag_nodes = target.nodes
+            dag_cap = target.nodes_cap
+        while pos < end:
+            if pos + 8 > end:
+                break
+            w0 = _load_u64(line, pos)
+            if w0 == _W8_APP_0:
+                if pos + 14 <= end and _load_u64(line, pos + 6) == _W8_APP_1:
+                    arg_eidx, q = _read_uint_swar(line, pos + 14, end)
+                    if (arg_eidx >= 0 and q + 8 <= end
+                            and (_load_u64(line, q) & _MASK48) == _W6_FN):
+                        fn_eidx, q = _read_uint_swar(line, q + 6, end)
+                        if fn_eidx >= 0:
+                            eidx, np = _match_close_ie_eol_swar(line, q, end)
+                            if np >= 0:
+                                if is_dag:
+                                    _dag_record_app(
+                                        dag, dag_nodes, dag_cap, s_base, s_ie,
+                                        rc_data, rc_len, eidx, fn_eidx, arg_eidx,
+                                    )
+                                elif is_prescan:
+                                    rc_data, rc_len, rc_cap = _prescan_record2(
+                                        target, rc_data, rc_len, rc_cap,
+                                        eidx, fn_eidx, arg_eidx,
+                                    )
+                                else:
+                                    rc_data, rc_len, rc_cap = _prescan_record2(
+                                        target, rc_data, rc_len, rc_cap,
+                                        eidx, fn_eidx, arg_eidx,
+                                    )
+                                    _pdag_write_node(
+                                        dag_nodes, dag_cap, eidx,
+                                        _dag.DAG_APP, fn_eidx, arg_eidx,
+                                    )
+                                pos = np
+                                continue
+                break
+            if is_dag:
+                nr = _parse_non_app_dag(line, pos, end, target, stop_on_decl)
+                if nr < 0:
+                    return nr
+                pos = nr >> 1
+                if nr & 1:
+                    return pos
+                dag_nodes = dag.nodes
+                dag_cap = dag.cap
             else:
                 target.length = rc_len
-                return ~pos
-        elif w6 == _W6_IN or w6 == _W6_IL:
-            pos = _find_nl(line, pos + 6, end)
-            continue
-        if is_binder != 0:
-            bcode, q = _match_binfo_at(line, q, end)
-            if bcode >= 0:
-                body_eidx, _name_idx, type_eidx, q = (
-                    _match_binder_fields_prescan_swar(line, q, end)
-                )
-                if q >= 0:
-                    if is_binder == 1:
-                        np = _match_close2_eol(line, q, end)
-                    else:
-                        eidx, np = _match_close_ie_eol_swar(line, q, end)
-                    if np >= 0:
-                        rc_data, rc_len, rc_cap = _prescan_record2(
-                            target, rc_data, rc_len, rc_cap,
-                            eidx, type_eidx, body_eidx,
-                        )
-                        pos = np
-                        continue
-            if is_binder == 2:
-                target.length = rc_len
-                return ~pos
-        target.length = rc_len
-        np = _try_prescan_compact_rare(line, pos, end, target)
-        rc_data = target.data
-        rc_len = target.length
-        rc_cap = target.cap
-        if np >= 0:
-            pos = np
-            continue
-        return ~pos
-    target.length = rc_len
-    return pos if pos >= end else ~pos
+                if is_prescan_dag:
+                    res = _prescan_dag_non_app_raw(line, pos, end, target)
+                else:
+                    res = _prescan_non_app_raw(line, pos, end, target)
+                if res < 0:
+                    return res
+                pos = res
+                rc_data = target.data
+                rc_len = target.length
+                rc_cap = target.cap
+        if not is_dag:
+            target.length = rc_len
+        return pos if pos >= end else ~pos
+
+    if is_dag:
+        _chunk_tail.__name__ = "_parse_chunk_tail_dag"
+    elif is_prescan_dag:
+        _chunk_tail.__name__ = "_prescan_dag_chunk_tail_raw"
+    else:
+        _chunk_tail.__name__ = "_prescan_chunk_tail_raw"
+    return _chunk_tail
 
 
-@dont_inline
-def _prescan_chunk_tail_raw(line, pos, end, target):
-    """Bounded tail/CRLF fallback for `_prescan_chunk_fast_raw` when fewer
-    than 64 bytes remain or an `App` line uses CRLF / >=11-digit indices."""
-    rc_data = target.data
-    rc_len = target.length
-    rc_cap = target.cap
-    while pos < end:
-        if pos + 8 > end:
-            break
-        w0 = _load_u64(line, pos)
-        if w0 == _W8_APP_0:
-            if pos + 14 <= end and _load_u64(line, pos + 6) == _W8_APP_1:
-                arg_eidx, q = _read_uint_swar(line, pos + 14, end)
-                if (arg_eidx >= 0 and q + 8 <= end
-                        and (_load_u64(line, q) & _MASK48) == _W6_FN):
-                    fn_eidx, q = _read_uint_swar(line, q + 6, end)
-                    if fn_eidx >= 0:
-                        eidx, np = _match_close_ie_eol_swar(line, q, end)
-                        if np >= 0:
-                            rc_data, rc_len, rc_cap = _prescan_record2(
-                                target, rc_data, rc_len, rc_cap,
-                                eidx, fn_eidx, arg_eidx,
-                            )
-                            pos = np
-                            continue
-            break
-        target.length = rc_len
-        res = _prescan_non_app_raw(line, pos, end, target)
-        if res < 0:
-            return res
-        pos = res
-        rc_data = target.data
-        rc_len = target.length
-        rc_cap = target.cap
-    target.length = rc_len
-    return pos if pos >= end else ~pos
+_parse_chunk_tail_dag = _make_chunk_tail(_CHUNK_DAG)
+_prescan_chunk_tail_raw = _make_chunk_tail(_CHUNK_PRESCAN)
+_prescan_dag_chunk_tail_raw = _make_chunk_tail(_CHUNK_PRESCAN_DAG)
 
 
 def _make_chunk_fast(mode):
     """Import-time factory generating the monomorphic hot SWAR chunk loops:
     ``_parse_chunk_fast_dag_raw`` / ``_parse_chunk_fast_dag_compact_raw``,
-    ``_parse_chunk_fast_raw`` (plain / scanning / non-DAG), and
+    ``_parse_chunk_fast_raw`` (plain / binder-name-preserving), and
     ``_prescan_chunk_fast_raw`` / ``_prescan_dag_chunk_fast_raw``."""
     is_plain = mode == _CHUNK_PLAIN
     is_prescan = mode == _CHUNK_PRESCAN
@@ -433,8 +376,7 @@ def _make_chunk_fast(mode):
         if is_plain:
             if (target.dag is not None
                     and not target.dag.binder_names
-                    and target._refcount is not None
-                    and not target._scanning):
+                    and target._refcount is not None):
                 if target.dag.compacting:
                     return _parse_chunk_fast_dag_compact_raw(
                         line, pos, end, target, stop_on_decl,
@@ -517,9 +459,7 @@ def _make_chunk_fast(mode):
                     dag_cap = dag.cap
                 elif is_prescan_dag:
                     target.length = rc_len
-                    res = _prescan_dag_non_app_raw(
-                        line, pos, end, target, _try_prescan_compact_rare,
-                    )
+                    res = _prescan_dag_non_app_raw(line, pos, end, target)
                     if res < 0:
                         return res
                     pos = res
@@ -542,9 +482,7 @@ def _make_chunk_fast(mode):
             if is_dag or is_dag_compact:
                 return _parse_chunk_tail_dag(line, pos, end, target, stop_on_decl)
             if is_prescan_dag:
-                return _prescan_dag_chunk_tail_raw(
-                    line, pos, end, target, _try_prescan_compact_rare,
-                )
+                return _prescan_dag_chunk_tail_raw(line, pos, end, target)
             return _prescan_chunk_tail_raw(line, pos, end, target)
         dag = target.dag
         assert dag is not None
@@ -657,21 +595,35 @@ _prescan_chunk_fast_raw = _make_chunk_fast(_CHUNK_PRESCAN)
 _prescan_dag_chunk_fast_raw = _make_chunk_fast(_CHUNK_PRESCAN_DAG)
 
 
+def _parse_chunk_rem_dag_raw(line, pos, end, target, stop_on_decl):
+    """Fast SWAR driver for `consume_preparsed_dag` remainder buffers
+    (`il`, `letE`, `proj`, `const2+`, `natVal`, `strVal`, `thm`, `def`,
+    `opaque`, and fallback `in`), avoiding the `App`/`lam`/`forallE` hot loop
+    since parallel workers already populated those into `FlatDAG.nodes`."""
+    if not _USE_FAST_WORDS:
+        return ~pos
+    while pos < end:
+        rr = _try_parse_compact_rare(line, pos, end, target)
+        if rr >= 0:
+            pos = rr >> 1
+            if (rr & 1) and stop_on_decl:
+                return pos
+            continue
+        return ~pos
+    return pos
+
+
+@not_rpython
 def _parse_chunk_fast(line, pos, end, target, stop_on_decl=False):
     if not _USE_FAST_WORDS:
         return ~pos
     assert line is not None
-    if not we_are_translated():
-        return _parse_chunk_fast_raw(line, pos, end, target, stop_on_decl)
-    with rffi.scoped_nonmovingbuffer(line) as buf:
-        return _parse_chunk_fast_raw(buf, pos, end, target, stop_on_decl)
+    return _parse_chunk_fast_raw(line, pos, end, target, stop_on_decl)
 
 
+@not_rpython
 def _prescan_chunk_fast(line, pos, end, target):
     if not _USE_FAST_WORDS:
         return ~pos
     assert line is not None
-    if not we_are_translated():
-        return _prescan_chunk_fast_raw(line, pos, end, target)
-    with rffi.scoped_nonmovingbuffer(line) as buf:
-        return _prescan_chunk_fast_raw(buf, pos, end, target)
+    return _prescan_chunk_fast_raw(line, pos, end, target)

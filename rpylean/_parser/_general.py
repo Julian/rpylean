@@ -8,7 +8,6 @@ from rpython.rlib.rbigint import rbigint
 from rpylean._objects import _dag, _decls, _exprs
 from rpylean import objects
 from rpylean._parser._refcount import _get_level
-from rpylean._parser._swar import _parse_chunk_fast
 from rpylean._rlib.rjson import Cursor, JSONError
 from rpylean.exceptions import ExportVersionError, MalformedLine, ReflexiveKError
 from rpylean._objects._decls import NO_GROUP
@@ -32,20 +31,6 @@ def validate_export_metadata(stream):
     version = _parse_metadata_version(line)
     if version != "" and version != EXPORT_VERSION:
         raise ExportVersionError(version, EXPORT_VERSION)
-
-
-def parse_cursor(cursor, builder):
-    """
-    Parse a single lean4export NDJSON record from ``cursor`` and apply it to
-    ``builder`` via the appropriate ``register_*`` call.
-    """
-    start = cursor.pos
-    res = _parse_chunk_fast(cursor.line, start, cursor.length, builder, True)
-    if res >= 0:
-        cursor.pos = res
-        return
-    cursor.pos = start
-    parse_cursor_general(cursor, builder)
 
 
 def parse_cursor_general(cursor, builder):

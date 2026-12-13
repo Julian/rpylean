@@ -24,6 +24,62 @@ def parse(source):
     return parser.from_str(source)
 
 
+def _reference_prescan(body):
+    """Independent stdlib-json oracle computing saturating expression refcounts."""
+    import json
+
+    rc = parser.RefCountTable(64)
+    for line in body.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        obj = json.loads(line)
+        if "in" in obj or "il" in obj:
+            continue
+        if "ie" in obj:
+            rc.ensure(obj["ie"])
+            if "app" in obj:
+                rc.bump(obj["app"]["fn"])
+                rc.bump(obj["app"]["arg"])
+            elif "lam" in obj:
+                rc.bump(obj["lam"]["type"])
+                rc.bump(obj["lam"]["body"])
+            elif "forallE" in obj:
+                rc.bump(obj["forallE"]["type"])
+                rc.bump(obj["forallE"]["body"])
+            elif "letE" in obj:
+                rc.bump(obj["letE"]["type"])
+                rc.bump(obj["letE"]["value"])
+                rc.bump(obj["letE"]["body"])
+            elif "proj" in obj:
+                rc.bump(obj["proj"]["struct"])
+            elif "mdata" in obj:
+                rc.bump(obj["mdata"]["expr"])
+        elif "thm" in obj or "def" in obj or "opaque" in obj:
+            d = obj.get("thm") or obj.get("def") or obj.get("opaque")
+            rc.bump(d["type"])
+            rc.bump(d["value"])
+        elif "axiom" in obj or "quot" in obj:
+            d = obj.get("axiom") or obj.get("quot")
+            rc.bump(d["type"])
+        elif "inductive" in obj:
+            ind = obj["inductive"]
+            for t in ind.get("types", []):
+                rc.bump(t["type"])
+            for c in ind.get("ctors", []):
+                rc.bump(c["type"])
+            for r in ind.get("recs", []):
+                rc.bump(r["type"])
+                for rule in r.get("rules", []):
+                    rc.bump(rule["rhs"])
+        elif "rec" in obj:
+            r = obj["rec"]
+            rc.bump(r["type"])
+            for rule in r.get("rules", []):
+                rc.bump(rule["rhs"])
+    return rc
+
+
 def test_names():
     builder = parse(
         """
@@ -153,10 +209,7 @@ def test_mdata_unwraps_inner_expr_and_prescans():
         '{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":2}}',
     ]) + "\n"
 
-    expected = EnvironmentBuilder()
-    expected.start_scan()
-    with expected._refcount as exp_rc:
-        expected.consume(StringIO(body))
+    with _reference_prescan(body) as exp_rc:
         with parser.prescan_refcounts(StringIO(body)) as got_rc:
             assert got_rc == exp_rc
 
@@ -287,10 +340,7 @@ def test_prescan_refcounts_matches_scan_builder():
         '{"def":{"all":[5],"hints":{"regular":1},"levelParams":[],"name":5,"safety":"safe","type":5,"value":6}}',
         '{"thm":{"levelParams":[],"name":6,"type":0,"value":7}}',
     ]) + "\n"
-    expected = EnvironmentBuilder()
-    expected.start_scan()
-    with expected._refcount as exp_rc:
-        expected.consume(StringIO(body))
+    with _reference_prescan(body) as exp_rc:
         with parser.prescan_refcounts(StringIO(body)) as got:
             assert got == exp_rc
 
@@ -377,11 +427,8 @@ def test_compact_fast_paths_all_record_kinds():
         '{"opaque":{"all":[9],"isUnsafe":false,"levelParams":[],"name":9,"type":14,"value":15}}',
         '{"opaque":{"isUnsafe":true,"levelParams":[11],"name":10,"type":16,"value":18}}',
     ]) + "\n"
-    # Verify prescan_refcounts matches scanning builder identically
-    expected = EnvironmentBuilder()
-    expected.start_scan()
-    with expected._refcount as exp_rc:
-        expected.consume(StringIO(body))
+    # Verify prescan_refcounts matches independent JSON oracle identically
+    with _reference_prescan(body) as exp_rc:
         with parser.prescan_refcounts(StringIO(body)) as got_rc:
             assert got_rc == exp_rc
 
@@ -540,20 +587,18 @@ def test_swar_find_nl_every_offset():
 def test_refcount_table_saturating_u8():
     with parser.RefCountTable(16) as rc:
         rc.ensure(10)
-        # Exact count up to 254
+        assert rc.get(0) == 0
+        assert rc.get(99) == 0
+        # Exact count up to 254, then saturate at 255
         for _ in range(254):
             rc.bump(0)
         assert rc.get(0) == 254
-        for expected_rem in range(253, -1, -1):
-            assert rc.dec(0) == expected_rem
-        assert rc.get(0) == 0
+        rc.bump(0)
+        assert rc.get(0) == 255
 
-        # Saturation at 255: stays pinned forever across further bumps and decs
+        # Saturation at 255: stays pinned forever across further bumps
         for _ in range(300):
             rc.bump(1)
-        assert rc.get(1) == 255
-        for _ in range(300):
-            assert rc.dec(1) == 255
         assert rc.get(1) == 255
     assert rc._freed is True
 
@@ -598,10 +643,7 @@ def test_streaming_prescan_with_saturated_and_dead_exprs():
     )
     body = "\n".join(lines) + "\n"
 
-    expected = EnvironmentBuilder()
-    expected.start_scan()
-    with expected._refcount as exp_rc:
-        expected.consume(StringIO(body))
+    with _reference_prescan(body) as exp_rc:
         with parser.prescan_refcounts(StringIO(body)) as rc:
             assert rc == exp_rc
             assert rc.get(0) == 255
@@ -754,7 +796,7 @@ def test_rc_shared_bit_and_dead_expr_skip():
         b_rc.consume(StringIO(body))
     with parser.prescan_refcounts(StringIO(body)) as rc_dag:
         b_dag = EnvironmentBuilder()
-        b_dag.set_refcount(rc_dag, use_dag=True)
+        b_dag.set_refcount(rc_dag, keep_binder_names=False)
         b_dag.consume(StringIO(body))
     b_plain = EnvironmentBuilder()
     b_plain.consume(StringIO(body))
@@ -950,3 +992,38 @@ def test_parallel_prescan_matches_serial_and_handles_edge_cases(tmpdir):
         assert fb.tell() == 0
     finally:
         fb.close()
+
+
+def test_pack_unpack_u64_le():
+    from rpylean._rlib.rraw import IS_64BIT, pack_u64_le, unpack_u64_le
+
+    values = [0, 1, 255, 0x12345678, 0x7FFFFFFF]
+    if IS_64BIT:
+        values.extend([
+            0x80000000,
+            0xFFFFFFFF,
+            1 << 32,
+            (1 << 48) + 0xABCDEF01,
+            (1 << 62) | 0x123456789ABCDEF,
+        ])
+    for v in values:
+        packed = pack_u64_le(v)
+        assert len(packed) == 8
+        assert unpack_u64_le(packed) == v
+        assert unpack_u64_le("xx" + packed + "yy", 2) == v
+
+
+def test_stream_raw_buf_overflow_guard(monkeypatch):
+    from rpylean._parser import _stream
+    from rpylean.exceptions import MalformedLine
+
+    monkeypatch.setattr(_stream, "we_are_translated", lambda: True)
+    monkeypatch.setattr(_stream, "_STREAM_BUF_CAP", 32)
+    monkeypatch.setattr(_stream, "_MAX_CAP", 64)
+
+    long_no_nl = "x" * 100
+    with pytest.raises(MalformedLine):
+        _stream._consume_stream(_TinyChunkStream(long_no_nl, 32), EnvironmentBuilder())
+    with parser.RefCountTable(16) as rc:
+        with pytest.raises(MalformedLine):
+            _stream._prescan_stream(_TinyChunkStream(long_no_nl, 32), rc)

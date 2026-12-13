@@ -7,8 +7,8 @@ from rpython.rlib import streamio
 from rpython.rlib.objectmodel import we_are_translated
 from rpython.rtyper.lltypesystem import lltype, rffi
 
-from rpylean._parser._general import parse_cursor, parse_cursor_general
-from rpylean._parser._prescan import _prescan_line, _prescan_line_general
+from rpylean._parser._general import parse_cursor_general
+from rpylean._parser._prescan import _prescan_line_general
 from rpylean._parser._refcount import _MAX_CAP
 from rpylean._parser._swar import (
     _STREAM_BUF_CAP,
@@ -62,11 +62,18 @@ def _make_stream_driver(prescan):
                         end = len(tail)
                         if end > 0 and tail[end - 1] == '\r':
                             end -= 1
-                        cursor.reset(tail, 0, end)
                         if prescan:
-                            _prescan_line(cursor, target)
+                            res = _prescan_chunk_fast_raw(tail, 0, end, target)
+                            if res < 0:
+                                cursor.reset(tail, 0, end)
+                                _prescan_line_general(cursor, target)
                         else:
-                            parse_cursor(cursor, target)
+                            res = _parse_chunk_fast_raw(
+                                tail, 0, end, target, False,
+                            )
+                            if res < 0:
+                                cursor.reset(tail, 0, end)
+                                parse_cursor_general(cursor, target)
                             if hook is not None:
                                 n, aborted = _drain_hook(target, hook, n)
                                 if aborted:
@@ -162,6 +169,8 @@ def _make_stream_driver(prescan):
                 last_nl = _rfind_nl(buf, rem, clen)
                 if last_nl < 0:
                     if clen == cap:
+                        if cap >= _MAX_CAP:
+                            raise MalformedLine("line buffer overflow")
                         buf = _grow_raw_buf(buf, clen, cap * 2)
                         cap *= 2
                     rem = clen
