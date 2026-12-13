@@ -3240,10 +3240,12 @@ class TestKernelCheckerLifecycle(object):
         )
         P_ax = Name.simple("P").axiom(type=PROP)
         Q_ax = Name.simple("Q").axiom(type=PROP)
+        R_ax = Name.simple("R").axiom(type=PROP)
         mk_fn = Name.simple("mk_fn").axiom(type=arrow(PROP, arrow(PROP, PROP)))
         h_lam = fun(x.binder(PROP))(P_ax.const())
         h_lam2 = fun(x.binder(PROP))(Q_ax.const())
-        h_let = Name.simple("z").let(type=PROP, value=P_ax.const(), body=h_lam)
+        h_let_body = fun(x.binder(PROP))(R_ax.const())
+        h_let = Name.simple("z").let(type=PROP, value=P_ax.const(), body=h_let_body)
         h_app = mk_fn.const().app(P_ax.const())
         expected_poly = arrow(PROP, alias.const([u_lvl]))
 
@@ -3263,7 +3265,7 @@ class TestKernelCheckerLifecycle(object):
             levels=[], type=arrow(PROP, PROP), value=h_lam,
         )
         env = Environment.having(
-            [alias, P_ax, Q_ax, mk_fn, d1, d1_lam2, d1_let, d1_app, d2],
+            [alias, P_ax, Q_ax, R_ax, mk_fn, d1, d1_lam2, d1_let, d1_app, d2],
         )
         try:
             assert env.type_check_one(d1, measure=False).error is None

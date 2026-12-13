@@ -25,7 +25,10 @@ _ARENA = py.path.local(
 _BUILT = _ARENA.dirpath().join("_build", "tests")
 
 #: The corpora, which take minutes and have their own harness.
-_CORPORA = ["init-prelude", "init", "cedar", "std", "cslib", "mathlib"]
+_CORPORA = [
+    "init-prelude", "init", "cedar", "std", "cslib", "navier-stokes-euler",
+    "mathlib",
+]
 
 
 def cases():
