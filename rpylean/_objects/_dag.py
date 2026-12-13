@@ -369,10 +369,7 @@ class FlatDAG(object):
         self.proj_cap = 0
         self.level_ids_cap = 0
         self._mat_cache = {}
-        self._intern_name_map = None
-        self._intern_level_map = None
-        self._intern_expr_map = None
-        self._intern_binder_fvar_ids = None
+        self.clear_intern_maps()
         self.fvars = None
 
     @always_inline
@@ -1268,22 +1265,36 @@ class FlatDAG(object):
         nodes[dbase + 1] = nodes[sbase + 1]
         nodes[dbase + 2] = nodes[sbase + 2]
 
-    def clear_mat_cache(self):
-        if self._mat_cache:
-            self._mat_cache = {}
+    def clear_intern_maps(self):
+        """Release temporary interning hash tables after bulk loading."""
         self._intern_name_map = None
         self._intern_level_map = None
         self._intern_expr_map = None
         self._intern_binder_fvar_ids = None
+
+    def clear_mat_cache(self):
+        if self._mat_cache:
+            self._mat_cache = {}
+        self.clear_intern_maps()
         self.fvars = None
+
+    @dont_inline
+    def _init_intern_name_map(self):
+        nmap = name_dict()
+        names = self.names
+        for i in range(1, len(names)):
+            nm = names[i]
+            if nm is not Name.ANONYMOUS:
+                nmap[nm] = i
+        self._intern_name_map = nmap
+        return nmap
 
     def _intern_name(self, name):
         if name is Name.ANONYMOUS:
             return 0
         nmap = self._intern_name_map
         if nmap is None:
-            nmap = name_dict()
-            self._intern_name_map = nmap
+            nmap = self._init_intern_name_map()
         idx = nmap.get(name, -1)
         if idx >= 0:
             return idx
@@ -1292,13 +1303,23 @@ class FlatDAG(object):
         nmap[name] = idx
         return idx
 
+    @dont_inline
+    def _init_intern_level_map(self):
+        lmap = r_dict(_lvl_id_eq, _lvl_id_hash)
+        levels = self.levels
+        for i in range(1, len(levels)):
+            lv = levels[i]
+            if lv is not LEVEL_ZERO:
+                lmap[lv] = i
+        self._intern_level_map = lmap
+        return lmap
+
     def _intern_level(self, lvl):
         if lvl is LEVEL_ZERO:
             return 0
         lmap = self._intern_level_map
         if lmap is None:
-            lmap = r_dict(_lvl_id_eq, _lvl_id_hash)
-            self._intern_level_map = lmap
+            lmap = self._init_intern_level_map()
         idx = lmap.get(lvl, -1)
         if idx >= 0:
             return idx

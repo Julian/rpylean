@@ -652,6 +652,276 @@ class TestLtarDecoder(object):
         finally:
             res.dag.free()
 
+    def test_multi_module_shared_names_and_levels_intern_and_check(self, tmpdir):
+        """Loading an 8-module `.ltar` archive reuses `FlatDAG`'s persistent
+        name and level interning maps across `.olean` entries (avoiding
+        O(M * |names|) re-hashing), deduplicates shared names/levels, releases
+        temporary intern maps on return, and type-checks cleanly."""
+        num_chain = 7
+
+        def _build_base_module():
+            w = _LgzWriter()
+            b = {}
+
+            def _mk_base():
+                b["Base"] = w.share(lambda: w.name_str_e(lambda: w.i64(0), "Base"))
+
+            def _cn_ty():
+                b["Base.Ty"] = w.share(lambda: (w.exprish(), w.name_str_e(_mk_base, "Ty")))
+
+            def _cn_val():
+                b["Base.val"] = w.share(lambda: (
+                    w.exprish(), w.name_str_e(lambda: w.bref(b["Base"]), "val"),
+                ))
+
+            def _cn_u():
+                b["Base.U"] = w.share(lambda: (
+                    w.exprish(), w.name_str_e(lambda: w.bref(b["Base"]), "U"),
+                ))
+
+            def _ci_ty():
+                w.ctor_hdr(0, 1, 0)
+                w.ctor_hdr(0, 1, 1)
+                w.ctor_hdr(0, 3, 0)
+                w.bref(b["Base.Ty"])
+                w.ctor_hdr(1, 2, 0)
+                b["u"] = w.share(lambda: (w.exprish(), w.name_str_e(lambda: w.i64(0), "u")))
+                w.i64(0)
+                w.exprish()
+                w.u8(0x0A)
+                w.u8(0x02)
+                b["lvl_u"] = w.share(lambda: (w.u8(0x05), w.bref(b["u"])))
+                w.emit("\x00" * 8)
+
+            def _ci_val():
+                w.ctor_hdr(0, 1, 0)
+                w.ctor_hdr(0, 1, 1)
+                w.ctor_hdr(0, 3, 0)
+                w.bref(b["Base.val"])
+                w.ctor_hdr(1, 2, 0); w.bref(b["u"]); w.i64(0)
+                w.exprish()
+                w.u8(0x40)
+                w.bref(b["Base.Ty"])
+                w.ctor_hdr(1, 2, 0); w.bref(b["lvl_u"]); w.i64(0)
+                w.emit("\x00" * 8)
+
+            def _ci_u():
+                w.ctor_hdr(0, 1, 0)
+                w.ctor_hdr(0, 1, 1)
+                w.ctor_hdr(0, 3, 0)
+                w.bref(b["Base.U"])
+                w.ctor_hdr(1, 2, 0); w.bref(b["u"]); w.i64(0)
+                w.exprish()
+                w.u8(0x0A)
+                w.u8(0x03)  # max (param u) (succ 0)
+                w.bref(b["lvl_u"])
+                w.u8(0x02); w.i64(0)
+                w.emit("\x00" * 8)
+
+            _write_simple_module(w, [_cn_ty, _cn_val, _cn_u], [_ci_ty, _ci_val, _ci_u])
+            return w.build_lgz2()
+
+        def _build_chain_module(k):
+            w = _LgzWriter()
+            b = {}
+
+            def _mk_chain():
+                b["Chain"] = w.share(lambda: w.name_str_e(lambda: w.i64(0), "Chain"))
+
+            def _cn_id():
+                b["id"] = w.share(lambda: (w.exprish(), w.name_str_e(_mk_chain, "id_%d" % k)))
+
+            def _cn_thm():
+                b["thm"] = w.share(lambda: (
+                    w.exprish(), w.name_str_e(lambda: w.bref(b["Chain"]), "thm_%d" % k),
+                ))
+
+            def _cn_uconst():
+                b["uconst"] = w.share(lambda: (
+                    w.exprish(), w.name_str_e(lambda: w.bref(b["Chain"]), "uconst_%d" % k),
+                ))
+
+            def _ci_id():
+                w.ctor_hdr(1, 1, 0)  # defnInfo
+                w.ctor_hdr(0, 4, 1)  # DefinitionVal
+                w.ctor_hdr(0, 3, 0)  # ConstantVal
+                w.bref(b["id"])
+                def _u_name():
+                    b["u"] = w.share(lambda: (w.exprish(), w.name_str_e(lambda: w.i64(0), "u")))
+                b["u_list"] = w.share(lambda: (w.ctor_hdr(1, 2, 0), _u_name(), w.i64(0)))
+                # type: ∀ {α : Sort (succ u)}, ∀ (x : #0), #1
+                w.exprish()
+                w.u8(0x1D)  # forallE implicit
+                w.name_str_e(lambda: w.i64(0), "α")
+                w.u8(0x0A)
+                def _lvl_u():
+                    b["lvl_u"] = w.share(lambda: (w.u8(0x05), w.bref(b["u"])))
+                b["lvl_succ_u"] = w.share(lambda: (w.u8(0x02), _lvl_u()))
+                w.u8(0x1C)  # forallE default
+                w.name_str_e(lambda: w.i64(0), "x")
+                w.u8(0x07); w.i64(0)
+                w.u8(0x07); w.i64(1)
+                # value: fun {α : Sort (succ u)} (x : #0) => #0
+                w.exprish()
+                w.u8(0x19)  # lam implicit
+                w.name_str_e(lambda: w.i64(0), "α")
+                w.u8(0x0A); w.bref(b["lvl_succ_u"])
+                w.u8(0x18)  # lam default
+                w.name_str_e(lambda: w.i64(0), "x")
+                w.u8(0x07); w.i64(0)
+                w.u8(0x07); w.i64(0)
+                w.i64(1)  # abbrev
+                w.i64(0)  # all
+                w.emit("\x01" + "\x00" * 7)  # safe
+
+            def _ci_thm():
+                w.ctor_hdr(2, 1, 0)  # thmInfo
+                w.ctor_hdr(0, 3, 0)  # TheoremVal
+                w.ctor_hdr(0, 3, 0)  # ConstantVal
+                w.bref(b["thm"])
+                w.bref(b["u_list"])
+                def _base_name():
+                    b["Base"] = w.share(lambda: w.name_str_e(lambda: w.i64(0), "Base"))
+                def _base_ty_name():
+                    b["Base.Ty"] = w.share(lambda: w.name_str_e(_base_name, "Ty"))
+                def _lvls_u():
+                    b["lvls_u"] = w.share(lambda: (
+                        w.ctor_hdr(1, 2, 0), w.bref(b["lvl_u"]), w.i64(0),
+                    ))
+                b["Base.Ty_expr"] = w.share(lambda: (
+                    w.exprish(), w.u8(0x40), _base_ty_name(), _lvls_u(),
+                ))
+                # value: Chain.id_k.{u} Base.Ty.{u} prev
+                w.exprish()
+                w.u8(0x42)
+                w.bref(b["id"])
+                w.bref(b["lvls_u"])
+                w.bref(b["Base.Ty_expr"])
+                w.u8(0x40)
+                if k == 1:
+                    w.name_str_e(lambda: w.bref(b["Base"]), "val")
+                else:
+                    w.name_str_e(lambda: w.bref(b["Chain"]), "thm_%d" % (k - 1))
+                w.bref(b["lvls_u"])
+                w.i64(0)  # all
+
+            def _ci_uconst():
+                w.ctor_hdr(1, 1, 0)  # defnInfo
+                w.ctor_hdr(0, 4, 1)  # DefinitionVal
+                w.ctor_hdr(0, 3, 0)  # ConstantVal
+                w.bref(b["uconst"])
+                w.bref(b["u_list"])
+                w.exprish()
+                w.u8(0x1C)
+                w.name_str_e(lambda: w.i64(0), "T")
+                w.u8(0x0A)
+                b["lvl_max"] = w.share(lambda: (
+                    w.u8(0x03), w.bref(b["lvl_u"]), w.u8(0x02), w.i64(0),
+                ))
+                w.u8(0x1C)
+                w.name_str_e(lambda: w.i64(0), "x")
+                w.u8(0x07); w.i64(0)
+                w.u8(0x07); w.i64(1)
+                w.exprish()
+                w.u8(0x18)
+                w.name_str_e(lambda: w.i64(0), "T")
+                w.u8(0x0A); w.bref(b["lvl_max"])
+                w.u8(0x18)
+                w.name_str_e(lambda: w.i64(0), "x")
+                w.u8(0x07); w.i64(0)
+                w.u8(0x07); w.i64(0)
+                w.i64(1)  # abbrev
+                w.i64(0)  # all
+                w.emit("\x01" + "\x00" * 7)  # safe
+
+            _write_simple_module(
+                w, [_cn_id, _cn_thm, _cn_uconst], [_ci_id, _ci_thm, _ci_uconst],
+            )
+            return w.build_lgz2()
+
+        # Pack all 8 modules in reverse dependency order (Mod7 .. Mod0).
+        entries = [
+            {"name": "Mod%d.olean" % k, "kind": 1, "payload": _build_chain_module(k)}
+            for k in range(num_chain, 0, -1)
+        ]
+        entries.append({"name": "Mod0.olean", "kind": 1, "payload": _build_base_module()})
+        p = str(tmpdir.join("multi_mod.ltar"))
+        with open(p, "wb") as f:
+            f.write(_pack_ltar(entries, magic="LTR3"))
+
+        for keep_binders in (False, True):
+            res = _ltar.load_ltar_path(p, keep_binder_names=keep_binders)
+            try:
+                assert len(res.declarations) == 3 + 3 * num_chain
+                # Temporary interning tables must be released after load_ltar_path.
+                assert res.dag._intern_name_map is None
+                assert res.dag._intern_level_map is None
+                # Shared names and levels must be strictly deduplicated across entries.
+                dag_name_strs = [nm.str() for nm in res.dag.names]
+                assert len(dag_name_strs) == len(set(dag_name_strs))
+                assert len(res.dag.levels) == len(set(id(lv) for lv in res.dag.levels))
+                # Exactly 5 distinct levels across all 8 modules:
+                # 0, succ 0, param u, succ (param u), max (param u) (succ 0).
+                assert len(res.dag.levels) == 5
+                if keep_binders:
+                    for bname in ("α", "x", "T"):
+                        assert dag_name_strs.count(bname) == 1
+                else:
+                    for bname in ("α", "x", "T"):
+                        assert bname not in dag_name_strs
+
+                ordered, groups = _topo.order_declarations(
+                    res.declarations, res.dag, res.num_nodes,
+                )
+                env = Environment()
+                env.set_dag(res.dag)
+                try:
+                    for i in range(len(ordered)):
+                        env.register_declaration(ordered[i], group=groups[i], ordered=True)
+                    for d in ordered:
+                        assert env.check_decl(d) is None
+                finally:
+                    env.release_dag()
+            finally:
+                res.dag.free()
+
+    def test_lean_abi_limbs_to_bigint_and_tables(self):
+        from rpython.rlib.rarithmetic import r_ulonglong
+        from rpylean._objects import _lean_abi
+        from rpylean.objects import SAFETY_PARTIAL
+
+        assert _lean_abi.limbs_to_bigint([], 0, 0).str() == "0"
+        cases = [
+            [0],
+            [42],
+            [1 << 32],
+            [(1 << 64) - 1],
+            [0, 1],
+            [0x123456789ABCDEF0, 0xFEDCBA9876543210, 0x0000000100000002],
+            [(i * 0x0102030405060708 + 1) & 0xFFFFFFFFFFFFFFFF for i in range(10)],
+        ]
+        for vals in cases:
+            limbs = [r_ulonglong(v) for v in vals]
+            expected = 0
+            for idx in range(len(vals) - 1, -1, -1):
+                expected = (expected << 64) | vals[idx]
+            assert _lean_abi.limbs_to_bigint(limbs, 0, len(limbs)).str() == str(expected)
+
+        # Sub-range slicing [2, 7)
+        sub_vals = cases[-1]
+        sub_limbs = [r_ulonglong(v) for v in sub_vals]
+        sub_expected = 0
+        for idx in range(6, 1, -1):
+            sub_expected = (sub_expected << 64) | sub_vals[idx]
+        assert _lean_abi.limbs_to_bigint(sub_limbs, 2, 7).str() == str(sub_expected)
+
+        # Binder style and safety tables
+        for i in range(len(_lean_abi.BINDER_STYLES)):
+            assert _lean_abi.binder_style_from_lean(i) == _lean_abi.BINDER_STYLES[i]
+        assert _lean_abi.binder_style_from_lean(-1) == _lean_abi.BINDER_STYLES[0]
+        assert _lean_abi.binder_style_from_lean(99) == _lean_abi.BINDER_STYLES[0]
+        assert _lean_abi.SAFETY_FROM_LEAN == [SAFETY_UNSAFE, SAFETY_SAFE, SAFETY_PARTIAL]
+
 
 # ---- Tests for _topo ------------------------------------------------------
 

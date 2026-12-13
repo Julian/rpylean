@@ -81,19 +81,51 @@ from rpylean._objects._dag import (
 )
 from rpylean._objects._decls import _freeze_level_names
 from rpylean._objects._exprs import (
-    _BINDER_DEFAULT,
-    _BINDER_IMPLICIT,
-    _BINDER_INSTANCE,
-    _BINDER_STRICT_IMPLICIT,
     _mk_litnat,
     _mk_litstr,
+)
+from rpylean._objects._lean_abi import (
+    CI_TAG_AXIOM,
+    CI_TAG_CTOR,
+    CI_TAG_DEFN,
+    CI_TAG_INDUCT,
+    CI_TAG_OPAQUE,
+    CI_TAG_QUOT,
+    CI_TAG_REC,
+    CI_TAG_THM,
+    EXPR_TAG_APP,
+    EXPR_TAG_BVAR,
+    EXPR_TAG_CONST,
+    EXPR_TAG_FORALL,
+    EXPR_TAG_FVAR,
+    EXPR_TAG_LAM,
+    EXPR_TAG_LET,
+    EXPR_TAG_LIT,
+    EXPR_TAG_MDATA,
+    EXPR_TAG_MVAR,
+    EXPR_TAG_PROJ,
+    EXPR_TAG_SORT,
+    HINTS_TAG_ABBREV,
+    HINTS_TAG_OPAQUE,
+    HINTS_TAG_REGULAR,
+    LEVEL_TAG_IMAX,
+    LEVEL_TAG_MAX,
+    LEVEL_TAG_MVAR,
+    LEVEL_TAG_PARAM,
+    LEVEL_TAG_SUCC,
+    LEVEL_TAG_ZERO,
+    LIST_TAG_CONS,
+    LIT_TAG_NAT,
+    LIT_TAG_STR,
+    NAME_TAG_NUM,
+    NAME_TAG_STR,
+    SAFETY_FROM_LEAN,
+    binder_style_from_lean as _binder_style,
+    limbs_to_bigint as _mpz_limbs_to_bigint,
 )
 from rpylean.objects import (
     HINT_ABBREV,
     HINT_OPAQUE,
-    SAFETY_PARTIAL,
-    SAFETY_SAFE,
-    SAFETY_UNSAFE,
     Name,
     LEVEL_ZERO,
     RecRule,
@@ -116,25 +148,6 @@ from rpylean.objects import (
 
 def _ptr_key(o):
     return rffi.cast(lltype.Signed, o)
-
-
-def _mpz_limbs_to_bigint(limbs, start, end):
-    """Convert little-endian 64-bit GMP limbs ``[start, end)`` into an
-    `rbigint` via divide-and-conquer (``O(n log n)`` shifts/adds)."""
-    count = end - start
-    if count <= 0:
-        return rbigint.fromint(0)
-    if count == 1:
-        limb = limbs[start]
-        lo = intmask(rffi.cast(rffi.UINT, limb))
-        hi = intmask(rffi.cast(rffi.UINT, rffi.cast(rffi.ULONG, limb) >> 32))
-        if hi == 0:
-            return rbigint.fromint(lo)
-        return rbigint.fromint(hi).lshift(32).add(rbigint.fromint(lo))
-    mid = start + (count >> 1)
-    low = _mpz_limbs_to_bigint(limbs, start, mid)
-    high = _mpz_limbs_to_bigint(limbs, mid, end)
-    return high.lshift((mid - start) << 6).add(low)
 
 
 def read_nat_int(o):
@@ -189,7 +202,7 @@ def _read_mpz(o):
 @specialize.call_location()
 def _read_name_list(walk, o):
     out = []
-    while not _lean.is_scalar(o) and _lean.ptr_tag(o) == 1:
+    while not _lean.is_scalar(o) and _lean.ptr_tag(o) == LIST_TAG_CONS:
         out.append(walk.read_name(_lean.ctor_get(o, 0)))
         o = _lean.ctor_get(o, 1)
     return out
@@ -198,21 +211,10 @@ def _read_name_list(walk, o):
 @specialize.call_location()
 def _read_level_list(walk, o):
     out = []
-    while not _lean.is_scalar(o) and _lean.ptr_tag(o) == 1:
+    while not _lean.is_scalar(o) and _lean.ptr_tag(o) == LIST_TAG_CONS:
         out.append(walk.read_level(_lean.ctor_get(o, 0)))
         o = _lean.ctor_get(o, 1)
     return out
-
-
-def _binder_style(scalar_byte):
-    # BinderInfo: 0=default 1=implicit 2=strictImplicit 3=instImplicit.
-    if scalar_byte == 1:
-        return _BINDER_IMPLICIT
-    if scalar_byte == 2:
-        return _BINDER_STRICT_IMPLICIT
-    if scalar_byte == 3:
-        return _BINDER_INSTANCE
-    return _BINDER_DEFAULT
 
 
 def _alloc_dag_slot(dag):
@@ -226,20 +228,16 @@ def _read_hints(o):
     if _lean.is_scalar(o):
         # 0=opaque, 1=abbrev are nullary ctors -> boxed scalars.
         u = _lean.unbox(o)
-        if u == 0:
+        if u == HINTS_TAG_OPAQUE:
             return HINT_OPAQUE
-        if u == 1:
+        if u == HINTS_TAG_ABBREV:
             return HINT_ABBREV
         return HINT_OPAQUE
-    if _lean.ptr_tag(o) != 2:
+    if _lean.ptr_tag(o) != HINTS_TAG_REGULAR:
         raise _lean.FFIError("_read_hints: unexpected tag=%d" % _lean.ptr_tag(o))
     # tag 2 = regular(_ : UInt32). The UInt32 lives in the ctor's scalar
     # area at offset 0 (no obj fields, no `data` prefix on non-Expr ctors).
     return _lean.ctor_get_uint32(o, 0, 0)
-
-
-#: `DefinitionSafety` by constructor tag: unsafe, safe, partial.
-_SAFETY_FROM_LEAN = [SAFETY_UNSAFE, SAFETY_SAFE, SAFETY_PARTIAL]
 
 
 class _WalkState(object):
@@ -277,11 +275,11 @@ class _WalkState(object):
 
     def _read_name_uncached(self, o):
         tag = _lean.ptr_tag(o)
-        if tag == 1:  # str
+        if tag == NAME_TAG_STR:
             parent = self.read_name(_lean.ctor_get(o, 0))
             suffix = _lean.string_cstr(_lean.ctor_get(o, 1))
             return parent.child(suffix)
-        if tag == 2:  # num
+        if tag == NAME_TAG_NUM:
             parent = self.read_name(_lean.ctor_get(o, 0))
             idx = read_nat(_lean.ctor_get(o, 1))
             return parent.num_child(idx)
@@ -301,23 +299,23 @@ class _WalkState(object):
 
     def _read_level_uncached(self, o):
         tag = _lean.ptr_tag(o)
-        if tag == 0:
+        if tag == LEVEL_TAG_ZERO:
             return LEVEL_ZERO
-        if tag == 1:  # succ
+        if tag == LEVEL_TAG_SUCC:
             return self.read_level(_lean.ctor_get(o, 0)).succ()
-        if tag == 2:  # max (preserve raw shape for export fidelity)
+        if tag == LEVEL_TAG_MAX:  # preserve raw shape for export fidelity
             return level_max(
                 self.read_level(_lean.ctor_get(o, 0)),
                 self.read_level(_lean.ctor_get(o, 1)),
             )
-        if tag == 3:  # imax (preserve raw shape for export fidelity)
+        if tag == LEVEL_TAG_IMAX:  # preserve raw shape for export fidelity
             return level_imax(
                 self.read_level(_lean.ctor_get(o, 0)),
                 self.read_level(_lean.ctor_get(o, 1)),
             )
-        if tag == 4:  # param
+        if tag == LEVEL_TAG_PARAM:
             return self.read_name(_lean.ctor_get(o, 0)).as_level_param()
-        if tag == 5:  # mvar
+        if tag == LEVEL_TAG_MVAR:
             raise _lean.FFIError("read_level: unexpected Level.mvar in kernel term")
         raise _lean.FFIError("read_level: unexpected tag=%d" % tag)
 
@@ -338,22 +336,22 @@ class _WalkState(object):
 
     def _read_expr_to_dag_uncached(self, o, dag):
         tag = _lean.ptr_tag(o)
-        if tag == 0:  # bvar(deBruijnIndex)
+        if tag == EXPR_TAG_BVAR:
             bidx = read_nat_int(_lean.ctor_get(o, 0))
             nid = _alloc_dag_slot(dag)
             dag.set_bvar(nid, bidx, DAG_SHARED_BIT)
             return nid
-        if tag == 1:  # fvar
+        if tag == EXPR_TAG_FVAR:
             raise _lean.FFIError("read_expr: unexpected Expr.fvar in kernel term")
-        if tag == 2:  # mvar
+        if tag == EXPR_TAG_MVAR:
             raise _lean.FFIError("read_expr: unexpected Expr.mvar in kernel term")
-        if tag == 3:  # sort(u)
+        if tag == EXPR_TAG_SORT:
             lvl = self.read_level(_lean.ctor_get(o, 0))
             lidx = dag._intern_level(lvl)
             nid = _alloc_dag_slot(dag)
             dag.set_sort(nid, lidx, lvl.has_param, DAG_SHARED_BIT)
             return nid
-        if tag == 4:  # const(name, us : List Level)
+        if tag == EXPR_TAG_CONST:
             nidx = dag._intern_name(self.read_name(_lean.ctor_get(o, 0)))
             lvls = _read_level_list(self, _lean.ctor_get(o, 1))
             nl = len(lvls)
@@ -375,13 +373,13 @@ class _WalkState(object):
                     lidxs[i] = dag._intern_level(lv)
                 dag.set_const_many(nid, nidx, lidxs, has_lp, DAG_SHARED_BIT)
             return nid
-        if tag == 5:  # app(fn, arg)
+        if tag == EXPR_TAG_APP:
             fn_id = self._read_expr_to_dag(_lean.ctor_get(o, 0), dag)
             arg_id = self._read_expr_to_dag(_lean.ctor_get(o, 1), dag)
             nid = _alloc_dag_slot(dag)
             dag.set_app(nid, fn_id, arg_id, DAG_SHARED_BIT)
             return nid
-        if tag == 6 or tag == 7:  # lam / forallE
+        if tag == EXPR_TAG_LAM or tag == EXPR_TAG_FORALL:
             bnidx = (
                 dag._intern_name(self.read_name(_lean.ctor_get(o, 0)))
                 if dag.binder_names else 0
@@ -391,11 +389,11 @@ class _WalkState(object):
             style = _binder_style(_lean.ctor_get_byte(o, 3, 8))
             nid = _alloc_dag_slot(dag)
             dag.set_binder(
-                nid, DAG_LAM if tag == 6 else DAG_FORALL,
+                nid, DAG_LAM if tag == EXPR_TAG_LAM else DAG_FORALL,
                 style, bnidx, tid, bid, DAG_SHARED_BIT,
             )
             return nid
-        if tag == 8:  # letE(name, type, value, body, nondep)
+        if tag == EXPR_TAG_LET:
             bnidx = (
                 dag._intern_name(self.read_name(_lean.ctor_get(o, 0)))
                 if dag.binder_names else 0
@@ -406,21 +404,21 @@ class _WalkState(object):
             nid = _alloc_dag_slot(dag)
             dag.set_let(nid, bnidx, tid, vid, bid, DAG_SHARED_BIT)
             return nid
-        if tag == 9:  # lit(Literal)
+        if tag == EXPR_TAG_LIT:
             lit = _lean.ctor_get(o, 0)
             ltag = _lean.ptr_tag(lit)
-            if ltag == 0:  # natVal
+            if ltag == LIT_TAG_NAT:
                 lit_obj = _mk_litnat(read_nat(_lean.ctor_get(lit, 0)))
-            elif ltag == 1:  # strVal
+            elif ltag == LIT_TAG_STR:
                 lit_obj = _mk_litstr(_lean.string_cstr(_lean.ctor_get(lit, 0)))
             else:
                 raise _lean.FFIError("read_expr: unexpected literal tag=%d" % ltag)
             nid = _alloc_dag_slot(dag)
             dag.set_lit(nid, lit_obj, DAG_SHARED_BIT)
             return nid
-        if tag == 10:  # mdata: drop the metadata, walk the inner expr
+        if tag == EXPR_TAG_MDATA:  # drop the metadata, walk the inner expr
             return self._read_expr_to_dag(_lean.ctor_get(o, 1), dag)
-        if tag == 11:  # proj(typeName, idx, struct)
+        if tag == EXPR_TAG_PROJ:
             snidx = dag._intern_name(self.read_name(_lean.ctor_get(o, 0)))
             idx = read_nat_int(_lean.ctor_get(o, 1))
             sid = self._read_expr_to_dag(_lean.ctor_get(o, 2), dag)
@@ -445,46 +443,46 @@ class _WalkState(object):
         cval = _lean.ctor_get(val, 0)
         name, levels, type_id = self._read_constant_val(cval, dag)
 
-        if tag == 0:  # axiomInfo
+        if tag == CI_TAG_AXIOM:
             is_unsafe = _lean.ctor_get_byte(val, 1, 0) != 0
             return name.axiom(
                 type=None, levels=levels, is_unsafe=is_unsafe, type_id=type_id,
             )
-        if tag == 1:  # defnInfo
+        if tag == CI_TAG_DEFN:
             value_id = self._read_expr_to_dag(_lean.ctor_get(val, 1), dag)
             hint = _read_hints(_lean.ctor_get(val, 2))
             all_names = _read_name_list(self, _lean.ctor_get(val, 3))
             safety_byte = _lean.ctor_get_byte(val, 4, 0)
-            if safety_byte < 0 or safety_byte >= len(_SAFETY_FROM_LEAN):
+            if safety_byte < 0 or safety_byte >= len(SAFETY_FROM_LEAN):
                 raise _lean.FFIError(
                     "read_constant_info: unexpected safety byte=%d" % safety_byte
                 )
-            safety = _SAFETY_FROM_LEAN[safety_byte]
+            safety = SAFETY_FROM_LEAN[safety_byte]
             return name.definition(
                 type=None, value=None, hint=hint, levels=levels,
                 safety=safety, all=all_names if len(all_names) > 1 else None,
                 value_id=value_id, type_id=type_id,
             )
-        if tag == 2:  # thmInfo — always safe.
+        if tag == CI_TAG_THM:  # always safe
             value_id = self._read_expr_to_dag(_lean.ctor_get(val, 1), dag)
             return name.theorem(
                 type=None, value=None, levels=levels,
                 value_id=value_id, type_id=type_id,
             )
-        if tag == 3:  # opaqueInfo
+        if tag == CI_TAG_OPAQUE:
             value_id = self._read_expr_to_dag(_lean.ctor_get(val, 1), dag)
             is_unsafe = _lean.ctor_get_byte(val, 3, 0) != 0
             return name.opaque(
                 type=None, value=None, levels=levels, is_unsafe=is_unsafe,
                 value_id=value_id, type_id=type_id,
             )
-        if tag == 4:  # quotInfo
+        if tag == CI_TAG_QUOT:
             kind = _lean.ctor_get_byte(val, 1, 0)
             return name.quotient(
                 type=None, kind=kind, levels=levels,
                 type_id=type_id,
             )
-        if tag == 5:  # inductInfo
+        if tag == CI_TAG_INDUCT:
             all_names = _read_name_list(self, _lean.ctor_get(val, 3))
             ctor_names = _read_name_list(self, _lean.ctor_get(val, 4))
             num_params = read_nat_int(_lean.ctor_get(val, 1))
@@ -506,7 +504,7 @@ class _WalkState(object):
                 is_unsafe=is_unsafe,
                 type_id=type_id,
             )
-        if tag == 6:  # ctorInfo
+        if tag == CI_TAG_CTOR:
             induct = self.read_name(_lean.ctor_get(val, 1))
             cidx = read_nat_int(_lean.ctor_get(val, 2))
             num_params = read_nat_int(_lean.ctor_get(val, 3))
@@ -522,7 +520,7 @@ class _WalkState(object):
                 induct=induct,
                 type_id=type_id,
             )
-        if tag == 7:  # recInfo
+        if tag == CI_TAG_REC:
             all_names = _read_name_list(self, _lean.ctor_get(val, 1))
             num_params = read_nat_int(_lean.ctor_get(val, 2))
             num_indices = read_nat_int(_lean.ctor_get(val, 3))
@@ -530,7 +528,7 @@ class _WalkState(object):
             num_minors = read_nat_int(_lean.ctor_get(val, 5))
             rules_obj = _lean.ctor_get(val, 6)
             rules = []
-            while not _lean.is_scalar(rules_obj) and _lean.ptr_tag(rules_obj) == 1:
+            while not _lean.is_scalar(rules_obj) and _lean.ptr_tag(rules_obj) == LIST_TAG_CONS:
                 rule = _lean.ctor_get(rules_obj, 0)
                 rules.append(RecRule(
                     ctor_name=self.read_name(_lean.ctor_get(rule, 0)),
