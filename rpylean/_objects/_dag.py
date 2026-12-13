@@ -32,7 +32,9 @@ reconstructs standard `Expr` AST nodes on demand (for diagnostics, analyses,
 and legacy AST paths).
 """
 
-from rpython.rlib.objectmodel import always_inline, dont_inline, instantiate, r_dict
+from rpython.rlib.objectmodel import (
+    always_inline, dont_inline, instantiate, r_dict, we_are_translated,
+)
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
@@ -64,11 +66,16 @@ from rpylean._objects._names import Name, name_dict
 from rpylean._rlib import rposix
 from rpylean._rlib.rraw import (
     U32_ARRAY as _U32_ARRAY,
+    U8_ARRAY as _U8_ARRAY,
     alloc_u32 as _alloc_u32,
     alloc_u32_uninit as _alloc_u32_uninit,
+    alloc_u8 as _alloc_u8,
     free_u32 as _free_u32,
+    free_u8 as _free_u8,
     grow_u32 as _grow_u32,
     grow_u32_uninit as _grow_u32_uninit,
+    grow_u8 as _grow_u8,
+    propagate_dag_run as _propagate_dag_run,
     s32 as _s32,
     u32 as _u32,
     zero_u32 as _zero_u32,
@@ -149,6 +156,8 @@ class FlatDAG(object):
         'level_ids', 'level_ids_len', 'level_ids_cap',
         'binder_names',
         '_mat_cache', '_freed', '_mmap_bytes', 'prop_hi', 'preparsed',
+        '_prop_lp', '_prop_lp_len', '_prop_lp_cap',
+        '_prop_name_ok', '_prop_name_cap', '_prop_use_c',
         'flat_names',
         'compacting', 'live_len', 'scratch_base', 'scratch_ie_base',
         'scratch_hi', 'scratch_threshold', 'ie_to_live', 'ie_cache',
@@ -184,6 +193,12 @@ class FlatDAG(object):
         self._freed = False
         self.prop_hi = 0
         self.preparsed = False
+        self._prop_lp = lltype.nullptr(_U8_ARRAY)
+        self._prop_lp_len = 0
+        self._prop_lp_cap = 0
+        self._prop_name_ok = lltype.nullptr(_U8_ARRAY)
+        self._prop_name_cap = 0
+        self._prop_use_c = True
         self.flat_names = None
         self.compacting = False
         self.live_len = 0
@@ -302,10 +317,23 @@ class FlatDAG(object):
             self._scratch_fwd_mmap_bytes = 0
         self._promote_stack = None
 
+    def free_prop_scratch(self):
+        """Release temporary propagation caches once preparsed consumption ends."""
+        if self._prop_lp:
+            _free_u8(self._prop_lp)
+            self._prop_lp = lltype.nullptr(_U8_ARRAY)
+        self._prop_lp_len = 0
+        self._prop_lp_cap = 0
+        if self._prop_name_ok:
+            _free_u8(self._prop_name_ok)
+            self._prop_name_ok = lltype.nullptr(_U8_ARRAY)
+        self._prop_name_cap = 0
+
     def free(self):
         if self._freed:
             return
         self._freed = True
+        self.free_prop_scratch()
         self._free_compacting_tables()
         self.compacting = False
         if self.nodes:
@@ -703,6 +731,39 @@ class FlatDAG(object):
         self.cap = new_cap
 
     @dont_inline
+    def _sync_prop_level_lp(self, levels, llen):
+        if llen > self._prop_lp_cap:
+            new_cap = self._prop_lp_cap << 1 if self._prop_lp_cap > 0 else 4096
+            while new_cap < llen:
+                new_cap <<= 1
+            if self._prop_lp:
+                self._prop_lp = _grow_u8(self._prop_lp, self._prop_lp_len, new_cap)
+            else:
+                self._prop_lp = _alloc_u8(new_cap)
+            self._prop_lp_cap = new_cap
+        lp = self._prop_lp
+        k = self._prop_lp_len
+        while k < llen:
+            lp[k] = rffi.cast(rffi.UCHAR, 1 if levels[k].has_param else 0)
+            k += 1
+        self._prop_lp_len = llen
+
+    @dont_inline
+    def _mark_prop_name_ok(self, nidx):
+        if nidx >= self._prop_name_cap:
+            new_cap = self._prop_name_cap << 1 if self._prop_name_cap > 0 else 4096
+            while new_cap <= nidx:
+                new_cap <<= 1
+            if self._prop_name_ok:
+                self._prop_name_ok = _grow_u8(
+                    self._prop_name_ok, self._prop_name_cap, new_cap,
+                )
+            else:
+                self._prop_name_ok = _alloc_u8(new_cap)
+            self._prop_name_cap = new_cap
+        self._prop_name_ok[nidx] = rffi.cast(rffi.UCHAR, 1)
+
+    @dont_inline
     def propagate_up_to(self, limit, rc_data, rc_len):
         """Finalize `lbr`, `DAG_LP_BIT`, and `DAG_SHARED_BIT` for all
         pre-parsed nodes in `[self.prop_hi .. limit]`."""
@@ -715,6 +776,40 @@ class FlatDAG(object):
         names = self.names
         fn = self.flat_names
         levels = self.levels
+        if we_are_translated() and self._prop_use_c:
+            llen = len(levels)
+            if llen > self._prop_lp_len:
+                self._sync_prop_level_lp(levels, llen)
+            while i <= limit:
+                res = _propagate_dag_run(
+                    nodes, rc_data, rc_len,
+                    self._prop_lp, llen,
+                    self._prop_name_ok, self._prop_name_cap,
+                    i, limit,
+                )
+                if res > limit:
+                    self.prop_hi = res
+                    return
+                if res == -1:
+                    raise OutOfOrderDAG()
+                if res < -1:
+                    # Out-of-order dead node with rc > 0: disable in-place
+                    # rc_data reuse and finish [(-2 - res) .. limit] in RPython.
+                    self._prop_use_c = False
+                    i = -2 - res
+                    break
+                i = res
+                nidx = _s32(nodes[i * 3 + 1])
+                if nidx < 0:
+                    raise OutOfOrderDAG()
+                if nidx >= len(names) or names[nidx] is Name.ANONYMOUS:
+                    if fn is None:
+                        raise OutOfOrderDAG()
+                    fn.materialize(nidx, names)
+                self._mark_prop_name_ok(nidx)
+            if self._prop_use_c:
+                self.prop_hi = i
+                return
         levels_len = r_uint(len(levels))
         base = i * 3
         while i <= limit:

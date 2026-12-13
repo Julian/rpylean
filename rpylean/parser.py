@@ -166,6 +166,7 @@ class EnvironmentBuilder(object):
         """Drop all temporary parse-time index tables (`names`, `levels`,
         `declarations`) and detach any attached `RefCountTable`."""
         if self.dag is not None:
+            self.dag.free_prop_scratch()
             self.dag.finish_compacting()
         self._refcount = None
         self.names = []
