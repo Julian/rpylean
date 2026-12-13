@@ -82,19 +82,13 @@ class _InferPatMixin(object):
         return self._infer_miss(h, ri, mbase, True)
 
     @always_inline
-    def _finish_expected_rec(self, ri, mbase, t, expected, prev_np):
-        child_np = self._saw_nonperm
-        self._saw_nonperm = prev_np or child_np
+    def _can_reuse_defeq_expected(self):
+        if not self._keep_warm:
+            return True
+        if not self._can_perm:
+            return False
         allowed = self.allowed_levels
-        if t != expected or (
-                not self.arena.has_fvar(expected)
-                and (not self._keep_warm
-                     or (self._can_perm
-                         and allowed is not None
-                         and len(allowed) == 0))):
-            self.arena.memos[mbase + M_INFER] = _u32(t)
-        self._mark_checked_rec(ri, mbase, child_np)
-        return t
+        return allowed is not None and len(allowed) == 0
 
     @dont_inline
     def _infer_let_miss_expected(self, h, ri, mbase, expected):
@@ -112,7 +106,12 @@ class _InferPatMixin(object):
         if arena.loose_bvar_range(body) > 0:
             body = arena.instantiate(body, value, 0)
         t = self.infer_expected(body, expected)
-        return self._finish_expected_rec(ri, mbase, t, expected, prev_np)
+        child_np = self._saw_nonperm
+        self._saw_nonperm = prev_np or child_np
+        if t != expected or not arena.has_fvar(expected):
+            arena.memos[mbase + M_INFER] = _u32(t)
+        self._mark_checked_rec(ri, mbase, child_np)
+        return t
 
     @dont_inline
     def _infer_lambda_miss_expected(self, h, ri, mbase, expected):
@@ -139,7 +138,9 @@ class _InferPatMixin(object):
                 if tb_open:
                     tbody = arena.instantiate(tbody, fvar, 0)
             r = self._cheap_beta(self.infer_expected(vbody, tbody))
-            if r == tbody or self.def_eq(tbody, r):
+            if r == tbody or (
+                    self._can_reuse_defeq_expected()
+                    and self.def_eq(tbody, r)):
                 t = expected
             else:
                 if fvar != 0:
@@ -177,7 +178,9 @@ class _InferPatMixin(object):
             if arena.loose_bvar_range(tcur) > 0:
                 tcur = arena.instantiate_multi_rev(tcur, fvars, n, 0)
             r = self._cheap_beta(self.infer_expected(vcur, tcur))
-            if r == tcur or self.def_eq(tcur, r):
+            if r == tcur or (
+                    self._can_reuse_defeq_expected()
+                    and self.def_eq(tcur, r)):
                 t = expected
             else:
                 r = arena.bind_fvars(r, fvars, 0, n)
@@ -188,14 +191,23 @@ class _InferPatMixin(object):
                     i -= 1
                 t = r
             self._close_fvars(fvars)
-        return self._finish_expected_rec(ri, mbase, t, expected, prev_np)
+        child_np = self._saw_nonperm
+        self._saw_nonperm = prev_np or child_np
+        if t != expected or not arena.has_fvar(expected):
+            arena.memos[mbase + M_INFER] = _u32(t)
+        self._mark_checked_rec(ri, mbase, child_np)
+        return t
 
     @dont_inline
     def _infer_app_miss_expected(self, h, ri, mbase, expected):
         prev_np = self._saw_nonperm
         self._saw_nonperm = False
         t = self._infer_app(h, True, expected)
-        return self._finish_expected_rec(ri, mbase, t, expected, prev_np)
+        child_np = self._saw_nonperm
+        self._saw_nonperm = prev_np or child_np
+        self.arena.memos[mbase + M_INFER] = _u32(t)
+        self._mark_checked_rec(ri, mbase, child_np)
+        return t
 
     @dont_inline
     def _infer_app_expected_pat(self, h, exp_pat, exp_start, exp_n):

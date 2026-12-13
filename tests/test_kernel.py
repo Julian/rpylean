@@ -3271,31 +3271,32 @@ class TestKernelCheckerLifecycle(object):
             assert env.type_check_one(d1, measure=False).error is None
             spare = _SPARE.checker
             assert spare is not None and not spare._is_clean
+            expected_canon = spare.arena.import_expr(arrow(PROP, PROP))
             h_lam_id = spare.arena.import_expr(h_lam)
             lam_base = rec_index(h_lam_id) * MEMO_SLOTS
             assert _s32(spare.arena.memos[lam_base + M_CHECKED_GEN]) == _CHECKED_PERM
-            assert _s32(spare.arena.memos[lam_base + M_INFER]) == 0
+            assert _s32(spare.arena.memos[lam_base + M_INFER]) == expected_canon
 
             assert env.type_check_one(d1_lam2, measure=False).error is None
             assert _SPARE.checker is spare
             h_lam2_id = spare.arena.import_expr(h_lam2)
             lam2_base = rec_index(h_lam2_id) * MEMO_SLOTS
             assert _s32(spare.arena.memos[lam2_base + M_CHECKED_GEN]) == _CHECKED_PERM
-            assert _s32(spare.arena.memos[lam2_base + M_INFER]) == 0
+            assert _s32(spare.arena.memos[lam2_base + M_INFER]) == expected_canon
 
             assert env.type_check_one(d1_let, measure=False).error is None
             assert _SPARE.checker is spare
             h_let_id = spare.arena.import_expr(h_let)
             let_base = rec_index(h_let_id) * MEMO_SLOTS
             assert _s32(spare.arena.memos[let_base + M_CHECKED_GEN]) == _CHECKED_PERM
-            assert _s32(spare.arena.memos[let_base + M_INFER]) == 0
+            assert _s32(spare.arena.memos[let_base + M_INFER]) == expected_canon
 
             assert env.type_check_one(d1_app, measure=False).error is None
             assert _SPARE.checker is spare
             h_app_id = spare.arena.import_expr(h_app)
             app_base = rec_index(h_app_id) * MEMO_SLOTS
             assert _s32(spare.arena.memos[app_base + M_CHECKED_GEN]) == _CHECKED_PERM
-            assert _s32(spare.arena.memos[app_base + M_INFER]) == 0
+            assert _s32(spare.arena.memos[app_base + M_INFER]) == expected_canon
 
             with env.checker(d2, allow_warm=True, record_nodes=False) as kc:
                 assert kc is spare

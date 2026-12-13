@@ -178,8 +178,7 @@ class KernelChecker(object):
     def __init__(self, env, decl=None, allow_warm=False, record_nodes=True):
         self.arena = ExprArena()
         #: (heavy open record, context chain and mode) -> its type there
-        self._open_memo = PairMap(1 << 8)
-        self._open_memo.limit = _MEMO_LIMIT
+        self._open_memo = PairMap(1 << 8, keep_cap=1 << 12, limit=_MEMO_LIMIT)
         self._decl_start_recs = 0
         #: (rec const leaf index, ctor leaf index) -> rule rhs handle
         self._rule_memo = IntMap(1 << 8, keep_cap=1 << 12)
