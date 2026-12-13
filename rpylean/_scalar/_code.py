@@ -93,6 +93,7 @@ from rpylean.objects import (
     LEVEL_ZERO,
     NAT_OP_NONE as OP_NONE,
     NAT_ZERO,
+    SAFETY_SAFE,
     BVar,
     Const,
     Constructor,
@@ -558,7 +559,7 @@ class CodeCache(object):
     _attrs_ = [
         'store', 'declarations', 'prop_masks', '_consts', '_induct_ids', '_ctor_ids', '_str_vals',
         'v_true', 'v_false',
-        '_ch_stack_h', '_ch_stack_st', '_ch_rev_args', '_ch_memo',
+        '_ch_stack_h', '_ch_stack_st', '_ch_memo',
         '_rec_compiling_depth', '_rec_inserted', '_const_compiler',
     ]
     _immutable_fields_ = [
@@ -577,7 +578,6 @@ class CodeCache(object):
         self.v_false = None
         self._ch_stack_h = []
         self._ch_stack_st = []
-        self._ch_rev_args = []
         self._ch_memo = {}
         self._rec_compiling_depth = 0
         self._rec_inserted = []
@@ -666,8 +666,11 @@ class CodeCache(object):
         if decl is None:
             # Don't cache absent declarations: streaming parse may declare them later.
             return _C_OPAQUE
-        if decl.is_unsafe() or len(decl.levels) != len(const.levels):
+        if len(decl.levels) != len(const.levels):
             raise _EvalBail()
+        if decl.safety != SAFETY_SAFE:
+            self._consts[const] = _C_OPAQUE
+            return _C_OPAQUE
         return self._const_compiler.compile(const, decl)
 
     # Pin stack checks onto cold constant compilation so `break_cycles_v`
@@ -907,7 +910,6 @@ class CodeCache(object):
         memo = self._ch_memo
         stack_h = self._ch_stack_h
         stack_st = self._ch_stack_st
-        rev_args = self._ch_rev_args
         stack_h.append(root_id)
         stack_st.append(0)
         try:
@@ -1015,4 +1017,3 @@ class CodeCache(object):
                 memo.clear()
             del stack_h[:]
             del stack_st[:]
-            del rev_args[:]

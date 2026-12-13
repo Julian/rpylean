@@ -591,7 +591,7 @@ class CNatOp(CodeNode):
         self._bvar_mask = 3
 
 
-_NAT_OP_BODIES = [CLam(CLam(CNatOp(op_id))) for op_id in range(15)]
+_NAT_OP_BODIES = [None] + [CLam(CLam(CNatOp(op_id))) for op_id in range(1, 15)]
 
 
 class CDef(CodeNode):

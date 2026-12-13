@@ -88,7 +88,7 @@ class _InferAppMixin(object):
                                 _LEAF_INFER_SEEN if fn_type == 0 else fn_type + 1,
                             )
                             return self._infer_app1_const_ast(
-                                fn, e, arg, expected, exp_start, exp_n,
+                                fn, e, arg, expected, exp_n,
                             )
                     fn_type = self._infer_leaf(fn, True)
                 elif check:
@@ -175,20 +175,9 @@ class _InferAppMixin(object):
             fn_type = self._infer_app_rem_buf(head, mark, n, n - 1, 0, fn_type)
             plen = self._rem_plen
             if plen > 0:
-                if is_leaf(fn_type):
-                    bid = (_s32(arena.leaf_meta[leaf_index(fn_type)]) >> 1) - 1
-                    return arena.spine_arg(mark + bid) if bid < plen else arena.bvar(bid - plen)
-                if expected != 0 and not self.def_eq_hooked:
-                    if exp_n == 0:
-                        if (not is_leaf(expected)
-                                and arena.inst_eq_buf(fn_type, mark, plen, expected)):
-                            return expected
-                    elif arena.inst_eq_inst_buf(
-                            fn_type, mark, plen, expected, exp_start, exp_n):
-                        return 0
-                if plen == 1:
-                    return arena.instantiate(fn_type, arena.spine_arg(mark), 0)
-                return arena.instantiate_multi_buf(fn_type, mark, plen, 0)
+                return self._finish_app_rem(
+                    fn_type, mark, plen, expected, exp_start, exp_n,
+                )
             return fn_type
         finally:
             arena.unapp_pop(mark)
@@ -298,7 +287,6 @@ class _InferAppMixin(object):
     @dont_inline
     def _infer_app1_const_ast_nonforall(self, fn, j, e, decl, arg):
         arena = self.arena
-        tracer = self.tracer
         dag = self.env.dag
         assert dag is not None and decl.type_id >= 0
         fn_type = arena.import_const_dag(e, decl, dag, decl.type_id)
@@ -308,12 +296,10 @@ class _InferAppMixin(object):
             self._raise_not_a_function(fn, fn_type)
         domain = arena.field_a(fn_type)
         arg_type = self.infer_expected(arg, domain)
-        tracing = tracer.recording
-        if tracing:
-            tracer.begin_argcheck()
-        ok = self.def_eq(domain, arg_type)
-        if tracing:
-            tracer.end_argcheck(self._head_label(fn), 0)
+        if self.tracer.recording:
+            ok = self._def_eq_argcheck_traced(domain, arg_type, fn, 0)
+        else:
+            ok = self.def_eq(domain, arg_type)
         if not ok:
             self._raise_type_mismatch(arg, domain, arg_type)
         body = arena.field_b(fn_type)
@@ -325,8 +311,8 @@ class _InferAppMixin(object):
         return arena.instantiate(body, arg, 0)
 
     @dont_inline
-    def _infer_app1_const_ast(self, fn, e, arg, expected, exp_start, exp_n):
-        """Check 1-arg application ``fn arg`` directly on ``decl.type`` AST
+    def _infer_app1_const_ast(self, fn, e, arg, expected, exp_n):
+        """Check 1-arg application ``fn arg`` directly on `FlatDAG` ``decl.type_id``
         when ``fn`` is an unimported `Const` leaf (``leaf_infer[j] == 0``),
         avoiding importing unused binder domains and `KIND_FORALL` records."""
         arena = self.arena
@@ -339,20 +325,16 @@ class _InferAppMixin(object):
             self._check_const_leaf(j, e, decl)
         elif cg != _CHECKED_PERM:
             self._saw_nonperm = True
-        dt = decl.type
-        if dt is None:
-            dag = self.env.dag
-            assert dag is not None
-            tid = decl.type_id
-            if dag.tag(tid) == DAG_FORALL:
-                return self._infer_app1_const_dag(
-                    fn, e, decl, dag, tid, arg, expected, exp_start, exp_n,
-                )
+        dag = self.env.dag
+        tid = decl.type_id
+        if tid >= 0 and dag is not None and dag.tag(tid) == DAG_FORALL:
+            return self._infer_app1_const_dag(
+                fn, e, decl, dag, tid, arg, expected, exp_n,
+            )
         return self._infer_app1_const_ast_nonforall(fn, j, e, decl, arg)
 
     @dont_inline
-    def _infer_app1_const_dag(self, fn, e, decl, dag, tid, arg,
-                              expected, exp_start, exp_n):
+    def _infer_app1_const_dag(self, fn, e, decl, dag, tid, arg, expected, exp_n):
         """Check 1-arg application ``fn arg`` directly on `FlatDAG` ``decl.type_id``."""
         arena = self.arena
         nodes = dag.nodes

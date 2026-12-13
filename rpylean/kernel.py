@@ -11,26 +11,20 @@ from rpylean._kernel._arena import ExprArena
 from rpylean._kernel._checker import (
     KernelChecker,
     acquire,
-    check_declaration,
-    release,
     reset_spare,
 )
 from rpylean._kernel._inductive import recursors_of
 from rpylean._kernel._ll import (
     is_leaf,
     leaf_index,
-    rec_index,
 )
 
 __all__ = [
     "ExprArena",
     "KernelChecker",
     "acquire",
-    "check_declaration",
     "is_leaf",
     "leaf_index",
-    "rec_index",
     "recursors_of",
-    "release",
     "reset_spare",
 ]

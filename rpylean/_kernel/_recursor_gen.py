@@ -7,11 +7,9 @@ from rpython.rlib.objectmodel import specialize
 
 from rpylean._env._lookup import find_decl
 from rpylean._kernel._ll import (
-    KIND_APP,
     _ANON_BINDER,
     _s32,
     _u32,
-    is_leaf,
     leaf_index,
 )
 from rpylean.objects import (
@@ -52,23 +50,7 @@ def _local_type_id(arena, fv):
 def _inst_multi_id(arena, h, vals):
     """Simultaneously instantiate outer bound variables `BVar(n-1)..BVar(0)`
     with `vals[0..n-1]` (outermost first) in `ExprArena`."""
-    n = len(vals)
-    if n == 0 or arena.loose_bvar_range(h) == 0:
-        return h
-    if n == 1:
-        return arena.instantiate(h, vals[0])
-    mark = arena._spine_top
-    arena.ensure_spine_room(n)
-    buf = arena._spine_buf
-    i = 0
-    while i < n:
-        buf[mark + i] = _u32(vals[n - 1 - i])
-        i += 1
-    arena._spine_top = mark + n
-    try:
-        return arena.instantiate_multi_buf(h, mark, n, 0)
-    finally:
-        arena.unapp_pop(mark)
+    return arena.instantiate_multi_rev(h, vals, len(vals), 0)
 
 
 def _mk_binders_id(arena, fvars, body_h, is_forall):
@@ -180,14 +162,13 @@ class _Ctor(object):
     """A constructor of a member, its type instantiated at the member."""
 
     _attrs_ = [
-        'decl', 'decl_type_h', 'name', 'levels', 'type_h', 'fields',
+        'decl', 'name', 'levels', 'type_h', 'fields',
         'rec_fields', 'rec_xs', 'rec_member', 'rec_indices',
         'result_indices',
     ]
 
-    def __init__(self, decl, decl_type_h, levels, type_h):
+    def __init__(self, decl, levels, type_h):
         self.decl = decl
-        self.decl_type_h = decl_type_h
         self.name = decl.name
         self.levels = levels
         self.type_h = type_h

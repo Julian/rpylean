@@ -64,7 +64,7 @@ def _import_dag_closed_child(self, dag, nodes, nid, nhdr, sgen, save_top):
 
 
 @always_inline
-def _import_dag_lvl_child(self, dag, nodes, nid, nhdr, params, clevels, lgen, save_top):
+def _import_dag_lvl_child(self, dag, nid, nhdr, params, clevels, lgen, save_top):
     """Fast inline dispatch for a level-polymorphic `FlatDAG` child."""
     h = self._dag_p_get(nid, lgen) if (nhdr & DAG_SHARED_BIT) != 0 else 0
     if h != 0:
@@ -469,7 +469,7 @@ class _ImportDagMixin(object):
                         )
                     else:
                         arg_h = _import_dag_lvl_child(
-                            self, dag, nodes, arg_id, arghdr,
+                            self, dag, arg_id, arghdr,
                             params, clevels, lgen, top,
                         )
                     self._dag_spine[k] = _u32(arg_h)
@@ -481,7 +481,7 @@ class _ImportDagMixin(object):
                 return head
         else:
             fn_h = _import_dag_lvl_child(
-                self, dag, nodes, fn_id, fn_hdr, params, clevels, lgen, -1,
+                self, dag, fn_id, fn_hdr, params, clevels, lgen, -1,
             )
         arg_id = _s32(nodes[ebase + 2])
         arghdr = _s32(nodes[arg_id * 3])
@@ -491,7 +491,7 @@ class _ImportDagMixin(object):
             )
         else:
             arg_h = _import_dag_lvl_child(
-                self, dag, nodes, arg_id, arghdr, params, clevels, lgen, -1,
+                self, dag, arg_id, arghdr, params, clevels, lgen, -1,
             )
         head = self._cons_app_fast(fn_h, arg_h)
         if (hdr & DAG_SHARED_BIT) != 0:
@@ -552,8 +552,6 @@ class _ImportDagMixin(object):
         self._fvar_nf = nf
         if fgen <= 0:
             fgen = _next_cache_gen()
-        if self._fvar_base_gen == 0:
-            self._fvar_base_gen = fgen
         mark = self._dag_spine_len
         try:
             return self._import_dag_fvars_d0_rec(dag, eidx, fgen, 0)
@@ -589,9 +587,6 @@ class _ImportDagMixin(object):
         if has_lp:
             self._cs_params = params
             self._cs_clevels = clevels
-            self._cs_has_lp = True
-        else:
-            self._cs_has_lp = False
         self._cs_base = arg_base
         self._cs_m = m
         mark = self._dag_spine_len
@@ -614,7 +609,7 @@ def _install_import_dag_subst(arena_cls):
                 return self.bvar(_s32(nodes[nid * 3 + 1]))
             if not is_fvars and lgen != 0 and (nhdr & DAG_LP_BIT) != 0:
                 return _import_dag_lvl_child(
-                    self, dag, nodes, nid, nhdr,
+                    self, dag, nid, nhdr,
                     self._cs_params, self._cs_clevels, lgen, save_top,
                 )
             return _import_dag_closed_child(

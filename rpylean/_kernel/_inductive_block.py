@@ -459,7 +459,7 @@ class _Block(object):
                     self.check_uniform_occurrences(type_h, ctor_decl)
                 self.find_nested(type_h)
                 member.ctors.append(
-                    _Ctor(ctor_decl, ctor_decl_type_h, member.levels, type_h),
+                    _Ctor(ctor_decl, member.levels, type_h),
                 )
             qhead += 1
 

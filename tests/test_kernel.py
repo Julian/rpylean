@@ -3026,3 +3026,295 @@ class TestKernelCheckerLifecycle(object):
                     assert arena.import_const_dag(inst_c, decl, kdag, cid) == h
             finally:
                 kdag.free()
+
+    def test_pateq_dag_shared_closed_fast_path(self):
+        from rpylean._objects._dag import FlatDAG
+
+        # Binary shared DAG of depth 12: 2^12 = 4096 paths >> 512 step budget,
+        # so `dag_inst_eq_buf` succeeds ONLY when `_dag_p` shared-node fast
+        # path hits (all 3 sites: root, KIND_APP arg, KIND_APPS arg).
+        bin_f = Name.simple("bin").const()
+        deep = Name.simple("seed").const([LEVEL_ZERO])
+        for _ in range(12):
+            deep = bin_f.app(deep, deep)
+        g1 = Name.simple("g1").const()
+        g2 = Name.simple("g2").const()
+        pat_app1 = g1.app(deep)
+        pat_apps = g2.app(b0, deep)
+        u_name = Name.simple("u")
+        u_lvl = u_name.level()
+        poly_c = Name.simple("poly").const([u_lvl])
+        pat_poly = g1.app(poly_c)
+        sort_pat = forall(x.binder(NAT))(u_lvl.succ().sort())
+
+        dag = FlatDAG.new_interning(128)
+        try:
+            deep_id = dag.intern_expr(deep)
+            assert dag.intern_expr(deep) == deep_id
+            assert dag.is_shared(deep_id)
+            pat_app1_id = dag.intern_expr(pat_app1)
+            pat_apps_id = dag.intern_expr(pat_apps)
+            poly_id = dag.intern_expr(poly_c)
+            assert dag.intern_expr(poly_c) == poly_id
+            assert dag.is_shared(poly_id) and dag.has_level_param(poly_id)
+            pat_poly_id = dag.intern_expr(pat_poly)
+            sort_pat_id = dag.intern_expr(sort_pat)
+
+            with ExprArena(capacity=256) as arena:
+                h_deep = arena.import_dag(dag, deep_id)
+                assert arena._dag_p_get(deep_id, arena._arena_gen) == h_deep
+
+                # Site 1: root shared closed node hit
+                assert arena.dag_inst_eq_buf(dag, deep_id, [], [], 0, 0, h_deep)
+                assert not arena.dag_inst_eq_buf(
+                    dag, deep_id, [], [], 0, 0, arena.import_expr(NAT),
+                )
+
+                # Site 2: KIND_APP argument shared closed node hit
+                h_g1 = arena.import_expr(g1)
+                h_app1 = arena.cons_app(h_g1, h_deep)
+                assert arena.dag_inst_eq_buf(dag, pat_app1_id, [], [], 0, 0, h_app1)
+
+                # Site 3: KIND_APPS argument shared closed node hit
+                h_g2 = arena.import_expr(g2)
+                h_nat = arena.import_expr(NAT)
+                h_apps = arena.cons_app(arena.cons_app(h_g2, h_nat), h_deep)
+                mark = arena._spine_top
+                arena.spine_push(h_nat)
+                try:
+                    assert arena.dag_inst_eq_buf(
+                        dag, pat_apps_id, [], [], mark, 1, h_apps,
+                    )
+                finally:
+                    arena.unapp_pop(mark)
+
+                # Negative check: shared node with DAG_LP_BIT cached in `_dag_p`
+                # at un-substituted `u` must NOT falsely match under `u -> 0`.
+                h_poly_u = arena.import_dag(dag, poly_id)
+                assert arena._dag_p_get(poly_id, arena._arena_gen) == h_poly_u
+                h_poly_0 = arena.import_expr(Name.simple("poly").const([LEVEL_ZERO]))
+                assert not arena.dag_inst_eq_buf(
+                    dag, pat_poly_id, [u_name], [LEVEL_ZERO], 0, 0,
+                    arena.cons_app(h_g1, h_poly_u),
+                )
+                assert arena.dag_inst_eq_buf(
+                    dag, pat_poly_id, [u_name], [LEVEL_ZERO], 0, 0,
+                    arena.cons_app(h_g1, h_poly_0),
+                )
+
+                # Sort matching under binder via `_dag_match_lvl`
+                h_sort_target = arena.import_expr(
+                    forall(x.binder(NAT))(LEVEL_ONE.succ().sort()),
+                )
+                assert arena.dag_inst_eq_buf(
+                    dag, sort_pat_id, [u_name], [LEVEL_ONE], 0, 0, h_sort_target,
+                )
+        finally:
+            dag.free()
+
+    def test_check_value_dag_no_ast_materialization_when_cold(self):
+        from rpylean._objects._dag import FlatDAG
+        from rpylean.display import StreamTracer
+        from rpylean.environment import Environment
+        from rpylean.exceptions import TypeMismatch
+        from rpylean.kernel import reset_spare
+
+        reset_spare()
+        P_n, x_n = names("P", "x")
+        ty_ast = forall(P_n.binder(PROP), x_n.binder(b0))(b1)
+        val_ast = fun(P_n.binder(PROP), x_n.binder(b0))(b0)
+
+        dag = FlatDAG.new_interning(64)
+        env = Environment()
+        env.set_dag(dag)
+        try:
+            ty_id = dag.intern_expr(ty_ast)
+            val_id = dag.intern_expr(val_ast)
+            bad_ty_id = dag.intern_expr(arrow(TYPE, PROP))
+            bad_val_id = dag.intern_expr(fun(y.binder(TYPE))(TYPE))
+
+            thm_ffi = Name.simple("thm_ffi").theorem(
+                type=None, value=None, type_id=ty_id, value_id=val_id,
+            )
+            thm_ord = Name.simple("thm_ord").theorem(
+                type=None, value=None, type_id=ty_id, value_id=val_id,
+            )
+            bad_ffi = Name.simple("bad_ffi").definition(
+                type=None, value=None, type_id=bad_ty_id, value_id=bad_val_id,
+            )
+            bad_ast = Name.simple("bad_ast").definition(
+                type=arrow(TYPE, PROP),
+                value=fun(y.binder(TYPE))(TYPE),
+            )
+            env.register_declaration(thm_ffi, ordered=False)
+            env.register_declaration(thm_ord, ordered=True)
+            env.register_declaration(bad_ffi, ordered=False)
+            env.register_declaration(bad_ast, ordered=False)
+            assert thm_ffi.index == -1
+            assert thm_ord.index >= 0
+
+            mat_calls = [0]
+            orig_materialize = dag.materialize
+
+            def counting_materialize(root_id, cache_result=True):
+                mat_calls[0] += 1
+                return orig_materialize(root_id, cache_result)
+
+            dag.materialize = counting_materialize
+
+            # 1. decl.index < 0 (FFI): must stay on FlatDAG without materializing
+            assert env.type_check_one(thm_ffi, measure=False).error is None
+            assert mat_calls[0] == 0
+
+            # 2. max_memory > 0: must stay on FlatDAG without materializing
+            env.max_memory = 1 << 40
+            try:
+                assert env.type_check_one(thm_ord, measure=False).error is None
+                assert mat_calls[0] == 0
+            finally:
+                env.max_memory = 0
+
+            # 3. tracer.recording with tracer.writes=False (--trace-stats): no materialize
+            prev_tracer = env.tracer
+            env.tracer = StreamTracer(None)
+            try:
+                assert env.tracer.recording and not env.tracer.writes
+                assert env.type_check_one(thm_ord, measure=False).error is None
+                assert mat_calls[0] == 0
+            finally:
+                env.tracer = prev_tracer
+
+            # 4. On actual error, cold re-check runs with record_nodes=True for
+            #    exact diagnostics (including binder names on AST decls).
+            err_dag = env.type_check_one(bad_ffi, measure=False).error
+            assert isinstance(err_dag, TypeMismatch)
+            assert mat_calls[0] > 0
+
+            err_ast = env.type_check_one(bad_ast, measure=False).error
+            cold_ast = env.check_decl(bad_ast)
+            assert isinstance(err_ast, TypeMismatch)
+            assert str(err_ast.as_diagnostic()) == str(cold_ast.as_diagnostic())
+        finally:
+            reset_spare()
+            env.close()
+
+    def test_stream_tracer_argchecks_multi_arg_app(self):
+        from rpylean.display import StreamTracer
+        from rpylean.environment import Environment
+
+        P_ax = Name.simple("P").axiom(type=PROP)
+        Q_ax = Name.simple("Q").axiom(type=PROP)
+        pair_fn = Name.simple("pair_fn").axiom(type=arrow(PROP, PROP, PROP))
+        use_pair = Name.simple("use_pair").definition(
+            type=PROP,
+            value=pair_fn.const().app(P_ax.const(), Q_ax.const()),
+        )
+        tracer = StreamTracer(None)
+        env = Environment.having([P_ax, Q_ax, pair_fn, use_pair], tracer=tracer)
+        try:
+            assert env.type_check_one(use_pair, measure=False).error is None
+            assert tracer.argchecks.get("pair_fn #0", 0) > 0
+            assert tracer.argchecks.get("pair_fn #1", 0) > 0
+            assert sum(tracer.argchecks.values()) >= 2
+        finally:
+            env.close()
+
+    def test_checked_perm_expected_level_param_isolation(self):
+        from rpylean._kernel._checker import _SPARE
+        from rpylean._kernel._ll import (
+            MEMO_SLOTS,
+            M_CHECKED_GEN,
+            M_INFER,
+            _CHECKED_PERM,
+            _s32,
+            rec_index,
+        )
+        from rpylean.environment import Environment
+        from rpylean.kernel import reset_spare
+
+        reset_spare()
+        u_name = Name.simple("u")
+        u_lvl = u_name.level()
+        alias = Name.simple("Alias").definition(
+            levels=[u_name], type=TYPE, value=PROP,
+        )
+        P_ax = Name.simple("P").axiom(type=PROP)
+        Q_ax = Name.simple("Q").axiom(type=PROP)
+        mk_fn = Name.simple("mk_fn").axiom(type=arrow(PROP, arrow(PROP, PROP)))
+        h_lam = fun(x.binder(PROP))(P_ax.const())
+        h_lam2 = fun(x.binder(PROP))(Q_ax.const())
+        h_let = Name.simple("z").let(type=PROP, value=P_ax.const(), body=h_lam)
+        h_app = mk_fn.const().app(P_ax.const())
+        expected_poly = arrow(PROP, alias.const([u_lvl]))
+
+        d1 = Name.simple("d1").definition(
+            levels=[u_name], type=expected_poly, value=h_lam,
+        )
+        d1_lam2 = Name.simple("d1_lam2").definition(
+            levels=[u_name], type=expected_poly, value=h_lam2,
+        )
+        d1_let = Name.simple("d1_let").definition(
+            levels=[u_name], type=expected_poly, value=h_let,
+        )
+        d1_app = Name.simple("d1_app").definition(
+            levels=[u_name], type=arrow(PROP, PROP), value=h_app,
+        )
+        d2 = Name.simple("d2").definition(
+            levels=[], type=arrow(PROP, PROP), value=h_lam,
+        )
+        env = Environment.having(
+            [alias, P_ax, Q_ax, mk_fn, d1, d1_lam2, d1_let, d1_app, d2],
+        )
+        try:
+            assert env.type_check_one(d1, measure=False).error is None
+            spare = _SPARE.checker
+            assert spare is not None and not spare._is_clean
+            h_lam_id = spare.arena.import_expr(h_lam)
+            lam_base = rec_index(h_lam_id) * MEMO_SLOTS
+            assert _s32(spare.arena.memos[lam_base + M_CHECKED_GEN]) == _CHECKED_PERM
+            assert _s32(spare.arena.memos[lam_base + M_INFER]) == 0
+
+            assert env.type_check_one(d1_lam2, measure=False).error is None
+            assert _SPARE.checker is spare
+            h_lam2_id = spare.arena.import_expr(h_lam2)
+            lam2_base = rec_index(h_lam2_id) * MEMO_SLOTS
+            assert _s32(spare.arena.memos[lam2_base + M_CHECKED_GEN]) == _CHECKED_PERM
+            assert _s32(spare.arena.memos[lam2_base + M_INFER]) == 0
+
+            assert env.type_check_one(d1_let, measure=False).error is None
+            assert _SPARE.checker is spare
+            h_let_id = spare.arena.import_expr(h_let)
+            let_base = rec_index(h_let_id) * MEMO_SLOTS
+            assert _s32(spare.arena.memos[let_base + M_CHECKED_GEN]) == _CHECKED_PERM
+            assert _s32(spare.arena.memos[let_base + M_INFER]) == 0
+
+            assert env.type_check_one(d1_app, measure=False).error is None
+            assert _SPARE.checker is spare
+            h_app_id = spare.arena.import_expr(h_app)
+            app_base = rec_index(h_app_id) * MEMO_SLOTS
+            assert _s32(spare.arena.memos[app_base + M_CHECKED_GEN]) == _CHECKED_PERM
+            assert _s32(spare.arena.memos[app_base + M_INFER]) == 0
+
+            with env.checker(d2, allow_warm=True, record_nodes=False) as kc:
+                assert kc is spare
+                expected_canon = kc.arena.import_expr(arrow(PROP, PROP))
+
+                # check=False first, then check=True: canonical type, no leaked `u`
+                for hid in (h_lam_id, h_let_id, h_app_id):
+                    t_unchecked = kc.infer(hid, False)
+                    assert not kc.export_expr(t_unchecked).has_level_param()
+                    assert t_unchecked == expected_canon
+                    t_checked = kc.infer(hid, True)
+                    assert t_checked == expected_canon
+
+                # check=True first on _CHECKED_PERM with M_INFER == 0: computes
+                # canonical level-param-free type without leaking `u`
+                t_lam2 = kc.infer(h_lam2_id, True)
+                assert not kc.export_expr(t_lam2).has_level_param()
+                assert t_lam2 == expected_canon
+                assert kc.infer(h_lam2_id, False) == expected_canon
+
+            assert env.type_check_one(d2, measure=False).error is None
+        finally:
+            reset_spare()
+            env.close()

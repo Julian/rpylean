@@ -641,3 +641,74 @@ def test_prop_mask_store_isolation_and_none_fallback():
     assert poly_mk._prop_mask == 0
     c2 = CodeCache(env2.store)
     assert c2.const_node(poly_mk.const([LEVEL_ZERO])).prop_field_mask == 1
+
+
+def test_scalar_vm_check_limits_invoked_directly():
+    """`_check_limits` calls `checker.check_limits()` directly (not double-masked
+    through `tick_wall_time()`), so wall-time caps fire every 16,384 VM steps."""
+    from rpylean._scalar._vm import _check_limits, eval_whnf
+    from rpylean.exceptions import WallTimeExceeded
+
+    n, ih, acc = names("n", "ih", "acc")
+    env = _bool_nat_env()
+    env.max_wall_time = 1e-9
+
+    # 1. Direct single invocation of `_check_limits` fires immediately (would
+    #    have been swallowed by `_WALL_TIME_SAMPLE_MASK = 1023` previously).
+    with env.checker() as tc:
+        tc.start_time -= 1.0
+        with pytest.raises(WallTimeExceeded):
+            _check_limits(tc)
+
+    # 2. A 20,000-step Nat.rec loop (> 16,384, << 16.7M) triggers WallTimeExceeded.
+    nat_rec = NAT.name.child("rec").const([LEVEL_ONE])
+    loop_expr = nat_rec.app(
+        fun(n.binder(NAT))(arrow(NAT, NAT)),
+        fun(acc.binder(NAT))(BVar(0)),
+        fun(n.binder(NAT), ih.binder(arrow(NAT, NAT)), acc.binder(NAT))(
+            BVar(1).app(NAT_ADD.app(BVar(0), LitNat.int(1))),
+        ),
+        LitNat.int(20000),
+        LitNat.int(0),
+    )
+    cache = env.scalar_vm().code_cache
+    code = cache.compile_expr(loop_expr, None)
+    with env.checker() as tc:
+        tc.start_time -= 1.0
+        with pytest.raises(WallTimeExceeded):
+            eval_whnf(code, cache, tc)
+
+
+def test_scalar_vm_partial_definitions_bail_cleanly():
+    """`SAFETY_PARTIAL` (including cyclic mutual definitions) compile to
+    `_C_OPAQUE` and bail cleanly instead of looping inside `ScalarVM`."""
+    from rpylean._scalar._code import CodeCache, _C_OPAQUE
+    from rpylean.objects import SAFETY_PARTIAL
+
+    ping_n, pong_n, pval_n, x = names("ping", "pong", "pval", "x")
+    ping = ping_n.definition(
+        type=NAT, value=pong_n.const(),
+        safety=SAFETY_PARTIAL, all=[ping_n, pong_n],
+    )
+    pong = pong_n.definition(
+        type=NAT, value=ping_n.const(),
+        safety=SAFETY_PARTIAL, all=[ping_n, pong_n],
+    )
+    pval = pval_n.definition(
+        type=NAT, value=LitNat.int(42),
+        safety=SAFETY_PARTIAL,
+    )
+    env = _bool_nat_env(extra=[ping, pong, pval])
+    cache = CodeCache(env.store)
+    assert cache.const_node(ping.const()) is _C_OPAQUE
+    assert cache.const_node(pong.const()) is _C_OPAQUE
+    assert cache.const_node(pval.const()) is _C_OPAQUE
+
+    # Forcing any SAFETY_PARTIAL def (simple or cyclic mutual) bails cleanly.
+    assert env.eval_scalar(pval.const()) is None
+    assert env.eval_scalar(ping.const()) is None
+    assert env.eval_scalar(NAT_ADD.app(ping.const(), LitNat.int(1))) is None
+
+    # Unused partial argument in a call-by-need lambda is not forced.
+    unused = fun(x.binder(NAT))(LitNat.int(42)).app(ping.const())
+    assert syntactic_eq(env.eval_scalar(unused), LitNat.int(42))

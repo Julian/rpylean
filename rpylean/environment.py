@@ -41,9 +41,6 @@ from rpylean.objects import (
 )
 
 
-# `NO_GROUP` is defined in `rpylean._objects._decls` and re-exported here.
-
-
 class DeclarationHook(object):
     """
     Base class for streaming hooks invoked on each newly-registered declaration.
@@ -201,7 +198,7 @@ class Environment(object):
     _attrs_ = [
         'declarations', 'tracer',
         'max_wall_time', 'max_memory',
-        '_prepopulated', 'dag', 'prop_masks', 'store',
+        'dag', 'prop_masks', 'store',
         '_scalar_vm', '_groups',
         '_inductive_cache_first', '_inductive_cache_specs',
     ]
@@ -223,10 +220,9 @@ class Environment(object):
     def __init__(self, declarations=None, tracer=None):
         if declarations is None:
             self.declarations = name_dict()
-            self._prepopulated = False
         else:
+            assert len(declarations) == 0
             self.declarations = declarations
-            self._prepopulated = len(declarations) > 0
         self.tracer = _DEFAULT_TRACER if tracer is None else tracer
         self.max_wall_time = 0.0
         self.max_memory = 0
@@ -239,12 +235,6 @@ class Environment(object):
         self._groups = None
         self._inductive_cache_first = None
         self._inductive_cache_specs = None
-        if self._prepopulated:
-            for decl in self.declarations.itervalues():
-                if decl.type is not None:
-                    self._intern_decl(decl)
-                elif decl._prop_mask <= -2:
-                    decl._prop_mask = 0
 
     @not_rpython
     def __getitem__(self, value):
@@ -295,8 +285,6 @@ class Environment(object):
             if cached_dict is not None:
                 if cached_dict is env_decls or name in env_decls:
                     self._raise_already_declared(name)
-            elif self._prepopulated and name in env_decls:
-                self._raise_already_declared(name)
         elif name in env_decls:
             self._raise_already_declared(name)
 
@@ -418,9 +406,11 @@ class Environment(object):
         self._inductive_cache_first = first
         self._inductive_cache_specs = specs
 
-    def checker(self, decl=None, allow_warm=False):
+    def checker(self, decl=None, allow_warm=False, record_nodes=True):
         """Acquire a pooled `KernelChecker` for this environment (use as a context manager)."""
-        return acquire(self, decl, allow_warm=allow_warm)
+        return acquire(
+            self, decl, allow_warm=allow_warm, record_nodes=record_nodes,
+        )
 
     def scalar_vm(self):
         """Return the lazily-created `ScalarVM` for this environment."""
@@ -520,13 +510,13 @@ class Environment(object):
             and self.max_memory == 0
         )
         result = self._run_type_check_one(
-            decl, measure or printer is not None, allow_warm,
+            decl, measure or printer is not None, allow_warm, False,
         )
         if printer is not None:
             printer.after(self, decl, result)
         return result
 
-    def _run_type_check_one(self, decl, measure, allow_warm):
+    def _run_type_check_one(self, decl, measure, allow_warm, record_nodes=False):
         if measure:
             gc_start = rgcstats.gc_time_seconds()
             bytes_start = rgcstats.bytes_allocated()
@@ -538,7 +528,9 @@ class Environment(object):
             peak_start = 0
             start = 0.0
 
-        checker = acquire(self, decl, allow_warm=allow_warm)
+        checker = acquire(
+            self, decl, allow_warm=allow_warm, record_nodes=record_nodes,
+        )
         error = None
         failed = True
         try:
@@ -579,7 +571,7 @@ class Environment(object):
         if error is not None and recheck and error.allow_cold_recheck:
             # Re-check on a clean cold checker so error diagnostics keep exact
             # binder names and original Expr highlight spans.
-            return self._run_type_check_one(decl, measure, False)
+            return self._run_type_check_one(decl, measure, False, True)
         if error is not None and error.flush_caches_on_error:
             # The decl blew the memory cap: clear persistent caches and
             # collect now so the next decl starts from a shrunken heap

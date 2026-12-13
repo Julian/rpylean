@@ -129,7 +129,6 @@ class _ImportMixin(object):
         if n > 0:
             self._clear_depth_gens(self._fvar_gens, n)
             self._fvar_gens_len = 0
-        self._fvar_base_gen = 0
 
     def _fvar_gen_for_depth(self, depth):
         gens = self._fvar_gens
@@ -213,10 +212,9 @@ class _ImportMixin(object):
         if n > 0:
             self._clear_depth_gens(self._cs_gens, n)
             self._cs_gens_len = 0
-        if self._cs_has_lp:
+        if self._cs_params is not None:
             self._cs_params = None
             self._cs_clevels = None
-            self._cs_has_lp = False
 
     def _cs_gen_for_depth(self, depth):
         gens = self._cs_gens

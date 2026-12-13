@@ -28,7 +28,6 @@ from rpylean._kernel._ll import (
     _zero_words,
     is_leaf,
     leaf_index,
-    rec_id,
     rec_index,
 )
 

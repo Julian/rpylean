@@ -175,7 +175,7 @@ class KernelChecker(object):
     import_from_mixin(_InferPatMixin)
     import_from_mixin(_DefEqMixin)
 
-    def __init__(self, env, decl=None, allow_warm=False):
+    def __init__(self, env, decl=None, allow_warm=False, record_nodes=True):
         self.arena = ExprArena()
         #: (heavy open record, context chain and mode) -> its type there
         self._open_memo = PairMap(1 << 8)
@@ -217,8 +217,9 @@ class KernelChecker(object):
         self._last_env = env
         self._is_clean = False
         self._rebind_session(env, decl, allow_warm)
-        self.arena.record_nodes = (not allow_warm) or self.tracer.writes
-        self.recheck_on_error = not self.arena.record_nodes
+        want_record = record_nodes or self.tracer.writes
+        self.arena.record_nodes = want_record
+        self.recheck_on_error = not want_record
         _init_warm_cohort(self, allow_warm)
         self._forget()
 
@@ -277,14 +278,9 @@ class KernelChecker(object):
         if bad is not None:
             raise UndeclaredLevelParam(bad)
 
-    def tick_wall_time(self):
-        """
-        Count a reduction step; every 1024th one, check whether
-        `max_wall_time` or `max_memory` has been exceeded.
-        """
-        self._whnf_tick += 1
-        if (self._whnf_tick & self._WALL_TIME_SAMPLE_MASK) != 0:
-            return
+    @dont_inline
+    def check_limits(self):
+        """Check whether `max_wall_time` or `max_memory` has been exceeded."""
         max_wall_time = self.max_wall_time
         max_memory = self.max_memory
         if max_wall_time <= 0.0 and max_memory <= 0:
@@ -309,6 +305,16 @@ class KernelChecker(object):
             if growth > max_memory:
                 name = self.decl.name if self.decl is not None else Name.ANONYMOUS
                 raise MemoryExceeded(name, growth, max_memory)
+
+    def tick_wall_time(self):
+        """
+        Count a reduction step; every 1024th one, check whether
+        `max_wall_time` or `max_memory` has been exceeded.
+        """
+        self._whnf_tick += 1
+        if (self._whnf_tick & self._WALL_TIME_SAMPLE_MASK) != 0:
+            return
+        self.check_limits()
 
     @dont_inline
     def _raise_level_count(self, const, target):
@@ -770,7 +776,7 @@ class KernelChecker(object):
                         dom = arena.import_dag_fvars_buf(
                             dag, t_dom_id, nf, _next_cache_gen(),
                         )
-                        if arena._fvar_base_gen != 0:
+                        if arena._fvar_gens_len > 0:
                             arena.clear_fvar_gens()
                 else:
                     if nf == 0:
@@ -780,7 +786,7 @@ class KernelChecker(object):
                         fg = _next_cache_gen()
                         dom = arena.import_dag_fvars_buf(dag, t_dom_id, nf, fg)
                         vdom = arena.import_dag_fvars_buf(dag, v_dom_id, nf, fg)
-                        if arena._fvar_base_gen != 0:
+                        if arena._fvar_gens_len > 0:
                             arena.clear_fvar_gens()
                     if vdom != dom:
                         break
@@ -825,7 +831,7 @@ class KernelChecker(object):
             else:
                 vcur_h = arena.import_dag(dag, vcur_id)
         finally:
-            if arena._fvar_base_gen != 0 or arena._fvar_gens_len > 0:
+            if arena._fvar_gens_len > 0:
                 arena.clear_fvar_gens()
         val_ty = self.infer_expected(vcur_h, tcur_h)
         return self.def_eq(tcur_h, val_ty)
@@ -932,7 +938,7 @@ def _init_warm_cohort(checker, allow_warm):
     checker._saw_nonperm = False
 
 
-def acquire(env, decl=None, allow_warm=False):
+def acquire(env, decl=None, allow_warm=False, record_nodes=True):
     """Acquire a pooled `KernelChecker` for ``env`` / ``decl``.
 
     When ``allow_warm`` is true and the spare checker belongs to the same
@@ -942,19 +948,26 @@ def acquire(env, decl=None, allow_warm=False):
     `check_gen` so verified subterms skip redundant re-checking; incompatible
     cohorts bump `check_gen` while preserving `_CHECKED_PERM` entries for
     closed, zero-level-param, safe subterms.
+
+    ``record_nodes`` controls whether original AST nodes and binder metadata
+    are recorded on `ExprArena` (forced on whenever ``env.tracer.writes`` is
+    true); decoupled from ``allow_warm`` so cold `FlatDAG` checks (FFI,
+    ``--max-memory``, ``--trace-stats``) avoid eager AST materialization and
+    re-check with ``record_nodes=True`` only on error.
     """
     checker = _SPARE.checker
     if checker is None:
-        return KernelChecker(env, decl, allow_warm)
+        return KernelChecker(env, decl, allow_warm, record_nodes)
     _SPARE.checker = None
     checker._rebind_session(env, decl, allow_warm)
+    want_record = record_nodes or checker.tracer.writes
     if (allow_warm
             and decl is not None
             and decl.index >= checker._warm_max_index
             and decl.group < 0
             and checker._last_env is env
             and not checker._is_clean
-            and (checker.arena.record_nodes or not checker.tracer.writes)
+            and (checker.arena.record_nodes or not want_record)
             and checker.is_warm_ready()):
         safe_cur = (decl.safety == SAFETY_SAFE and not checker.def_eq_hooked)
         if (safe_cur
@@ -970,7 +983,7 @@ def acquire(env, decl=None, allow_warm=False):
         checker._saw_nonperm = False
         checker._open_memo.clear()
         checker._decl_start_recs = checker.arena.nrecs
-        checker.arena.record_nodes = checker.tracer.writes
+        checker.arena.record_nodes = want_record
         checker.recheck_on_error = True
         return checker
     if not checker._is_clean:
@@ -978,8 +991,8 @@ def acquire(env, decl=None, allow_warm=False):
     checker._decl_start_recs = 0
     checker._last_env = env
     checker._is_clean = False
-    checker.arena.record_nodes = (not allow_warm) or checker.tracer.writes
-    checker.recheck_on_error = not checker.arena.record_nodes
+    checker.arena.record_nodes = want_record
+    checker.recheck_on_error = not want_record
     _init_warm_cohort(checker, allow_warm)
     return checker
 

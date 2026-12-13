@@ -59,7 +59,7 @@ class _ReduceMixin(object):
         if extra == 0:
             return minor
         if arena.kind(minor) == KIND_LAMBDA:
-            return self._beta_spine_buf(minor, mark, extra)
+            return self._apply_stripped_body(minor, 0, mark, extra)
         return arena.apply_buf_rev(minor, mark, extra - 1)
 
     def _apply_minor_one(self, minor, arg, mark, extra):
@@ -76,7 +76,7 @@ class _ReduceMixin(object):
                     arena.spine_push(arena.spine_arg(mark + i))
                     i += 1
                 arena.spine_push(arg)
-                return self._beta_spine_buf(minor, rmark, arena._spine_top - rmark)
+                return self._apply_stripped_body(minor, 0, rmark, arena._spine_top - rmark)
             finally:
                 arena.unapp_pop(rmark)
         res = arena.cons_app(minor, arg)
@@ -190,8 +190,8 @@ class _ReduceMixin(object):
                     while i <= hi:
                         arena.spine_push(arena.spine_arg(cmark + i))
                         i += 1
-                    return self._beta_spine_buf(
-                        minor, rmark, arena._spine_top - rmark,
+                    return self._apply_stripped_body(
+                        minor, 0, rmark, arena._spine_top - rmark,
                     )
                 res = minor
                 i = hi
@@ -280,7 +280,7 @@ class _ReduceMixin(object):
         res = arena.cons_app(arena.spine_arg(mark + n - 4), a)
         return arena.apply_buf_rev(res, mark, n - 7)
 
-    def _try_iota_spine(self, h, target, const, decl, rec, mark, n_args):
+    def _try_iota_spine(self, target, const, decl, rec, mark, n_args):
         """One recursor iota step on ``target`` applied to
         `_spine_buf[mark .. mark + n_args)` (outermost-first), or 0."""
         arena = self.arena
@@ -303,7 +303,7 @@ class _ReduceMixin(object):
                         return zero_case
                     if (arena.kind(zero_case) == KIND_LAMBDA
                             and not (tracer.recording and tracer.writes)):
-                        return self._beta_spine_buf(zero_case, mark, major_idx)
+                        return self._apply_stripped_body(zero_case, 0, mark, major_idx)
                     return arena.apply_buf_rev(zero_case, mark, major_idx - 1)
                 pred = arena.leaf_for(
                     _mk_litnat(lit.val.sub(_BIG_ONE)),
@@ -322,8 +322,8 @@ class _ReduceMixin(object):
                             i += 1
                         arena.spine_push(rec_at_pred)
                         arena.spine_push(pred)
-                        return self._beta_spine_buf(
-                            succ_case, rmark, arena._spine_top - rmark,
+                        return self._apply_stripped_body(
+                            succ_case, 0, rmark, arena._spine_top - rmark,
                         )
                     finally:
                         arena.unapp_pop(rmark)
@@ -391,7 +391,7 @@ class _ReduceMixin(object):
                             return minor
                         if (arena.kind(minor) == KIND_LAMBDA
                                 and not (tracer.recording and tracer.writes)):
-                            return self._beta_spine_buf(minor, mark, major_idx)
+                            return self._apply_stripped_body(minor, 0, mark, major_idx)
                         return arena.apply_buf_rev(minor, mark, major_idx - 1)
                     if (arena.kind(minor) == KIND_LAMBDA
                             and not (tracer.recording and tracer.writes)):
@@ -410,8 +410,8 @@ class _ReduceMixin(object):
                         while i <= hi:
                             arena.spine_push(arena.spine_arg(cmark + i))
                             i += 1
-                        return self._beta_spine_buf(
-                            minor, rmark, arena._spine_top - rmark,
+                        return self._apply_stripped_body(
+                            minor, 0, rmark, arena._spine_top - rmark,
                         )
                     res = minor
                     i = hi
@@ -443,8 +443,8 @@ class _ReduceMixin(object):
                     while i <= hi:
                         arena.spine_push(arena.spine_arg(cmark + i))
                         i += 1
-                    return self._beta_spine_buf(
-                        minor, rmark, arena._spine_top - rmark,
+                    return self._apply_stripped_body(
+                        minor, 0, rmark, arena._spine_top - rmark,
                     )
                 res = minor
                 i = hi
@@ -495,7 +495,7 @@ class _ReduceMixin(object):
             dag = self.env.dag
             assert dag is not None and rule.rhs_id >= 0
             rhs = arena.import_const_dag(const, decl, dag, rule.rhs_id)
-            return self._beta_spine_buf(rhs, rmark, m)
+            return self._apply_stripped_body(rhs, 0, rmark, m)
         finally:
             arena.unapp_pop(cmark)
 

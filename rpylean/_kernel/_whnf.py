@@ -131,37 +131,6 @@ class _WhnfMixin(object):
         arena.set_memo(start, slot, h)
         return h
 
-    def _beta_spine_buf(self, head, mark, n):
-        """Multi-arg beta-reduce a leading `KIND_LAMBDA` telescope ``head``
-        applied to `_spine_buf[mark .. mark + n)` (outermost-first) in a single
-        substitution pass without allocating argument lists."""
-        arena = self.arena
-        k = 0
-        body = head
-        while k < n and arena.kind(body) == KIND_LAMBDA:
-            body = arena.field_b(body)
-            k += 1
-        if k == 0:
-            return arena.apply_buf_rev(body, mark, n - 1)
-        if self.tracer.recording:
-            j = 0
-            while j < k:
-                self.tracer.beta()
-                j += 1
-        if arena.loose_bvar_range(body) == 0:
-            res = body
-        elif is_leaf(body):
-            bid = (_s32(arena.leaf_meta[leaf_index(body)]) >> 1) - 1
-            if bid < k:
-                res = arena.spine_arg(mark + n - k + bid)
-            else:
-                res = arena.bvar(bid - k)
-        elif k == 1:
-            res = arena.instantiate(body, arena.spine_arg(mark + n - 1), 0)
-        else:
-            res = arena.instantiate_multi_buf(body, mark + n - k, k, 0)
-        return arena.apply_buf_rev(res, mark, n - 1 - k)
-
     @dont_inline
     def _whnf_app_leaf_reduce(self, h, head, flags):
         arena = self.arena
@@ -177,7 +146,7 @@ class _WhnfMixin(object):
             arena.unapp_push(h)
             try:
                 return self._try_iota_spine(
-                    h, head, const, decl, dkind, mark, arena._spine_top - mark,
+                    head, const, decl, dkind, mark, arena._spine_top - mark,
                 )
             finally:
                 arena.unapp_pop(mark)
@@ -195,7 +164,9 @@ class _WhnfMixin(object):
             mark = arena._spine_top
             arena.unapp_push(h)
             try:
-                return self._beta_spine_buf(head, mark, arena._spine_top - mark)
+                return self._apply_stripped_body(
+                    head, 0, mark, arena._spine_top - mark,
+                )
             finally:
                 arena.unapp_pop(mark)
         if (hk == KIND_PROJ
@@ -225,7 +196,7 @@ class _WhnfMixin(object):
             if (arena.kind(head_w) == KIND_LAMBDA
                     and not (self.tracer.recording
                              and self.tracer.writes)):
-                return self._beta_spine_buf(head_w, mark, n)
+                return self._apply_stripped_body(head_w, 0, mark, n)
             return arena.apply_buf_rev(head_w, mark, n - 1)
         finally:
             arena.unapp_pop(mark)
@@ -328,6 +299,35 @@ class _WhnfMixin(object):
             res = arena.instantiate_multi_buf(body, mark + n - k, k, 0)
         return arena.apply_buf_rev(res, mark, n - 1 - k)
 
+    @always_inline
+    def _apply_delta_body(self, h, head, const, m, body_h):
+        arena = self.arena
+        if arena.kind(h) == KIND_APP:
+            if m == 0:
+                return arena.cons_app(body_h, arena.field_b(h))
+            if m == 1:
+                if self.tracer.recording:
+                    self.tracer.beta()
+                return arena.instantiate(body_h, arena.field_b(h), 0)
+            val = self._delta_value(head, const)
+            if val == 0:
+                return 0
+            if self.tracer.recording:
+                self.tracer.beta()
+            return arena.instantiate(arena.field_b(val), arena.field_b(h), 0)
+        mark = arena._spine_top
+        arena.unapp_push(h)
+        try:
+            n = arena._spine_top - mark
+            if n >= m:
+                return self._apply_stripped_body(body_h, m, mark, n)
+            val = self._delta_value(head, const)
+            if val == 0:
+                return 0
+            return self._apply_stripped_body(val, 0, mark, n)
+        finally:
+            arena.unapp_pop(mark)
+
     def try_unfold_head(self, h):
         """``h`` with its head constant unfolded one definition layer and
         the spine re-applied (beta-reducing leading lambdas when not writing
@@ -391,31 +391,7 @@ class _WhnfMixin(object):
             return self._unfold_fast(h, head, const, packed, tag)
         m = packed >> 32
         body_h = packed & 0xFFFFFFFF
-        if arena.kind(h) == KIND_APP:
-            if m == 0:
-                return arena.cons_app(body_h, arena.field_b(h))
-            if m == 1:
-                if self.tracer.recording:
-                    self.tracer.beta()
-                return arena.instantiate(body_h, arena.field_b(h), 0)
-            val = self._delta_value(head, const)
-            if val == 0:
-                return 0
-            if self.tracer.recording:
-                self.tracer.beta()
-            return arena.instantiate(arena.field_b(val), arena.field_b(h), 0)
-        mark = arena._spine_top
-        arena.unapp_push(h)
-        try:
-            n = arena._spine_top - mark
-            if n >= m:
-                return self._apply_stripped_body(body_h, m, mark, n)
-            val = self._delta_value(head, const)
-            if val == 0:
-                return 0
-            return self._beta_spine_buf(val, mark, n)
-        finally:
-            arena.unapp_pop(mark)
+        return self._apply_delta_body(h, head, const, m, body_h)
 
     @always_inline
     def _unfold_fast(self, h, head, const, packed, tag):
@@ -524,7 +500,7 @@ class _WhnfMixin(object):
                         const, decl, dag, cur_id, mark + n - m, m,
                     )
                     if n > m and arena.kind(res) == KIND_LAMBDA:
-                        return self._beta_spine_buf(res, mark, n - m)
+                        return self._apply_stripped_body(res, 0, mark, n - m)
                     return arena.apply_buf_rev(res, mark, n - 1 - m)
                 if self.tracer.recording:
                     self.tracer.delta(const.name)
@@ -549,31 +525,7 @@ class _WhnfMixin(object):
             arena.leaf_delta[j] = _i32(body_h)
         packed = (m << 32) | body_h
         arena.leaf_delta_body[j] = packed
-        if arena.kind(h) == KIND_APP:
-            if m == 0:
-                return arena.cons_app(body_h, arena.field_b(h))
-            if m == 1:
-                if self.tracer.recording:
-                    self.tracer.beta()
-                return arena.instantiate(body_h, arena.field_b(h), 0)
-            val = self._delta_value(head, const)
-            if val == 0:
-                return 0
-            if self.tracer.recording:
-                self.tracer.beta()
-            return arena.instantiate(arena.field_b(val), arena.field_b(h), 0)
-        mark = arena._spine_top
-        arena.unapp_push(h)
-        try:
-            n = arena._spine_top - mark
-            if n >= m:
-                return self._apply_stripped_body(body_h, m, mark, n)
-            val = self._delta_value(head, const)
-            if val == 0:
-                return 0
-            return self._beta_spine_buf(val, mark, n)
-        finally:
-            arena.unapp_pop(mark)
+        return self._apply_delta_body(h, head, const, m, body_h)
 
     @dont_inline
     def _try_unfold_first_use(self, h, head, const, j):
@@ -602,38 +554,9 @@ class _WhnfMixin(object):
                 )
             arena.leaf_delta_body[j] = -1
             return 0
-        if packed < 0:
-            return 0
-        tag = packed >> _DB_TAG_SHIFT
-        if tag != 0:
-            return self._unfold_fast(h, head, const, packed, tag)
         m = packed >> 32
         body_h = packed & 0xFFFFFFFF
-        if arena.kind(h) == KIND_APP:
-            if m == 0:
-                return arena.cons_app(body_h, arena.field_b(h))
-            if m == 1:
-                if self.tracer.recording:
-                    self.tracer.beta()
-                return arena.instantiate(body_h, arena.field_b(h), 0)
-            val = self._delta_value(head, const)
-            if val == 0:
-                return 0
-            if self.tracer.recording:
-                self.tracer.beta()
-            return arena.instantiate(arena.field_b(val), arena.field_b(h), 0)
-        mark = arena._spine_top
-        arena.unapp_push(h)
-        try:
-            n = arena._spine_top - mark
-            if n >= m:
-                return self._apply_stripped_body(body_h, m, mark, n)
-            val = self._delta_value(head, const)
-            if val == 0:
-                return 0
-            return self._beta_spine_buf(val, mark, n)
-        finally:
-            arena.unapp_pop(mark)
+        return self._apply_delta_body(h, head, const, m, body_h)
 
     @dont_inline
     def _delta_body(self, head, const, j):
@@ -663,8 +586,6 @@ class _WhnfMixin(object):
         if dkind.value_id < 0 or dag is None:
             arena.leaf_delta_body[j] = -1
             return -1
-        if self.tracer.recording and arena.leaf_delta_body[j] == 0:
-            self.tracer.delta(const.name)
         nodes = dag.nodes
         cur_id = dkind.value_id
         m = 0
@@ -749,7 +670,7 @@ def _install_unfold_fast(checker_cls):
                     arg = arena.spine_arg(mark + n - m + b)
                     if not is_proj:
                         if n > m and arena.kind(arg) == KIND_LAMBDA:
-                            return self._beta_spine_buf(arg, mark, n - m)
+                            return self._apply_stripped_body(arg, 0, mark, n - m)
                         return arena.apply_buf_rev(arg, mark, n - 1 - m)
                     if not self.tracer.recording:
                         arg_hd = arg if is_leaf(arg) else arena.head(arg)
@@ -765,7 +686,7 @@ def _install_unfold_fast(checker_cls):
                 val = self._delta_value(head, const)
                 if val == 0:
                     return 0
-                return self._beta_spine_buf(val, mark, n)
+                return self._apply_stripped_body(val, 0, mark, n)
             finally:
                 arena.unapp_pop(mark)
         _fn.__name__ = "_unfold_fast_proj" if is_proj else "_unfold_fast_bvar"

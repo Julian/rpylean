@@ -55,6 +55,11 @@ from rpylean._objects._exprs import (  # noqa: F401
     _canonical_const,
     _canonical_sort,
 )
+from rpylean._objects._levels import (
+    _LVL_CLOSED,
+    _LVL_PARAM,
+    _LVL_SUCC_PARAM,
+)
 from rpylean.objects import (
     Binder,
     Name,
@@ -138,9 +143,9 @@ _LGEN_SIZE = 512
 _LGEN_MASK = _LGEN_SIZE - 1
 
 
-_LVL_TAG_CLOSED = 0
-_LVL_TAG_PARAM = 1
-_LVL_TAG_SUCC_PARAM = 2
+_LVL_TAG_CLOSED = rffi.cast(lltype.Signed, _LVL_CLOSED)
+_LVL_TAG_PARAM = rffi.cast(lltype.Signed, _LVL_PARAM)
+_LVL_TAG_SUCC_PARAM = rffi.cast(lltype.Signed, _LVL_SUCC_PARAM)
 
 
 @always_inline

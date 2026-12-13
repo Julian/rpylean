@@ -9,14 +9,12 @@ Entry points (`generate`, `recursors_of`, `check_inductive`,
 """
 
 from rpylean._kernel._inductive_block import (  # noqa: F401
-    STAGE_ALL,
     STAGE_IND_ONLY,
     STAGE_PRE_BLOCK,
     _Block,
 )
 from rpylean._env._lookup import _decl_visible, find_decl, get_decl
-from rpylean._kernel._recursor_gen import (  # noqa: F401
-    RecursorSpec,
+from rpylean._kernel._recursor_gen import (
     _decl_type,
     _names_eq,
 )
@@ -55,7 +53,7 @@ def recursors_of(first, checker):
     return specs
 
 
-def check_inductive(kind, type, checker):
+def check_inductive(kind, checker):
     """Type-check an `Inductive` declaration kind."""
     decls = checker.declarations
     if checker.decl is not None and not kind.name.syntactic_eq(checker.decl.name):
@@ -154,7 +152,7 @@ def check_constructor(kind, type, checker):
     )
 
 
-def check_recursor(kind, type, checker):
+def check_recursor(kind, checker):
     """Type-check a `Recursor` declaration kind."""
     decls = checker.declarations
     if not kind.all:

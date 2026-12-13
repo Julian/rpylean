@@ -179,9 +179,9 @@ class ExprArena(object):
         '_pe_params', '_pe_clevels',
         # AST import/export & COW caches (_ImportMixin)
         '_fvar_buf', '_fvar_buf_cap', '_fvar_nf',
-        '_fvar_gens', '_fvar_gens_len', '_fvar_base_gen',
+        '_fvar_gens', '_fvar_gens_len',
         '_cs_gens', '_cs_gens_len',
-        '_cs_params', '_cs_clevels', '_cs_has_lp',
+        '_cs_params', '_cs_clevels',
         '_cs_base', '_cs_m',
         '_lgen1_p', '_lgen1_l', '_lgen1_g', '_lgen1_dirty',
         '_lgen2_p0', '_lgen2_p1', '_lgen2_l0', '_lgen2_l1', '_lgen2_g', '_lgen2_dirty',
@@ -242,12 +242,10 @@ class ExprArena(object):
         self._fvar_nf = 0
         self._fvar_gens = [0] * 64
         self._fvar_gens_len = 0
-        self._fvar_base_gen = 0
         self._cs_gens = [0] * 64
         self._cs_gens_len = 0
         self._cs_params = None
         self._cs_clevels = None
-        self._cs_has_lp = False
         self._cs_base = 0
         self._cs_m = 0
         self._pe_params = None
@@ -914,10 +912,8 @@ class ExprArena(object):
         fvar = self.has_fvar(a) or self.has_fvar(b)
         return (loose << 1) | (1 if fvar else 0)
 
-    @try_inline
-    def _cons_app_fast(self, fn, arg):
-        """Inlineable fast path of `cons_app` for 1-arg applications; flattens
-        automatically into `KIND_APPS` if ``fn`` is already an application."""
+    @always_inline
+    def _cons_app_impl(self, fn, arg):
         if not is_leaf(fn):
             if (_s32(self.recs[rec_index(fn) << 2]) & _KIND_MASK) <= KIND_APPS:
                 return self._cons_app_extend(fn, arg)
@@ -935,26 +931,17 @@ class ExprArena(object):
                 return self._cons_app_miss(fn, arg, pair, i)
             i = (i + 1) & amask
 
+    @try_inline
+    def _cons_app_fast(self, fn, arg):
+        """Inlineable fast path of `cons_app` for 1-arg applications; flattens
+        automatically into `KIND_APPS` if ``fn`` is already an application."""
+        return self._cons_app_impl(fn, arg)
+
     def cons_app(self, fn, arg):
         """Canonical application of ``fn`` to ``arg``: 1-arg `KIND_APP` in
         `app_table` when ``fn`` is non-application, or flattened `KIND_APPS`
         when ``fn`` is already `KIND_APP`/`KIND_APPS`."""
-        if not is_leaf(fn):
-            if (_s32(self.recs[rec_index(fn) << 2]) & _KIND_MASK) <= KIND_APPS:
-                return self._cons_app_extend(fn, arg)
-        if (fn | arg) >= self._app_limit:
-            return self._cons_app_wide(fn, arg)
-        pair = (fn << 21) | arg
-        app_table = self.app_table
-        amask = self.app_mask
-        i = _spread_app(pair) & amask
-        while True:
-            entry = app_table[i]
-            if (entry >> 21) == pair:
-                return (entry & _APP_SLOT_MASK) << 1
-            if entry == 0:
-                return self._cons_app_miss(fn, arg, pair, i)
-            i = (i + 1) & amask
+        return self._cons_app_impl(fn, arg)
 
     @dont_inline
     def _cons_app_extend(self, fn, arg):
@@ -1000,11 +987,11 @@ class ExprArena(object):
             hbase = rec_index(head) << 2
             hk = _s32(self.recs[hbase]) & _KIND_MASK
             if hk <= KIND_APPS:
-                return self._cons_apps_flatten_head(head, hbase, hk, buf, start, n)
+                return self._cons_apps_flatten_head(hbase, hk, buf, start, n)
         return self._cons_apps_flat(head, buf, start, n)
 
     @dont_inline
-    def _cons_apps_flatten_head(self, head, hbase, hk, buf, start, n):
+    def _cons_apps_flatten_head(self, hbase, hk, buf, start, n):
         real_head = _s32(self.recs[hbase + F_A])
         smark = self._spine_top
         if hk == KIND_APP:
@@ -1178,11 +1165,8 @@ class ExprArena(object):
         self.apps_table[i] = (tag << 32) | (idx + 1)
         return h
 
-    @dont_inline
-    def _cons_app_miss(self, fn, arg, pair, i):
-        idx = self.nrecs
-        if idx == self.cap or idx + 1 >= _APP_PACK_LIMIT:
-            return self._cons_app_wide(fn, arg)
+    @always_inline
+    def _write_app_rec(self, idx, fn, arg):
         recs = self.recs
         if is_leaf(fn):
             ma = _s32(self.leaf_meta[leaf_index(fn)])
@@ -1210,6 +1194,13 @@ class ExprArena(object):
         recs[base + F_B] = _u32(arg)
         recs[base + F_INFO] = _u32(sz << _SIZE_SHIFT)
         self.nrecs = idx + 1
+
+    @dont_inline
+    def _cons_app_miss(self, fn, arg, pair, i):
+        idx = self.nrecs
+        if idx == self.cap or idx + 1 >= _APP_PACK_LIMIT:
+            return self._cons_app_wide(fn, arg)
+        self._write_app_rec(idx, fn, arg)
         napps = self.napps + 1
         self.napps = napps
         h = rec_id(idx)
@@ -1281,33 +1272,7 @@ class ExprArena(object):
         idx = self.nrecs
         if idx == self.cap:
             self._grow_records()
-        recs = self.recs
-        if is_leaf(fn):
-            ma = _s32(self.leaf_meta[leaf_index(fn)])
-            ea = 0
-        else:
-            fbase = rec_index(fn) << 2
-            ma = _s32(recs[fbase]) >> 3
-            ea = _s32(recs[fbase + F_INFO]) >> _SIZE_SHIFT
-        if is_leaf(arg):
-            mb = _s32(self.leaf_meta[leaf_index(arg)])
-            eb = 0
-        else:
-            abase = rec_index(arg) << 2
-            mb = _s32(recs[abase]) >> 3
-            eb = _s32(recs[abase + F_INFO]) >> _SIZE_SHIFT
-        la = ma & ~1
-        lb = mb & ~1
-        meta = (la if la > lb else lb) | ((ma | mb) & 1)
-        sz = ea + eb + 2
-        if sz > _HEAVY_ENC:
-            sz = _HEAVY_ENC
-        base = idx << 2
-        recs[base] = _u32((meta << 3) | KIND_APP)
-        recs[base + F_A] = _u32(fn)
-        recs[base + F_B] = _u32(arg)
-        recs[base + F_INFO] = _u32(sz << _SIZE_SHIFT)
-        self.nrecs = idx + 1
+        self._write_app_rec(idx, fn, arg)
         h = rec_id(idx)
         napps = self.napps + 1
         self.napps = napps
@@ -1346,13 +1311,8 @@ class ExprArena(object):
             sz = ea + eb + 2
         return _HEAVY_ENC if sz > _HEAVY_ENC else sz
 
-    def _cons_general(self, kind, a, b, info):
-        """Dedicated single-word packed `(kind:3 | a:20 | b:20 | slot:20)`
-        hash table for non-`KIND_APP` records (zero `recs[]` load on hit),
-        promoting losslessly to tag+`recs[]` mode above 2^20."""
-        if (a | b) >= self._other_limit:
-            return self._cons_general_wide(kind, a, b, info)
-        key = (kind << 40) | (a << 20) | b
+    @always_inline
+    def _probe_other(self, key):
         table = self.table
         tmask = self.tmask
         i = _spread(key) & tmask
@@ -1361,15 +1321,23 @@ class ExprArena(object):
             if (entry >> 20) == key:
                 return (entry & _OTHER_SLOT_MASK) << 1
             if entry == 0:
-                return self._cons_general_miss(kind, a, b, info, key, i)
+                return ~i
             i = (i + 1) & tmask
 
+    def _cons_general(self, kind, a, b, info):
+        """Dedicated single-word packed `(kind:3 | a:20 | b:20 | slot:20)`
+        hash table for non-`KIND_APP` records (zero `recs[]` load on hit),
+        promoting losslessly to tag+`recs[]` mode above 2^20."""
+        if (a | b) >= self._other_limit:
+            return self._cons_general_wide(kind, a, b, info)
+        key = (kind << 40) | (a << 20) | b
+        res = self._probe_other(key)
+        if res >= 0:
+            return res
+        return self._cons_general_miss(kind, a, b, info, key, ~res)
+
     @always_inline
-    def _append_general_rec(self, idx, kind, a, b, info, binder):
-        if binder is not None:
-            info = self._info_index(binder) if self.record_nodes else 0
-        if idx == self.cap:
-            self._grow_records()
+    def _write_general_rec(self, idx, kind, a, b, info):
         meta = self._meta_for(kind, a, b)
         sz = self._size_enc_for(kind, a, b)
         base = idx << 2
@@ -1379,6 +1347,14 @@ class ExprArena(object):
         recs[base + F_B] = _u32(b)
         recs[base + F_INFO] = _u32((sz << _SIZE_SHIFT) | (info & _INFO_MASK))
         self.nrecs = idx + 1
+
+    @always_inline
+    def _append_general_rec(self, idx, kind, a, b, info, binder):
+        if binder is not None:
+            info = self._info_index(binder) if self.record_nodes else 0
+        if idx == self.cap:
+            self._grow_records()
+        self._write_general_rec(idx, kind, a, b, info)
 
     @dont_inline
     def _cons_general_miss_slow(self, kind, a, b, info, key, i, binder):
@@ -1403,15 +1379,7 @@ class ExprArena(object):
             return self._cons_general_miss_slow(kind, a, b, info, key, i, binder)
         if binder is not None:
             info = 0
-        meta = self._meta_for(kind, a, b)
-        sz = self._size_enc_for(kind, a, b)
-        base = idx << 2
-        recs = self.recs
-        recs[base] = _u32((meta << 3) | kind)
-        recs[base + F_A] = _u32(a)
-        recs[base + F_B] = _u32(b)
-        recs[base + F_INFO] = _u32((sz << _SIZE_SHIFT) | (info & _INFO_MASK))
-        self.nrecs = idx + 1
+        self._write_general_rec(idx, kind, a, b, info)
         nother = self.nother + 1
         self.nother = nother
         h = rec_id(idx)
@@ -1554,16 +1522,10 @@ class ExprArena(object):
         if (a | b) >= self._other_limit:
             return self._cons_general_wide(kind, a, b, 0, binder)
         key = (kind << 40) | (a << 20) | b
-        table = self.table
-        tmask = self.tmask
-        i = _spread(key) & tmask
-        while True:
-            entry = table[i]
-            if (entry >> 20) == key:
-                return (entry & _OTHER_SLOT_MASK) << 1
-            if entry == 0:
-                return self._cons_general_miss(kind, a, b, 0, key, i, binder)
-            i = (i + 1) & tmask
+        res = self._probe_other(key)
+        if res >= 0:
+            return res
+        return self._cons_general_miss(kind, a, b, 0, key, ~res, binder)
 
     @dont_inline
     def _cons_let_wide(self, name, a, pair):
@@ -1608,16 +1570,10 @@ class ExprArena(object):
         if (type | pair) >= self._other_limit:
             return self._cons_let_wide(name, type, pair)
         key = (KIND_LET << 40) | (type << 20) | pair
-        table = self.table
-        tmask = self.tmask
-        i = _spread(key) & tmask
-        while True:
-            entry = table[i]
-            if (entry >> 20) == key:
-                return (entry & _OTHER_SLOT_MASK) << 1
-            if entry == 0:
-                return self._cons_let_miss(name, type, pair, key, i)
-            i = (i + 1) & tmask
+        res = self._probe_other(key)
+        if res >= 0:
+            return res
+        return self._cons_let_miss(name, type, pair, key, ~res)
 
     @dont_inline
     def _grow_fvar_buf(self, need):

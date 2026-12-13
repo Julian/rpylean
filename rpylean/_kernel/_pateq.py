@@ -50,6 +50,13 @@ from rpylean._kernel._ll import (
 )
 
 
+#: Mask keeping `DAG_LP_BIT` (bit 4), `DAG_SHARED_BIT` (bit 5), and
+#: `loose_bvar_range` (bits 8..31) while ignoring `tag` (bits 0..3) and `sub`
+#: (bits 6..7). `(hdr & _DAG_SHARED_CLOSED_MASK) == DAG_SHARED_BIT` holds iff
+#: the node is shared, closed (`lbr == 0`), and free of `LevelParam`s.
+_DAG_SHARED_CLOSED_MASK = ~(DAG_TAG_MASK | (DAG_SUB_MASK << DAG_SUB_SHIFT))
+
+
 class _PatEqMixin(object):
     """Zero-allocation structural pattern equality for `ExprArena`."""
 
@@ -142,7 +149,7 @@ class _PatEqMixin(object):
         has_cache = bool(self._dag_p)
         while True:
             hdr = _s32(nodes[pat_id * 3])
-            if has_cache and (hdr & ~0x3F) == DAG_SHARED_BIT:
+            if has_cache and (hdr & _DAG_SHARED_CLOSED_MASK) == DAG_SHARED_BIT:
                 ch = self._dag_p_get(pat_id, arena_gen)
                 if ch != 0:
                     return budget if ch == target else -1
@@ -169,7 +176,7 @@ class _PatEqMixin(object):
                             if (not is_leaf(tb)
                                     or (_s32(leaf_meta[leaf_index(tb)]) >> 1) - 1 != bid - n):
                                 return -1
-                    elif has_cache and (pa_hdr & ~0x3F) == DAG_SHARED_BIT:
+                    elif has_cache and (pa_hdr & _DAG_SHARED_CLOSED_MASK) == DAG_SHARED_BIT:
                         ch = self._dag_p_get(pa_id, arena_gen)
                         if ch != 0:
                             if ch != tb:
@@ -215,7 +222,7 @@ class _PatEqMixin(object):
                             if (not is_leaf(tb)
                                     or (_s32(leaf_meta[leaf_index(tb)]) >> 1) - 1 != bid - n):
                                 return -1
-                    elif has_cache and (pa_hdr & ~0x3F) == DAG_SHARED_BIT:
+                    elif has_cache and (pa_hdr & _DAG_SHARED_CLOSED_MASK) == DAG_SHARED_BIT:
                         ch = self._dag_p_get(pa_id, arena_gen)
                         if ch != 0:
                             if ch != tb:
@@ -367,16 +374,11 @@ class _PatEqMixin(object):
                 if not isinstance(te, Sort):
                     return -1
                 pl = dag.levels[_s32(nodes[base + 1])]
-                tl = te.level
-                if (hdr & DAG_LP_BIT) == 0:
-                    return budget if (pl is tl or pl.eq(tl)) else -1
-                params = self._pe_params
-                clevels = self._pe_clevels
-                assert params is not None and clevels is not None
-                if rffi.cast(lltype.Signed, pl._subst_tag) <= _LVL_TAG_PARAM:
-                    sub = _subst_lvl_inline(pl, params, clevels, len(params))
-                    return budget if (sub is tl or sub.eq(tl)) else -1
-                return budget if _level_subst_eq(pl, params, clevels, tl) else -1
+                return (
+                    budget
+                    if self._dag_match_lvl(pl, te.level, (hdr & DAG_LP_BIT) != 0)
+                    else -1
+                )
             if tag == DAG_PROJ:
                 if is_leaf(target):
                     return -1

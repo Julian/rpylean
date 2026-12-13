@@ -145,7 +145,7 @@ def configure_jit_defaults():
 @jit.dont_look_inside
 def _check_limits(checker):
     if checker.has_limits:
-        checker.tick_wall_time()
+        checker.check_limits()
 
 
 @dont_inline
@@ -193,10 +193,6 @@ def _arg_to_slot(arg_code, env):
         if cv is not None:
             return cv
         return VClosure(arg_code, env)
-    if tag == TAG_CTOR:
-        assert isinstance(arg_code, CCtor)
-        if arg_code.singleton_val is not None:
-            return arg_code.singleton_val
     return Thunk(arg_code, env)
 
 
@@ -641,19 +637,15 @@ def eval_whnf(root_code, cache, checker):
         elif tag == TAG_CTOR:
             assert isinstance(code, CCtor)
             rec_edge = False
-            if code.singleton_val is not None:
-                slot = code.singleton_val
-                env = None
+            collected, rem = _pop_ctor_args(args, code.total_arity)
+            if rem is not None:
+                raise _EvalBail()
+            if len(collected) == code.total_arity:
+                slot = _mk_vctor_from_all_args(code, collected)
             else:
-                collected, rem = _pop_ctor_args(args, code.total_arity)
-                if rem is not None:
-                    raise _EvalBail()
-                if len(collected) == code.total_arity:
-                    slot = _mk_vctor_from_all_args(code, collected)
-                else:
-                    slot = VPartialCtor(code, collected)
-                args = None
-                env = None
+                slot = VPartialCtor(code, collected)
+            args = None
+            env = None
 
         elif tag == TAG_LET:
             assert isinstance(code, CLet)

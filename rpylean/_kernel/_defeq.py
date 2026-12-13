@@ -41,7 +41,6 @@ from rpylean._kernel._ll import (
     _LF_NAT_BINOP,
     _LF_NAT_SUCC,
     _LF_SHORT_BOOL,
-    _grow_u32,
     _s32,
     _u32,
     is_leaf,

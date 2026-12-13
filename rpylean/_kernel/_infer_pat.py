@@ -15,7 +15,6 @@ from rpylean._objects._dag import (
 )
 
 from rpylean._kernel._ll import (
-    KIND_APP,
     KIND_APPS,
     KIND_FORALL,
     KIND_LAMBDA,
@@ -82,6 +81,21 @@ class _InferPatMixin(object):
                     return self._infer_lambda_miss_expected(h, ri, mbase, expected)
         return self._infer_miss(h, ri, mbase, True)
 
+    @always_inline
+    def _finish_expected_rec(self, ri, mbase, t, expected, prev_np):
+        child_np = self._saw_nonperm
+        self._saw_nonperm = prev_np or child_np
+        allowed = self.allowed_levels
+        if t != expected or (
+                not self.arena.has_fvar(expected)
+                and (not self._keep_warm
+                     or (self._can_perm
+                         and allowed is not None
+                         and len(allowed) == 0))):
+            self.arena.memos[mbase + M_INFER] = _u32(t)
+        self._mark_checked_rec(ri, mbase, child_np)
+        return t
+
     @dont_inline
     def _infer_let_miss_expected(self, h, ri, mbase, expected):
         arena = self.arena
@@ -98,12 +112,7 @@ class _InferPatMixin(object):
         if arena.loose_bvar_range(body) > 0:
             body = arena.instantiate(body, value, 0)
         t = self.infer_expected(body, expected)
-        child_np = self._saw_nonperm
-        self._saw_nonperm = prev_np or child_np
-        if t != expected or not arena.has_fvar(expected):
-            arena.memos[mbase + M_INFER] = _u32(t)
-        self._mark_checked_rec(ri, mbase, child_np)
-        return t
+        return self._finish_expected_rec(ri, mbase, t, expected, prev_np)
 
     @dont_inline
     def _infer_lambda_miss_expected(self, h, ri, mbase, expected):
@@ -179,23 +188,14 @@ class _InferPatMixin(object):
                     i -= 1
                 t = r
             self._close_fvars(fvars)
-        child_np = self._saw_nonperm
-        self._saw_nonperm = prev_np or child_np
-        if t != expected or not arena.has_fvar(expected):
-            arena.memos[mbase + M_INFER] = _u32(t)
-        self._mark_checked_rec(ri, mbase, child_np)
-        return t
+        return self._finish_expected_rec(ri, mbase, t, expected, prev_np)
 
     @dont_inline
     def _infer_app_miss_expected(self, h, ri, mbase, expected):
         prev_np = self._saw_nonperm
         self._saw_nonperm = False
         t = self._infer_app(h, True, expected)
-        child_np = self._saw_nonperm
-        self._saw_nonperm = prev_np or child_np
-        self.arena.memos[mbase + M_INFER] = _u32(t)
-        self._mark_checked_rec(ri, mbase, child_np)
-        return t
+        return self._finish_expected_rec(ri, mbase, t, expected, prev_np)
 
     @dont_inline
     def _infer_app_expected_pat(self, h, exp_pat, exp_start, exp_n):

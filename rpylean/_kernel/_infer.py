@@ -31,7 +31,6 @@ from rpylean.objects import (
 )
 
 from rpylean._kernel._ll import (
-    KIND_APP,
     KIND_APPS,
     KIND_FORALL,
     KIND_LAMBDA,
