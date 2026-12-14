@@ -321,7 +321,7 @@ def _inst_fvars_rev(arena, h, fvars, nf):
 def _pack_key(h, other, depth):
     """
     ``(h, other, depth)`` as one map key, or 0 when a component is too
-    large to pack (the caller then skips the memo for this call).
+    large to pack (the caller then falls back to `get_wide`/`set_wide`).
     Handles get 25 bits each, the depth 13; ``h`` is never 0, so the
     key is never 0.
     """
@@ -372,15 +372,13 @@ class SubstMemo(IntMap):
         self.wide = None
 
     @always_inline
-    def get3(self, h, other, depth):
-        key = _pack_key(h, other, depth)
+    def get_packed(self, key, h, other, depth):
         if key != 0:
             return self.get(key, 0)
         return self.get_wide(h, other, depth)
 
     @always_inline
-    def set3(self, h, other, depth, val):
-        key = _pack_key(h, other, depth)
+    def set_packed(self, key, h, other, depth, val):
         if key != 0:
             self.set(key, val)
         else:

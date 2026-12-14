@@ -22,6 +22,7 @@ from rpylean._kernel._ll import (
     _KIND_MASK,
     _TABLE_SLOT_MASK,
     _grow_u32_uninit,
+    _pack_key,
     _s32,
     _u32,
     _zero_words,
@@ -67,7 +68,8 @@ class _SubstMixin(object):
             if id == depth:
                 return sub if (depth == 0 or self.loose_bvar_range(sub) == 0) else self.shift(sub, depth, 0)
             return self.bvar(id - 1)
-        r = self._inst_memo.get3(h, sub, depth)
+        key = _pack_key(h, sub, depth)
+        r = self._inst_memo.get_packed(key, h, sub, depth)
         if r != 0:
             return r
         gen = self._next_call_epoch()
@@ -84,7 +86,7 @@ class _SubstMixin(object):
             self._subst_top = 0
             if self._call_memo.size > 0:
                 self._call_memo.clear()
-        self._inst_memo.set3(h, sub, depth, r)
+        self._inst_memo.set_packed(key, h, sub, depth, r)
         return r
 
     def instantiate_multi(self, h, substs, depth=0):
@@ -187,11 +189,12 @@ class _SubstMixin(object):
         if is_leaf(h):
             id = (_s32(self.leaf_meta[leaf_index(h)]) >> 1) - 1
             return substs[id] if id < n else self.bvar(id - n)
-        r = self._multi_memo.get3(h, chain, 0)
+        key = _pack_key(h, chain, 0)
+        r = self._multi_memo.get_packed(key, h, chain, 0)
         if r != 0:
             return r
         r = self.instantiate_multi(h, substs, 0)
-        self._multi_memo.set3(h, chain, 0, r)
+        self._multi_memo.set_packed(key, h, chain, 0, r)
         return r
 
     def shift(self, h, count, depth=0):
@@ -203,7 +206,8 @@ class _SubstMixin(object):
             return h
         if is_leaf(h):
             return self.bvar(((_s32(self.leaf_meta[leaf_index(h)]) >> 1) - 1) + count)
-        r = self._shift_memo.get3(h, count, depth)
+        key = _pack_key(h, count, depth)
+        r = self._shift_memo.get_packed(key, h, count, depth)
         if r != 0:
             return r
         recs = self.recs
@@ -260,7 +264,7 @@ class _SubstMixin(object):
             nbody = body if self.loose_bvar_range(body) <= depth + 1 else self.shift(body, count, depth + 1)
             pair = self.cons(KIND_PAIR, nv, nbody)
             r = self.cons(KIND_LET, na, pair, info)
-        self._shift_memo.set3(h, count, depth, r)
+        self._shift_memo.set_packed(key, h, count, depth, r)
         return r
 
     def bind_fvar(self, h, fvar, depth=0):
@@ -274,7 +278,8 @@ class _SubstMixin(object):
             if h == fvar:
                 return self.bvar(depth)
             return h
-        r = self._bind_memo.get3(h, fvar, depth)
+        key = _pack_key(h, fvar, depth)
+        r = self._bind_memo.get_packed(key, h, fvar, depth)
         if r != 0:
             return r
         gen = self._next_call_epoch()
@@ -284,7 +289,7 @@ class _SubstMixin(object):
             self._subst_top = 0
             if self._call_memo.size > 0:
                 self._call_memo.clear()
-        self._bind_memo.set3(h, fvar, depth, r)
+        self._bind_memo.set_packed(key, h, fvar, depth, r)
         return r
 
     def bind_fvars(self, h, fvars, depth=0, count=-1):
@@ -508,7 +513,12 @@ def _install_inst_family(arena_cls):
         @always_inline
         def _non_app_body(self, h, ri, kind, a, b, sub, buf, n, tag, depth, gen, all_closed):
             if kind == KIND_LAMBDA or kind == KIND_FORALL:
-                na = _subst_child(self, a, sub, buf, n, tag, depth, gen, all_closed)
+                if is_leaf(a):
+                    na = _leaf_subst(self, a, sub, buf, n, depth, all_closed)
+                elif _is_closed_hdr(_s32(self.recs[rec_index(a) << 2]), depth):
+                    na = a
+                else:
+                    na = _rec(self, a, sub, buf, n, tag, depth, gen, all_closed)
                 d1 = 1 if is_d0 else depth + 1
                 if is_single and is_d0:
                     if self.loose_bvar_range(b) <= 1:
