@@ -39,12 +39,11 @@ from rpylean._objects._ir import (
     is_leaf,
 )
 from rpylean._rlib.rutf8 import decode_codepoints
-from rpylean._scalar._nodes import (  # noqa: F401
+from rpylean._scalar._nodes import (
     _BVAR_OVERFLOW_BIT,
     _C_ATOM,
     _C_OPAQUE,
     _C_QUOT_LIFT,
-    _V_ATOM,
     CTOR_BOOL_FALSE,
     CTOR_BOOL_TRUE,
     CTOR_NAT_SUCC,
@@ -71,15 +70,14 @@ from rpylean._scalar._nodes import (  # noqa: F401
     CThunk,
     CVal,
     Thunk,
-    VClosure,
     VCtor1,
     VCtor2,
     VCtorN,
     VLitStr,
     VSmallNat,
+    _bvar_uses_zero,
     _EvalBail,
     _mk_bvar,
-    lookup_env,
     mk_const_nat_from_bigint,
     mk_const_small_nat,
 )
@@ -100,6 +98,7 @@ from rpylean.objects import (
     LitStr,
     Name,
     Quotient,
+    name_dict,
     nat_op_id,
     syntactic_eq,
 )
@@ -297,7 +296,7 @@ def _mk_lam(body):
         vc = cur.val_code
         vtag = vc.tag
         if ((vtag == TAG_APP or vtag == TAG_LET or vtag == TAG_PROJ)
-                and (vc._bvar_mask & (1 | _BVAR_OVERFLOW_BIT)) == 0):
+                and not _bvar_uses_zero(vc._bvar_mask)):
             if floated is None:
                 floated = []
             floated.append(_rewrite_bvars(vc, False))
@@ -406,7 +405,7 @@ class _ConstCompiler(DeclKindWalker):
         res = self.result
         if res is None:
             res = _C_OPAQUE
-            self.cache._consts[const] = res
+        self.cache._consts[const] = res
         return res
 
     def visit_quotient(self, kind):
@@ -416,13 +415,12 @@ class _ConstCompiler(DeclKindWalker):
         if kind.kind == Quotient.KIND_LIFT and name.syntactic_eq(_QUOT_LIFT_NAME):
             if len(const.levels) != 2:
                 raise _EvalBail()
-            cache._consts[const] = _C_QUOT_LIFT
             self.result = _C_QUOT_LIFT
             return
         if kind.kind == Quotient.KIND_CTOR and name.syntactic_eq(_QUOT_MK_NAME):
             if len(const.levels) != 1:
                 raise _EvalBail()
-            node = CCtor(
+            self.result = CCtor(
                 cidx=0,
                 ctor_id=cache._intern_id(cache._ctor_ids, name),
                 induct_id=cache._intern_id(cache._induct_ids, name),
@@ -430,8 +428,6 @@ class _ConstCompiler(DeclKindWalker):
                 num_fields=1,
                 tag_kind=CTOR_QUOT_MK,
             )
-            cache._consts[const] = node
-            self.result = node
             return
 
     def visit_constructor(self, kind):
@@ -454,7 +450,7 @@ class _ConstCompiler(DeclKindWalker):
             cache._ctor_prop_field_mask(decl, kind, const)
             if tag_kind == CTOR_NORMAL else 0
         )
-        node = CCtor(
+        self.result = CCtor(
             cidx=kind.cidx,
             ctor_id=cache._intern_id(cache._ctor_ids, name),
             induct_id=cache._intern_id(cache._induct_ids, kind.induct),
@@ -463,8 +459,6 @@ class _ConstCompiler(DeclKindWalker):
             tag_kind=tag_kind,
             prop_field_mask=prop_field_mask,
         )
-        cache._consts[const] = node
-        self.result = node
 
     def visit_recursor(self, kind):
         const = self.const
@@ -551,9 +545,7 @@ class _ConstCompiler(DeclKindWalker):
         decl = self.decl
         if kind.has_delta_reduce_target():
             op_id = nat_op_id(const.name) if not decl.levels else OP_NONE
-            node = CDef(const, decl, op_id)
-            self.cache._consts[const] = node
-            self.result = node
+            self.result = CDef(const, decl, op_id)
 
 
 class CodeCache(object):
@@ -574,8 +566,8 @@ class CodeCache(object):
         self.declarations = store.declarations
         self.prop_masks = store.prop_masks
         self._consts = r_dict(_const_eq, _const_hash)
-        self._induct_ids = {}
-        self._ctor_ids = {}
+        self._induct_ids = name_dict()
+        self._ctor_ids = name_dict()
         self._str_vals = {}
         self.v_true = None
         self.v_false = None

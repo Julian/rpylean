@@ -6,6 +6,7 @@ continuations, and native Nat arithmetic helpers for `rpylean._scalar._vm`.
 import sys
 
 from rpython.rlib import jit
+from rpython.rlib.objectmodel import always_inline
 from rpython.rlib.rarithmetic import LONG_BIT, ovfcheck
 from rpython.rlib.rbigint import rbigint
 
@@ -413,6 +414,14 @@ class KQuotLift(Cont):
 _BVAR_OVERFLOW_BIT = 1 << 61
 
 
+def _bvar_uses_zero(bm):
+    return (bm & (1 | _BVAR_OVERFLOW_BIT)) != 0
+
+
+def _shift_bvar_mask(bm):
+    return (bm >> 1) | (bm & _BVAR_OVERFLOW_BIT)
+
+
 class CodeNode(object):
     _attrs_ = ['tag', 'jit_hot', '_bvar_mask']
     _immutable_fields_ = ['tag', 'jit_hot?', '_bvar_mask']
@@ -472,8 +481,8 @@ class CLam(CodeNode):
         self.tag = TAG_LAM
         self.body = body
         bm = body._bvar_mask
-        self.uses_arg = (bm & 1) != 0 or (bm & _BVAR_OVERFLOW_BIT) != 0
-        out_mask = (bm >> 1) | (bm & _BVAR_OVERFLOW_BIT)
+        self.uses_arg = _bvar_uses_zero(bm)
+        out_mask = _shift_bvar_mask(bm)
         self._bvar_mask = out_mask
         self.closed_val = VClosure(self, None) if out_mask == 0 else None
 
@@ -507,8 +516,8 @@ class CLet(CodeNode):
         self.val_code = val_code
         self.body = body
         bm = body._bvar_mask
-        self.uses_val = (bm & 1) != 0 or (bm & _BVAR_OVERFLOW_BIT) != 0
-        self._bvar_mask = val_code._bvar_mask | (bm >> 1) | (bm & _BVAR_OVERFLOW_BIT)
+        self.uses_val = _bvar_uses_zero(bm)
+        self._bvar_mask = val_code._bvar_mask | _shift_bvar_mask(bm)
 
 
 class CProj(CodeNode):
@@ -739,16 +748,20 @@ def _small_pow(base, exp):
     return res
 
 
+@always_inline
+def _nat_bool(cond, cache):
+    res = cache.v_true if cond else cache.v_false
+    if res is None:
+        raise _EvalBail()
+    return res
+
+
 @jit.dont_look_inside
 def _eval_nat_op_big(op_id, v1, v2, cache):
     b1 = _to_bigint(v1)
     b2 = _to_bigint(v2)
     if op_id == OP_BEQ or op_id == OP_BLE:
-        cond = b1.eq(b2) if op_id == OP_BEQ else b1.le(b2)
-        res = cache.v_true if cond else cache.v_false
-        if res is None:
-            raise _EvalBail()
-        return res
+        return _nat_bool(b1.eq(b2) if op_id == OP_BEQ else b1.le(b2), cache)
     res = nat_op_bigint(op_id, b1, b2)
     if res is None:
         raise _EvalBail()
@@ -780,15 +793,9 @@ def _eval_nat_op(op_id, v1, v2, cache):
         elif op_id == OP_DIV:
             return mk_small_nat(0 if b == 0 else a // b)
         elif op_id == OP_BEQ:
-            res = cache.v_true if a == b else cache.v_false
-            if res is None:
-                raise _EvalBail()
-            return res
+            return _nat_bool(a == b, cache)
         elif op_id == OP_BLE:
-            res = cache.v_true if a <= b else cache.v_false
-            if res is None:
-                raise _EvalBail()
-            return res
+            return _nat_bool(a <= b, cache)
         elif op_id == OP_LAND:
             return mk_small_nat(a & b)
         elif op_id == OP_LOR:

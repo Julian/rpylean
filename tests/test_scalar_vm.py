@@ -397,7 +397,8 @@ def test_eval_shl_overflow_proj_validation_and_succ_peeling():
     from rpython.rlib.rarithmetic import LONG_BIT
     from rpython.rlib.rbigint import rbigint
 
-    from rpylean._scalar._code import CodeCache, _EvalBail, lookup_env
+    from rpylean._scalar._code import CodeCache
+    from rpylean._scalar._nodes import _EvalBail, lookup_env
     from rpylean._scalar._vm import eval_whnf
 
     env = _bool_nat_env()
@@ -450,10 +451,10 @@ def test_eval_shl_overflow_proj_validation_and_succ_peeling():
 def test_prop_field_erasure():
     """Prop fields on non-Prop constructors are erased to `_V_ATOM` while
     Prop-inductive constructors keep their fields intact."""
-    from rpylean._scalar._code import (
+    from rpylean._scalar._code import CodeCache
+    from rpylean._scalar._nodes import (
         _V_ATOM,
         CLam,
-        CodeCache,
         VCtor1,
         VCtor2,
         _EvalBail,
@@ -530,7 +531,8 @@ def test_prop_field_erasure():
 def test_let_floating_full_laziness():
     """Non-trivial `let` bindings independent of inner lambda parameters float
     outside `CLam` so partial applications share their evaluated thunk."""
-    from rpylean._scalar._code import CLam, CLet, CodeCache, VClosure
+    from rpylean._scalar._code import CodeCache
+    from rpylean._scalar._nodes import CLam, CLet, VClosure
     from rpylean._scalar._vm import eval_whnf
     from rpylean.objects import Let
 
@@ -594,7 +596,7 @@ def test_let_floating_full_laziness():
         a_th = clos.env.prev.slot
         assert b_th.val is None and a_th.val is None
         # Force once via applying (1, 2)
-        from rpylean._scalar._code import CApp, CVal
+        from rpylean._scalar._nodes import CApp, CVal
         app1 = CApp(CVal(clos), [cache.compile_expr(LitNat.int(1), None), cache.compile_expr(LitNat.int(2), None)])
         assert eval_whnf(app1, cache, tc).n == 35
         # Both floated thunks are now memoized on the shared closure!
@@ -682,7 +684,8 @@ def test_scalar_vm_check_limits_invoked_directly():
 def test_scalar_vm_partial_definitions_bail_cleanly():
     """`SAFETY_PARTIAL` (including cyclic mutual definitions) compile to
     `_C_OPAQUE` and bail cleanly instead of looping inside `ScalarVM`."""
-    from rpylean._scalar._code import _C_OPAQUE, CodeCache
+    from rpylean._scalar._code import CodeCache
+    from rpylean._scalar._nodes import _C_OPAQUE
     from rpylean.objects import SAFETY_PARTIAL
 
     ping_n, pong_n, pval_n, x = names("ping", "pong", "pval", "x")
@@ -720,7 +723,8 @@ def test_compile_dag_and_compile_expr_id_parity():
     erasure), `Lambda` (with let-floating), `Let`, `Proj`, closed subterms,
     literals, and error bails."""
     from rpylean._objects._dag import FlatDAG
-    from rpylean._scalar._code import (
+    from rpylean._scalar._code import CodeCache
+    from rpylean._scalar._nodes import (
         _C_ATOM,
         _V_ATOM,
         CApp,
@@ -728,18 +732,18 @@ def test_compile_dag_and_compile_expr_id_parity():
         CFullCtor,
         CLam,
         CLet,
-        CodeCache,
         CProj,
         CThunk,
         CVal,
         Thunk,
+        VBigNat,
+        VCtor0,
         VCtor1,
         VCtor2,
         VLitStr,
         VSmallNat,
         _EvalBail,
     )
-    from rpylean._scalar._nodes import VBigNat, VCtor0
     from rpylean._scalar._vm import eval_whnf
     from rpylean.objects import PROP, Let
 
@@ -1000,3 +1004,292 @@ def test_compile_dag_level_substitution_poly_consts():
             assert val.n == 42
     finally:
         dag.free()
+
+
+def test_num_name_structure_proj_and_recursor():
+    """`NumName` structures, inductives, and constructors intern consistently
+    in `CodeCache` for both `CProj` and `CRec` / `CCtor` matching."""
+    from rpython.rlib.rbigint import rbigint
+
+    from rpylean._scalar._code import CodeCache
+    from rpylean._scalar._nodes import _EvalBail
+    from rpylean._scalar._vm import eval_whnf
+
+    a, b, c, s = names("a", "b", "c", "s")
+
+    # Structure with NumName inductive (`S.1`) and NumName constructor (`S.1.0`).
+    s_name = Name.simple("S").num_child_int(1)
+    s_mk = s_name.num_child_int(0).constructor(
+        type=arrow(NAT, NAT, s_name.const()), cidx=0,
+    )
+    s_ind = s_name.structure(type=TYPE, constructor=s_mk)
+
+    # Multi-constructor NumName inductive (`E.2`) covering VCtor0/1/2/N rules.
+    e_name = Name.simple("E").num_child_int(2)
+    e_c0 = e_name.num_child_int(0).constructor(type=e_name.const(), cidx=0)
+    e_c1 = e_name.num_child_int(1).constructor(type=arrow(NAT, e_name.const()), cidx=1)
+    e_c2 = e_name.num_child_int(2).constructor(
+        type=arrow(NAT, NAT, e_name.const()), cidx=2,
+    )
+    e_c3 = e_name.num_child_int(3).constructor(
+        type=arrow(NAT, NAT, NAT, e_name.const()), cidx=3,
+    )
+    e_ind = e_name.inductive(type=TYPE, constructors=[e_c0, e_c1, e_c2, e_c3])
+
+    # Big NumName (> machine word) structure and constructor.
+    big_idx = rbigint.fromint(1).lshift(80)
+    big_name = Name.simple("BigS").num_child(big_idx)
+    big_mk = big_name.num_child(big_idx).constructor(
+        type=arrow(NAT, big_name.const()), cidx=0,
+    )
+    big_ind = big_name.structure(type=TYPE, constructor=big_mk)
+
+    env = _bool_nat_env(extra=[s_ind, e_ind, big_ind])
+    env.add_recursors(s_ind)
+    env.add_recursors(e_ind)
+    env.add_recursors(big_ind)
+
+    # CProj on `S.1` with freshly constructed equal `NumName`s.
+    s_val = s_mk.app(LitNat.int(17), LitNat.int(25))
+    assert syntactic_eq(
+        env.eval_scalar(Name.from_str("S.1").proj(0, s_val)),
+        LitNat.int(17),
+    )
+    assert syntactic_eq(
+        env.eval_scalar(Name.simple("S").num_child(rbigint.fromint(1)).proj(1, s_val)),
+        LitNat.int(25),
+    )
+
+    # Wrong NumName structure index bails cleanly on CProj.
+    cache = CodeCache(env.store)
+    with env.checker() as tc:
+        bad_proj = cache.compile_expr(
+            Name.simple("S").num_child_int(99).proj(0, s_val), None,
+        )
+        with pytest.raises(_EvalBail):
+            eval_whnf(bad_proj, cache, tc)
+
+    # CRec + CCtor on `S.1`.
+    s_rec = Name.from_str("S.1").child("rec").const([LEVEL_ONE])
+    rec_s = s_rec.app(
+        fun(s.binder(s_name.const()))(NAT),
+        fun(a.binder(NAT), b.binder(NAT))(NAT_ADD.app(BVar(1), BVar(0))),
+        s_val,
+    )
+    assert syntactic_eq(env.eval_scalar(rec_s), LitNat.int(42))
+
+    # CRec + CCtor across 0-, 1-, 2-, and 3-field NumName constructors.
+    e_rec = Name.from_str("E.2").child("rec").const([LEVEL_ONE])
+    e_motive = fun(s.binder(e_name.const()))(NAT)
+    e_m0 = LitNat.int(7)
+    e_m1 = fun(a.binder(NAT))(NAT_ADD.app(BVar(0), LitNat.int(1)))
+    e_m2 = fun(a.binder(NAT), b.binder(NAT))(NAT_ADD.app(BVar(1), BVar(0)))
+    e_m3 = fun(a.binder(NAT), b.binder(NAT), c.binder(NAT))(
+        NAT_ADD.app(NAT_ADD.app(BVar(2), BVar(1)), BVar(0)),
+    )
+    assert syntactic_eq(
+        env.eval_scalar(e_rec.app(e_motive, e_m0, e_m1, e_m2, e_m3, e_c0.const())),
+        LitNat.int(7),
+    )
+    assert syntactic_eq(
+        env.eval_scalar(
+            e_rec.app(e_motive, e_m0, e_m1, e_m2, e_m3, e_c1.app(LitNat.int(41))),
+        ),
+        LitNat.int(42),
+    )
+    assert syntactic_eq(
+        env.eval_scalar(
+            e_rec.app(
+                e_motive, e_m0, e_m1, e_m2, e_m3,
+                e_c2.app(LitNat.int(20), LitNat.int(22)),
+            ),
+        ),
+        LitNat.int(42),
+    )
+    assert syntactic_eq(
+        env.eval_scalar(
+            e_rec.app(
+                e_motive, e_m0, e_m1, e_m2, e_m3,
+                e_c3.app(LitNat.int(10), LitNat.int(12), LitNat.int(20)),
+            ),
+        ),
+        LitNat.int(42),
+    )
+
+    # Big NumName CProj and CRec.
+    big_val = big_mk.app(LitNat.int(42))
+    big_fresh = Name.simple("BigS").num_child(rbigint.fromint(1).lshift(80))
+    assert syntactic_eq(env.eval_scalar(big_fresh.proj(0, big_val)), LitNat.int(42))
+    big_rec = big_fresh.child("rec").const([LEVEL_ONE])
+    assert syntactic_eq(
+        env.eval_scalar(
+            big_rec.app(
+                fun(s.binder(big_name.const()))(NAT),
+                fun(a.binder(NAT))(BVar(0)),
+                big_val,
+            ),
+        ),
+        LitNat.int(42),
+    )
+
+    # Identical intern IDs in the VM's CodeCache for equal NumNames.
+    vm_cache = env.scalar_vm().code_cache
+    assert (
+        vm_cache._intern_id(vm_cache._induct_ids, Name.from_str("S.1"))
+        == vm_cache._intern_id(vm_cache._induct_ids, s_name)
+    )
+    assert (
+        vm_cache._intern_id(vm_cache._ctor_ids, Name.from_str("S.1.0"))
+        == vm_cache._intern_id(vm_cache._ctor_ids, s_mk.name)
+    )
+
+
+def test_bind_rec_rule_nfields_validation_and_partial_lam():
+    """`_bind_rec_rule` validates `nfields` across `VCtor0`/`1`/`2`/`N` on
+    both the full-prefix and partial-prefix (`i < keep`) branches."""
+    from rpylean._scalar._nodes import (
+        CTOR_NORMAL,
+        ArgNode,
+        CBVar,
+        CCtor,
+        CLam,
+        VCtor,
+        VCtor0,
+        VCtor1,
+        VCtor2,
+        VCtorN,
+        VSmallNat,
+        _EvalBail,
+    )
+    from rpylean._scalar._vm import _bind_rec_rule
+
+    c0 = CCtor(0, 0, 0, 0, 0, CTOR_NORMAL)
+    c1 = CCtor(1, 1, 0, 0, 1, CTOR_NORMAL)
+    c2 = CCtor(2, 2, 0, 0, 2, CTOR_NORMAL)
+    c3 = CCtor(3, 3, 0, 0, 3, CTOR_NORMAL)
+    v0 = VCtor0(c0)
+    v1 = VCtor1(c1, VSmallNat(10))
+    v2 = VCtor2(c2, VSmallNat(10), VSmallNat(20))
+    v3 = VCtorN(c3, [VSmallNat(10), VSmallNat(20), VSmallNat(30)])
+    vbare = VCtor(c0)
+    p0, p1 = VSmallNat(1), VSmallNat(2)
+    prefix = [p0, p1]
+    trail_val = VSmallNat(99)
+    trailing = ArgNode(trail_val, None)
+
+    rhs_full = CLam(CLam(CBVar(0)))
+    rhs_short = CLam(CBVar(0))
+
+    for rhs in [rhs_full, rhs_short]:
+        for val, bad_nfields in [
+            (v0, 1),
+            (v1, 0),
+            (v1, 2),
+            (v2, 1),
+            (v2, 3),
+            (v3, 2),
+            (v3, 4),
+            (vbare, 0),
+        ]:
+            with pytest.raises(_EvalBail):
+                _bind_rec_rule(rhs, prefix, 2, val, bad_nfields, trailing)
+
+    def _arg_list(node):
+        out = []
+        while node is not None:
+            out.append(node.slot)
+            node = node.tail
+        return out
+
+    for val, nf, expected_fields in [
+        (v0, 0, []),
+        (v1, 1, [v1.f0]),
+        (v2, 2, [v2.f0, v2.f1]),
+        (v3, 3, v3.fields),
+    ]:
+        code, env, args = _bind_rec_rule(rhs_short, prefix, 2, val, nf, trailing)
+        assert code is rhs_short.body
+        assert env.slot is p0
+        assert _arg_list(args) == [p1] + expected_fields + [trail_val]
+
+
+def test_quot_lift_and_nat_succ_peeling_bails():
+    """`Quot.lift` reduces through `_pop_prefix_keep(args, 6, 6)` and
+    `_peel_nat_succ` peels runtime `Nat.succ` chains while bailing cleanly on
+    non-`Nat.succ` 1-field constructors."""
+    from rpylean.objects import Quotient
+
+    u, v, x = names("u", "v", "x")
+    Quot = Name.simple("Quot")
+    quot_mk = Quot.child("mk").quotient(
+        levels=[u], kind=Quotient.KIND_CTOR, type=TYPE,
+    )
+    quot_lift = Quot.child("lift").quotient(
+        levels=[u, v], kind=Quotient.KIND_LIFT, type=TYPE,
+    )
+    box = Name.simple("Box")
+    box_mk = box.child("mk").constructor(type=arrow(NAT, box.const()), cidx=0)
+    box_ind = box.structure(type=TYPE, constructor=box_mk)
+
+    env = _bool_nat_env(extra=[quot_mk, quot_lift, box_ind])
+
+    # Quot.lift reduction (exact 6 args and with trailing extra arg).
+    q_mk_0 = quot_mk.const([LEVEL_ZERO])
+    q_lift_00 = quot_lift.const([LEVEL_ZERO, LEVEL_ZERO])
+    f_inc = fun(x.binder(NAT))(NAT_ADD.app(BVar(0), LitNat.int(1)))
+    q_val = q_mk_0.app(NAT, TYPE, LitNat.int(41))
+    assert syntactic_eq(
+        env.eval_scalar(q_lift_00.app(NAT, TYPE, NAT, f_inc, TYPE, q_val)),
+        LitNat.int(42),
+    )
+    f_add = fun(x.binder(NAT), u.binder(NAT))(NAT_ADD.app(BVar(1), BVar(0)))
+    assert syntactic_eq(
+        env.eval_scalar(
+            q_lift_00.app(
+                NAT, TYPE, arrow(NAT, NAT), f_add, TYPE, q_val, LitNat.int(1),
+            ),
+        ),
+        LitNat.int(42),
+    )
+    # Under-applied Quot.lift (< 6 args) bails cleanly.
+    assert env.eval_scalar(q_lift_00.app(NAT, TYPE, NAT, f_inc, TYPE)) is None
+
+    # Runtime Nat.succ peeling in KNatOp1, KNatOp2, KNatSucc, and Nat.rec.
+    succ_rt = NAT_SUCC.app(NAT_ADD.app(LitNat.int(1), LitNat.int(2)))
+    assert syntactic_eq(
+        env.eval_scalar(NAT_ADD.app(succ_rt, LitNat.int(38))),
+        LitNat.int(42),
+    )
+    assert syntactic_eq(
+        env.eval_scalar(NAT_ADD.app(LitNat.int(37), NAT_SUCC.app(succ_rt))),
+        LitNat.int(42),
+    )
+    nat_rec = NAT.name.child("rec").const([LEVEL_ONE])
+    assert syntactic_eq(
+        env.eval_scalar(
+            nat_rec.app(
+                fun(x.binder(NAT))(NAT),
+                LitNat.int(0),
+                fun(x.binder(NAT), u.binder(NAT))(NAT_ADD.app(BVar(0), LitNat.int(1))),
+                succ_rt,
+            ),
+        ),
+        LitNat.int(4),
+    )
+
+    # Non-Nat.succ 1-field constructor bails in KNatOp1/KNatOp2/KNatSucc/Nat.rec.
+    box_val = box_mk.app(LitNat.int(5))
+    assert env.eval_scalar(NAT_ADD.app(box_val, LitNat.int(1))) is None
+    assert env.eval_scalar(NAT_ADD.app(LitNat.int(1), box_val)) is None
+    assert env.eval_scalar(NAT_ADD.app(NAT_SUCC.app(box_val), LitNat.int(1))) is None
+    assert (
+        env.eval_scalar(
+            nat_rec.app(
+                fun(x.binder(NAT))(NAT),
+                LitNat.int(0),
+                fun(x.binder(NAT), u.binder(NAT))(BVar(0)),
+                box_val,
+            ),
+        )
+        is None
+    )

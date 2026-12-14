@@ -164,6 +164,32 @@ def _expand_litstr(val, cache, checker):
 _expand_litstr.insert_stack_check_here = True
 
 
+@always_inline
+def _tick_limits(steps, checker):
+    if not jit.we_are_jitted() and checker.has_limits:
+        steps += 1
+        if (steps & 16383) == 0:
+            _check_limits(checker)
+    return steps
+
+
+@always_inline
+def _ensure_expanded_litstr(val, cache, checker):
+    if isinstance(val, VLitStr):
+        exp = val.expanded
+        if exp is None:
+            exp = _expand_litstr(val, cache, checker)
+        return exp
+    return val
+
+
+@always_inline
+def _peel_nat_succ(val):
+    if jit.promote(val.ctor_node).tag_kind == CTOR_NAT_SUCC:
+        return val.f0
+    raise _EvalBail()
+
+
 def _arg_to_slot(arg_code, env):
     tag = arg_code.tag
     if tag == TAG_VAL:
@@ -193,15 +219,6 @@ def _arg_to_slot(arg_code, env):
             return cv
         return VClosure(arg_code, env)
     return Thunk(arg_code, env)
-
-
-@jit.unroll_safe
-def _push_spine(cargs, env, args):
-    i = len(cargs) - 1
-    while i >= 0:
-        args = ArgNode(_arg_to_slot(cargs[i], env), args)
-        i -= 1
-    return args
 
 
 @jit.unroll_safe
@@ -264,8 +281,9 @@ def _apply_cargs_to_lam(cur, cargs, call_env, target_env, args):
 
 @jit.unroll_safe
 def _bind_rec_rule(rhs, prefix, keep, val, nfields, trailing):
-    """Bind a recursor rule's leading `CLam`s directly from `prefix[0..keep)`
-    and `val`'s constructor fields without allocating intermediate `ArgNode`s."""
+    """Validate `val`'s field count against `nfields` and bind a recursor
+    rule's leading `CLam`s directly from `prefix[0..keep)` and `val`'s
+    constructor fields without allocating intermediate `ArgNode`s."""
     new_env = None
     i = 0
     while i < keep and rhs.tag == TAG_LAM:
@@ -275,26 +293,43 @@ def _bind_rec_rule(rhs, prefix, keep, val, nfields, trailing):
         i += 1
     if i < keep:
         new_args = trailing
-        if isinstance(val, VCtor1):
+        if isinstance(val, VCtor0):
+            if nfields != 0:
+                raise _EvalBail()
+        elif isinstance(val, VCtor1):
+            if nfields != 1:
+                raise _EvalBail()
             new_args = ArgNode(val.f0, new_args)
         elif isinstance(val, VCtor2):
+            if nfields != 2:
+                raise _EvalBail()
             new_args = ArgNode(val.f0, ArgNode(val.f1, new_args))
         elif isinstance(val, VCtorN):
+            if nfields != len(val.fields):
+                raise _EvalBail()
             new_args = _push_ctor_fields(val.fields, nfields, new_args)
+        else:
+            raise _EvalBail()
         j = keep - 1
         while j >= i:
             new_args = ArgNode(prefix[j], new_args)
             j -= 1
         return rhs, new_env, new_args
     if isinstance(val, VCtor0):
+        if nfields != 0:
+            raise _EvalBail()
         return rhs, new_env, trailing
     if isinstance(val, VCtor1):
+        if nfields != 1:
+            raise _EvalBail()
         if rhs.tag == TAG_LAM:
             assert isinstance(rhs, CLam)
             new_env = _bind_lam_slot(rhs, new_env, val.f0)
             return rhs.body, new_env, trailing
         return rhs, new_env, ArgNode(val.f0, trailing)
     if isinstance(val, VCtor2):
+        if nfields != 2:
+            raise _EvalBail()
         if rhs.tag == TAG_LAM:
             assert isinstance(rhs, CLam)
             new_env = _bind_lam_slot(rhs, new_env, val.f0)
@@ -305,21 +340,24 @@ def _bind_rec_rule(rhs, prefix, keep, val, nfields, trailing):
                 return rhs.body, new_env, trailing
             return rhs, new_env, ArgNode(val.f1, trailing)
         return rhs, new_env, ArgNode(val.f0, ArgNode(val.f1, trailing))
-    assert isinstance(val, VCtorN)
-    fields = val.fields
-    fi = 0
-    while fi < nfields and rhs.tag == TAG_LAM:
-        assert isinstance(rhs, CLam)
-        new_env = _bind_lam_slot(rhs, new_env, fields[fi])
-        rhs = rhs.body
-        fi += 1
-    new_args = trailing
-    if fi < nfields:
-        j = nfields - 1
-        while j >= fi:
-            new_args = ArgNode(fields[j], new_args)
-            j -= 1
-    return rhs, new_env, new_args
+    if isinstance(val, VCtorN):
+        fields = val.fields
+        if nfields != len(fields):
+            raise _EvalBail()
+        fi = 0
+        while fi < nfields and rhs.tag == TAG_LAM:
+            assert isinstance(rhs, CLam)
+            new_env = _bind_lam_slot(rhs, new_env, fields[fi])
+            rhs = rhs.body
+            fi += 1
+        new_args = trailing
+        if fi < nfields:
+            j = nfields - 1
+            while j >= fi:
+                new_args = ArgNode(fields[j], new_args)
+                j -= 1
+        return rhs, new_env, new_args
+    raise _EvalBail()
 
 
 @jit.unroll_safe
@@ -331,19 +369,6 @@ def _eval_ctor_fields(fc, env):
         out[i] = _arg_to_slot(fc[i], env)
         i += 1
     return out
-
-
-@jit.unroll_safe
-def _pop_prefix(args, skip):
-    prefix = [None] * skip
-    i = 0
-    while i < skip:
-        if args is None:
-            raise _EvalBail()
-        prefix[i] = args.slot
-        args = args.tail
-        i += 1
-    return prefix, args
 
 
 @jit.unroll_safe
@@ -470,22 +495,19 @@ def eval_whnf(root_code, cache, checker):
                     env = None
                     slot = arg1
                 elif fn.is_compiled and not rec_edge:
-                    if not jit.we_are_jitted() and checker.has_limits:
-                        steps += 1
-                        if (steps & 16383) == 0:
-                            _check_limits(checker)
+                    steps = _tick_limits(steps, checker)
                     body = fn.body
                     if body.tag == TAG_LAM:
                         code, env, args = _apply_cargs_to_lam(
                             body, cargs, env, None, args,
                         )
                     else:
-                        args = _push_spine(cargs, env, args)
+                        args = _push_spine_from(cargs, 0, env, args)
                         code = body
                         env = None
                     continue
                 else:
-                    args = _push_spine(cargs, env, args)
+                    args = _push_spine_from(cargs, 0, env, args)
                     code = fn
                     continue
             elif fn_tag == TAG_LAM:
@@ -503,7 +525,7 @@ def eval_whnf(root_code, cache, checker):
                         lam, cargs, env, fslot.env, args,
                     )
                     continue
-                args = _push_spine(cargs, env, args)
+                args = _push_spine_from(cargs, 0, env, args)
                 rec_edge = False
                 env = None
                 slot = fslot
@@ -521,11 +543,11 @@ def eval_whnf(root_code, cache, checker):
                     env = None
                     slot = major
                 else:
-                    args = _push_spine(cargs, env, args)
+                    args = _push_spine_from(cargs, 0, env, args)
                     code = fn
                     continue
             else:
-                args = _push_spine(cargs, env, args)
+                args = _push_spine_from(cargs, 0, env, args)
                 code = fn
                 continue
 
@@ -602,10 +624,7 @@ def eval_whnf(root_code, cache, checker):
                     rec_edge = False
                     is_backedge = True
                 else:
-                    if not jit.we_are_jitted() and checker.has_limits:
-                        steps += 1
-                        if (steps & 16383) == 0:
-                            _check_limits(checker)
+                    steps = _tick_limits(steps, checker)
                     continue
 
         elif tag == TAG_NAT_OP:
@@ -665,7 +684,7 @@ def eval_whnf(root_code, cache, checker):
 
         elif tag == TAG_QUOT_LIFT:
             rec_edge = False
-            prefix, rem = _pop_prefix(args, 6)
+            prefix, rem = _pop_prefix_keep(args, 6, 6)
             fn_slot = prefix[3]
             major = prefix[5]
             cont = KQuotLift(fn_slot, rem, cont)
@@ -716,10 +735,7 @@ def eval_whnf(root_code, cache, checker):
 
                 if args is not None:
                     if isinstance(val, VClosure):
-                        if not jit.we_are_jitted() and checker.has_limits:
-                            steps += 1
-                            if (steps & 16383) == 0:
-                                _check_limits(checker)
+                        steps = _tick_limits(steps, checker)
                         lam = jit.promote(val.lam_node)
                         env = _bind_lam_slot(lam, val.env, args.slot)
                         args = args.tail
@@ -758,11 +774,7 @@ def eval_whnf(root_code, cache, checker):
                     trailing = cont.args
                     next_cont = cont.next
 
-                    if isinstance(val, VLitStr):
-                        exp = val.expanded
-                        if exp is None:
-                            exp = _expand_litstr(val, cache, checker)
-                        val = exp
+                    val = _ensure_expanded_litstr(val, cache, checker)
 
                     if rec_node.is_nat_rec:
                         if isinstance(val, VSmallNat):
@@ -783,11 +795,7 @@ def eval_whnf(root_code, cache, checker):
                                 continue
                             pred = mk_nat_from_bigint(val.big.sub(_BIG_ONE))
                         elif isinstance(val, VCtor1):
-                            cnode = jit.promote(val.ctor_node)
-                            if cnode.tag_kind == CTOR_NAT_SUCC:
-                                pred = val.f0
-                            else:
-                                raise _EvalBail()
+                            pred = _peel_nat_succ(val)
                         else:
                             raise _EvalBail()
 
@@ -831,24 +839,13 @@ def eval_whnf(root_code, cache, checker):
                         ridx = rec_node.rule_index(cnode)
                         if ridx < 0:
                             raise _EvalBail()
-                        rhs = rec_node.rules_rhs[ridx]
-                        nfields = rec_node.rules_nfields[ridx]
-                        if isinstance(val, VCtor0):
-                            if nfields != 0:
-                                raise _EvalBail()
-                        elif isinstance(val, VCtor1):
-                            if nfields != 1:
-                                raise _EvalBail()
-                        elif isinstance(val, VCtor2):
-                            if nfields != 2:
-                                raise _EvalBail()
-                        elif isinstance(val, VCtorN):
-                            if nfields != len(val.fields):
-                                raise _EvalBail()
-                        else:
-                            raise _EvalBail()
                         code, env, args = _bind_rec_rule(
-                            rhs, prefix, rec_node.keep, val, nfields, trailing,
+                            rec_node.rules_rhs[ridx],
+                            prefix,
+                            rec_node.keep,
+                            val,
+                            rec_node.rules_nfields[ridx],
+                            trailing,
                         )
                         cont = next_cont
                         rec_edge = rec_node.rules_is_rec[ridx]
@@ -859,11 +856,7 @@ def eval_whnf(root_code, cache, checker):
                 if isinstance(cont, KProj):
                     fidx = jit.promote(cont.field_idx)
                     sid = jit.promote(cont.struct_id)
-                    if isinstance(val, VLitStr):
-                        exp = val.expanded
-                        if exp is None:
-                            exp = _expand_litstr(val, cache, checker)
-                        val = exp
+                    val = _ensure_expanded_litstr(val, cache, checker)
                     if not isinstance(val, VCtor):
                         raise _EvalBail()
                     cnode = jit.promote(val.ctor_node)
@@ -892,12 +885,9 @@ def eval_whnf(root_code, cache, checker):
 
                 if isinstance(cont, KNatOp1):
                     if isinstance(val, VCtor1):
-                        cnode = jit.promote(val.ctor_node)
-                        if cnode.tag_kind == CTOR_NAT_SUCC:
-                            slot = val.f0
-                            cont = KNatSucc(1, cont)
-                            continue
-                        raise _EvalBail()
+                        slot = _peel_nat_succ(val)
+                        cont = KNatSucc(1, cont)
+                        continue
                     if not (isinstance(val, VSmallNat) or isinstance(val, VBigNat)):
                         raise _EvalBail()
                     slot = cont.arg2
@@ -906,12 +896,9 @@ def eval_whnf(root_code, cache, checker):
 
                 if isinstance(cont, KNatOp2):
                     if isinstance(val, VCtor1):
-                        cnode = jit.promote(val.ctor_node)
-                        if cnode.tag_kind == CTOR_NAT_SUCC:
-                            slot = val.f0
-                            cont = KNatSucc(1, cont)
-                            continue
-                        raise _EvalBail()
+                        slot = _peel_nat_succ(val)
+                        cont = KNatSucc(1, cont)
+                        continue
                     if not (isinstance(val, VSmallNat) or isinstance(val, VBigNat)):
                         raise _EvalBail()
                     op_id = jit.promote(cont.op_id)
@@ -923,12 +910,9 @@ def eval_whnf(root_code, cache, checker):
 
                 if isinstance(cont, KNatSucc):
                     if isinstance(val, VCtor1):
-                        cnode = jit.promote(val.ctor_node)
-                        if cnode.tag_kind == CTOR_NAT_SUCC:
-                            slot = val.f0
-                            cont = KNatSucc(cont.succs + 1, cont.next)
-                            continue
-                        raise _EvalBail()
+                        slot = _peel_nat_succ(val)
+                        cont = KNatSucc(cont.succs + 1, cont.next)
+                        continue
                     if isinstance(val, VSmallNat):
                         val = _add_small_int(val.n, cont.succs)
                         cont = cont.next
