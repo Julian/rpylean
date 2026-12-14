@@ -366,140 +366,31 @@ class _ProjMixin(object):
 
     def _eval_delegate_ctor_proj(self, j, const, decl, cb, arg_base, pb_pt):
         """Evaluate a delegating `_CtorBody` (`Outer := Inner a_0 ... a_{k-1}`)
-        using cached static projection-chain peel/mask analysis on `_CtorBody`."""
-        arena = self.arena
+        when cached static projection-chain peeling resolves directly to one of
+        `Outer`'s arguments or a peeled DAG field; otherwise return 0 so
+        `_try_proj_fused` falls back to `try_unfold_head`."""
         pbase = pb_pt >> 24
         ptop = pb_pt & 0xFFFFFF
-        m = cb.m
         fidxs = self._proj_fidxs
         store = self.env.store
-        inner_decl = cb.delegate_decl
-        assert inner_decl is not None
-        inner_kind = inner_decl.kind
-        assert isinstance(inner_kind, Definition)
-        inner_c = inner_kind._cache
-        assert inner_c is not None
-        inner_cb = inner_c.ctor_body
-        assert inner_cb is not None
-        inner_m = inner_cb.m
         ckey = pack_proj_chain_key(fidxs, pbase, ptop)
         if ckey != 0:
-            pbase_eff = ptop - (ckey & 7)
             peel = cb.get_peel_result(
-                ckey, fidxs, pbase_eff, ptop, store,
+                ckey, fidxs, ptop - (ckey & 7), ptop, store,
             )
         else:
-            pbase_eff = pbase
             peel = cb._compute_peel_result(fidxs, pbase, ptop, store)
-        if peel.raw_field_id >= 0:
-            self._proj_popped = peel.popped
-            if peel.bvar_id >= 0 and peel.bvar_id < m:
-                return arena.spine_arg(arg_base + peel.bvar_id)
-            self._proj_raw_id = peel.raw_field_id
-            return self._eval_raw_field(
-                j, const, decl, cb, arg_base,
-                (peel.arg_idx << 32) | (ptop << 8) | (peel.cur_nlets & 0xFF),
-            )
-        inner_mask = peel.inner_mask
-        if inner_mask < 0:
+        raw_field_id = peel.raw_field_id
+        if raw_field_id < 0:
             return 0
-        dkey = ((j + 1) << 28) | 1023
-        inner_head = self._proj_field_cache.get(dkey, 0)
-        dag = self.env.dag
-        assert dag is not None
-        if inner_head == 0:
-            inner_head = arena.import_const_dag(
-                const, decl, dag, cb.delegate_const_id,
-            )
-            self._proj_field_cache.set(dkey, inner_head)
-        inner_j = leaf_index(inner_head)
-        inner_const = arena.leaves[inner_j]
-        assert isinstance(inner_const, Const)
-        save_top = arena._spine_top
-        try:
-            if cb.nlets == 0:
-                env_base = arg_base
-                env_total = m
-            else:
-                nlets = cb.nlets
-                env_total = nlets + m
-                uses = cb.uses_lets
-                assert uses is not None
-                need_mask = 0
-                bid = 0
-                while bid < inner_m:
-                    if inner_mask < 0 or (inner_mask & (1 << bid)) != 0:
-                        need_mask |= uses[inner_m - 1 - bid]
-                    bid += 1
-                env_base = arena._spine_top
-                arena.ensure_spine_room(env_total)
-                buf = arena._spine_buf
-                k = 0
-                while k < m:
-                    buf[env_base + nlets + k] = buf[arg_base + k]
-                    k += 1
-                arena._spine_top = env_base + env_total
-                self._eval_cb_let_vals(
-                    const, decl, cb, need_mask, env_base, nlets, m,
-                )
-            imark = arena._spine_top
-            arena.ensure_spine_room(inner_m)
-            buf = arena._spine_buf
-            k = 0
-            while k < inner_m:
-                buf[imark + k] = _u32(self.h_prop)
-                k += 1
-            arena._spine_top = imark + inner_m
-            arg_ids = cb.arg_ids
-            assert arg_ids is not None
-            nodes = dag.nodes
-            bid = 0
-            while bid < inner_m:
-                if inner_mask >= 0 and (inner_mask & (1 << bid)) == 0:
-                    bid += 1
-                    continue
-                aidx = inner_m - 1 - bid
-                aid = arg_ids[aidx]
-                if (_s32(nodes[aid * 3]) & DAG_TAG_MASK) == DAG_BVAR:
-                    obid = _s32(nodes[aid * 3 + 1])
-                    if 0 <= obid < env_total:
-                        ah = arena.spine_arg(env_base + obid)
-                    else:
-                        ah = arena.bvar(obid - env_total)
-                else:
-                    if bid < 1023:
-                        akey = ((j + 1) << 28) | bid
-                        ah = self._proj_field_cache.get(akey, 0)
-                        if ah == 0:
-                            ah = arena.import_const_dag(
-                                const, decl, dag, aid,
-                            )
-                            self._proj_field_cache.set(akey, ah)
-                    else:
-                        ah = arena.import_const_dag(const, decl, dag, aid)
-                    if env_total > 0 and arena.loose_bvar_range(ah) > 0:
-                        if env_total == 1:
-                            ah = arena.instantiate(
-                                ah, arena.spine_arg(env_base), 0,
-                            )
-                        else:
-                            ah = arena.instantiate_multi_buf(
-                                ah, env_base, env_total, 0,
-                            )
-                arena._spine_buf[imark + bid] = _u32(ah)
-                bid += 1
-            ipb_pt = (pbase_eff << 24) | ptop
-            if inner_cb.delegate_decl is not None:
-                return self._eval_delegate_ctor_proj(
-                    inner_j, inner_const, inner_decl, inner_cb,
-                    imark, ipb_pt,
-                )
-            return self._eval_direct_ctor_proj(
-                inner_j, inner_const, inner_decl, inner_cb,
-                imark, ipb_pt,
-            )
-        finally:
-            arena.unapp_pop(save_top)
+        self._proj_popped = peel.popped
+        if peel.bvar_id >= 0 and peel.bvar_id < cb.m:
+            return self.arena.spine_arg(arg_base + peel.bvar_id)
+        self._proj_raw_id = raw_field_id
+        return self._eval_raw_field(
+            j, const, decl, cb, arg_base,
+            (peel.arg_idx << 32) | (ptop << 8) | (peel.cur_nlets & 0xFF),
+        )
 
     def _try_lazy_ctor_proj(self, cur, head, pbase, ptop):
         """When ``cur`` is an application (or nullary leaf) of a `_LF_DELTA`

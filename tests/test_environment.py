@@ -2657,8 +2657,6 @@ class TestWaveA1SoundnessHardening(object):
         cb = init_ctor_body(mk_def.kind, env.store)
         assert cb.proj_field_rule(100000000, env.store) is None
         assert cb.proj_rules is None
-        assert cb.field_mask(100000000, dag=env.dag) == -2
-        assert cb.field_masks is None
 
     def test_constructor_wrong_cidx_rejected(self):
         """A constructor with mismatched `cidx` must be rejected."""

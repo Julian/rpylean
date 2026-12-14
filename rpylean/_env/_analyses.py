@@ -3,17 +3,18 @@ Static declaration analyses used by `rpylean._kernel`, `rpylean._scalar`, and
 `rpylean.environment`.
 
 Thin re-export facade over:
+- `_proj_rule`: `simple_proj` and static `_ProjFieldRule` projection-chain rules
 - `_prop_mask`: Prop-argument bitmasks (`init_prop_mask`, `_PROP_MASK_DONE`, `PropMaskStore`)
-- `_ctor_body`: Bound-variable bitmasks, `simple_proj`, and `_CtorBody` (`init_ctor_body`, `pack_proj_chain_key`)
+- `_ctor_body`: Bound-variable bitmasks and `_CtorBody` (`init_ctor_body`, `pack_proj_chain_key`)
 - `_recursor`: `simple_minor`, `_CasesBody` (`init_cases_body`), `major_induct_name_dag`, `init_proj_cache`
 """
 
 from rpylean._env._ctor_body import (  # noqa: F401
     init_ctor_body,
     pack_proj_chain_key,
-    simple_proj,
 )
 from rpylean._env._lookup import find_decl
+from rpylean._env._proj_rule import simple_proj  # noqa: F401
 from rpylean._env._prop_mask import (  # noqa: F401
     PropMaskStore,
     _PROP_MASK_DONE,

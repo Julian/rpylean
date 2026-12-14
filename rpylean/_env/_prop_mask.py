@@ -6,7 +6,7 @@ proof-irrelevant arguments.
 
 from rpython.rlib.objectmodel import dont_inline
 
-from rpylean._env._ctor_body import simple_proj
+from rpylean._env._proj_rule import simple_proj
 from rpylean._env._lookup import find_decl
 from rpylean._rlib.rraw import s32 as _s32
 from rpylean._objects._dag import (
@@ -158,8 +158,7 @@ def _pm_unwrap_id_wrapper_dag(eidx, declarations, dag):
     return eidx
 
 
-def _pm_const_tail_safe(const_name, nargs, declarations, depth,
-                        allow_set_alias, dag):
+def _pm_const_tail_safe(const_name, nargs, declarations, depth, dag):
     hd = find_decl(declarations, const_name)
     if hd is None:
         return False
@@ -189,28 +188,8 @@ def _pm_const_tail_safe(const_name, nargs, declarations, depth,
     if (_s32(nodes[vhead_id * 3]) & DAG_TAG_MASK) == DAG_CONST:
         return _pm_const_tail_safe(
             dag.get_name(_s32(nodes[vhead_id * 3 + 1])),
-            vnargs + (nargs - m), declarations, depth - 1, False, dag,
+            vnargs + (nargs - m), declarations, depth - 1, dag,
         )
-    # Handle `Set`-like aliases (`def Set (α : Type u) := α → Prop`) whose
-    # sole unfolded binder domain is guaranteed non-Prop and ends in a Sort.
-    if (allow_set_alias and nargs == m and vtag == DAG_FORALL
-            and (_s32(nodes[_s32(nodes[val_id * 3 + 2]) * 3]) & DAG_TAG_MASK) == DAG_SORT):
-        vdom_id = _s32(nodes[val_id * 3 + 1])
-        if (_s32(nodes[vdom_id * 3]) & DAG_TAG_MASK) == DAG_BVAR:
-            pidx = m - 1 - _s32(nodes[vdom_id * 3 + 1])
-            if 0 <= pidx < m and hd.type_id >= 0:
-                tid = hd.type_id
-                ti = 0
-                while ti < pidx and (_s32(nodes[tid * 3]) & DAG_TAG_MASK) == DAG_FORALL:
-                    tid = _s32(nodes[tid * 3 + 2])
-                    ti += 1
-                if (_s32(nodes[tid * 3]) & DAG_TAG_MASK) == DAG_FORALL:
-                    pdom_id = _pm_unwrap_id_wrapper_dag(
-                        _s32(nodes[tid * 3 + 1]), declarations, dag,
-                    )
-                    if (_s32(nodes[pdom_id * 3]) & DAG_TAG_MASK) == DAG_SORT:
-                        if dag.levels[_s32(nodes[pdom_id * 3 + 1])].is_not_zero():
-                            return True
     return False
 
 
@@ -232,7 +211,7 @@ def _pm_tail_has_no_prop_args_dag(cur_id, declarations, depth, dag):
         return False
     return _pm_const_tail_safe(
         dag.get_name(_s32(nodes[head_id * 3 + 1])),
-        nargs, declarations, depth, True, dag,
+        nargs, declarations, depth, dag,
     )
 
 

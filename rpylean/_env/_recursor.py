@@ -6,8 +6,8 @@ and structure projection field-type cache (`init_proj_cache`).
 
 from rpython.rlib.objectmodel import dont_inline
 
-from rpylean._env._ctor_body import _dag_const_nlevels
 from rpylean._env._lookup import find_decl
+from rpylean._env._proj_rule import _dag_const_nlevels
 from rpylean._rlib.rraw import s32 as _s32
 from rpylean._objects._dag import (
     DAG_APP,
@@ -20,10 +20,7 @@ from rpylean._objects._dag import (
     DAG_SUB_SHIFT,
     DAG_TAG_MASK,
 )
-from rpylean.objects import (
-    Definition,
-    Recursor,
-)
+from rpylean.objects import Recursor
 
 
 # ---- Recursor rule simple-minor analysis -----------------------------------
@@ -140,15 +137,15 @@ def _compute_simple_minor_dag(
     return sminor
 
 
-# ---- Fused casesOn / recOn / match_1 analysis ------------------------------
+# ---- Fused casesOn / recOn analysis ----------------------------------------
 
 class _CasesBody(object):
     """Pre-analysed recursor-wrapper body for a `Definition` (such as
-    `Foo.casesOn`, non-recursive `Foo.recOn`, or a single-scrutinee `match_1`
-    wrapper) whose value peels via ``m`` leading lambdas to a fully-applied
-    recursor `Rec ... major` (or another `_CasesBody`) with `major = BVar(major_bvar)`
-    and minor premises passing `BVar(minor_bvars[r])` directly or via a
-    casesOn lambda wrapper discarding induction hypotheses."""
+    `Foo.casesOn` or non-recursive `Foo.recOn`) whose value peels via ``m``
+    leading lambdas to a fully-applied recursor `Rec ... major` with
+    `major = BVar(major_bvar)` and minor premises passing
+    `BVar(minor_bvars[r])` directly or via a casesOn lambda wrapper discarding
+    induction hypotheses."""
 
     _attrs_ = ['m', 'major_bvar', 'rec_decl', 'minor_bvars']
     _immutable_fields_ = ['m', 'major_bvar', 'rec_decl', 'minor_bvars']
@@ -164,12 +161,11 @@ _NO_CASES_BODY = _CasesBody(-1, 0, None, None)
 
 
 @dont_inline
-def init_cases_body(kind, store, max_depth=2):
+def init_cases_body(kind, store):
     """Inspect `kind.value_id` once on `FlatDAG` and cache a `_CasesBody` when
-    it peels via leading lambdas to a fully-applied `Recursor` (or another
-    `_CasesBody` definition) whose major premise is a lambda `BVar` and at
-    least one constructor minor premise maps cleanly to a lambda `BVar` without
-    using induction hypotheses."""
+    it peels via leading lambdas to a fully-applied `Recursor` whose major
+    premise is a lambda `BVar` and at least one constructor minor premise maps
+    cleanly to a lambda `BVar` without using induction hypotheses."""
     cache = kind._ensure_cache()
     dag = store.dag
     if kind.value_id < 0 or dag is None:
@@ -202,121 +198,84 @@ def init_cases_body(kind, store, max_depth=2):
         cache.cases_body = _NO_CASES_BODY
         return _NO_CASES_BODY
     target_kind = target_decl.kind
+    if not isinstance(target_kind, Recursor):
+        cache.cases_body = _NO_CASES_BODY
+        return _NO_CASES_BODY
     n_app = len(rev_args)
-    if isinstance(target_kind, Recursor):
-        skip = (
-            target_kind.num_params
-            + target_kind.num_motives
-            + target_kind.num_minors
-            + target_kind.num_indices
+    skip = (
+        target_kind.num_params
+        + target_kind.num_motives
+        + target_kind.num_minors
+        + target_kind.num_indices
+    )
+    if n_app != skip + 1 or target_kind.num_minors <= 0:
+        cache.cases_body = _NO_CASES_BODY
+        return _NO_CASES_BODY
+    major_id = rev_args[0]
+    if (_s32(nodes[major_id * 3]) & DAG_TAG_MASK) != DAG_BVAR:
+        cache.cases_body = _NO_CASES_BODY
+        return _NO_CASES_BODY
+    major_bvar = _s32(nodes[major_id * 3 + 1])
+    if major_bvar < 0 or major_bvar >= m:
+        cache.cases_body = _NO_CASES_BODY
+        return _NO_CASES_BODY
+    minor_bvars = [-1] * target_kind.num_minors
+    any_ok = False
+    for rule in target_kind.rules:
+        sminor = simple_minor(
+            rule,
+            target_decl,
+            target_kind.num_params,
+            target_kind.num_motives,
+            target_kind.num_minors,
+            target_kind.num_indices,
+            dag,
         )
-        if n_app != skip + 1 or target_kind.num_minors <= 0:
-            cache.cases_body = _NO_CASES_BODY
-            return _NO_CASES_BODY
-        major_id = rev_args[0]
-        if (_s32(nodes[major_id * 3]) & DAG_TAG_MASK) != DAG_BVAR:
-            cache.cases_body = _NO_CASES_BODY
-            return _NO_CASES_BODY
-        major_bvar = _s32(nodes[major_id * 3 + 1])
-        if major_bvar < 0 or major_bvar >= m:
-            cache.cases_body = _NO_CASES_BODY
-            return _NO_CASES_BODY
-        minor_bvars = [-1] * target_kind.num_minors
-        any_ok = False
-        for rule in target_kind.rules:
-            sminor = simple_minor(
-                rule,
-                target_decl,
-                target_kind.num_params,
-                target_kind.num_motives,
-                target_kind.num_minors,
-                target_kind.num_indices,
-                dag,
-            )
-            if sminor < 0 or sminor >= target_kind.num_minors:
-                continue
-            pos = target_kind.num_params + target_kind.num_motives + sminor
-            marg_id = rev_args[n_app - 1 - pos]
-            nf = rule.num_fields
-            nr = 0 if rule._rec_fields is None else len(rule._rec_fields)
-            if nr == 0 and (_s32(nodes[marg_id * 3]) & DAG_TAG_MASK) == DAG_BVAR:
-                bid = _s32(nodes[marg_id * 3 + 1])
-                if 0 <= bid < m:
-                    minor_bvars[sminor] = bid
-                    any_ok = True
-                continue
-            k = 0
-            wcur_id = marg_id
-            while (_s32(nodes[wcur_id * 3]) & DAG_TAG_MASK) == DAG_LAM:
-                wcur_id = _s32(nodes[wcur_id * 3 + 2])
-                k += 1
-            if k == 0 or k != nf + nr:
-                continue
-            wrev = []
-            wnode_id = wcur_id
-            while (_s32(nodes[wnode_id * 3]) & DAG_TAG_MASK) == DAG_APP:
-                wrev.append(_s32(nodes[wnode_id * 3 + 2]))
-                wnode_id = _s32(nodes[wnode_id * 3 + 1])
-            if len(wrev) != nf or (_s32(nodes[wnode_id * 3]) & DAG_TAG_MASK) != DAG_BVAR:
-                continue
-            hbid = _s32(nodes[wnode_id * 3 + 1])
-            if hbid < k or hbid >= k + m:
-                continue
-            ok = True
-            i = 0
-            while i < nf:
-                fa_id = wrev[nf - 1 - i]
-                if ((_s32(nodes[fa_id * 3]) & DAG_TAG_MASK) != DAG_BVAR
-                        or _s32(nodes[fa_id * 3 + 1]) != k - 1 - i):
-                    ok = False
-                    break
-                i += 1
-            if ok:
-                minor_bvars[sminor] = hbid - k
+        if sminor < 0 or sminor >= target_kind.num_minors:
+            continue
+        pos = target_kind.num_params + target_kind.num_motives + sminor
+        marg_id = rev_args[n_app - 1 - pos]
+        nf = rule.num_fields
+        nr = 0 if rule._rec_fields is None else len(rule._rec_fields)
+        if nr == 0 and (_s32(nodes[marg_id * 3]) & DAG_TAG_MASK) == DAG_BVAR:
+            bid = _s32(nodes[marg_id * 3 + 1])
+            if 0 <= bid < m:
+                minor_bvars[sminor] = bid
                 any_ok = True
-        if any_ok:
-            cb = _CasesBody(m, major_bvar, target_decl, minor_bvars)
-            cache.cases_body = cb
-            return cb
-        cache.cases_body = _NO_CASES_BODY
-        return _NO_CASES_BODY
-    if isinstance(target_kind, Definition):
-        if max_depth <= 0:
-            return _NO_CASES_BODY
-        cache.cases_body = _NO_CASES_BODY
-        tc = target_kind._cache
-        inner = tc.cases_body if tc is not None else None
-        if inner is None:
-            inner = init_cases_body(target_kind, store, max_depth - 1)
-        if inner.m >= 0 and n_app == inner.m:
-            major_id = rev_args[inner.major_bvar]
-            if (_s32(nodes[major_id * 3]) & DAG_TAG_MASK) == DAG_BVAR:
-                outer_major = _s32(nodes[major_id * 3 + 1])
-                if 0 <= outer_major < m:
-                    in_minors = inner.minor_bvars
-                    assert in_minors is not None
-                    nmin = len(in_minors)
-                    out_minors = [-1] * nmin
-                    any_ok = False
-                    r = 0
-                    while r < nmin:
-                        imb = in_minors[r]
-                        if imb >= 0:
-                            ma_id = rev_args[imb]
-                            if (_s32(nodes[ma_id * 3]) & DAG_TAG_MASK) == DAG_BVAR:
-                                ob = _s32(nodes[ma_id * 3 + 1])
-                                if 0 <= ob < m:
-                                    out_minors[r] = ob
-                                    any_ok = True
-                        r += 1
-                    if any_ok:
-                        cb = _CasesBody(m, outer_major, inner.rec_decl, out_minors)
-                        cache.cases_body = cb
-                        return cb
-        tc2 = target_kind._cache
-        if (tc2 is None or tc2.cases_body is None) and max_depth < 2:
-            cache.cases_body = None
-        return _NO_CASES_BODY
+            continue
+        k = 0
+        wcur_id = marg_id
+        while (_s32(nodes[wcur_id * 3]) & DAG_TAG_MASK) == DAG_LAM:
+            wcur_id = _s32(nodes[wcur_id * 3 + 2])
+            k += 1
+        if k == 0 or k != nf + nr:
+            continue
+        wrev = []
+        wnode_id = wcur_id
+        while (_s32(nodes[wnode_id * 3]) & DAG_TAG_MASK) == DAG_APP:
+            wrev.append(_s32(nodes[wnode_id * 3 + 2]))
+            wnode_id = _s32(nodes[wnode_id * 3 + 1])
+        if len(wrev) != nf or (_s32(nodes[wnode_id * 3]) & DAG_TAG_MASK) != DAG_BVAR:
+            continue
+        hbid = _s32(nodes[wnode_id * 3 + 1])
+        if hbid < k or hbid >= k + m:
+            continue
+        ok = True
+        i = 0
+        while i < nf:
+            fa_id = wrev[nf - 1 - i]
+            if ((_s32(nodes[fa_id * 3]) & DAG_TAG_MASK) != DAG_BVAR
+                    or _s32(nodes[fa_id * 3 + 1]) != k - 1 - i):
+                ok = False
+                break
+            i += 1
+        if ok:
+            minor_bvars[sminor] = hbid - k
+            any_ok = True
+    if any_ok:
+        cb = _CasesBody(m, major_bvar, target_decl, minor_bvars)
+        cache.cases_body = cb
+        return cb
     cache.cases_body = _NO_CASES_BODY
     return _NO_CASES_BODY
 

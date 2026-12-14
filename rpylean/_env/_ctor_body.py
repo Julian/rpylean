@@ -1,12 +1,18 @@
 """
-Bound-variable bitmasks (`_dag_bvar_mask`), simple
-projection/argument-picker encoding (`simple_proj`), and lazy constructor-body
-projection/mask/peel analysis (`init_ctor_body`, `_CtorBody`) on `FlatDAG`.
+Bound-variable bitmasks (`_dag_bvar_mask`) and lazy constructor-body
+projection/peel analysis (`init_ctor_body`, `_CtorBody`, `pack_proj_chain_key`)
+on `FlatDAG`.
 """
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
 from rpylean._env._lookup import find_decl
+from rpylean._env._proj_rule import (
+    _NO_PROJ_RULE,
+    _dag_const_nlevels,
+    compute_proj_field_rule_dag,
+    simple_proj,
+)
 from rpylean._rlib.rraw import s32 as _s32
 from rpylean._objects._dag import (
     DAG_APP,
@@ -18,8 +24,6 @@ from rpylean._objects._dag import (
     DAG_LET,
     DAG_PROJ,
     DAG_SHARED_BIT,
-    DAG_SUB_MASK,
-    DAG_SUB_SHIFT,
     DAG_TAG_MASK,
 )
 from rpylean.objects import (
@@ -94,217 +98,7 @@ def _dag_bvar_mask(dag, nid, limit, depth, seen):
     return res
 
 
-@always_inline
-def _dag_const_nlevels(dag, nid, hdr):
-    sub = (hdr >> DAG_SUB_SHIFT) & DAG_SUB_MASK
-    if sub == 0:
-        return 0
-    if sub == 1:
-        return 1
-    return _s32(dag.level_ids[_s32(dag.nodes[nid * 3 + 2])])
-
-
-# ---- Simple projection / argument-picker encoding --------------------------
-
-def simple_proj(kind, dag=None):
-    """Cached encoding for simple argument-picker (`λ... => BVar(b)`) or
-    projection-wrapper (`λ... => Proj(S, fidx, BVar(b))`) definitions.
-    Returns ``-1`` otherwise."""
-    c = kind._cache
-    if c is not None:
-        v = c.simple_proj
-        if v != -2:
-            return v
-    return _init_simple_proj(kind, dag)
-
-
-@dont_inline
-def _init_simple_proj(kind, dag=None):
-    c = kind._ensure_cache()
-    if kind.value_id >= 0 and dag is not None:
-        nodes = dag.nodes
-        cur_id = kind.value_id
-        m = 0
-        while (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_LAM:
-            cur_id = _s32(nodes[cur_id * 3 + 2])
-            m += 1
-        if 0 < m < 1024:
-            cbase = cur_id * 3
-            tag = _s32(nodes[cbase]) & DAG_TAG_MASK
-            if tag == DAG_BVAR:
-                bid = _s32(nodes[cbase + 1])
-                if 0 <= bid < m:
-                    v = (m << 10) | bid
-                    c.simple_proj = v
-                    return v
-            elif tag == DAG_PROJ:
-                inner_id = _s32(nodes[cbase + 1])
-                pidx = _s32(nodes[cbase + 2])
-                ppairs = dag.proj_pairs
-                fidx = _s32(ppairs[(pidx << 1) + 1])
-                if ((_s32(nodes[inner_id * 3]) & DAG_TAG_MASK) == DAG_BVAR
-                        and 0 <= fidx < 1024):
-                    bid = _s32(nodes[inner_id * 3 + 1])
-                    if 0 <= bid < m:
-                        v = (1 << 30) | (fidx << 20) | (m << 10) | bid
-                        c.simple_proj = v
-                        c.simple_proj_name = dag.get_name(_s32(ppairs[pidx << 1]))
-                        return v
-    c.simple_proj = -1
-    return -1
-
-
-# ---- Lazy constructor-body & projection-chain analysis ---------------------
-
-class _ProjFieldRule(object):
-    """Static projection-chain shortcut for a `DirectCB` field
-    `cb.args[num_params + fidx]` whose beta/delta expansion on `req_extra`
-    applied arguments reduces directly to a pure chain of kernel projections
-    `Proj(S_r, i_r, ... Proj(S_1, i_1, target) ...)` (stored innermost-first)
-    applied to the remaining trailing arguments starting at `tail_start`."""
-
-    _attrs_ = [
-        'req_extra', 'target_bvar', 'target_extra', 'tail_start',
-        'struct_names', 'field_indices',
-    ]
-    _immutable_fields_ = [
-        'req_extra', 'target_bvar', 'target_extra', 'tail_start',
-        'struct_names', 'field_indices',
-    ]
-
-    def __init__(self, req_extra, target_bvar, target_extra, tail_start,
-                 struct_names, field_indices):
-        self.req_extra = req_extra
-        self.target_bvar = target_bvar
-        self.target_extra = target_extra
-        self.tail_start = tail_start
-        self.struct_names = struct_names
-        self.field_indices = field_indices
-
-
-_NO_PROJ_RULE = _ProjFieldRule(-1, -1, -1, 0, [], [])
-
-
-def _match_proj_wrapper(decl, dag=None):
-    """If ``decl`` is a transparent `Definition` of the form
-    `λ x_0 ... x_{m-1} => Proj(S, idx, BVar(b))` (with `0 <= b < m`),
-    return `(m, b, S, idx)`; otherwise return `(-1, -1, None, -1)`."""
-    kind = decl.kind
-    if not isinstance(kind, Definition):
-        return -1, -1, None, -1
-    sp = simple_proj(kind, dag)
-    if sp >= 0 and (sp & (1 << 30)) != 0:
-        c = kind._cache
-        assert c is not None
-        return (
-            (sp >> 10) & 0x3FF,
-            sp & 0x3FF,
-            c.simple_proj_name,
-            (sp >> 20) & 0x3FF,
-        )
-    return -1, -1, None, -1
-
-
-def _peel_proj_chain_dag(store, nid, allow_eta_short, max_depth):
-    """Walk `FlatDAG` node ``nid`` outside-in peeling `Proj` nodes and
-    saturated (or `DFunLike.coe`-style) projection-wrapper applications.
-
-    Returns `(end_id, eta_short, names_innermost, indices_innermost)` where
-    `names_innermost` / `indices_innermost` are empty on failure."""
-    declarations = store.declarations
-    dag = store.dag
-    nodes = dag.nodes
-    ppairs = dag.proj_pairs
-    names_rev = []
-    indices_rev = []
-    cur = nid
-    eta_short = False
-    steps = 0
-    while steps < 16:
-        steps += 1
-        cbase = cur * 3
-        ctag = _s32(nodes[cbase]) & DAG_TAG_MASK
-        if ctag == DAG_PROJ:
-            pidx = _s32(nodes[cbase + 2])
-            names_rev.append(dag.get_name(_s32(ppairs[pidx << 1])))
-            indices_rev.append(_s32(ppairs[(pidx << 1) + 1]))
-            cur = _s32(nodes[cbase + 1])
-            continue
-        if ctag == DAG_APP:
-            rev_args = []
-            node = cur
-            while (_s32(nodes[node * 3]) & DAG_TAG_MASK) == DAG_APP:
-                rev_args.append(_s32(nodes[node * 3 + 2]))
-                node = _s32(nodes[node * 3 + 1])
-            nhdr = _s32(nodes[node * 3])
-            if (nhdr & DAG_TAG_MASK) != DAG_CONST:
-                break
-            g_decl = find_decl(declarations, dag.get_name(_s32(nodes[node * 3 + 1])))
-            if g_decl is None or _dag_const_nlevels(dag, node, nhdr) != len(g_decl.levels):
-                break
-            mg, bg, sname, fidx = _match_proj_wrapper(g_decl, dag)
-            if mg < 0 or sname is None:
-                break
-            na = len(rev_args)
-            if na == mg:
-                names_rev.append(sname)
-                indices_rev.append(fidx)
-                cur = rev_args[bg]
-                continue
-            if na == mg + 1 and max_depth > 0:
-                in_node = rev_args[1 + bg]
-                in_na = 0
-                while (_s32(nodes[in_node * 3]) & DAG_TAG_MASK) == DAG_APP:
-                    in_node = _s32(nodes[in_node * 3 + 1])
-                    in_na += 1
-                inhdr = _s32(nodes[in_node * 3])
-                if (inhdr & DAG_TAG_MASK) != DAG_CONST:
-                    break
-                h_decl = find_decl(declarations, dag.get_name(_s32(nodes[in_node * 3 + 1])))
-                if (h_decl is None
-                        or _dag_const_nlevels(dag, in_node, inhdr) != len(h_decl.levels)):
-                    break
-                h_kind = h_decl.kind
-                if not isinstance(h_kind, Definition):
-                    break
-                h_c = h_kind._cache
-                h_cb = h_c.ctor_body if h_c is not None else None
-                if h_cb is None:
-                    h_cb = init_ctor_body(h_kind, store)
-                if (h_cb.m < 0
-                        or h_cb.delegate_decl is not None
-                        or h_cb.nlets > 0
-                        or in_na < h_cb.m):
-                    break
-                sub = h_cb.proj_field_rule(fidx, store, max_depth - 1)
-                if (sub is None
-                        or sub.req_extra != 1
-                        or sub.target_extra != 0
-                        or sub.tail_start != 1):
-                    break
-                j = len(sub.struct_names) - 1
-                while j >= 0:
-                    names_rev.append(sub.struct_names[j])
-                    indices_rev.append(sub.field_indices[j])
-                    j -= 1
-                cur = rev_args[0]
-                continue
-            if (allow_eta_short
-                    and len(names_rev) == 0
-                    and na == mg - 1
-                    and bg == 0):
-                names_rev.append(sname)
-                indices_rev.append(fidx)
-                eta_short = True
-                break
-        break
-    n = len(names_rev)
-    if n == 0:
-        return cur, False, [], []
-    names = [names_rev[n - 1 - i] for i in range(n)]
-    indices = [indices_rev[n - 1 - i] for i in range(n)]
-    return cur, eta_short, names, indices
-
+# ---- Lazy constructor-body & projection-peel analysis ----------------------
 
 class _PeelResult(object):
     """Cached static result of peeling a projection chain `(f0, f1, ...)` on a
@@ -312,24 +106,22 @@ class _PeelResult(object):
 
     _attrs_ = [
         'raw_field_id', 'cur_nlets', 'popped',
-        'bvar_id', 'arg_idx', 'inner_mask',
+        'bvar_id', 'arg_idx',
     ]
     _immutable_fields_ = [
         'raw_field_id', 'cur_nlets', 'popped',
-        'bvar_id', 'arg_idx', 'inner_mask',
+        'bvar_id', 'arg_idx',
     ]
 
-    def __init__(self, cur_nlets, popped, bvar_id, arg_idx, inner_mask,
-                 raw_field_id=-1):
+    def __init__(self, cur_nlets, popped, bvar_id, arg_idx, raw_field_id=-1):
         self.raw_field_id = raw_field_id
         self.cur_nlets = cur_nlets
         self.popped = popped
         self.bvar_id = bvar_id
         self.arg_idx = arg_idx
-        self.inner_mask = inner_mask
 
 
-_NO_PEEL = _PeelResult(0, 0, -1, -1, -2, -1)
+_NO_PEEL = _PeelResult(0, 0, -1, -1, -1)
 
 
 @always_inline
@@ -365,19 +157,6 @@ def _dag_app_nth_from_right(dag, nid, steps):
     return _s32(nodes[cur * 3 + 2])
 
 
-def _expand_let_mask(em, cur_nlets, let_masks):
-    rm = em >> cur_nlets
-    b = 0
-    while b < cur_nlets:
-        if (em & (1 << b)) != 0:
-            pm = let_masks[cur_nlets - 1 - b]
-            if pm < 0:
-                return -1
-            rm |= pm
-        b += 1
-    return rm
-
-
 class _CtorBody(object):
     """Pre-stripped `FlatDAG` constructor body for a `Definition` of the form
     `λ... => let... => Ctor p_0 ... p_{np-1} f_0 ...` (direct:
@@ -387,18 +166,16 @@ class _CtorBody(object):
 
     _attrs_ = [
         'm', 'num_params', 'nargs', 'nlets', 'uses_lets',
-        'delegate_decl', 'field_masks', 'proj_rules',
-        'peel_cache', 'let_val_ids', 'arg_ids', 'delegate_const_id',
+        'delegate_decl', 'proj_rules',
+        'peel_cache', 'let_val_ids', 'arg_ids',
     ]
     _immutable_fields_ = [
         'm', 'num_params', 'nargs', 'nlets', 'uses_lets',
         'delegate_decl', 'let_val_ids', 'arg_ids',
-        'delegate_const_id',
     ]
 
     def __init__(self, m, num_params, uses_lets,
-                 delegate_decl=None, let_val_ids=None, arg_ids=None,
-                 delegate_const_id=-1):
+                 delegate_decl=None, let_val_ids=None, arg_ids=None):
         self.m = m
         self.num_params = num_params
         self.nargs = len(arg_ids) if arg_ids is not None else 0
@@ -407,8 +184,6 @@ class _CtorBody(object):
         self.delegate_decl = delegate_decl
         self.let_val_ids = let_val_ids
         self.arg_ids = arg_ids
-        self.delegate_const_id = delegate_const_id
-        self.field_masks = None
         self.proj_rules = None
         self.peel_cache = None
 
@@ -444,7 +219,9 @@ class _CtorBody(object):
             pr.extend([None] * (fidx + 1 - len(pr)))
         # Install negative sentinel before recursing so cycles terminate.
         pr[fidx] = _NO_PROJ_RULE
-        rule = self._compute_proj_field_rule_dag(fidx, store, max_depth)
+        rule = compute_proj_field_rule_dag(
+            self, fidx, store, max_depth, init_ctor_body,
+        )
         if rule is not None:
             pr[fidx] = rule
         elif max_depth < 4:
@@ -452,86 +229,6 @@ class _CtorBody(object):
             # failed only because a caller's remaining depth budget was small.
             pr[fidx] = None
         return rule
-
-    @dont_inline
-    def _compute_proj_field_rule_dag(self, fidx, store, max_depth):
-        dag = store.dag
-        idx = self.num_params + fidx
-        arg_ids = self.arg_ids
-        if arg_ids is None or idx >= len(arg_ids):
-            return None
-        nodes = dag.nodes
-        cur = arg_ids[idx]
-        k = 0
-        while (_s32(nodes[cur * 3]) & DAG_TAG_MASK) == DAG_LAM:
-            cur = _s32(nodes[cur * 3 + 2])
-            k += 1
-        if k <= 1:
-            end_id, eta_short, names, indices = _peel_proj_chain_dag(
-                store, cur, k == 0, max_depth,
-            )
-            if len(names) > 0:
-                if eta_short:
-                    return _ProjFieldRule(1, -1, 0, 1, names, indices)
-                if (_s32(nodes[end_id * 3]) & DAG_TAG_MASK) == DAG_BVAR:
-                    bid = _s32(nodes[end_id * 3 + 1])
-                    if k == 0 and 0 <= bid < self.m:
-                        return _ProjFieldRule(0, bid, -1, 0, names, indices)
-                    if k == 1 and bid == 0:
-                        return _ProjFieldRule(1, -1, 0, 1, names, indices)
-        if k >= 1:
-            base_id = cur
-            stripped = 0
-            while stripped < k and (_s32(nodes[base_id * 3]) & DAG_TAG_MASK) == DAG_APP:
-                arg_id = _s32(nodes[base_id * 3 + 2])
-                if ((_s32(nodes[arg_id * 3]) & DAG_TAG_MASK) != DAG_BVAR
-                        or _s32(nodes[arg_id * 3 + 1]) != stripped):
-                    break
-                base_id = _s32(nodes[base_id * 3 + 1])
-                stripped += 1
-            if stripped == k:
-                end_id, eta_short, names, indices = _peel_proj_chain_dag(
-                    store, base_id, False, max_depth,
-                )
-                if (len(names) > 0 and not eta_short
-                        and (_s32(nodes[end_id * 3]) & DAG_TAG_MASK) == DAG_BVAR):
-                    bid = _s32(nodes[end_id * 3 + 1])
-                    if k <= bid < k + self.m:
-                        return _ProjFieldRule(
-                            k, bid - k, -1, 0, names, indices,
-                        )
-            elif stripped == k - 1 and stripped > 0:
-                end_id, eta_short, names, indices = _peel_proj_chain_dag(
-                    store, base_id, False, max_depth,
-                )
-                if (len(names) > 0 and not eta_short
-                        and (_s32(nodes[end_id * 3]) & DAG_TAG_MASK) == DAG_BVAR):
-                    if _s32(nodes[end_id * 3 + 1]) == stripped:
-                        return _ProjFieldRule(k, -1, 0, 1, names, indices)
-        return None
-
-    def field_mask(self, fidx, dag=None):
-        """Bitmask of this definition's ``m`` lambda BVars (``0 .. m-1``,
-        shifted past ``len(let_vals)`` if any) needed to compute structure
-        field ``fidx``, or ``-1`` if all arguments must be materialized, or
-        ``-2`` if ``fidx`` is out of range."""
-        if fidx < 0:
-            return -2
-        fm = self.field_masks
-        if fm is not None and fidx < len(fm):
-            v = fm[fidx]
-            if v != -3:
-                return v
-        res = self._compute_field_mask(fidx, dag)
-        if res == -2:
-            return -2
-        if fm is None:
-            fm = [-3] * (fidx + 1)
-            self.field_masks = fm
-        elif fidx >= len(fm):
-            fm.extend([-3] * (fidx + 1 - len(fm)))
-        fm[fidx] = res
-        return res
 
     def _resolve_let_bvar_dag(self, dag, nid):
         let_val_ids = self.let_val_ids
@@ -703,103 +400,6 @@ class _CtorBody(object):
             return bid, ipop + extra
         return -1, 0
 
-    def _dag_mask_at_nlets(self, dag, nid, cur_nlets):
-        if cur_nlets == 0:
-            return _dag_bvar_mask(dag, nid, self.m, 0, {})
-        let_masks = self._compute_let_masks(dag)
-        if let_masks is None:
-            return -1
-        em = _dag_bvar_mask(dag, nid, self.m + cur_nlets, 0, {})
-        if em < 0:
-            return -1
-        return _expand_let_mask(em, cur_nlets, let_masks)
-
-    def _delegate_out_mask(self, inner_m, inner_mask, nlets, dag=None):
-        """Project an inner `_CtorBody`'s required-argument bitmask back onto
-        this delegating `_CtorBody`'s ``m`` lambda arguments."""
-        if inner_m > 62 or dag is None or self.arg_ids is None:
-            return -1
-        out_mask = 0
-        uses = self.uses_lets
-        let_masks = None
-        arg_ids = self.arg_ids
-        seen_d = {}
-        seen_lets_d = None
-        bid = 0
-        while bid < inner_m:
-            if (inner_mask & (1 << bid)) != 0:
-                arg_idx = inner_m - 1 - bid
-                if nlets > 0:
-                    assert uses is not None
-                    if uses[arg_idx] != 0:
-                        if let_masks is None:
-                            let_masks = self._compute_let_masks(dag)
-                            if let_masks is None:
-                                return -1
-                            seen_lets_d = {}
-                        assert seen_lets_d is not None
-                        em = _dag_bvar_mask(
-                            dag, arg_ids[arg_idx], self.m + nlets, 0,
-                            seen_lets_d,
-                        )
-                        if em < 0:
-                            return -1
-                        rm = _expand_let_mask(em, nlets, let_masks)
-                        if rm < 0:
-                            return -1
-                        out_mask |= rm
-                        bid += 1
-                        continue
-                bm = _dag_bvar_mask(
-                    dag, arg_ids[arg_idx], self.m, nlets, seen_d,
-                )
-                if bm < 0:
-                    return -1
-                out_mask |= bm
-            bid += 1
-        return out_mask
-
-    def field_mask_chain(self, fidxs, pbase, ptop, store, depth=6):
-        """Tight bitmask of this `_CtorBody`'s ``m`` lambda arguments needed to
-        evaluate the pending projection chain `fidxs[pbase .. ptop)`."""
-        if ptop <= pbase:
-            return -2
-        dag = store.dag
-        fidx = fidxs[ptop - 1]
-        if ptop - pbase == 1 or depth <= 0:
-            return self.field_mask(fidx, dag)
-        if fidx < 0 or dag is None or self.arg_ids is None:
-            return -2
-        nlets = self.nlets
-        if self.delegate_decl is None:
-            idx = self.num_params + fidx
-            if idx >= self.nargs:
-                return -2
-            nid, cur_nlets, extra = self._peel_dag_expr(
-                self.arg_ids[idx], nlets,
-                fidxs, pbase, ptop - 1, store, depth - 1,
-            )
-            if extra == 0:
-                return self.field_mask(fidx, dag)
-            return self._dag_mask_at_nlets(dag, nid, cur_nlets)
-        inner_cb = self._inner_cb()
-        ibid, ipop = inner_cb.bvar_field_chain(
-            fidxs, pbase, ptop, store, depth - 1,
-        )
-        if ibid >= 0:
-            arg_idx = inner_cb.m - 1 - ibid
-            nid, cur_nlets, extra = self._peel_dag_expr(
-                self.arg_ids[arg_idx], nlets,
-                fidxs, pbase, ptop - ipop, store, depth - 1,
-            )
-            return self._dag_mask_at_nlets(dag, nid, cur_nlets)
-        inner_mask = inner_cb.field_mask_chain(
-            fidxs, pbase, ptop, store, depth - 1,
-        )
-        if inner_mask < 0:
-            return inner_mask
-        return self._delegate_out_mask(inner_cb.m, inner_mask, nlets, dag)
-
     @dont_inline
     def get_peel_result(self, ckey, fidxs, pbase, ptop, store):
         """Return the cached `_PeelResult` for packed chain ``ckey`` on this
@@ -832,7 +432,7 @@ class _CtorBody(object):
             )
             bvar_id = self._peel_bvar_id_dag(dag, raw_field_id, cur_nlets)
             return _PeelResult(
-                cur_nlets, 1 + extra, bvar_id, idx, -2, raw_field_id,
+                cur_nlets, 1 + extra, bvar_id, idx, raw_field_id,
             )
         inner_cb = self._inner_cb()
         inner_m = inner_cb.m
@@ -845,54 +445,9 @@ class _CtorBody(object):
             )
             bvar_id = self._peel_bvar_id_dag(dag, raw_field_id, cur_nlets)
             return _PeelResult(
-                cur_nlets, ipop + extra, bvar_id, arg_idx, -2,
-                raw_field_id,
+                cur_nlets, ipop + extra, bvar_id, arg_idx, raw_field_id,
             )
-        inner_mask = inner_cb.field_mask_chain(fidxs, pbase, ptop, store, 6)
-        if inner_mask < 0:
-            return _NO_PEEL
-        if inner_m <= 62 and inner_mask == ((1 << inner_m) - 1):
-            return _NO_PEEL
-        return _PeelResult(0, 0, -1, -1, inner_mask)
-
-    def _compute_let_masks(self, dag=None):
-        """For each `let_val_ids[li]`, return the transitive bitmask of this
-        `_CtorBody`'s ``m`` lambda arguments it depends on (or ``-1``)."""
-        nlets = self.nlets
-        m = self.m
-        if m + nlets > 62 or dag is None or self.let_val_ids is None:
-            return None
-        let_masks = [0] * nlets
-        let_val_ids = self.let_val_ids
-        li = 0
-        while li < nlets:
-            lm = _dag_bvar_mask(dag, let_val_ids[li], m + li, 0, {})
-            if lm < 0:
-                let_masks[li] = -1
-            else:
-                let_masks[li] = _expand_let_mask(lm, li, let_masks)
-            li += 1
-        return let_masks
-
-    def _compute_field_mask(self, fidx, dag=None):
-        nlets = self.nlets
-        if self.delegate_decl is None:
-            idx = self.num_params + fidx
-            if idx >= self.nargs or dag is None or self.arg_ids is None:
-                return -2
-            aid = self.arg_ids[idx]
-            if nlets == 0:
-                return _dag_bvar_mask(dag, aid, self.m, 0, {})
-            uses = self.uses_lets
-            assert uses is not None
-            if uses[idx] == 0:
-                return _dag_bvar_mask(dag, aid, self.m, nlets, {})
-            return self._dag_mask_at_nlets(dag, aid, nlets)
-        inner_cb = self._inner_cb()
-        inner_mask = inner_cb.field_mask(fidx, dag)
-        if inner_mask < 0:
-            return inner_mask
-        return self._delegate_out_mask(inner_cb.m, inner_mask, nlets, dag)
+        return _NO_PEEL
 
 
 def _expand_let_deps(bm, nlets, let_deps):
@@ -1019,7 +574,6 @@ def init_ctor_body(kind, store, max_depth=6):
             cb = _CtorBody(
                 m, 0, uses_lets, target_decl,
                 let_val_ids=dag_let_val_ids, arg_ids=dag_arg_ids,
-                delegate_const_id=node_id,
             )
             cache.ctor_body = cb
             return cb

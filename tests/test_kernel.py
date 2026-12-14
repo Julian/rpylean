@@ -1450,15 +1450,15 @@ class TestJointCheckAndInferExpected(object):
             assert m._prop_mask_for(h_needs) == (_PROP_MASK_DONE | (1 << 1))
             assert use_needs_decl._prop_mask == (_PROP_MASK_DONE | (1 << 1))
 
-            # 5. `MySet` & `AliasNat` tails resolve statically with zero records!
+            # 5. `AliasNat` tail resolves statically with zero records;
+            #    `MySet` (`α → Prop`) falls back to dynamic and computes the exact mask!
             h_mkset = store.import_expr(mkset_decl.const([LEVEL_ZERO]))
             h_alias = store.import_expr(use_alias_decl.const())
             nrecs_before = store.nrecs
-            assert m._prop_mask_for(h_mkset) == _PROP_MASK_DONE
             assert m._prop_mask_for(h_alias) == (_PROP_MASK_DONE | (1 << 1))
             assert store.nrecs == nrecs_before
-            assert mkset_decl._prop_mask == _PROP_MASK_DONE
             assert use_alias_decl._prop_mask == (_PROP_MASK_DONE | (1 << 1))
+            assert m._prop_mask_for(h_mkset) == _PROP_MASK_DONE
 
     def test_try_proj_nested_ctor_fusion_and_cache(self):
         from rpylean.environment import Environment
@@ -2003,28 +2003,29 @@ class TestJointCheckAndInferExpected(object):
             assert m.try_proj(p3, False) == h_a
             assert store.nrecs == nrecs0
 
-            # 2. Compound-field delegation computes `combine a b` without importing deadProof1!
-            pc = store.import_expr(s_decl.proj(0, mk_comp_wrap.app(A, B)))
-            assert m.try_proj(pc, False) == store.import_expr(combine.app(A, B))
-
-            # 3. Nullary delegating definition extracts `a` without importing deadProof1!
+            # 2. Nullary delegating definition extracts `a` without importing deadProof1!
             pn = store.import_expr(s_decl.proj(0, null_inst.const()))
             assert m.try_proj(pn, False) == h_a
 
-            # 4. Let-wrapped delegation: field 0 skips deadLet!
+            # 3. Let-wrapped delegation: field 0 skips deadLet!
             pl0 = store.import_expr(s_decl.proj(0, mk_let_wrap.app(A)))
             assert m.try_proj(pl0, False) == h_a
 
-            # 5. Universe-polymorphic delegation substitutes u -> v+1 properly!
+            # 4. Universe-polymorphic delegation substitutes u -> v+1 properly!
             pp = store.import_expr(ps_decl.proj(0, p_outer.const([v_l]).app(A)))
             assert m.try_proj(pp, False) == store.import_expr(v_l.succ().sort())
 
-            # Verify NONE of deadProof1/2/3 or deadLet were ever imported!
+            # Verify NONE of deadProof1/2/3 or deadLet were ever imported by direct delegation!
             dead_names = [dead1.name, dead2.name, dead3.name, dead_let.name]
             assert all(
                 not (isinstance(le, Const) and any(le.name.syntactic_eq(dn) for dn in dead_names))
                 for le in store.leaves
             )
+
+            # 5. Compound-field delegation falls back through `try_unfold_head` -> `mkComp`
+            #    and computes `combine a b` accurately!
+            pc = store.import_expr(s_decl.proj(0, mk_comp_wrap.app(A, B)))
+            assert m.try_proj(pc, False) == store.import_expr(combine.app(A, B))
 
             # 6. Let-wrapped delegation field 1 DOES evaluate deadLet accurately!
             pl1 = store.import_expr(s_decl.proj(1, mk_let_wrap.app(A)))
@@ -2409,13 +2410,12 @@ class TestJointCheckAndInferExpected(object):
                 G.app(A, LitNat(rbigint.fromint(9))),
             )
 
-            # 3. Single-scrutinee myMatch delegates straight through Nat.casesOn!
-            mm_head = store.import_expr(MM)
-            mmj = leaf_index(mm_head)
+            # 3. Wrapper myMatch unfolds to Nat.casesOn and reduces to F a via fused casesOn!
             h_match = store.import_expr(MM.app(M, NAT_SUCC.app(A), A, F))
-            assert m.try_unfold_head(h_match) == store.import_expr(F.app(A))
-            assert (store.leaf_head_kind[mmj] & _LF_CASES) != 0
-            assert store.leaf_delta_body[mmj] == 0
+            unfolded_match = m.try_unfold_head(h_match)
+            assert unfolded_match != 0
+            assert store.head(unfolded_match) == c_head
+            assert m.whnf(h_match) == store.import_expr(F.app(A))
 
             # 4. Stuck FVar major falls back cleanly to unfolding into Nat.rec
             fv = x.binder(type=NAT).fvar()
