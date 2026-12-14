@@ -7,8 +7,13 @@ from __future__ import absolute_import
 from rpython.rlib.rbigint import rbigint
 
 from rpylean import objects
-from rpylean._objects import _dag, _decls, _exprs
-from rpylean._parser._inductive import parse_inductive, parse_recursor
+from rpylean._objects import _dag, _exprs
+from rpylean._parser._inductive import (
+    _check_nonempty,
+    _level_names,
+    parse_inductive,
+    parse_recursor,
+)
 from rpylean._parser._refcount import _get_level
 from rpylean._rlib.rjson import Cursor, JSONError, JsonObject, JsonStr
 from rpylean.exceptions import ExportVersionError, MalformedLine
@@ -26,11 +31,6 @@ _LET_KEYS = {
 }
 _PROJ_KEYS = {"idx": None, "struct": None, "typeName": None}
 _MDATA_KEYS = {"expr": None, "data": None}
-
-
-def _check_nonempty(obj, what):
-    if len(obj.fields) == 0:
-        raise MalformedLine("empty %s" % what)
 
 
 def _check_strict_keys(obj, allowed, what):
@@ -317,14 +317,6 @@ def _binder_style_code(info):
 
 
 # ---- Declarations (axiom/def/opaque/thm/quot) ----------------------------
-
-def _level_names(builder, obj):
-    """Convert ``obj["levelParams"]`` into a fixed-size ``list[Name]``."""
-    idxs = obj.get_opt_uint_list("levelParams")
-    if idxs is None or len(idxs) == 0:
-        return _decls._EMPTY_LEVEL_NAMES
-    return _decls._freeze_level_names([builder.get_name(i) for i in idxs])
-
 
 def _parse_simple_decl(rec, builder, decl_kind):
     """Parse ``axiom``, ``quot``, ``thm``, ``opaque``, or ``def``."""

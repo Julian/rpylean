@@ -11,7 +11,7 @@ warm-checker reuse.
 from __future__ import absolute_import
 
 from rpython.rlib.listsort import make_timsort_class
-from rpython.rlib.objectmodel import always_inline
+from rpython.rlib.objectmodel import always_inline, try_inline
 from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean._objects._dag import (
@@ -237,7 +237,7 @@ def _push_local(nid, num_nodes, node_color, local_seen, work):
         work.append(nid)
 
 
-@always_inline
+@try_inline
 def _leaf_dep_group(tag, arg, dag_name_to_group, lits, nat_group, string_group):
     if tag == DAG_CONST:
         return dag_name_to_group[arg]
@@ -519,180 +519,194 @@ def order_declarations(decls, dag, num_nodes):
     if color_bytes < 16:
         color_bytes = 16
     node_color, color_mmap = _alloc_u8_mmap(color_bytes)
-
-    ordered_decls = []
-    decl_groups = []
     try:
-        group_color = [_WHITE] * n_groups
-        nodes = dag.nodes
-        let_pairs = dag.let_pairs
-        proj_pairs = dag.proj_pairs
-        lits = dag.lits
-        stack = []
-        cur_group_stack = []
-        roots = []
-        extra_names = []
-        collector = _DeclRootCollector(roots, extra_names)
-
-        # Stack frame encoding:
-        #   bit 0: 0 = ENTER, 1 = EXIT
-        #   bit 1: 0 = FlatDAG node, 1 = Group
-        #   bits 2..: nid or gid
-        for start_g in range(n_groups):
-            if group_color[start_g] != _WHITE:
-                continue
-            stack.append((start_g << 2) | 2)
-            while stack:
-                frame = stack.pop()
-                is_exit = frame & 1
-                is_group = frame & 2
-                ident = frame >> 2
-                if is_group:
-                    g = ident
-                    if is_exit:
-                        group_color[g] = _BLACK
-                        cur_group_stack.pop()
-                        if not group_is_block[g]:
-                            d = group_head[g]
-                            while d >= 0:
-                                ordered_decls.append(decls[d])
-                                decl_groups.append(NO_GROUP)
-                                d = decl_next[d]
-                        else:
-                            members = []
-                            d = group_head[g]
-                            while d >= 0:
-                                members.append(decls[d])
-                                d = decl_next[d]
-                            members = _sort_block_members(members)
-                            blk_gid = len(ordered_decls)
-                            for m in members:
-                                ordered_decls.append(m)
-                                decl_groups.append(blk_gid)
-                    else:
-                        gc = group_color[g]
-                        if gc == _BLACK:
-                            continue
-                        if gc == _GRAY:
-                            active_gid = cur_group_stack[-1] if cur_group_stack else -1
-                            if g == active_gid and group_is_block[g]:
-                                continue
-                            _raise_cycle(g, cur_group_stack, group_rep_name)
-                        group_color[g] = _GRAY
-                        cur_group_stack.append(g)
-                        stack.append((g << 2) | 3)  # EXIT group
-                        del roots[:]
-                        del extra_names[:]
-                        d = group_head[g]
-                        while d >= 0:
-                            collector.collect(decls[d])
-                            d = decl_next[d]
-                        for ename in extra_names:
-                            edi = name_to_decl.get(ename, -1)
-                            if edi >= 0:
-                                _check_or_push_group(
-                                    decl_to_group[edi], g, group_color,
-                                    group_is_block, cur_group_stack,
-                                    group_rep_name, stack,
-                                )
-                        if group_is_block[g]:
-                            # Walk block DAG roots locally without mutating
-                            # node_color so no node reaching `g` is marked
-                            # BLACK while `g` is still GRAY.
-                            _walk_dag_local(
-                                roots, g, dag, num_nodes, node_color,
-                                dag_name_to_group, nat_group, string_group,
-                                group_color, group_is_block, cur_group_stack,
-                                group_rep_name, stack,
-                            )
-                        else:
-                            for r_nid in roots:
-                                if _is_live(r_nid, num_nodes, node_color):
-                                    stack.append(r_nid << 2)  # ENTER node
-                else:
-                    nid = ident
-                    if is_exit:
-                        _set_node_color(node_color, nid, _BLACK)
-                        continue
-                    nc = _get_node_color(node_color, nid)
-                    if nc == _BLACK:
-                        continue
-                    if nc == _GRAY:
-                        _walk_dag_local(
-                            [nid], cur_group_stack[-1], dag, num_nodes,
-                            node_color, dag_name_to_group, nat_group,
-                            string_group, group_color, group_is_block,
-                            cur_group_stack, group_rep_name, stack,
-                        )
-                        continue
-                    base = nid * 3
-                    tag = _s32(nodes[base]) & DAG_TAG_MASK
-                    if tag == DAG_APP or tag == DAG_LAM or tag == DAG_FORALL:
-                        a = _s32(nodes[base + 1])
-                        b = _s32(nodes[base + 2])
-                        a_live = _is_live(a, num_nodes, node_color)
-                        b_live = _is_live(b, num_nodes, node_color)
-                        if not a_live and not b_live:
-                            _set_node_color(node_color, nid, _BLACK)
-                        else:
-                            _set_node_color(node_color, nid, _GRAY)
-                            stack.append((nid << 2) | 1)  # EXIT node
-                            if b_live:
-                                stack.append(b << 2)
-                            if a_live:
-                                stack.append(a << 2)
-                    elif tag == DAG_CONST or tag == DAG_LIT:
-                        dep_g = _leaf_dep_group(
-                            tag, _s32(nodes[base + 1]),
-                            dag_name_to_group, lits, nat_group, string_group,
-                        )
-                        if dep_g < 0 or group_color[dep_g] == _BLACK:
-                            _set_node_color(node_color, nid, _BLACK)
-                        elif group_color[dep_g] == _GRAY:
-                            _raise_cycle(dep_g, cur_group_stack, group_rep_name)
-                        else:
-                            _set_node_color(node_color, nid, _GRAY)
-                            stack.append((nid << 2) | 1)
-                            stack.append((dep_g << 2) | 2)
-                    elif tag == DAG_LET:
-                        a = _s32(nodes[base + 1])
-                        pidx = _s32(nodes[base + 2])
-                        v = _s32(let_pairs[pidx << 1])
-                        b = _s32(let_pairs[(pidx << 1) + 1])
-                        a_live = _is_live(a, num_nodes, node_color)
-                        v_live = _is_live(v, num_nodes, node_color)
-                        b_live = _is_live(b, num_nodes, node_color)
-                        if not a_live and not v_live and not b_live:
-                            _set_node_color(node_color, nid, _BLACK)
-                        else:
-                            _set_node_color(node_color, nid, _GRAY)
-                            stack.append((nid << 2) | 1)
-                            if b_live:
-                                stack.append(b << 2)
-                            if v_live:
-                                stack.append(v << 2)
-                            if a_live:
-                                stack.append(a << 2)
-                    elif tag == DAG_PROJ:
-                        sid = _s32(nodes[base + 1])
-                        pidx = _s32(nodes[base + 2])
-                        dep_g = dag_name_to_group[_s32(proj_pairs[pidx << 1])]
-                        s_live = _is_live(sid, num_nodes, node_color)
-                        g_live = dep_g >= 0 and group_color[dep_g] != _BLACK
-                        if g_live and group_color[dep_g] == _GRAY:
-                            _raise_cycle(dep_g, cur_group_stack, group_rep_name)
-                        if not s_live and not g_live:
-                            _set_node_color(node_color, nid, _BLACK)
-                        else:
-                            _set_node_color(node_color, nid, _GRAY)
-                            stack.append((nid << 2) | 1)
-                            if g_live:
-                                stack.append((dep_g << 2) | 2)
-                            if s_live:
-                                stack.append(sid << 2)
-                    else:
-                        _set_node_color(node_color, nid, _BLACK)
+        res = _topo_dfs(
+            decls, dag, num_nodes, node_color, n_groups,
+            group_head, decl_next, name_to_decl, decl_to_group,
+            group_is_block, group_rep_name, dag_name_to_group,
+            nat_group, string_group,
+        )
     finally:
         _free_u8_mmap(node_color, color_mmap)
+    return res
+
+
+def _topo_dfs(
+    decls, dag, num_nodes, node_color, n_groups,
+    group_head, decl_next, name_to_decl, decl_to_group,
+    group_is_block, group_rep_name, dag_name_to_group,
+    nat_group, string_group,
+):
+    ordered_decls = []
+    decl_groups = []
+    group_color = [_WHITE] * n_groups
+    nodes = dag.nodes
+    let_pairs = dag.let_pairs
+    proj_pairs = dag.proj_pairs
+    lits = dag.lits
+    stack = []
+    cur_group_stack = []
+    roots = []
+    extra_names = []
+    collector = _DeclRootCollector(roots, extra_names)
+
+    # Stack frame encoding:
+    #   bit 0: 0 = ENTER, 1 = EXIT
+    #   bit 1: 0 = FlatDAG node, 1 = Group
+    #   bits 2..: nid or gid
+    for start_g in range(n_groups):
+        if group_color[start_g] != _WHITE:
+            continue
+        stack.append((start_g << 2) | 2)
+        while stack:
+            frame = stack.pop()
+            is_exit = frame & 1
+            is_group = frame & 2
+            ident = frame >> 2
+            if is_group:
+                g = ident
+                if is_exit:
+                    group_color[g] = _BLACK
+                    cur_group_stack.pop()
+                    if not group_is_block[g]:
+                        d = group_head[g]
+                        while d >= 0:
+                            ordered_decls.append(decls[d])
+                            decl_groups.append(NO_GROUP)
+                            d = decl_next[d]
+                    else:
+                        members = []
+                        d = group_head[g]
+                        while d >= 0:
+                            members.append(decls[d])
+                            d = decl_next[d]
+                        members = _sort_block_members(members)
+                        blk_gid = len(ordered_decls)
+                        for m in members:
+                            ordered_decls.append(m)
+                            decl_groups.append(blk_gid)
+                else:
+                    gc = group_color[g]
+                    if gc == _BLACK:
+                        continue
+                    if gc == _GRAY:
+                        active_gid = cur_group_stack[-1] if cur_group_stack else -1
+                        if g == active_gid and group_is_block[g]:
+                            continue
+                        _raise_cycle(g, cur_group_stack, group_rep_name)
+                    group_color[g] = _GRAY
+                    cur_group_stack.append(g)
+                    stack.append((g << 2) | 3)  # EXIT group
+                    del roots[:]
+                    del extra_names[:]
+                    d = group_head[g]
+                    while d >= 0:
+                        collector.collect(decls[d])
+                        d = decl_next[d]
+                    for ename in extra_names:
+                        edi = name_to_decl.get(ename, -1)
+                        if edi >= 0:
+                            _check_or_push_group(
+                                decl_to_group[edi], g, group_color,
+                                group_is_block, cur_group_stack,
+                                group_rep_name, stack,
+                            )
+                    if group_is_block[g]:
+                        # Walk block DAG roots locally without mutating
+                        # node_color so no node reaching `g` is marked
+                        # BLACK while `g` is still GRAY.
+                        _walk_dag_local(
+                            roots, g, dag, num_nodes, node_color,
+                            dag_name_to_group, nat_group, string_group,
+                            group_color, group_is_block, cur_group_stack,
+                            group_rep_name, stack,
+                        )
+                    else:
+                        for r_nid in roots:
+                            if _is_live(r_nid, num_nodes, node_color):
+                                stack.append(r_nid << 2)  # ENTER node
+            else:
+                nid = ident
+                if is_exit:
+                    _set_node_color(node_color, nid, _BLACK)
+                    continue
+                nc = _get_node_color(node_color, nid)
+                if nc == _BLACK:
+                    continue
+                if nc == _GRAY:
+                    _walk_dag_local(
+                        [nid], cur_group_stack[-1], dag, num_nodes,
+                        node_color, dag_name_to_group, nat_group,
+                        string_group, group_color, group_is_block,
+                        cur_group_stack, group_rep_name, stack,
+                    )
+                    continue
+                base = nid * 3
+                tag = _s32(nodes[base]) & DAG_TAG_MASK
+                if tag == DAG_APP or tag == DAG_LAM or tag == DAG_FORALL:
+                    a = _s32(nodes[base + 1])
+                    b = _s32(nodes[base + 2])
+                    a_live = _is_live(a, num_nodes, node_color)
+                    b_live = _is_live(b, num_nodes, node_color)
+                    if not a_live and not b_live:
+                        _set_node_color(node_color, nid, _BLACK)
+                    else:
+                        _set_node_color(node_color, nid, _GRAY)
+                        stack.append((nid << 2) | 1)  # EXIT node
+                        if b_live:
+                            stack.append(b << 2)
+                        if a_live:
+                            stack.append(a << 2)
+                elif tag == DAG_CONST or tag == DAG_LIT:
+                    dep_g = _leaf_dep_group(
+                        tag, _s32(nodes[base + 1]),
+                        dag_name_to_group, lits, nat_group, string_group,
+                    )
+                    if dep_g < 0 or group_color[dep_g] == _BLACK:
+                        _set_node_color(node_color, nid, _BLACK)
+                    elif group_color[dep_g] == _GRAY:
+                        _raise_cycle(dep_g, cur_group_stack, group_rep_name)
+                    else:
+                        _set_node_color(node_color, nid, _GRAY)
+                        stack.append((nid << 2) | 1)
+                        stack.append((dep_g << 2) | 2)
+                elif tag == DAG_LET:
+                    a = _s32(nodes[base + 1])
+                    pidx = _s32(nodes[base + 2])
+                    v = _s32(let_pairs[pidx << 1])
+                    b = _s32(let_pairs[(pidx << 1) + 1])
+                    a_live = _is_live(a, num_nodes, node_color)
+                    v_live = _is_live(v, num_nodes, node_color)
+                    b_live = _is_live(b, num_nodes, node_color)
+                    if not a_live and not v_live and not b_live:
+                        _set_node_color(node_color, nid, _BLACK)
+                    else:
+                        _set_node_color(node_color, nid, _GRAY)
+                        stack.append((nid << 2) | 1)
+                        if b_live:
+                            stack.append(b << 2)
+                        if v_live:
+                            stack.append(v << 2)
+                        if a_live:
+                            stack.append(a << 2)
+                elif tag == DAG_PROJ:
+                    sid = _s32(nodes[base + 1])
+                    pidx = _s32(nodes[base + 2])
+                    dep_g = dag_name_to_group[_s32(proj_pairs[pidx << 1])]
+                    s_live = _is_live(sid, num_nodes, node_color)
+                    g_live = dep_g >= 0 and group_color[dep_g] != _BLACK
+                    if g_live and group_color[dep_g] == _GRAY:
+                        _raise_cycle(dep_g, cur_group_stack, group_rep_name)
+                    if not s_live and not g_live:
+                        _set_node_color(node_color, nid, _BLACK)
+                    else:
+                        _set_node_color(node_color, nid, _GRAY)
+                        stack.append((nid << 2) | 1)
+                        if g_live:
+                            stack.append((dep_g << 2) | 2)
+                        if s_live:
+                            stack.append(sid << 2)
+                else:
+                    _set_node_color(node_color, nid, _BLACK)
 
     return ordered_decls, decl_groups
