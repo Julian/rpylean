@@ -3,7 +3,7 @@ Fused casesOn, iota/recursor, K-like & structure eta-expansion, quotient
 reduction, and native Nat arithmetic mixin + factory for `KernelChecker`.
 """
 
-from rpython.rlib.objectmodel import always_inline, dont_inline
+from rpython.rlib.objectmodel import dont_inline
 from rpython.rlib.rbigint import rbigint
 
 from rpylean._env._analyses import (

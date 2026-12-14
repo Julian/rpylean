@@ -100,7 +100,6 @@ from rpylean._kernel._infer_pat import (
 )
 from rpylean._kernel._pool import (
     _SPARE,  # noqa: F401
-    _Spare,  # noqa: F401
     _init_warm_cohort,
     acquire as _pool_acquire,
     release,

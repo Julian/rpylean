@@ -424,7 +424,7 @@ class _FlatDAGExprMixin(object):
     @dont_inline
     def materialize(self, root_id, cache_result=True):
         """Iteratively materialize `FlatDAG` subgraph ``root_id`` into `Expr`
-        AST objects, preserving DAG sharing and `_SHARED_BIT`."""
+        AST objects, preserving DAG sharing via `DAG_SHARED_BIT`."""
         cache = self._mat_cache
         cached = cache.get(root_id, None)
         if cached is not None:
