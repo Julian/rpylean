@@ -75,6 +75,35 @@ STAGE_ALL = 0
 STAGE_PRE_BLOCK = 1
 STAGE_IND_ONLY = 2
 
+_BLK_OK = 0
+_BLK_MISSING = 1
+_BLK_NOT_IND = 2
+_BLK_SAFETY = 3
+_BLK_MISMATCH = 4
+_BLK_GROUP = 5
+
+
+def _validate_block_decl(decls, name, viewer, all_names, check_safety,
+                         group_from_target, raise_unknown=False):
+    """Look up inductive block declaration ``name`` in ``decls`` and verify
+    visibility, `Inductive` kind, safety, block list, and declaration group."""
+    target = get_decl(decls, name) if raise_unknown else find_decl(decls, name)
+    if target is None or not _decl_visible(viewer, target):
+        return None, _BLK_MISSING
+    kind = target.kind
+    if not isinstance(kind, Inductive):
+        return None, _BLK_NOT_IND
+    if check_safety and viewer is not None and viewer.safety != target.safety:
+        return None, _BLK_SAFETY
+    if not _names_eq(kind.all, all_names):
+        return None, _BLK_MISMATCH
+    if viewer is not None:
+        ref_group = target.group if group_from_target else viewer.group
+        other_group = viewer.group if group_from_target else target.group
+        if ref_group >= 0 and other_group != ref_group:
+            return None, _BLK_GROUP
+    return target, _BLK_OK
+
 
 _OPT_PARAM = Name.simple("optParam")
 _AUTO_PARAM = Name.simple("autoParam")
@@ -277,25 +306,28 @@ class _Block(object):
             if name in seen_all:
                 raise self.fail("%s appears more than once in its block" % name.str())
             seen_all[name] = True
-            decl = get_decl(declarations, name)
-            if not _decl_visible(self.first, decl):
-                raise self.fail("%s is not declared" % name.str())
-            if self.first.group >= 0 and decl.group != self.first.group:
+            decl, err_code = _validate_block_decl(
+                declarations, name, self.first, all, True, False,
+                raise_unknown=True,
+            )
+            if err_code != _BLK_OK:
+                if err_code == _BLK_MISSING:
+                    raise self.fail("%s is not declared" % name.str())
+                if err_code == _BLK_NOT_IND:
+                    raise self.fail("%s is not an inductive type" % name.str())
+                if err_code == _BLK_SAFETY:
+                    raise self.fail("the types of the block differ in safety")
+                if err_code == _BLK_MISMATCH:
+                    raise self.fail("the types of the block disagree on it")
                 raise self.fail("%s does not belong to its block" % name.str())
+            assert decl is not None
             kind = decl.kind
-            if not isinstance(kind, Inductive):
-                raise self.fail("%s is not an inductive type" % name.str())
-            if decl.safety != self.first.safety:
-                raise self.fail(
-                    "the types of the block differ in safety",
-                )
+            assert isinstance(kind, Inductive)
             if kind.num_params != self.num_params:
                 raise self.fail(
                     "the types of the block differ in their number of "
                     "parameters",
                 )
-            if not _names_eq(kind.all, all):
-                raise self.fail("the types of the block disagree on it")
             if not _names_eq(decl.levels, self.level_names):
                 raise self.fail(
                     "the types of the block differ in universe parameters",

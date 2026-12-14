@@ -26,6 +26,7 @@ from rpylean._kernel._ll import (
     _KIND_MASK,
     _LEAF_INFER_SEEN,
     _OPEN_RECORDS,
+    _inst_fvars_rev,
     _s32,
     _u32,
     is_leaf,
@@ -156,16 +157,7 @@ class _InferPatMixin(object):
             while (arena.kind(vcur) == KIND_LAMBDA
                    and arena.kind(tcur) == KIND_FORALL
                    and arena.field_a(vcur) == arena.field_a(tcur)):
-                orig_d = arena.field_a(vcur)
-                idx = len(fvars)
-                if idx > 0 and arena.loose_bvar_range(orig_d) > 0:
-                    if is_leaf(orig_d):
-                        bid = (_s32(arena.leaf_meta[leaf_index(orig_d)]) >> 1) - 1
-                        domain = fvars[idx - 1 - bid] if bid < idx else arena.bvar(bid - idx)
-                    else:
-                        domain = arena.instantiate_multi_rev(orig_d, fvars, idx, 0)
-                else:
-                    domain = orig_d
+                domain = _inst_fvars_rev(arena, arena.field_a(vcur), fvars, len(fvars))
                 self._ensure_sort(domain, True)
                 fvar = self._open_fvar(vcur, domain)
                 records.append(vcur)
@@ -173,10 +165,8 @@ class _InferPatMixin(object):
                 vcur = arena.field_b(vcur)
                 tcur = arena.field_b(tcur)
             n = len(fvars)
-            if arena.loose_bvar_range(vcur) > 0:
-                vcur = arena.instantiate_multi_rev(vcur, fvars, n, 0)
-            if arena.loose_bvar_range(tcur) > 0:
-                tcur = arena.instantiate_multi_rev(tcur, fvars, n, 0)
+            vcur = _inst_fvars_rev(arena, vcur, fvars, n)
+            tcur = _inst_fvars_rev(arena, tcur, fvars, n)
             r = self._cheap_beta(self.infer_expected(vcur, tcur))
             if r == tcur or (
                     self._can_reuse_defeq_expected()
@@ -499,15 +489,7 @@ def _install_infer_lambda_expected(checker_cls):
                 tcur = 0 if is_dag else exp_pat
                 tcur_id = dom_id if is_dag else 0
                 while m < k:
-                    orig_d = arena.field_a(vcur)
-                    if m > 0 and arena.loose_bvar_range(orig_d) > 0:
-                        if is_leaf(orig_d):
-                            bid = (_s32(arena.leaf_meta[leaf_index(orig_d)]) >> 1) - 1
-                            domain = fvars[m - 1 - bid] if bid < m else arena.bvar(bid - m)
-                        else:
-                            domain = arena.instantiate_multi_rev(orig_d, fvars, m, 0)
-                    else:
-                        domain = orig_d
+                    domain = _inst_fvars_rev(arena, arena.field_a(vcur), fvars, m)
                     if m > 0:
                         if is_dag:
                             if not arena.dag_inst_eq_buf(

@@ -1,5 +1,5 @@
 """
-Direct `FlatDAG` -> `ExprArena` import mixin (zero GC AST / zero COW cache).
+Direct `FlatDAG` -> `ExprArena` import and generation-cache mixin.
 """
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
@@ -26,12 +26,13 @@ from rpylean._objects._dag import (
 from rpylean._objects._names import _next_cache_gen
 from rpylean.objects import (
     Const,
+    LevelParam,
     Name,
 )
 
-from rpylean._kernel._import import _is_identity_levels
 from rpylean._kernel._ll import (
     _ANON_BINDER,
+    _LGEN_MASK,
     _alloc_u32_uninit,
     _alloc_words,
     _grow_u32_uninit,
@@ -46,6 +47,19 @@ _DAG_P_BASE_MASK = (_DAG_P_SETS - 1) << 2
 _DAG_T_SETS = 1 << 13
 _DAG_T_WORDS = _DAG_T_SETS << 2
 _DAG_T_BASE_MASK = (_DAG_T_SETS - 1) << 2
+
+
+@always_inline
+def _is_identity_levels(params, clevels, n):
+    """Whether `clevels` is the identity instantiation `[LevelParam(p) for p in params]`
+    without allocating or mutating `_LEVEL_PARAM_CACHE` on shared COW pages."""
+    i = 0
+    while i < n:
+        cl = clevels[i]
+        if not isinstance(cl, LevelParam) or cl.name is not params[i]:
+            return False
+        i += 1
+    return True
 
 
 @always_inline
@@ -79,10 +93,131 @@ def _import_dag_lvl_child(self, dag, nid, nhdr, params, clevels, lgen, save_top)
 
 
 class _ImportDagMixin(object):
-    """Direct `FlatDAG` import, level-instantiation, and fused substitution
-    methods for `ExprArena`."""
+    """Direct `FlatDAG` import, level-instantiation, generation caches, and
+    fused substitution methods for `ExprArena`."""
 
-    # ---- FlatDAG direct import (zero GC AST / zero COW cache) -------------
+    # ---- depth & level generation caches ----------------------------------
+
+    @dont_inline
+    def _depth_gen_for_depth(self, gens, depth):
+        while depth >= len(gens):
+            gens.append(0)
+        g = gens[depth]
+        if g == 0:
+            g = _next_cache_gen()
+            gens[depth] = g
+        return g
+
+    def _clear_depth_gens(self, gens, n):
+        i = 0
+        while i < n:
+            gens[i] = 0
+            i += 1
+
+    def clear_fvar_gens(self):
+        n = self._fvar_gens_len
+        if n > 0:
+            self._clear_depth_gens(self._fvar_gens, n)
+            self._fvar_gens_len = 0
+
+    def _fvar_gen_for_depth(self, depth):
+        gens = self._fvar_gens
+        if depth < len(gens):
+            g = gens[depth]
+            if g != 0:
+                return g
+        g = self._depth_gen_for_depth(gens, depth)
+        if depth + 1 > self._fvar_gens_len:
+            self._fvar_gens_len = depth + 1
+        return g
+
+    def _level_cache_gen(self, params, clevels):
+        """Return (and lazily allocate) the persistent per-epoch cache
+        generation for universe-level substitution ``params -> clevels``."""
+        n = len(params)
+        if n == 1:
+            p0 = params[0]
+            l0 = clevels[0]
+            slot = ((p0.hash() * 1000003) ^ l0.hash()) & _LGEN_MASK
+            if self._lgen1_p[slot] is p0 and self._lgen1_l[slot] is l0:
+                return self._lgen1_g[slot]
+            lgen = _next_cache_gen()
+            if lgen > 0:
+                self._lgen1_p[slot] = p0
+                self._lgen1_l[slot] = l0
+                self._lgen1_g[slot] = lgen
+                self._lgen1_dirty = True
+            return lgen
+        if n == 2:
+            p0 = params[0]
+            p1 = params[1]
+            l0 = clevels[0]
+            l1 = clevels[1]
+            hh = ((p0.hash() * 1000003) ^ p1.hash()) * 1000003
+            hh = ((hh ^ l0.hash()) * 1000003) ^ l1.hash()
+            slot = hh & _LGEN_MASK
+            if (self._lgen2_p0[slot] is p0
+                    and self._lgen2_p1[slot] is p1
+                    and self._lgen2_l0[slot] is l0
+                    and self._lgen2_l1[slot] is l1):
+                return self._lgen2_g[slot]
+            lgen = _next_cache_gen()
+            if lgen > 0:
+                self._lgen2_p0[slot] = p0
+                self._lgen2_p1[slot] = p1
+                self._lgen2_l0[slot] = l0
+                self._lgen2_l1[slot] = l1
+                self._lgen2_g[slot] = lgen
+                self._lgen2_dirty = True
+            return lgen
+        hh = n
+        i = 0
+        while i < n:
+            hh = ((hh * 1000003) ^ params[i].hash()) * 1000003 ^ clevels[i].hash()
+            i += 1
+        slot = hh & _LGEN_MASK
+        cp = self._lgenN_p[slot]
+        cl = self._lgenN_l[slot]
+        hit = False
+        if cp is not None and cl is not None and len(cp) == n:
+            hit = True
+            i = 0
+            while i < n:
+                if cp[i] is not params[i] or cl[i] is not clevels[i]:
+                    hit = False
+                    break
+                i += 1
+        if hit:
+            return self._lgenN_g[slot]
+        lgen = _next_cache_gen()
+        if lgen > 0:
+            self._lgenN_p[slot] = params
+            self._lgenN_l[slot] = clevels
+            self._lgenN_g[slot] = lgen
+            self._lgenN_dirty = True
+        return lgen
+
+    def _clear_cs_state(self):
+        n = self._cs_gens_len
+        if n > 0:
+            self._clear_depth_gens(self._cs_gens, n)
+            self._cs_gens_len = 0
+        if self._cs_params is not None:
+            self._cs_params = None
+            self._cs_clevels = None
+
+    def _cs_gen_for_depth(self, depth):
+        gens = self._cs_gens
+        if depth < len(gens):
+            g = gens[depth]
+            if g != 0:
+                return g
+        g = self._depth_gen_for_depth(gens, depth)
+        if depth + 1 > self._cs_gens_len:
+            self._cs_gens_len = depth + 1
+        return g
+
+    # ---- FlatDAG direct import --------------------------------------------
 
     @dont_inline
     def _ensure_dag_caches(self):

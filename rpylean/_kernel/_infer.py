@@ -45,6 +45,7 @@ from rpylean._kernel._ll import (
     _LEAF_INFER_SEEN,
     _LF_FVAR_OPEN,
     _OPEN_RECORDS,
+    _inst_fvars_rev,
     _s32,
     _subst_level_fast,
     _u32,
@@ -589,16 +590,7 @@ class _InferMixin(object):
         fvars = []
         e = h
         while arena.kind(e) == KIND_LAMBDA:
-            orig_d = arena.field_a(e)
-            idx = len(fvars)
-            if idx > 0 and arena.loose_bvar_range(orig_d) > 0:
-                if is_leaf(orig_d):
-                    bid = (_s32(arena.leaf_meta[leaf_index(orig_d)]) >> 1) - 1
-                    domain = fvars[idx - 1 - bid] if bid < idx else arena.bvar(bid - idx)
-                else:
-                    domain = arena.instantiate_multi_rev(orig_d, fvars, idx, 0)
-            else:
-                domain = orig_d
+            domain = _inst_fvars_rev(arena, arena.field_a(e), fvars, len(fvars))
             if check:
                 self._ensure_sort(domain, True)
             fvar = self._open_fvar(e, domain)
@@ -638,16 +630,8 @@ class _InferMixin(object):
         fvars = []
         e = h
         while arena.kind(e) == KIND_FORALL:
-            orig_d = arena.field_a(e)
             nf = len(fvars)
-            if nf > 0 and arena.loose_bvar_range(orig_d) > 0:
-                if is_leaf(orig_d):
-                    bid = (_s32(arena.leaf_meta[leaf_index(orig_d)]) >> 1) - 1
-                    domain = fvars[nf - 1 - bid] if bid < nf else arena.bvar(bid - nf)
-                else:
-                    domain = arena.instantiate_multi_rev(orig_d, fvars, nf, 0)
-            else:
-                domain = orig_d
+            domain = _inst_fvars_rev(arena, arena.field_a(e), fvars, nf)
             levels.append(self._ensure_sort(domain, check))
             nxt = arena.field_b(e)
             if arena.loose_bvar_range(nxt) == 0:
@@ -658,8 +642,7 @@ class _InferMixin(object):
                 fvars.append(self._open_fvar(e, domain))
             e = nxt
         nf = len(fvars)
-        if nf > 0 and arena.loose_bvar_range(e) > 0:
-            e = arena.instantiate_multi_rev(e, fvars, nf, 0)
+        e = _inst_fvars_rev(arena, e, fvars, nf)
         level = self._ensure_sort(e, check)
         if nf > 0:
             self._close_fvars(fvars)
@@ -727,44 +710,10 @@ class _InferMixin(object):
     def _raise_invalid_proj(self, code, h, ctx, chain,
                             extra1=0, extra2=0, other_name=None):
         arena = self.arena
-        struct_name = arena.name_of(h)
-        field_index = arena.proj_index(h)
         mat = self.export_expr(self._materialize(arena.field_a(h), ctx, chain))
-        if code == 0:
-            raise InvalidProjection.unknown_structure(
-                struct_name, field_index, mat,
-            )
-        if code == 1:
-            raise InvalidProjection.not_a_structure_type(
-                struct_name, field_index, mat,
-            )
-        if code == 2:
-            assert other_name is not None
-            raise InvalidProjection.mismatched_structure(
-                struct_name, field_index, other_name, mat,
-            )
-        if code == 3:
-            raise InvalidProjection.not_an_inductive(
-                struct_name, field_index, mat,
-            )
-        if code == 4:
-            raise InvalidProjection.not_a_structure(
-                struct_name, field_index, extra1, mat,
-            )
-        if code == 5:
-            raise InvalidProjection.indexed_structure(
-                struct_name, field_index, extra1, mat,
-            )
-        if code == 6:
-            raise InvalidProjection.param_count_mismatch(
-                struct_name, field_index, extra1, extra2, mat,
-            )
-        if code == 7:
-            raise InvalidProjection.out_of_bounds(
-                struct_name, field_index, extra1, mat,
-            )
-        raise InvalidProjection.non_prop_field(
-            struct_name, field_index, mat,
+        raise InvalidProjection.from_code(
+            code, arena.name_of(h), arena.proj_index(h), mat,
+            extra1, extra2, other_name,
         )
 
     def _infer_proj(self, h, ctx, chain, check):
@@ -785,35 +734,59 @@ class _InferMixin(object):
             if struct_decl is not None and not _decl_visible(self.decl, struct_decl):
                 struct_decl = None
             if struct_decl is None:
-                self._raise_invalid_proj(0, h, ctx, chain)
+                self._raise_invalid_proj(
+                    InvalidProjection.UNKNOWN_STRUCTURE, h, ctx, chain,
+                )
             if head_const is None:
-                self._raise_invalid_proj(1, h, ctx, chain)
+                self._raise_invalid_proj(
+                    InvalidProjection.NOT_A_STRUCTURE_TYPE, h, ctx, chain,
+                )
             if not head_const.is_named(struct_name):
-                self._raise_invalid_proj(2, h, ctx, chain, 0, 0, head_const.name)
+                self._raise_invalid_proj(
+                    InvalidProjection.MISMATCHED_STRUCTURE,
+                    h, ctx, chain, 0, 0, head_const.name,
+                )
             if check and self.decl is not None and struct_decl.safety > self.decl.safety:
                 self._raise_unsafe_reference(head_const, struct_decl)
             struct_kind = struct_decl.kind
             if not isinstance(struct_kind, Inductive):
-                self._raise_invalid_proj(3, h, ctx, chain)
+                self._raise_invalid_proj(
+                    InvalidProjection.NOT_AN_INDUCTIVE, h, ctx, chain,
+                )
             if len(struct_kind.ctor_names) != 1:
-                self._raise_invalid_proj(4, h, ctx, chain, len(struct_kind.ctor_names))
+                self._raise_invalid_proj(
+                    InvalidProjection.NOT_A_STRUCTURE,
+                    h, ctx, chain, len(struct_kind.ctor_names),
+                )
             if struct_kind.num_indices != 0:
-                self._raise_invalid_proj(5, h, ctx, chain, struct_kind.num_indices)
+                self._raise_invalid_proj(
+                    InvalidProjection.INDEXED_STRUCTURE,
+                    h, ctx, chain, struct_kind.num_indices,
+                )
             if nt != struct_kind.num_params:
-                self._raise_invalid_proj(6, h, ctx, chain, struct_kind.num_params, nt)
+                self._raise_invalid_proj(
+                    InvalidProjection.PARAM_COUNT_MISMATCH,
+                    h, ctx, chain, struct_kind.num_params, nt,
+                )
             if field_index < 0:
-                self._raise_invalid_proj(7, h, ctx, chain, 0)
+                self._raise_invalid_proj(
+                    InvalidProjection.OUT_OF_BOUNDS, h, ctx, chain, 0,
+                )
 
             ctor_decl = struct_kind._proj_ctor
             if ctor_decl is None:
                 ctor_decl = find_decl(self.declarations, struct_kind.ctor_names[0])
                 if ctor_decl is None:
-                    self._raise_invalid_proj(0, h, ctx, chain)
+                    self._raise_invalid_proj(
+                        InvalidProjection.UNKNOWN_STRUCTURE, h, ctx, chain,
+                    )
             if (not _decl_visible(self.decl, ctor_decl)
                     or (self.decl is not None and self.decl.group >= 0
                         and ctor_decl.group == self.decl.group
                         and self.stage_block is not None)):
-                self._raise_invalid_proj(0, h, ctx, chain)
+                self._raise_invalid_proj(
+                    InvalidProjection.UNKNOWN_STRUCTURE, h, ctx, chain,
+                )
             if check and self.decl is not None and ctor_decl.safety > self.decl.safety:
                 self._raise_unsafe_reference(ctor_decl.name.const(), ctor_decl)
             if struct_kind._proj_ctor is None:
@@ -899,7 +872,9 @@ class _InferMixin(object):
                         plen = 0
                     ctor_type = self.whnf(ctor_type)
                     if arena.kind(ctor_type) != KIND_FORALL:
-                        self._raise_invalid_proj(7, h, ctx, chain, 0)
+                        self._raise_invalid_proj(
+                            InvalidProjection.OUT_OF_BOUNDS, h, ctx, chain, 0,
+                        )
                 ctor_type = arena.field_b(ctor_type)
                 if arena.loose_bvar_range(ctor_type) == 0:
                     plen = 0
@@ -918,12 +893,16 @@ class _InferMixin(object):
             if arena.kind(ctor_type) != KIND_FORALL:
                 ctor_type = self.whnf(ctor_type)
                 if arena.kind(ctor_type) != KIND_FORALL:
-                    self._raise_invalid_proj(7, h, ctx, chain, i)
+                    self._raise_invalid_proj(
+                        InvalidProjection.OUT_OF_BOUNDS, h, ctx, chain, i,
+                    )
             body = arena.field_b(ctor_type)
             if arena.loose_bvar_range(body) > 0:
                 if is_prop_type:
                     if not self._is_prop(arena.field_a(ctor_type), check):
-                        self._raise_invalid_proj(8, h, ctx, chain)
+                        self._raise_invalid_proj(
+                            InvalidProjection.NON_PROP_FIELD, h, ctx, chain,
+                        )
                 if mat_struct == 0:
                     mat_struct = self._materialize(struct, ctx, chain)
                 ctor_type = arena.instantiate(
@@ -934,11 +913,15 @@ class _InferMixin(object):
         if arena.kind(ctor_type) != KIND_FORALL:
             ctor_type = self.whnf(ctor_type)
             if arena.kind(ctor_type) != KIND_FORALL:
-                self._raise_invalid_proj(7, h, ctx, chain, field_index)
+                self._raise_invalid_proj(
+                    InvalidProjection.OUT_OF_BOUNDS, h, ctx, chain, field_index,
+                )
         field_type = arena.field_a(ctor_type)
         if is_prop_type:
             if not self._is_prop(field_type, check):
-                self._raise_invalid_proj(8, h, ctx, chain)
+                self._raise_invalid_proj(
+                    InvalidProjection.NON_PROP_FIELD, h, ctx, chain,
+                )
         return field_type
 
     def _is_prop(self, h, check):

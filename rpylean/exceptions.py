@@ -412,96 +412,89 @@ class InvalidProjection(KernelError):
                     return diag
         return KernelError.diagnostic_in(self, declaration, declarations)
 
-    @staticmethod
-    def not_a_structure(struct_name, field_index, num_constructors, expr):
-        """The projection target is not a single-constructor inductive."""
-        n = num_constructors
-        return InvalidProjection(struct_name, field_index, expr, [
-            DECL_NAME.emit(struct_name.str()),
-            ERROR.emit(
-                " is not a structure (it has %d constructor%s)"
-                % (n, "s" if n != 1 else "")
-            ),
-        ])
+    UNKNOWN_STRUCTURE = 0
+    NOT_A_STRUCTURE_TYPE = 1
+    MISMATCHED_STRUCTURE = 2
+    NOT_AN_INDUCTIVE = 3
+    NOT_A_STRUCTURE = 4
+    INDEXED_STRUCTURE = 5
+    PARAM_COUNT_MISMATCH = 6
+    OUT_OF_BOUNDS = 7
+    NON_PROP_FIELD = 8
 
     @staticmethod
     def unknown_structure(struct_name, field_index, expr):
         """The projection names a structure not in the environment."""
-        return InvalidProjection(struct_name, field_index, expr, [
-            ERROR.emit("unknown structure "),
-            DECL_NAME.emit(struct_name.str()),
-        ])
+        return InvalidProjection.from_code(
+            InvalidProjection.UNKNOWN_STRUCTURE, struct_name, field_index, expr,
+        )
 
     @staticmethod
-    def mismatched_structure(struct_name, field_index, actual_name, expr):
-        """The projected value's type is a different structure."""
-        return InvalidProjection(struct_name, field_index, expr, [
-            ERROR.emit("expected a value of type "),
-            DECL_NAME.emit(struct_name.str()),
-            ERROR.emit(", got one of type "),
-            DECL_NAME.emit(actual_name.str()),
-        ])
-
-    @staticmethod
-    def not_a_structure_type(struct_name, field_index, expr):
-        """The projected value's type is not headed by a constant."""
-        return InvalidProjection(struct_name, field_index, expr, [
-            ERROR.emit("the projected value's type is not "),
-            DECL_NAME.emit(struct_name.str()),
-        ])
-
-    @staticmethod
-    def not_an_inductive(struct_name, field_index, expr):
-        """The projection names something which isn't an inductive type."""
-        return InvalidProjection(struct_name, field_index, expr, [
-            DECL_NAME.emit(struct_name.str()),
-            ERROR.emit(" is not an inductive type"),
-        ])
-
-    @staticmethod
-    def out_of_bounds(struct_name, field_index, num_fields, expr):
-        """The field index exceeds the number of fields in the structure."""
-        if num_fields == 0:
-            info = "no fields"
-        elif num_fields == 1:
-            info = "only 1 field"
+    def from_code(code, struct_name, field_index, expr,
+                  extra1=0, extra2=0, other_name=None):
+        """Build an `InvalidProjection` for kernel projection error ``code``."""
+        s = struct_name.str()
+        if code == InvalidProjection.UNKNOWN_STRUCTURE:
+            suffix = [ERROR.emit("unknown structure "), DECL_NAME.emit(s)]
+        elif code == InvalidProjection.NOT_A_STRUCTURE_TYPE:
+            suffix = [
+                ERROR.emit("the projected value's type is not "),
+                DECL_NAME.emit(s),
+            ]
+        elif code == InvalidProjection.MISMATCHED_STRUCTURE:
+            assert other_name is not None
+            suffix = [
+                ERROR.emit("expected a value of type "),
+                DECL_NAME.emit(s),
+                ERROR.emit(", got one of type "),
+                DECL_NAME.emit(other_name.str()),
+            ]
+        elif code == InvalidProjection.NOT_AN_INDUCTIVE:
+            suffix = [
+                DECL_NAME.emit(s),
+                ERROR.emit(" is not an inductive type"),
+            ]
+        elif code == InvalidProjection.NOT_A_STRUCTURE:
+            suffix = [
+                DECL_NAME.emit(s),
+                ERROR.emit(
+                    " is not a structure (it has %d constructor%s)"
+                    % (extra1, "s" if extra1 != 1 else "")
+                ),
+            ]
+        elif code == InvalidProjection.INDEXED_STRUCTURE:
+            suffix = [
+                DECL_NAME.emit(s),
+                ERROR.emit(
+                    " is not a structure (it has %d %s)"
+                    % (extra1, "index" if extra1 == 1 else "indices")
+                ),
+            ]
+        elif code == InvalidProjection.PARAM_COUNT_MISMATCH:
+            suffix = [
+                DECL_NAME.emit(s),
+                ERROR.emit(
+                    " expects %d parameter%s, got %d"
+                    % (extra1, "" if extra1 == 1 else "s", extra2)
+                ),
+            ]
+        elif code == InvalidProjection.OUT_OF_BOUNDS:
+            if extra1 == 0:
+                info = "no fields"
+            elif extra1 == 1:
+                info = "only 1 field"
+            else:
+                info = "only %d fields" % extra1
+            suffix = [ERROR.emit("%s has %s" % (s, info))]
         else:
-            info = "only %d fields" % num_fields
-        return InvalidProjection(struct_name, field_index, expr, [
-            ERROR.emit("%s has %s" % (struct_name.str(), info)),
-        ])
-
-    @staticmethod
-    def non_prop_field(struct_name, field_index, expr):
-        """The field is not propositional but the structure is Prop-valued."""
-        return InvalidProjection(struct_name, field_index, expr, [
-            ERROR.emit(
-                "cannot project a non-propositional field"
-                " from a propositional structure"
-            ),
-        ])
-
-    @staticmethod
-    def indexed_structure(struct_name, field_index, num_indices, expr):
-        """The inductive type has indices and does not support projections."""
-        return InvalidProjection(struct_name, field_index, expr, [
-            DECL_NAME.emit(struct_name.str()),
-            ERROR.emit(
-                " is not a structure (it has %d %s)"
-                % (num_indices, "index" if num_indices == 1 else "indices")
-            ),
-        ])
-
-    @staticmethod
-    def param_count_mismatch(struct_name, field_index, expected, got, expr):
-        """The projected value's type does not have the structure's parameter count."""
-        return InvalidProjection(struct_name, field_index, expr, [
-            DECL_NAME.emit(struct_name.str()),
-            ERROR.emit(
-                " expects %d parameter%s, got %d"
-                % (expected, "" if expected == 1 else "s", got)
-            ),
-        ])
+            assert code == InvalidProjection.NON_PROP_FIELD
+            suffix = [
+                ERROR.emit(
+                    "cannot project a non-propositional field"
+                    " from a propositional structure"
+                ),
+            ]
+        return InvalidProjection(struct_name, field_index, expr, suffix)
 
 
 # ---- Type-checking errors (returned/raised by declaration checking) --------

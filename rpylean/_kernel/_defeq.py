@@ -41,6 +41,7 @@ from rpylean._kernel._ll import (
     _LF_NAT_BINOP,
     _LF_NAT_SUCC,
     _LF_SHORT_BOOL,
+    _inst_fvars_rev,
     _s32,
     _u32,
     is_leaf,
@@ -969,26 +970,18 @@ class _DefEqMixin(object):
 
         lit1 = arena.litnat_leaf(h1)
         if lit1 is not None:
-            return self.def_eq(
-                arena.import_expr(lit1.one_step_constructor()), h2,
-            )
+            return self.def_eq(self._expand_litnat_one_step(lit1), h2)
         lit2 = arena.litnat_leaf(h2)
         if lit2 is not None:
-            return self.def_eq(
-                h1, arena.import_expr(lit2.one_step_constructor()),
-            )
+            return self.def_eq(h1, self._expand_litnat_one_step(lit2))
         if is_leaf(h1):
             s1 = arena.leaf(h1)
             if isinstance(s1, LitStr):
-                return self.def_eq(
-                    arena.import_expr(s1.build_str_expr()), h2,
-                )
+                return self.def_eq(self._expand_litstr(s1), h2)
         if is_leaf(h2):
             s2 = arena.leaf(h2)
             if isinstance(s2, LitStr):
-                return self.def_eq(
-                    h1, arena.import_expr(s2.build_str_expr()),
-                )
+                return self.def_eq(h1, self._expand_litstr(s2))
         return False
 
     def _def_eq_app(self, h1, h2, kind1, kind2):
@@ -1095,20 +1088,8 @@ class _DefEqMixin(object):
             same_d = (d1 == d2)
             nf = len(fvars)
             if nf > 0:
-                if arena.loose_bvar_range(d1) > 0:
-                    if is_leaf(d1):
-                        bid = (_s32(arena.leaf_meta[leaf_index(d1)]) >> 1) - 1
-                        d1 = fvars[nf - 1 - bid] if bid < nf else arena.bvar(bid - nf)
-                    else:
-                        d1 = arena.instantiate_multi_rev(d1, fvars, nf, 0)
-                if same_d:
-                    d2 = d1
-                elif arena.loose_bvar_range(d2) > 0:
-                    if is_leaf(d2):
-                        bid = (_s32(arena.leaf_meta[leaf_index(d2)]) >> 1) - 1
-                        d2 = fvars[nf - 1 - bid] if bid < nf else arena.bvar(bid - nf)
-                    else:
-                        d2 = arena.instantiate_multi_rev(d2, fvars, nf, 0)
+                d1 = _inst_fvars_rev(arena, d1, fvars, nf)
+                d2 = d1 if same_d else _inst_fvars_rev(arena, d2, fvars, nf)
             if not same_d or self.def_eq_hooked:
                 if not self.def_eq(d1, d2):
                     if nf > 0:
@@ -1135,10 +1116,8 @@ class _DefEqMixin(object):
             return True
         nf = len(fvars)
         if nf > 0:
-            if arena.loose_bvar_range(h1) > 0:
-                h1 = arena.instantiate_multi_rev(h1, fvars, nf, 0)
-            if arena.loose_bvar_range(h2) > 0:
-                h2 = arena.instantiate_multi_rev(h2, fvars, nf, 0)
+            h1 = _inst_fvars_rev(arena, h1, fvars, nf)
+            h2 = _inst_fvars_rev(arena, h2, fvars, nf)
             res = self.def_eq(h1, h2)
             self._close_fvars(fvars)
             return res

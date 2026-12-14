@@ -5,7 +5,7 @@ for `KernelChecker`.
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
-from rpylean._env._analyses import init_cases_body
+from rpylean._env._analyses import init_cases_body, simple_proj
 from rpylean._objects._dag import (
     DAG_APP,
     DAG_BVAR,
@@ -402,9 +402,44 @@ class _WhnfMixin(object):
             return self._unfold_fast_bvar(h, head, const, packed)
         return self._unfold_fast_proj(h, head, const, packed)
 
+    @always_inline
+    def _pack_proj_delta(self, m, bid, sname, fidx):
+        """Pack a `λ... => Proj(sname, fidx, BVar(bid))` wrapper into a
+        `leaf_delta_body` word, or 0 if out of range."""
+        arena = self.arena
+        name_id = arena._name_index(sname)
+        proj_packed = arena._proj_pack(name_id, fidx)
+        if name_id < (1 << 20) and proj_packed < (1 << 24):
+            return (
+                _DB_PROJ_TAG
+                | (m << 52)
+                | (bid << 44)
+                | (name_id << 24)
+                | proj_packed
+            )
+        return 0
+
+    def _pack_simple_proj_delta(self, dkind, dag):
+        """Encode a cached `simple_proj(dkind, dag)` argument-picker or
+        projection-wrapper definition into a `leaf_delta_body` word, or 0."""
+        sp = simple_proj(dkind, dag)
+        if sp < 0:
+            return 0
+        pm = (sp >> 10) & 0x3FF
+        pb = sp & 0x3FF
+        if (sp & (1 << 30)) == 0:
+            return _DB_BVAR_TAG | (pm << 32) | pb
+        if pm >= 256:
+            return 0
+        dc = dkind._cache
+        assert dc is not None
+        sname = dc.simple_proj_name
+        assert sname is not None
+        return self._pack_proj_delta(pm, pb, sname, (sp >> 20) & 0x3FF)
+
     def _encode_fast_delta_dag(self, dag, m, cur_id):
-        """Pack an argument-picker or structure-projection lambda body from
-        `FlatDAG`, or return 0 if neither matches."""
+        """Read-only pack of an argument-picker or structure-projection lambda
+        body directly from `FlatDAG` (never mutates `Definition._cache`)."""
         if m <= 0:
             return 0
         nodes = dag.nodes
@@ -419,21 +454,13 @@ class _WhnfMixin(object):
             if (_s32(nodes[inner_id * 3]) & DAG_TAG_MASK) == DAG_BVAR:
                 bid = _s32(nodes[inner_id * 3 + 1])
                 if 0 <= bid < m:
-                    arena = self.arena
                     pidx = _s32(nodes[cbase + 2])
                     ppairs = dag.proj_pairs
-                    sname = dag.get_name(_s32(ppairs[pidx << 1]))
-                    fidx = _s32(ppairs[(pidx << 1) + 1])
-                    name_id = arena._name_index(sname)
-                    proj_packed = arena._proj_pack(name_id, fidx)
-                    if name_id < (1 << 20) and proj_packed < (1 << 24):
-                        return (
-                            _DB_PROJ_TAG
-                            | (m << 52)
-                            | (bid << 44)
-                            | (name_id << 24)
-                            | proj_packed
-                        )
+                    return self._pack_proj_delta(
+                        m, bid,
+                        dag.get_name(_s32(ppairs[pidx << 1])),
+                        _s32(ppairs[(pidx << 1) + 1]),
+                    )
         return 0
 
     @dont_inline

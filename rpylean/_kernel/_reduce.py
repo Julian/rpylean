@@ -11,6 +11,7 @@ from rpylean._env._analyses import (
     simple_minor,
 )
 from rpylean._env._lookup import constructor_decls, find_decl, get_decl
+from rpylean._rlib.rutf8 import decode_codepoints
 from rpylean._scalar._vm import eval_closed_scalar
 from rpylean._objects._dag import (
     DAG_LAM,
@@ -24,11 +25,14 @@ from rpylean._objects._exprs import (
     _mk_litnat,
 )
 from rpylean.objects import (
+    LEVEL_ZERO,
     NAT_ZERO,
     Const,
     Constructor,
     Definition,
     Inductive,
+    LitNat,
+    Name,
     Recursor,
     nat_binop_value,
 )
@@ -51,8 +55,70 @@ from rpylean._kernel._ll import (
 )
 
 
+_CHAR_NAME = Name.simple("Char")
+_LIST_CONS_NAME = Name.from_str("List.cons")
+_LIST_NIL_NAME = Name.from_str("List.nil")
+_CHAR_OF_NAT_NAME = Name.from_str("Char.ofNat")
+_STRING_OF_LIST_NAME = Name.from_str("String.ofList")
+
+
+@dont_inline
+def _expand_litnat_one_step(arena, lit):
+    """Expand a `LitNat` by one constructor step (`Nat.zero` or
+    `Nat.succ (LitNat (n - 1))`) directly into ``arena`` handles."""
+    if lit.val.eq(_BIG_ZERO):
+        return arena.const0_for(NAT_ZERO.name)
+    return arena.cons_app(
+        arena.const0_for(_NAT_SUCC_NAME),
+        arena.lit_for(_mk_litnat(lit.val.sub(_BIG_ONE))),
+    )
+
+
+@dont_inline
+def _expand_litstr(arena, lit):
+    """Expand a `LitStr` to `String.ofList (List.cons (Char.ofNat c) ... List.nil)`
+    directly into ``arena`` handles without building AST `App` trees."""
+    char_h = arena.const0_for(_CHAR_NAME)
+    expr_h = arena.cons_app(
+        arena._const_leaf1(_LIST_NIL_NAME, LEVEL_ZERO), char_h,
+    )
+    codepoints = decode_codepoints(lit.val)
+    n = len(codepoints)
+    if n > 0:
+        cons_head = arena._const_leaf1(_LIST_CONS_NAME, LEVEL_ZERO)
+        char_of_nat_h = arena.const0_for(_CHAR_OF_NAT_NAME)
+        smark = arena._spine_top
+        arena.ensure_spine_room(3)
+        arena._spine_top = smark + 3
+        try:
+            i = n - 1
+            while i >= 0:
+                char_expr_h = arena.cons_app(
+                    char_of_nat_h, arena.lit_for(LitNat.int(codepoints[i])),
+                )
+                buf = arena._spine_buf
+                buf[smark] = _u32(expr_h)
+                buf[smark + 1] = _u32(char_expr_h)
+                buf[smark + 2] = _u32(char_h)
+                expr_h = arena.cons_apps_buf(cons_head, buf, smark, 3)
+                i -= 1
+        finally:
+            arena.unapp_pop(smark)
+    return arena.cons_app(arena.const0_for(_STRING_OF_LIST_NAME), expr_h)
+
+
 class _ReduceMixin(object):
     """Cases, iota/recursor, K-like/structure eta, quotient, and Nat reduction."""
+
+    @dont_inline
+    def _expand_litnat_one_step(self, lit):
+        if lit.val.eq(_BIG_ZERO):
+            return self.h_nat_zero
+        return _expand_litnat_one_step(self.arena, lit)
+
+    @dont_inline
+    def _expand_litstr(self, lit):
+        return _expand_litstr(self.arena, lit)
 
     def _apply_minor_extra(self, minor, mark, extra):
         arena = self.arena
@@ -138,7 +204,7 @@ class _ReduceMixin(object):
                         _mk_litnat(lit.val.sub(_BIG_ONE)),
                     )
                     return self._apply_minor_one(minor, pred, mark, extra)
-                major = arena.import_expr(lit.one_step_constructor())
+                major = self._expand_litnat_one_step(lit)
             elif rec.k == 0:
                 expanded = self._to_cnstr_when_structure(rec_decl, rec, major)
                 if expanded != 0:
@@ -341,7 +407,7 @@ class _ReduceMixin(object):
 
         lit = arena.litnat_leaf(major)
         if lit is not None:
-            major = arena.import_expr(lit.one_step_constructor())
+            major = self._expand_litnat_one_step(lit)
         elif rec.k == 0:
             expanded = self._to_cnstr_when_structure(decl, rec, major)
             if expanded != 0:

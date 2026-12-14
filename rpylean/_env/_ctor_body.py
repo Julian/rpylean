@@ -6,7 +6,7 @@ projection/mask/peel analysis (`init_ctor_body`, `_CtorBody`) on `FlatDAG`.
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
-from rpylean._env._lookup import DeclStore, find_decl
+from rpylean._env._lookup import find_decl
 from rpylean._rlib.rraw import s32 as _s32
 from rpylean._objects._dag import (
     DAG_APP,
@@ -570,8 +570,12 @@ class _CtorBody(object):
         arg_idx = inner_cb.m - 1 - ibid
         return self._resolve_let_bvar_dag(dag, self.arg_ids[arg_idx])
 
-    def _peel_dag_expr(self, dag, nid, cur_nlets, fidxs, pbase, rem, decls, depth=6):
-        """FlatDAG counterpart of `_peel_ast_expr`."""
+    def _peel_dag_expr(self, nid, cur_nlets, fidxs, pbase, rem, store, depth=6):
+        """Peel nested constructors, simple-proj wrappers, and `_CtorBody` apps
+        on `FlatDAG`."""
+        dag = store.dag
+        assert dag is not None
+        decls = store.declarations
         nodes = dag.nodes
         let_val_ids = self.let_val_ids
         popped_extra = 0
@@ -621,13 +625,13 @@ class _CtorBody(object):
                 c2_c = c2_kind._cache
                 cb2 = c2_c.ctor_body if c2_c is not None else None
                 if cb2 is None:
-                    cb2 = init_ctor_body(c2_kind, DeclStore(decls, dag))
+                    cb2 = init_ctor_body(c2_kind, store)
                 m2 = cb2.m
                 if m2 < 0 or n_app < m2:
                     break
                 if depth > 0 and (cb2.delegate_decl is None or n_app == m2):
                     bid2, pop2 = cb2.bvar_field_chain(
-                        fidxs, pbase, rem, decls, depth - 1, dag,
+                        fidxs, pbase, rem, store, depth - 1,
                     )
                     if bid2 >= 0:
                         nid = _dag_app_nth_from_right(dag, nid, n_app - m2 + bid2)
@@ -657,13 +661,14 @@ class _CtorBody(object):
                 return bid - cur_nlets
         return -1
 
-    def bvar_field_chain(self, fidxs, pbase, ptop, decls, depth=6, dag=None):
+    def bvar_field_chain(self, fidxs, pbase, ptop, store, depth=6):
         """When applying the projection chain `fidxs[pbase .. ptop)` (innermost
         first at `ptop - 1`) to this `_CtorBody` statically selects one of its
         lambda arguments ``BVar(bid)`` (chaining through `let_val_ids`,
         delegating `_CtorBody`s, and inline nested constructors / `_CtorBody`s),
         return ``(bid, popped)`` with ``1 <= popped <= ptop - pbase``; else
         ``(-1, 0)``."""
+        dag = store.dag
         if ptop <= pbase or dag is None or self.arg_ids is None:
             return -1, 0
         if ptop - pbase == 1:
@@ -685,14 +690,13 @@ class _CtorBody(object):
         else:
             inner_cb = self._inner_cb()
             ibid, ipop = inner_cb.bvar_field_chain(
-                fidxs, pbase, ptop, decls, depth - 1, dag,
+                fidxs, pbase, ptop, store, depth - 1,
             )
             if ibid < 0:
                 return -1, 0
             idx = inner_cb.m - 1 - ibid
         nid, cur_nlets, extra = self._peel_dag_expr(
-            dag, self.arg_ids[idx], nlets,
-            fidxs, pbase, ptop - ipop, decls, depth - 1,
+            self.arg_ids[idx], nlets, fidxs, pbase, ptop - ipop, store, depth - 1,
         )
         bid = self._peel_bvar_id_dag(dag, nid, cur_nlets)
         if bid >= 0:
@@ -755,11 +759,12 @@ class _CtorBody(object):
             bid += 1
         return out_mask
 
-    def field_mask_chain(self, fidxs, pbase, ptop, decls, depth=6, dag=None):
+    def field_mask_chain(self, fidxs, pbase, ptop, store, depth=6):
         """Tight bitmask of this `_CtorBody`'s ``m`` lambda arguments needed to
         evaluate the pending projection chain `fidxs[pbase .. ptop)`."""
         if ptop <= pbase:
             return -2
+        dag = store.dag
         fidx = fidxs[ptop - 1]
         if ptop - pbase == 1 or depth <= 0:
             return self.field_mask(fidx, dag)
@@ -771,32 +776,32 @@ class _CtorBody(object):
             if idx >= self.nargs:
                 return -2
             nid, cur_nlets, extra = self._peel_dag_expr(
-                dag, self.arg_ids[idx], nlets,
-                fidxs, pbase, ptop - 1, decls, depth - 1,
+                self.arg_ids[idx], nlets,
+                fidxs, pbase, ptop - 1, store, depth - 1,
             )
             if extra == 0:
                 return self.field_mask(fidx, dag)
             return self._dag_mask_at_nlets(dag, nid, cur_nlets)
         inner_cb = self._inner_cb()
         ibid, ipop = inner_cb.bvar_field_chain(
-            fidxs, pbase, ptop, decls, depth - 1, dag,
+            fidxs, pbase, ptop, store, depth - 1,
         )
         if ibid >= 0:
             arg_idx = inner_cb.m - 1 - ibid
             nid, cur_nlets, extra = self._peel_dag_expr(
-                dag, self.arg_ids[arg_idx], nlets,
-                fidxs, pbase, ptop - ipop, decls, depth - 1,
+                self.arg_ids[arg_idx], nlets,
+                fidxs, pbase, ptop - ipop, store, depth - 1,
             )
             return self._dag_mask_at_nlets(dag, nid, cur_nlets)
         inner_mask = inner_cb.field_mask_chain(
-            fidxs, pbase, ptop, decls, depth - 1, dag,
+            fidxs, pbase, ptop, store, depth - 1,
         )
         if inner_mask < 0:
             return inner_mask
         return self._delegate_out_mask(inner_cb.m, inner_mask, nlets, dag)
 
     @dont_inline
-    def get_peel_result(self, ckey, fidxs, pbase, ptop, decls, dag=None):
+    def get_peel_result(self, ckey, fidxs, pbase, ptop, store):
         """Return the cached `_PeelResult` for packed chain ``ckey`` on this
         `_CtorBody` (computing and caching it on first sight)."""
         pc = self.peel_cache
@@ -807,11 +812,12 @@ class _CtorBody(object):
         else:
             pc = {}
             self.peel_cache = pc
-        res = self._compute_peel_result(fidxs, pbase, ptop, decls, dag)
+        res = self._compute_peel_result(fidxs, pbase, ptop, store)
         pc[ckey] = res
         return res
 
-    def _compute_peel_result(self, fidxs, pbase, ptop, decls, dag=None):
+    def _compute_peel_result(self, fidxs, pbase, ptop, store):
+        dag = store.dag
         nlets = self.nlets
         arg_ids = self.arg_ids
         if dag is None or arg_ids is None:
@@ -822,7 +828,7 @@ class _CtorBody(object):
             if fidx < 0 or idx >= self.nargs:
                 return _NO_PEEL
             raw_field_id, cur_nlets, extra = self._peel_dag_expr(
-                dag, arg_ids[idx], nlets, fidxs, pbase, ptop - 1, decls, 6,
+                arg_ids[idx], nlets, fidxs, pbase, ptop - 1, store, 6,
             )
             bvar_id = self._peel_bvar_id_dag(dag, raw_field_id, cur_nlets)
             return _PeelResult(
@@ -830,19 +836,19 @@ class _CtorBody(object):
             )
         inner_cb = self._inner_cb()
         inner_m = inner_cb.m
-        ibid, ipop = inner_cb.bvar_field_chain(fidxs, pbase, ptop, decls, 6, dag)
+        ibid, ipop = inner_cb.bvar_field_chain(fidxs, pbase, ptop, store, 6)
         if ibid >= 0:
             arg_idx = inner_m - 1 - ibid
             raw_field_id, cur_nlets, extra = self._peel_dag_expr(
-                dag, arg_ids[arg_idx], nlets,
-                fidxs, pbase, ptop - ipop, decls, 6,
+                arg_ids[arg_idx], nlets,
+                fidxs, pbase, ptop - ipop, store, 6,
             )
             bvar_id = self._peel_bvar_id_dag(dag, raw_field_id, cur_nlets)
             return _PeelResult(
                 cur_nlets, ipop + extra, bvar_id, arg_idx, -2,
                 raw_field_id,
             )
-        inner_mask = inner_cb.field_mask_chain(fidxs, pbase, ptop, decls, 6, dag)
+        inner_mask = inner_cb.field_mask_chain(fidxs, pbase, ptop, store, 6)
         if inner_mask < 0:
             return _NO_PEEL
         if inner_m <= 62 and inner_mask == ((1 << inner_m) - 1):
@@ -901,7 +907,7 @@ def _expand_let_deps(bm, nlets, let_deps):
 
 
 def _compute_uses_lets_masks_dag(dag, let_val_ids, arg_ids):
-    """FlatDAG counterpart of `_compute_uses_lets_masks`."""
+    """Compute transitive let-binding dependency bitmasks for `arg_ids` on `FlatDAG`."""
     nlets = len(let_val_ids)
     let_deps = [0] * nlets
     li = 1

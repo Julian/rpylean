@@ -3321,3 +3321,394 @@ class TestKernelCheckerLifecycle(object):
         finally:
             reset_spare()
             env.close()
+
+
+class TestDirectArenaQuotientSpecs(object):
+    def _build_ast_specs(self, u_name, v_name):
+        u_lvl = u_name.as_level_param()
+        v_lvl = v_name.as_level_param()
+        alpha_n, r_n, a_n, b_n, beta_n, q_n = names("α", "r", "a", "b", "β", "q")
+        Eq = Name.simple("Eq")
+        Quot = Name.simple("Quot")
+        Quot_u = Quot.const([u_lvl])
+        Quot_mk_u = Quot.child("mk").const([u_lvl])
+        Eq_u = Eq.const([u_lvl])
+        Eq_v = Eq.const([v_lvl])
+
+        alpha_fv = alpha_n.implicit_binder(u_lvl.sort()).fvar()
+        r_ty = arrow(alpha_fv, alpha_fv, PROP)
+        r_fv = r_n.binder(r_ty).fvar()
+        r_imp = r_n.implicit_binder(r_ty).fvar()
+        beta_fv = beta_n.implicit_binder(v_lvl.sort()).fvar()
+        f_fv = f.binder(arrow(alpha_fv, beta_fv)).fvar()
+        a_fv = a_n.binder(alpha_fv).fvar()
+        b_fv = b_n.binder(alpha_fv).fvar()
+        q_ty = Quot_u.app(alpha_fv, r_imp)
+
+        eq_ast = forall(alpha_fv)(arrow(alpha_fv, alpha_fv, PROP))
+        refl_ast = forall(alpha_fv, a_fv)(Eq_u.app(alpha_fv, a_fv, a_fv))
+        quot_ast = forall(alpha_fv, r_fv)(u_lvl.sort())
+        mk_ast = forall(alpha_fv, r_fv, a_fv)(Quot_u.app(alpha_fv, r_fv))
+        sanity = forall(a_fv, b_fv)(
+            arrow(
+                r_imp.app(a_fv, b_fv),
+                Eq_v.app(beta_fv, f_fv.app(a_fv), f_fv.app(b_fv)),
+            ),
+        )
+        lift_ast = forall(alpha_fv, r_imp, beta_fv, f_fv)(
+            arrow(sanity, q_ty, beta_fv),
+        )
+        beta_pred = beta_n.implicit_binder(arrow(q_ty, PROP)).fvar()
+        mk_hyp = forall(a_fv)(beta_pred.app(Quot_mk_u.app(alpha_fv, r_imp, a_fv)))
+        q_fv = q_n.binder(q_ty).fvar()
+        ind_ast = forall(alpha_fv, r_imp, beta_pred)(
+            arrow(mk_hyp, forall(q_fv)(beta_pred.app(q_fv))),
+        )
+        return eq_ast, refl_ast, quot_ast, mk_ast, lift_ast, ind_ast
+
+    def test_expected_eq_and_quot_handles_match_ast_specs(self, store):
+        from rpylean._kernel._decl import (
+            _expected_eq_refl_type_h,
+            _expected_eq_type_h,
+            _expected_quot_type_h,
+        )
+        from rpylean.objects import Quotient
+
+        u_name = Name.simple("u1")
+        v_name = Name.simple("v2")
+        u_lvl = u_name.as_level_param()
+        v_lvl = v_name.as_level_param()
+        eq_ast, refl_ast, quot_ast, mk_ast, lift_ast, ind_ast = (
+            self._build_ast_specs(u_name, v_name)
+        )
+        prop_h = store.leaf_for(PROP)
+        cases = [
+            (_expected_eq_type_h(store, prop_h, u_lvl), eq_ast),
+            (_expected_eq_refl_type_h(store, u_lvl), refl_ast),
+            (_expected_quot_type_h(store, prop_h, Quotient.KIND_TYPE, u_lvl), quot_ast),
+            (_expected_quot_type_h(store, prop_h, Quotient.KIND_CTOR, u_lvl), mk_ast),
+            (
+                _expected_quot_type_h(
+                    store, prop_h, Quotient.KIND_LIFT, u_lvl, v_lvl,
+                ),
+                lift_ast,
+            ),
+            (_expected_quot_type_h(store, prop_h, Quotient.KIND_IND, u_lvl), ind_ast),
+        ]
+        for direct_h, ast_expr in cases:
+            assert syntactic_eq(store.export_expr(direct_h), ast_expr)
+            assert direct_h == store.import_expr(ast_expr)
+
+        # Also verify warm mode (`record_nodes=False`) produces matching handles
+        # and exports cleanly without error.
+        with ExprArena(capacity=16) as warm:
+            warm.record_nodes = False
+            wprop = warm.leaf_for(PROP)
+            warm_cases = [
+                (_expected_eq_type_h(warm, wprop, u_lvl), eq_ast),
+                (_expected_eq_refl_type_h(warm, u_lvl), refl_ast),
+                (_expected_quot_type_h(warm, wprop, Quotient.KIND_TYPE, u_lvl), quot_ast),
+                (_expected_quot_type_h(warm, wprop, Quotient.KIND_CTOR, u_lvl), mk_ast),
+                (
+                    _expected_quot_type_h(
+                        warm, wprop, Quotient.KIND_LIFT, u_lvl, v_lvl,
+                    ),
+                    lift_ast,
+                ),
+                (_expected_quot_type_h(warm, wprop, Quotient.KIND_IND, u_lvl), ind_ast),
+            ]
+            for direct_h, ast_expr in warm_cases:
+                assert direct_h == warm.import_expr(ast_expr)
+                exported = warm.export_expr(direct_h)
+                assert warm.import_expr(exported) == direct_h
+
+    def test_quotient_checking_valid_and_invalid_types(self):
+        from rpylean.environment import Environment
+        from rpylean.exceptions import InvalidQuotient
+        from rpylean.objects import Quotient
+
+        u_name = Name.simple("u")
+        v_name = Name.simple("v")
+        u_lvl = u_name.as_level_param()
+        eq_ast, refl_ast, quot_ast, mk_ast, lift_ast, ind_ast = (
+            self._build_ast_specs(u_name, v_name)
+        )
+        Eq = Name.simple("Eq")
+        eq_refl = Eq.child("refl").constructor(
+            levels=[u_name], type=refl_ast, num_params=2, cidx=0,
+        )
+        eq_decl = Eq.inductive(
+            levels=[u_name], type=eq_ast, constructors=[eq_refl], num_params=2,
+        )
+        Quot = Name.simple("Quot")
+        quot_d = Quot.quotient(
+            levels=[u_name], kind=Quotient.KIND_TYPE, type=quot_ast,
+        )
+        mk_d = Quot.child("mk").quotient(
+            levels=[u_name], kind=Quotient.KIND_CTOR, type=mk_ast,
+        )
+        lift_d = Quot.child("lift").quotient(
+            levels=[u_name, v_name], kind=Quotient.KIND_LIFT, type=lift_ast,
+        )
+        ind_d = Quot.child("ind").quotient(
+            levels=[u_name], kind=Quotient.KIND_IND, type=ind_ast,
+        )
+
+        env = Environment.having([eq_decl, quot_d, mk_d, lift_d, ind_d])
+        try:
+            assert list(env.type_check([quot_d, mk_d, lift_d, ind_d])) == []
+        finally:
+            env.close()
+
+        # Wrong Quot.mk type (returns α instead of Quot α r)
+        alpha_fv = Name.simple("α").implicit_binder(u_lvl.sort()).fvar()
+        r_fv = Name.simple("r").binder(arrow(alpha_fv, alpha_fv, PROP)).fvar()
+        a_fv = Name.simple("a").binder(alpha_fv).fvar()
+        bad_mk = Quot.child("mk").quotient(
+            levels=[u_name],
+            kind=Quotient.KIND_CTOR,
+            type=forall(alpha_fv, r_fv, a_fv)(alpha_fv),
+        )
+        env2 = Environment.having([eq_decl, quot_d, bad_mk])
+        try:
+            err = env2.check_decl(bad_mk)
+            assert isinstance(err, InvalidQuotient)
+        finally:
+            env2.close()
+
+        # Wrong Quot.ind type
+        bad_ind = Quot.child("ind").quotient(
+            levels=[u_name],
+            kind=Quotient.KIND_IND,
+            type=quot_ast,
+        )
+        env3 = Environment.having([eq_decl, quot_d, mk_d, bad_ind])
+        try:
+            err = env3.check_decl(bad_ind)
+            assert isinstance(err, InvalidQuotient)
+        finally:
+            env3.close()
+
+        # Wrong Eq.refl type rejected when checking Quot.lift
+        bad_refl = Eq.child("refl").constructor(
+            levels=[u_name],
+            type=forall(alpha_fv)(PROP),
+            num_params=1,
+            cidx=0,
+        )
+        bad_eq = Eq.inductive(
+            levels=[u_name], type=eq_ast, constructors=[bad_refl], num_params=1,
+        )
+        env4 = Environment.having([bad_eq, quot_d, mk_d, lift_d])
+        try:
+            err = env4.check_decl(lift_d)
+            assert isinstance(err, InvalidQuotient)
+        finally:
+            env4.close()
+
+
+class TestDirectArenaLiteralExpansion(object):
+    def test_expand_litnat_one_step_zero_small_and_bigint(self, store):
+        from rpylean._kernel._reduce import _expand_litnat_one_step
+
+        samples = [
+            LitNat.int(0),
+            LitNat.int(1),
+            LitNat.int(42),
+            LitNat.long((1 << 100) + 1),
+        ]
+        for lit in samples:
+            h = _expand_litnat_one_step(store, lit)
+            expected_ast = lit.one_step_constructor()
+            assert h == store.import_expr(expected_ast)
+            assert syntactic_eq(store.export_expr(h), expected_ast)
+
+    def test_expand_litstr_empty_ascii_utf8_and_invalid_bytes(self, store):
+        from rpylean._kernel._reduce import _expand_litstr
+
+        samples = [
+            "",
+            "A",
+            "hello",
+            "\xce\xb1\xe2\x82\xac\xf0\x9f\x98\x80",  # 2-, 3-, 4-byte UTF-8
+            "\xff",                                    # lone invalid byte
+            "a\xc0\xafb",                              # overlong 2-byte UTF-8
+            "\xe2\x82",                                # truncated 3-byte UTF-8
+            "\xed\xa0\x80",                            # UTF-16 surrogate bytes
+        ]
+        for raw in samples:
+            lit = LitStr(raw)
+            h = _expand_litstr(store, lit)
+            expected_ast = lit.build_str_expr()
+            assert h == store.import_expr(expected_ast)
+            assert syntactic_eq(store.export_expr(h), expected_ast)
+
+    def test_litnat_and_litstr_def_eq_and_proj(self):
+        from rpylean.environment import Environment
+
+        nat_decl = NAT.name.inductive(
+            type=TYPE,
+            constructors=[
+                NAT_ZERO.name.constructor(type=NAT, cidx=0),
+                NAT_SUCC.name.constructor(type=arrow(NAT, NAT), cidx=1),
+            ],
+        )
+        Char = Name.simple("Char")
+        char_of_nat = Char.child("ofNat").constructor(
+            type=arrow(NAT, Char.const()), cidx=0,
+        )
+        char_decl = Char.structure(type=TYPE, constructor=char_of_nat)
+        u_name = Name.simple("u")
+        u_lvl = u_name.as_level_param()
+        a_fv = Name.simple("α").binder(u_lvl.sort()).fvar()
+        List = Name.simple("List")
+        list_nil = List.child("nil").constructor(
+            levels=[u_name],
+            type=forall(a_fv)(List.const([u_lvl]).app(a_fv)),
+            num_params=1,
+            cidx=0,
+        )
+        list_cons = List.child("cons").constructor(
+            levels=[u_name],
+            type=forall(a_fv)(
+                arrow(
+                    a_fv,
+                    List.const([u_lvl]).app(a_fv),
+                    List.const([u_lvl]).app(a_fv),
+                ),
+            ),
+            num_params=1,
+            cidx=1,
+        )
+        list_decl = List.inductive(
+            levels=[u_name],
+            type=arrow(u_lvl.sort(), u_lvl.sort()),
+            constructors=[list_nil, list_cons],
+            num_params=1,
+        )
+        String = Name.simple("String")
+        list_char = List.const([LEVEL_ZERO]).app(Char.const())
+        str_of_list = String.child("ofList").constructor(
+            type=arrow(list_char, String.const()), cidx=0,
+        )
+        str_decl = String.structure(type=TYPE, constructor=str_of_list)
+
+        env = Environment.having([nat_decl, char_decl, list_decl, str_decl])
+        try:
+            assert env.def_eq(LitNat.int(0), NAT_ZERO)
+            assert env.def_eq(NAT_ZERO, LitNat.int(0))
+            assert env.def_eq(LitNat.int(3), NAT_SUCC.app(LitNat.int(2)))
+            assert env.def_eq(
+                NAT_SUCC.app(NAT_SUCC.app(NAT_ZERO)), LitNat.int(2),
+            )
+            assert not env.def_eq(LitNat.int(0), NAT_SUCC.app(NAT_ZERO))
+
+            for raw in ("", "hi", "\xce\xb1", "\xff"):
+                lit = LitStr(raw)
+                expanded = lit.build_str_expr()
+                assert env.def_eq(lit, expanded)
+                assert env.def_eq(expanded, lit)
+
+            # Projection `String.0` on a `LitStr` expands directly in arena.
+            expected_list = List.child("cons").const([LEVEL_ZERO]).app(
+                Char.const(),
+                char_of_nat.app(LitNat.int(0x3B1)),
+                List.child("nil").const([LEVEL_ZERO]).app(Char.const()),
+            )
+            assert syntactic_eq(
+                env.whnf(String.proj(0, LitStr("\xce\xb1"))), expected_list,
+            )
+        finally:
+            env.close()
+
+
+class TestWhnfFastDeltaCowSafety(object):
+    def test_whnf_fast_delta_does_not_mutate_def_cache_and_handles_large_fidx(self):
+        from rpylean._kernel._ll import _DB_TAG_SHIFT, leaf_index
+        from rpylean.environment import Environment
+
+        nat_decl = NAT.name.inductive(
+            type=TYPE,
+            constructors=[
+                NAT_ZERO.name.constructor(type=NAT, cidx=0),
+                NAT_SUCC.name.constructor(type=arrow(NAT, NAT), cidx=1),
+            ],
+        )
+        Pair = Name.simple("Pair")
+        pair_mk = Pair.child("mk").constructor(
+            type=arrow(NAT, NAT, Pair.const()), cidx=0,
+        )
+        pair_decl = Pair.structure(type=TYPE, constructor=pair_mk)
+
+        Outer = Name.simple("Outer")
+        outer_mk = Outer.child("mk").constructor(
+            type=arrow(Pair.const(), Outer.const()), cidx=0,
+        )
+        outer_decl = Outer.structure(type=TYPE, constructor=outer_mk)
+
+        # 1. Simple single-projection wrapper (`λ o => Outer.0 o`)
+        proj_wrap = Name.simple("proj_wrap").definition(
+            type=arrow(Outer.const(), Pair.const()),
+            value=fun(x.binder(Outer.const()))(Outer.proj(0, b0)),
+        )
+        # 2. Chained (non-wrapper) DAG_PROJ definition (`λ o => Pair.0 (Outer.0 o)`)
+        chained_proj = Name.simple("chained_proj").definition(
+            type=arrow(Outer.const(), NAT),
+            value=fun(x.binder(Outer.const()))(Pair.proj(0, Outer.proj(0, b0))),
+        )
+        # 3. Simple argument picker (`λ a b => b`)
+        pick_snd = Name.simple("pick_snd").definition(
+            type=arrow(NAT, NAT, NAT),
+            value=fun(x.binder(NAT), y.binder(NAT))(b0),
+        )
+        # 4. Large field-index projection wrapper (`fidx = 1025 >= 1024`)
+        big_proj = Name.simple("big_proj").definition(
+            type=arrow(Outer.const(), NAT),
+            value=fun(x.binder(Outer.const()))(Outer.proj(1025, b0)),
+        )
+        o_ax = Name.simple("o").axiom(type=Outer.const())
+
+        env = Environment.having([
+            nat_decl, pair_decl, outer_decl,
+            proj_wrap, chained_proj, pick_snd, big_proj, o_ax,
+        ])
+        try:
+            sample_pair = pair_mk.app(LitNat.int(7), LitNat.int(9))
+            sample_outer = outer_mk.app(sample_pair)
+
+            assert syntactic_eq(
+                env.whnf(proj_wrap.app(sample_outer)), sample_pair,
+            )
+            assert syntactic_eq(
+                env.whnf(chained_proj.app(sample_outer)), LitNat.int(7),
+            )
+            assert syntactic_eq(
+                env.whnf(pick_snd.app(LitNat.int(1), LitNat.int(2))),
+                LitNat.int(2),
+            )
+            assert syntactic_eq(
+                env.whnf(big_proj.app(o_ax.const())),
+                Outer.proj(1025, o_ax.const()),
+            )
+
+            # None of the fast-delta unfolds through `whnf` may allocate or
+            # mutate `Definition._cache` (preserving shared post-fork COW pages).
+            assert proj_wrap.kind._cache is None
+            assert chained_proj.kind._cache is None
+            assert pick_snd.kind._cache is None
+            assert big_proj.kind._cache is None
+
+            # Verify `big_proj` (`fidx=1025 >= 1024`) still gets fast `_DB_PROJ_TAG`
+            # encoding via `arena._proj_pack` overflow table.
+            with env.checker(None) as kc:
+                h_call = kc.arena.import_expr(big_proj.app(o_ax.const()))
+                h_head = kc.arena.head(h_call)
+                res_h = kc.whnf(h_call)
+                assert syntactic_eq(
+                    kc.export_expr(res_h), Outer.proj(1025, o_ax.const()),
+                )
+                packed = kc.arena.leaf_delta_body[leaf_index(h_head)]
+                assert (packed >> _DB_TAG_SHIFT) == 2
+                assert big_proj.kind._cache is None
+        finally:
+            env.close()

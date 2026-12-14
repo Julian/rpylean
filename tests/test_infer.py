@@ -454,3 +454,75 @@ class TestProj(object):
         env = Environment.having([nat_decl, P_decl, Wrap_decl, w_nat, w_prop])
         assert Wrap_decl.proj(0, w_nat.const()).infer(env) == NAT
         assert Wrap_decl.proj(0, w_prop.const()).infer(env) == P_decl.const()
+
+    def test_invalid_projection_from_code_messages(self):
+        S = Name.simple("S")
+        Other = Name.simple("Other")
+        assert str(
+            InvalidProjection.from_code(
+                InvalidProjection.UNKNOWN_STRUCTURE, S, 0, NAT,
+            ),
+        ) == "invalid projection S.0: unknown structure S"
+        assert str(InvalidProjection.unknown_structure(S, 0, NAT)) == (
+            "invalid projection S.0: unknown structure S"
+        )
+        assert str(
+            InvalidProjection.from_code(
+                InvalidProjection.NOT_A_STRUCTURE_TYPE, S, 0, NAT,
+            ),
+        ) == "invalid projection S.0: the projected value's type is not S"
+        assert str(
+            InvalidProjection.from_code(
+                InvalidProjection.MISMATCHED_STRUCTURE, S, 0, NAT, 0, 0, Other,
+            ),
+        ) == "invalid projection S.0: expected a value of type S, got one of type Other"
+        assert str(
+            InvalidProjection.from_code(
+                InvalidProjection.NOT_AN_INDUCTIVE, S, 0, NAT,
+            ),
+        ) == "invalid projection S.0: S is not an inductive type"
+        assert str(
+            InvalidProjection.from_code(
+                InvalidProjection.NOT_A_STRUCTURE, S, 0, NAT, 2,
+            ),
+        ) == "invalid projection S.0: S is not a structure (it has 2 constructors)"
+        assert str(
+            InvalidProjection.from_code(
+                InvalidProjection.INDEXED_STRUCTURE, S, 0, NAT, 1,
+            ),
+        ) == "invalid projection S.0: S is not a structure (it has 1 index)"
+        assert str(
+            InvalidProjection.from_code(
+                InvalidProjection.INDEXED_STRUCTURE, S, 0, NAT, 2,
+            ),
+        ) == "invalid projection S.0: S is not a structure (it has 2 indices)"
+        assert str(
+            InvalidProjection.from_code(
+                InvalidProjection.PARAM_COUNT_MISMATCH, S, 0, NAT, 1, 0,
+            ),
+        ) == "invalid projection S.0: S expects 1 parameter, got 0"
+        assert str(
+            InvalidProjection.from_code(
+                InvalidProjection.PARAM_COUNT_MISMATCH, S, 0, NAT, 2, 1,
+            ),
+        ) == "invalid projection S.0: S expects 2 parameters, got 1"
+        assert str(
+            InvalidProjection.from_code(
+                InvalidProjection.OUT_OF_BOUNDS, S, 0, NAT, 0,
+            ),
+        ) == "invalid projection S.0: S has no fields"
+        assert str(
+            InvalidProjection.from_code(
+                InvalidProjection.OUT_OF_BOUNDS, S, 1, NAT, 1,
+            ),
+        ) == "invalid projection S.1: S has only 1 field"
+        assert str(
+            InvalidProjection.from_code(
+                InvalidProjection.OUT_OF_BOUNDS, S, 3, NAT, 2,
+            ),
+        ) == "invalid projection S.3: S has only 2 fields"
+        assert str(
+            InvalidProjection.from_code(
+                InvalidProjection.NON_PROP_FIELD, S, 0, NAT,
+            ),
+        ) == "invalid projection S.0: cannot project a non-propositional field from a propositional structure"

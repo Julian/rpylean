@@ -9,7 +9,6 @@ from rpylean._env._analyses import (
     _dag_has_bvar_lt,
     init_ctor_body,
     pack_proj_chain_key,
-    simple_proj,
 )
 from rpylean._objects._dag import (
     DAG_BVAR,
@@ -29,8 +28,6 @@ from rpylean._kernel._ll import (
     KIND_PROJ,
     M_WHNF,
     M_WHNF_CORE,
-    _DB_BVAR_TAG,
-    _DB_PROJ_TAG,
     _DB_TAG_SHIFT,
     _LEAF_INFER_SEEN,
     _LF_CTOR,
@@ -349,8 +346,7 @@ class _ProjMixin(object):
         ckey = pack_proj_chain_key(fidxs, pbase, ptop)
         if ckey != 0:
             peel = cb.get_peel_result(
-                ckey, fidxs, ptop - (ckey & 7), ptop, self.declarations,
-                self.env.dag,
+                ckey, fidxs, ptop - (ckey & 7), ptop, self.env.store,
             )
             raw_field_id = peel.raw_field_id
             if raw_field_id < 0:
@@ -362,11 +358,8 @@ class _ProjMixin(object):
             cur_nlets = peel.cur_nlets
             extra = popped - 1
         else:
-            dag = self.env.dag
-            assert dag is not None
             raw_field_id, cur_nlets, extra = cb._peel_dag_expr(
-                dag, raw_id, nlets, fidxs, pbase, ptop - 1,
-                self.declarations, 6,
+                raw_id, nlets, fidxs, pbase, ptop - 1, self.env.store, 6,
             )
             popped = 1 + extra
         if extra == 0 and nlets == 0:
@@ -392,7 +385,7 @@ class _ProjMixin(object):
         ptop = pb_pt & 0xFFFFFF
         m = cb.m
         fidxs = self._proj_fidxs
-        decls = self.declarations
+        store = self.env.store
         inner_decl = cb.delegate_decl
         assert inner_decl is not None
         inner_kind = inner_decl.kind
@@ -406,7 +399,7 @@ class _ProjMixin(object):
         if ckey != 0:
             pbase_eff = ptop - (ckey & 7)
             peel = cb.get_peel_result(
-                ckey, fidxs, pbase_eff, ptop, decls, self.env.dag,
+                ckey, fidxs, pbase_eff, ptop, store,
             )
             if peel.raw_field_id >= 0:
                 popped = peel.popped
@@ -424,16 +417,15 @@ class _ProjMixin(object):
         else:
             pbase_eff = pbase
             ibid, ipop = inner_cb.bvar_field_chain(
-                fidxs, pbase, ptop, decls, dag=self.env.dag,
+                fidxs, pbase, ptop, store,
             )
             if ibid >= 0:
                 arg_idx = inner_m - 1 - ibid
                 arg_ids = cb.arg_ids
-                dag = self.env.dag
-                assert dag is not None and arg_ids is not None
+                assert arg_ids is not None
                 raw_field_id, cur_nlets, extra = cb._peel_dag_expr(
-                    dag, arg_ids[arg_idx], cb.nlets, fidxs, pbase, ptop - ipop,
-                    decls, 6,
+                    arg_ids[arg_idx], cb.nlets, fidxs, pbase, ptop - ipop,
+                    store, 6,
                 )
                 popped = ipop + extra
                 self._proj_popped = popped
@@ -443,7 +435,7 @@ class _ProjMixin(object):
                     (arg_idx << 32) | (ptop << 8) | (cur_nlets & 0xFF),
                 )
             inner_mask = inner_cb.field_mask_chain(
-                fidxs, pbase, ptop, decls, 6, self.env.dag,
+                fidxs, pbase, ptop, store, 6,
             )
             if inner_mask < 0:
                 return 0
@@ -632,7 +624,7 @@ class _ProjMixin(object):
             if isinstance(e, LitStr):
                 lit = e
         if lit is not None:
-            struct = self.whnf(arena.import_expr(lit.build_str_expr()))
+            struct = self.whnf(self._expand_litstr(lit))
         if not arena.is_app(struct):
             return 0
         head = arena.head(struct)
@@ -654,35 +646,10 @@ class _ProjMixin(object):
         wk = decl.kind
         if not isinstance(wk, Definition):
             return 0
-        sp = simple_proj(wk, self.env.dag)
-        if sp < 0:
-            return 0
-        pm = (sp >> 10) & 0x3FF
-        pb = sp & 0x3FF
-        if (sp & (1 << 30)) == 0:
-            packed = _DB_BVAR_TAG | (pm << 32) | pb
+        packed = self._pack_simple_proj_delta(wk, self.env.dag)
+        if packed != 0:
             arena.leaf_delta_body[ch_j] = packed
-            return packed
-        if pm >= 256:
-            return 0
-        dc = wk._cache
-        assert dc is not None
-        sname = dc.simple_proj_name
-        assert sname is not None
-        fidx = (sp >> 20) & 0x3FF
-        name_id = arena._name_index(sname)
-        proj_packed = arena._proj_pack(name_id, fidx)
-        if name_id < (1 << 20) and proj_packed < (1 << 24):
-            packed = (
-                _DB_PROJ_TAG
-                | (pm << 52)
-                | (pb << 44)
-                | (name_id << 24)
-                | proj_packed
-            )
-            arena.leaf_delta_body[ch_j] = packed
-            return packed
-        return 0
+        return packed
 
     @dont_inline
     def _grow_proj_fidxs(self):
@@ -713,7 +680,7 @@ class _ProjMixin(object):
         arena = self.arena
         e = arena.leaf(cur)
         if isinstance(e, LitStr):
-            return self.whnf(arena.import_expr(e.build_str_expr()))
+            return self.whnf(self._expand_litstr(e))
         return 0
 
     def _try_proj_fused(self, raw, fidx0):

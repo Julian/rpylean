@@ -1,6 +1,6 @@
 """
 Low-level handle layout, unmanaged C array primitives, level helpers,
-COW caches, and open-addressed hash tables for `rpylean._kernel`.
+and open-addressed hash tables for `rpylean._kernel`.
 """
 
 from rpython.rlib.objectmodel import always_inline
@@ -254,7 +254,7 @@ _LF_HINT_OVF = 65535
 #:   1 = identity/arg-picker `λ... => BVar(b)`: `_DB_BVAR_TAG | (m << 32) | b`
 #:   2 = projection `λ... => Proj(S, idx, BVar(b))`:
 #:       `_DB_PROJ_TAG | (m << 52) | (b << 44) | (name_id << 24) | proj_packed`
-#:   3 = seen once via fused AST-subst unfold (`_DB_SEEN_TAG`); a second
+#:   3 = seen once via fused DAG-subst unfold (`_DB_SEEN_TAG`); a second
 #:       unfold promotes the stripped body into `ExprArena`.
 _DB_TAG_SHIFT = 60
 _DB_BVAR_TAG = 1 << 60
@@ -272,7 +272,7 @@ _WARM_MAX_FAILED = 1 << 17
 #: subsequent monotonic warm declarations even after `check_gen` bumps.
 _CHECKED_PERM = 0x7FFFFFFF
 #: Sentinels stored in `ExprArena.leaf_infer[j]` while a `Const` leaf stays
-#: on the AST-direct `_infer_app` path. Constants used <= 2 times per warm
+#: on the DAG-direct `_infer_app` path. Constants used <= 2 times per warm
 #: epoch never import their `decl.type` (`KIND_FORALL` wrappers and matched
 #: binder domains), while the 3rd application promotes the constant into
 #: `ExprArena` for flat `u32` checking and `_infer_app_expected_pat` reuse.
@@ -280,6 +280,18 @@ _CHECKED_PERM = 0x7FFFFFFF
 #: any valid handle `< 2^25`). `_proj_field_cache` also uses `_LEAF_INFER_SEEN`.
 _LEAF_INFER_SEEN = 0x7FFFFFF0
 _LEAF_INFER_PROMOTE = 0x7FFFFFF1
+
+
+@always_inline
+def _inst_fvars_rev(arena, h, fvars, nf):
+    """Instantiate loose BVars in ``h`` with reversed ``fvars[0:nf]``
+    (innermost at ``fvars[nf - 1]``), with an inline leaf-BVar fast path."""
+    if nf > 0 and arena.loose_bvar_range(h) > 0:
+        if is_leaf(h):
+            bid = (_s32(arena.leaf_meta[leaf_index(h)]) >> 1) - 1
+            return fvars[nf - 1 - bid] if bid < nf else arena.bvar(bid - nf)
+        return arena.instantiate_multi_rev(h, fvars, nf, 0)
+    return h
 
 
 @always_inline

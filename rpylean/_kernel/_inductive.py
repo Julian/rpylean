@@ -11,9 +11,16 @@ Entry points (`generate`, `recursors_of`, `check_inductive`,
 from rpylean._kernel._inductive_block import (  # noqa: F401
     STAGE_IND_ONLY,
     STAGE_PRE_BLOCK,
+    _BLK_GROUP,
+    _BLK_MISMATCH,
+    _BLK_MISSING,
+    _BLK_NOT_IND,
+    _BLK_OK,
+    _BLK_SAFETY,
     _Block,
+    _validate_block_decl,
 )
-from rpylean._env._lookup import _decl_visible, find_decl, get_decl
+from rpylean._env._lookup import _decl_visible, find_decl
 from rpylean._kernel._recursor_gen import (
     _decl_type,
     _names_eq,
@@ -22,7 +29,6 @@ from rpylean.exceptions import (
     InvalidConstructorResult,
     InvalidInductive,
     InvalidRecursorRule,
-    UnknownDeclaration,
 )
 from rpylean.objects import (
     Inductive,
@@ -53,6 +59,32 @@ def recursors_of(first, checker):
     return specs
 
 
+def _block_header_error(code, first_name, subject_name, is_recursor):
+    if code == _BLK_MISSING:
+        if is_recursor:
+            return "recursor refers to %s which is not declared" % first_name.str()
+        return "%s is not declared" % first_name.str()
+    if code == _BLK_NOT_IND:
+        if is_recursor:
+            return "recursor refers to %s which is not an inductive" % first_name.str()
+        return "%s is not an inductive type" % first_name.str()
+    if code == _BLK_SAFETY:
+        if is_recursor:
+            return "recursor and inductive differ in safety"
+        return "%s differs in safety from its block" % subject_name.str()
+    if code == _BLK_MISMATCH:
+        if is_recursor:
+            return "recursor and inductive disagree on their block"
+        return "%s disagrees with its block" % subject_name.str()
+    assert code == _BLK_GROUP
+    if is_recursor:
+        return (
+            "recursor %s is not in %s's inductive block"
+            % (subject_name.str(), first_name.str())
+        )
+    return "%s does not belong to %s's block" % (subject_name.str(), first_name.str())
+
+
 def check_inductive(kind, checker):
     """Type-check an `Inductive` declaration kind."""
     decls = checker.declarations
@@ -73,36 +105,15 @@ def check_inductive(kind, checker):
             decls,
             "%s is not listed in its own block" % kind.name.str(),
         )
-    first = find_decl(decls, kind.all[0])
-    if first is None or not _decl_visible(checker.decl, first):
+    first, err_code = _validate_block_decl(
+        decls, kind.all[0], checker.decl, kind.all, True, True,
+    )
+    if err_code != _BLK_OK:
         return InvalidInductive(
             decls,
-            "%s is not declared" % kind.all[0].str(),
+            _block_header_error(err_code, kind.all[0], kind.name, False),
         )
-    first_kind = first.kind
-    if not isinstance(first_kind, Inductive):
-        return InvalidInductive(
-            decls,
-            "%s is not an inductive type" % kind.all[0].str(),
-        )
-    if not _names_eq(first_kind.all, kind.all):
-        return InvalidInductive(
-            decls,
-            "%s disagrees with its block" % kind.name.str(),
-        )
-    if checker.decl is not None and checker.decl.safety != first.safety:
-        return InvalidInductive(
-            decls,
-            "%s differs in safety from its block" % kind.name.str(),
-        )
-    if (checker.decl is not None
-            and first.group >= 0
-            and checker.decl.group != first.group):
-        return InvalidInductive(
-            decls,
-            "%s does not belong to %s's block"
-            % (kind.name.str(), kind.all[0].str()),
-        )
+    assert first is not None
     recursors_of(first, checker)
     return None
 
@@ -122,19 +133,10 @@ def check_constructor(kind, type, checker):
         )
     if not ind_kind.all:
         return InvalidInductive(decls, "inductive block is empty")
-    first = find_decl(decls, ind_kind.all[0])
-    if first is None or not _decl_visible(checker.decl, first):
-        return InvalidConstructorResult(
-            decls, type if type is not None else _decl_type(checker.decl, checker.env.dag),
-        )
-    first_kind = first.kind
-    if not isinstance(first_kind, Inductive) or not _names_eq(first_kind.all, ind_kind.all):
-        return InvalidConstructorResult(
-            decls, type if type is not None else _decl_type(checker.decl, checker.env.dag),
-        )
-    if (checker.decl is not None
-            and first.group >= 0
-            and checker.decl.group != first.group):
+    first, err_code = _validate_block_decl(
+        decls, ind_kind.all[0], checker.decl, ind_kind.all, False, True,
+    )
+    if err_code != _BLK_OK:
         return InvalidConstructorResult(
             decls, type if type is not None else _decl_type(checker.decl, checker.env.dag),
         )
@@ -159,41 +161,19 @@ def check_recursor(kind, checker):
         return InvalidRecursorRule(
             decls, "recursor targets no inductive types",
         )
-    try:
-        first = get_decl(decls, kind.all[0])
-    except UnknownDeclaration:
+    first, err_code = _validate_block_decl(
+        decls, kind.all[0], checker.decl, kind.all, True, True,
+    )
+    if err_code != _BLK_OK:
         return InvalidRecursorRule(
             decls,
-            "recursor refers to %s which is not declared"
-            % kind.all[0].str(),
+            _block_header_error(
+                err_code, kind.all[0], checker.decl.name, True,
+            ),
         )
-    if not _decl_visible(checker.decl, first):
-        return InvalidRecursorRule(
-            decls,
-            "recursor refers to %s which is not declared"
-            % kind.all[0].str(),
-        )
+    assert first is not None
     first_kind = first.kind
-    if not isinstance(first_kind, Inductive):
-        return InvalidRecursorRule(
-            decls,
-            "recursor refers to %s which is not an inductive"
-            % kind.all[0].str(),
-        )
-    if checker.decl.safety != first.safety:
-        return InvalidRecursorRule(
-            decls, "recursor and inductive differ in safety",
-        )
-    if not _names_eq(first_kind.all, kind.all):
-        return InvalidRecursorRule(
-            decls, "recursor and inductive disagree on their block",
-        )
-    if first.group >= 0 and checker.decl.group != first.group:
-        return InvalidRecursorRule(
-            decls,
-            "recursor %s is not in %s's inductive block"
-            % (checker.decl.name.str(), kind.all[0].str()),
-        )
+    assert isinstance(first_kind, Inductive)
 
     specs = recursors_of(first, checker)
     spec = None

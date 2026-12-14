@@ -9,6 +9,7 @@ from rpylean._kernel._inductive import (
     check_inductive,
     check_recursor,
 )
+from rpylean._kernel._ll import KIND_FORALL
 from rpylean._env._lookup import find_decl
 from rpylean.exceptions import (
     CheckError,
@@ -16,7 +17,6 @@ from rpylean.exceptions import (
     InvalidQuotient,
     LooseBoundVariable,
 )
-from rpylean._objects._builders import _arrow
 from rpylean._objects._exprs import (
     _QUOT_LIFT_NAME,
     _QUOT_MK_NAME,
@@ -24,12 +24,12 @@ from rpylean._objects._exprs import (
 from rpylean.objects import (
     PROP,
     SAFETY_SAFE,
+    Binder,
     Constructor,
     DeclKindVisitor,
     Inductive,
     Name,
     Quotient,
-    forall_fvars,
     name_eq,
 )
 
@@ -38,6 +38,15 @@ _QUOT_NAME = Name.simple("Quot")
 _QUOT_IND_NAME = _QUOT_NAME.child("ind")
 _EQ_NAME = Name.simple("Eq")
 
+_B_ALPHA_IMP = Binder.implicit(Name.simple("α"), PROP)
+_B_R = Binder.default(Name.simple("r"), PROP)
+_B_R_IMP = Binder.implicit(Name.simple("r"), PROP)
+_B_A = Binder.default(Name.simple("a"), PROP)
+_B_B = Binder.default(Name.simple("b"), PROP)
+_B_BETA_IMP = Binder.implicit(Name.simple("β"), PROP)
+_B_F = Binder.default(Name.simple("f"), PROP)
+_B_Q = Binder.default(Name.simple("q"), PROP)
+
 
 def _import_decl_type(arena, env, decl):
     if decl.type is not None:
@@ -45,6 +54,108 @@ def _import_decl_type(arena, env, decl):
     dag = env.dag
     assert dag is not None
     return arena.import_dag(dag, decl.type_id)
+
+
+def _expected_eq_type_h(arena, prop_h, u):
+    """Build ``∀ {α : Sort u}, α → α → Prop`` directly in ``arena``."""
+    b0 = arena.bvar(0)
+    b1 = arena.bvar(1)
+    return arena.forall(
+        _B_ALPHA_IMP, arena.sort_for(u),
+        arena.cons(KIND_FORALL, b0, arena.cons(KIND_FORALL, b1, prop_h)),
+    )
+
+
+def _expected_eq_refl_type_h(arena, u):
+    """Build ``∀ {α : Sort u} (a : α), Eq.{u} α a a`` directly in ``arena``."""
+    b0 = arena.bvar(0)
+    b1 = arena.bvar(1)
+    eq_u_h = arena._const_leaf1(_EQ_NAME, u)
+    body_h = arena.cons_app(arena.cons_app(arena.cons_app(eq_u_h, b1), b0), b0)
+    return arena.forall(
+        _B_ALPHA_IMP, arena.sort_for(u),
+        arena.forall(_B_A, b0, body_h),
+    )
+
+
+def _expected_quot_type_h(arena, prop_h, kind, u, v=None):
+    """Build the expected specification type for quotient kind ``kind``
+    directly in ``arena`` without allocating compound AST `Expr`s."""
+    b0 = arena.bvar(0)
+    b1 = arena.bvar(1)
+    sort_u_h = arena.sort_for(u)
+    r_type_h = arena.cons(KIND_FORALL, b0, arena.cons(KIND_FORALL, b1, prop_h))
+    if kind == Quotient.KIND_TYPE:
+        # ∀ {α : Sort u} (r : α → α → Prop), Sort u
+        return arena.forall(
+            _B_ALPHA_IMP, sort_u_h,
+            arena.forall(_B_R, r_type_h, sort_u_h),
+        )
+    b2 = arena.bvar(2)
+    quot_u_h = arena._const_leaf1(_QUOT_NAME, u)
+    if kind == Quotient.KIND_CTOR:
+        # ∀ {α : Sort u} (r : α → α → Prop) (a : α), Quot.{u} α r
+        body_h = arena.cons_app(arena.cons_app(quot_u_h, b2), b1)
+        return arena.forall(
+            _B_ALPHA_IMP, sort_u_h,
+            arena.forall(_B_R, r_type_h, arena.forall(_B_A, b1, body_h)),
+        )
+    b3 = arena.bvar(3)
+    if kind == Quotient.KIND_LIFT:
+        assert v is not None
+        b4 = arena.bvar(4)
+        sort_v_h = arena.sort_for(v)
+        eq_v_h = arena._const_leaf1(_EQ_NAME, v)
+        # f : α → β under {α} {r} {β}
+        f_type_h = arena.cons(KIND_FORALL, b2, b1)
+        # ∀ (a : α) (b : α), r a b → Eq.{v} β (f a) (f b)
+        r_ab_h = arena.cons_app(arena.cons_app(b4, b1), b0)
+        fa_h = arena.cons_app(b3, b2)
+        fb_h = arena.cons_app(b3, b1)
+        eq_fa_fb_h = arena.cons_app(
+            arena.cons_app(arena.cons_app(eq_v_h, b4), fa_h), fb_h,
+        )
+        sanity_h = arena.forall(
+            _B_A, b3,
+            arena.forall(_B_B, b4, arena.cons(KIND_FORALL, r_ab_h, eq_fa_fb_h)),
+        )
+        quot_ar_h = arena.cons_app(arena.cons_app(quot_u_h, b4), b3)
+        tail_h = arena.cons(
+            KIND_FORALL, sanity_h, arena.cons(KIND_FORALL, quot_ar_h, b3),
+        )
+        return arena.forall(
+            _B_ALPHA_IMP, sort_u_h,
+            arena.forall(
+                _B_R_IMP, r_type_h,
+                arena.forall(
+                    _B_BETA_IMP, sort_v_h,
+                    arena.forall(_B_F, f_type_h, tail_h),
+                ),
+            ),
+        )
+    # Quotient.KIND_IND:
+    # ∀ {α : Sort u} {r : α → α → Prop} {β : Quot.{u} α r → Prop},
+    #   (∀ (a : α), β (Quot.mk.{u} α r a)) → ∀ (q : Quot.{u} α r), β q
+    quot_mk_u_h = arena._const_leaf1(_QUOT_MK_NAME, u)
+    beta_type_h = arena.cons(
+        KIND_FORALL, arena.cons_app(arena.cons_app(quot_u_h, b1), b0), prop_h,
+    )
+    mk_app_h = arena.cons_app(
+        arena.cons_app(arena.cons_app(quot_mk_u_h, b3), b2), b0,
+    )
+    mk_hyp_h = arena.forall(_B_A, b2, arena.cons_app(b1, mk_app_h))
+    quot_ar_h = arena.cons_app(arena.cons_app(quot_u_h, b3), b2)
+    concl_h = arena.forall(_B_Q, quot_ar_h, arena.cons_app(b2, b0))
+    return arena.forall(
+        _B_ALPHA_IMP, sort_u_h,
+        arena.forall(
+            _B_R_IMP, r_type_h,
+            arena.forall(
+                _B_BETA_IMP, beta_type_h,
+                arena.cons(KIND_FORALL, mk_hyp_h, concl_h),
+            ),
+        ),
+    )
 
 
 def _check_eq_for_quot(checker):
@@ -62,11 +173,9 @@ def _check_eq_for_quot(checker):
     checker.check_reference(_EQ_NAME.const([eq_u]), eq_decl)
     if len(eq_ind.ctor_names) != 1:
         return "`Eq` must have 1 constructor"
-    alpha = Name.simple("α").implicit_binder(eq_u.sort()).fvar()
-    expected_eq_type = forall_fvars([alpha], _arrow(alpha, _arrow(alpha, PROP)))
     arena = checker.arena
     eq_type_h = _import_decl_type(arena, checker.env, eq_decl)
-    if not checker.def_eq(eq_type_h, arena.import_expr(expected_eq_type)):
+    if not checker.def_eq(eq_type_h, _expected_eq_type_h(arena, checker.h_prop, eq_u)):
         return "`Eq` does not have the expected type"
     eq_refl = find_decl(checker.declarations, eq_ind.ctor_names[0])
     if (
@@ -84,13 +193,8 @@ def _check_eq_for_quot(checker):
     if len(eq_refl.levels) != 1:
         return "`Eq` constructor must have 1 universe parameter"
     refl_u = eq_refl.levels[0].as_level_param()
-    refl_alpha = Name.simple("α").implicit_binder(refl_u.sort()).fvar()
-    a = Name.simple("a").binder(refl_alpha).fvar()
-    expected_refl_type = forall_fvars(
-        [refl_alpha, a], _EQ_NAME.const([refl_u]).app(refl_alpha, a, a),
-    )
     refl_type_h = _import_decl_type(arena, checker.env, eq_refl)
-    if not checker.def_eq(refl_type_h, arena.import_expr(expected_refl_type)):
+    if not checker.def_eq(refl_type_h, _expected_eq_refl_type_h(arena, refl_u)):
         return "`Eq` constructor does not have the expected type"
     return None
 
@@ -148,14 +252,9 @@ def _check_quotient(quot, decl, checker):
         )
 
     u = decl.levels[0].as_level_param()
-    sort_u = u.sort()
-    alpha = Name.simple("α").implicit_binder(sort_u).fvar()
-    r_type = _arrow(alpha, _arrow(alpha, PROP))
+    v = None
 
-    if kind == Quotient.KIND_TYPE:
-        r = Name.simple("r").binder(r_type).fvar()
-        expected = forall_fvars([alpha, r], sort_u)
-    else:
+    if kind != Quotient.KIND_TYPE:
         quot_decl = find_decl(checker.declarations, _QUOT_NAME)
         if quot_decl is None:
             return InvalidQuotient(
@@ -174,33 +273,15 @@ def _check_quotient(quot, decl, checker):
                 "missing quotient type declaration `Quot`",
                 _quot_err_type(decl, checker),
             )
-        quot_u = _QUOT_NAME.const([u])
-        checker.check_reference(quot_u, quot_decl)
-        if kind == Quotient.KIND_CTOR:
-            r = Name.simple("r").binder(r_type).fvar()
-            a = Name.simple("a").binder(alpha).fvar()
-            expected = forall_fvars([alpha, r, a], quot_u.app(alpha, r))
-        elif kind == Quotient.KIND_LIFT:
+        checker.check_reference(_QUOT_NAME.const([u]), quot_decl)
+        if kind == Quotient.KIND_LIFT:
             eq_err = _check_eq_for_quot(checker)
             if eq_err is not None:
                 return InvalidQuotient(
                     checker.declarations, eq_err, _quot_err_type(decl, checker),
                 )
             v = decl.levels[1].as_level_param()
-            r = Name.simple("r").implicit_binder(r_type).fvar()
-            beta = Name.simple("β").implicit_binder(v.sort()).fvar()
-            f = Name.simple("f").binder(_arrow(alpha, beta)).fvar()
-            a = Name.simple("a").binder(alpha).fvar()
-            b = Name.simple("b").binder(alpha).fvar()
-            eq_v = _EQ_NAME.const([v])
-            sanity = forall_fvars(
-                [a, b], _arrow(r.app(a, b), eq_v.app(beta, f.app(a), f.app(b))),
-            )
-            expected = forall_fvars(
-                [alpha, r, beta, f],
-                _arrow(sanity, _arrow(quot_u.app(alpha, r), beta)),
-            )
-        else:
+        elif kind != Quotient.KIND_CTOR:
             mk_decl = find_decl(checker.declarations, _QUOT_MK_NAME)
             if mk_decl is None:
                 return InvalidQuotient(
@@ -219,24 +300,12 @@ def _check_quotient(quot, decl, checker):
                     "missing quotient constructor `Quot.mk`",
                     _quot_err_type(decl, checker),
                 )
-            quot_mk_u = _QUOT_MK_NAME.const([u])
-            checker.check_reference(quot_mk_u, mk_decl)
-            r = Name.simple("r").implicit_binder(r_type).fvar()
-            quot_a_r = quot_u.app(alpha, r)
-            beta = Name.simple("β").implicit_binder(
-                _arrow(quot_a_r, PROP),
-            ).fvar()
-            a = Name.simple("a").binder(alpha).fvar()
-            mk_hyp = forall_fvars([a], beta.app(quot_mk_u.app(alpha, r, a)))
-            q = Name.simple("q").binder(quot_a_r).fvar()
-            expected = forall_fvars(
-                [alpha, r, beta],
-                _arrow(mk_hyp, forall_fvars([q], beta.app(q))),
-            )
+            checker.check_reference(_QUOT_MK_NAME.const([u]), mk_decl)
 
     arena = checker.arena
     type_h = _import_decl_type(arena, checker.env, decl)
-    if not checker.def_eq(type_h, arena.import_expr(expected)):
+    expected_h = _expected_quot_type_h(arena, checker.h_prop, kind, u, v)
+    if not checker.def_eq(type_h, expected_h):
         return InvalidQuotient(
             checker.declarations,
             "quotient type does not match Lean's specification",
