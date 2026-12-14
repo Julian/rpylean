@@ -450,12 +450,14 @@ def _make_prescan_parallel(is_dag):
                         )
                         ptarget.length = counts.length
                         ptarget._fixed = False
-                        _prescan_dag_fd_range(
-                            fd, starts[sidx], ends[sidx], ptarget, cursor,
-                        )
-                        counts.data = ptarget.data
-                        counts.length = ptarget.length
-                        counts.cap = ptarget.cap
+                        try:
+                            _prescan_dag_fd_range(
+                                fd, starts[sidx], ends[sidx], ptarget, cursor,
+                            )
+                        finally:
+                            counts.data = ptarget.data
+                            counts.length = ptarget.length
+                            counts.cap = ptarget.cap
                         rem_lens[sidx] = ptarget.rem_len
                     else:
                         _prescan_fd_range(

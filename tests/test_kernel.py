@@ -2235,7 +2235,7 @@ class TestJointCheckAndInferExpected(object):
             exported = "\n".join(env.to_export_str().splitlines()[1:]) + "\n"
             with parser.prescan_refcounts(StringIO(exported)) as rc:
                 b_dag = parser.EnvironmentBuilder()
-                b_dag.set_refcount(rc, use_dag=True)
+                b_dag.set_refcount(rc, keep_binder_names=False)
                 b_dag.consume(StringIO(exported))
             dag_env = b_dag.env
             with dag_env.checker() as dm:
@@ -2365,7 +2365,7 @@ class TestJointCheckAndInferExpected(object):
         exported = "\n".join(src_env.to_export_str().splitlines()[1:]) + "\n"
         with parser.prescan_refcounts(StringIO(exported)) as rc:
             b_dag = parser.EnvironmentBuilder()
-            b_dag.set_refcount(rc, use_dag=True)
+            b_dag.set_refcount(rc, keep_binder_names=False)
             b_dag.consume(StringIO(exported))
         env = b_dag.env
         with env.checker() as m:

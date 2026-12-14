@@ -162,7 +162,8 @@ def _make_compact_in(is_parallel):
                                 return np
                         else:
                             fn = target.flat_names
-                            if fn is not None and nidx > 0 and slen < 0x10000000:
+                            if (fn is not None and not fn._str_mmap
+                                    and nidx > 0 and slen < 0x10000000):
                                 fn.set_str(nidx, pre, line, s, slen)
                             else:
                                 target.register_name(

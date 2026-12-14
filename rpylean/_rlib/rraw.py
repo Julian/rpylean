@@ -436,18 +436,17 @@ def unpack_u32_le(buf, pos=0):
 
 
 def pack_u64_le(v):
-    """Pack an unsigned 64-bit integer into an 8-byte little-endian ``str``."""
-    lo = intmask(v & 0xFFFFFFFF)
-    hi = intmask((v >> 32) & 0xFFFFFFFF) if IS_64BIT else 0
+    """Pack a 64-bit integer word into an 8-byte little-endian ``str``."""
+    lo = intmask(v)
+    hi = intmask(r_uint(v) >> 32) if IS_64BIT else 0
     return pack_u32_le(lo) + pack_u32_le(hi)
 
 
 def unpack_u64_le(buf, pos=0):
-    """Unpack an 8-byte little-endian unsigned 64-bit integer from ``buf`` at
-    ``pos``."""
+    """Unpack an 8-byte little-endian integer word from ``buf`` at ``pos``."""
     lo = unpack_u32_le(buf, pos)
     if IS_64BIT:
-        return lo | (unpack_u32_le(buf, pos + 4) << 32)
+        return intmask(r_uint(lo) | (r_uint(unpack_u32_le(buf, pos + 4)) << 32))
     return lo
 
 

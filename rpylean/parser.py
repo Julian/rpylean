@@ -189,9 +189,9 @@ class EnvironmentBuilder(object):
         self.flat_names = None
 
     def set_refcount(
-        self, counts, use_dag=False, compact_proofs=False,
+        self, counts, compact_proofs=False,
         scratch_threshold=_dag.DAG_SCRATCH_RESET_THRESHOLD,
-        parallel_compact=False, keep_binder_names=None,
+        parallel_compact=False, keep_binder_names=True,
     ):
         """Attach pre-scanned reference counts and pre-size the `FlatDAG` / name pools.
 
@@ -200,8 +200,6 @@ class EnvironmentBuilder(object):
         and reclaims checked proof terms.
         """
         self._refcount = counts
-        if keep_binder_names is None:
-            keep_binder_names = not use_dag
         if not keep_binder_names:
             self._materialize_decls = False
         n = counts.length
@@ -364,7 +362,11 @@ class EnvironmentBuilder(object):
                     pos = ~res
                     assert pos >= 0
                     nl_next = _find_nl(buf, pos, blen)
-                    end = nl_next - 1
+                    end = (
+                        nl_next - 1
+                        if nl_next > pos and _load_u8(buf, nl_next - 1) == 10
+                        else nl_next
+                    )
                     if end > pos and _load_u8(buf, end - 1) == 13:
                         end -= 1
                     line = _slice_buf(buf, pos, end)

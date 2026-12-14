@@ -1800,7 +1800,7 @@ class TestSafety(object):
         # FlatDAG path
         rc = prescan_refcounts(StringIO(ndjson))
         b_dag = EnvironmentBuilder()
-        b_dag.set_refcount(rc, use_dag=True)
+        b_dag.set_refcount(rc, keep_binder_names=False)
         try:
             b_dag.consume(StringIO(ndjson))
             errs_dag = list(b_dag.env.type_check())
