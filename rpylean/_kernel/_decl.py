@@ -358,7 +358,7 @@ class _DeclChecker(DeclKindVisitor):
         self.error = check_inductive(kind, self.checker)
 
     def visit_constructor(self, kind):
-        self.error = check_constructor(kind, self.decl.type, self.checker)
+        self.error = check_constructor(kind, self.checker)
 
     def visit_recursor(self, kind):
         self.error = check_recursor(kind, self.checker)

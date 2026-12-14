@@ -269,6 +269,18 @@ class _LeavesMixin(object):
                 return v & _TABLE_SLOT_MASK
         return self._const_leaf0_miss(name)
 
+    def const_for(self, name, levels):
+        """Canonical leaf handle for `Const(name, levels)` without allocating
+        a throwaway `Const` when ``len(levels) <= 2``."""
+        n = len(levels)
+        if n == 0:
+            return self.const0_for(name)
+        if n == 1:
+            return self._const_leaf1(name, levels[0])
+        if n == 2:
+            return self._const_leaf2(name, levels[0], levels[1])
+        return self._leaf_for_miss(Const(name, levels))
+
     @dont_inline
     def _lit_leaf_miss(self, lit):
         h = self._leaf_for_miss(lit)

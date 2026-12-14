@@ -16,7 +16,6 @@ from rpylean._kernel._ll import (
     KIND_PROJ,
     _s32,
     is_leaf,
-    leaf_index,
 )
 from rpylean._kernel._recursor_gen import (
     _Ctor,
@@ -46,7 +45,6 @@ from rpylean.exceptions import (
     UniverseTooHigh,
 )
 from rpylean.objects import (
-    Const,
     Constructor,
     Definition,
     ForAll,
@@ -146,51 +144,6 @@ def _is_verified_type_annotation(head, arity, declarations, current, dag=None):
     )
 
 
-def _consume_type_annotations_id(arena, h, declarations, current, dag=None):
-    """``h`` without any verified `optParam`, `autoParam`, `outParam`,
-    or `semiOutParam` identity wrapper at its head."""
-    while not is_leaf(h):
-        hk = arena.kind(h)
-        if hk == KIND_APPS:
-            if arena.info(h) != 2:
-                return h
-            head = arena.field_a(h)
-            if is_leaf(head):
-                he = arena.leaves[leaf_index(head)]
-                if (isinstance(he, Const)
-                        and (he.name.syntactic_eq(_OPT_PARAM)
-                             or he.name.syntactic_eq(_AUTO_PARAM))
-                        and _is_verified_type_annotation(
-                            he, 2, declarations, current, dag,
-                        )):
-                    h = _s32(arena.app_args[arena.field_b(h) + 1])
-                    continue
-            return h
-        if hk != KIND_APP:
-            return h
-        fn = arena.field_a(h)
-        if is_leaf(fn):
-            fe = arena.leaves[leaf_index(fn)]
-            if (isinstance(fe, Const)
-                    and (fe.name.syntactic_eq(_OUT_PARAM)
-                         or fe.name.syntactic_eq(_SEMI_OUT_PARAM))
-                    and _is_verified_type_annotation(
-                        fe, 1, declarations, current, dag,
-                    )):
-                h = arena.field_b(h)
-                continue
-        return h
-    return h
-
-
-def _local_for_id(checker, domain_h, declarations, current, dag=None):
-    """A free variable `ExprId` standing for a binder of type ``domain_h``."""
-    stripped = _consume_type_annotations_id(
-        checker.arena, domain_h, declarations, current, dag,
-    )
-    return _local_id(checker, stripped)
-
-
 _OCC_KNOWN = 1
 _OCC_TRUE = 2
 _UNIFORM_SEEN = 4
@@ -236,6 +189,76 @@ class _Block(object):
     def fail(self, summary):
         return InvalidInductive(self.env.declarations, summary)
 
+    def _strip_annotations(self, h):
+        """``h`` without any verified `optParam`, `autoParam`, `outParam`,
+        or `semiOutParam` identity wrapper at its head."""
+        arena = self.checker.arena
+        declarations = self.checker.declarations
+        current = self.first
+        dag = self.env.dag
+        while not is_leaf(h):
+            hk = arena.kind(h)
+            if hk == KIND_APPS:
+                if arena.info(h) != 2:
+                    return h
+                he = arena.const_leaf(arena.field_a(h))
+                if (he is not None
+                        and (he.name.syntactic_eq(_OPT_PARAM)
+                             or he.name.syntactic_eq(_AUTO_PARAM))
+                        and _is_verified_type_annotation(
+                            he, 2, declarations, current, dag,
+                        )):
+                    h = _s32(arena.app_args[arena.field_b(h) + 1])
+                    continue
+                return h
+            if hk != KIND_APP:
+                return h
+            fe = arena.const_leaf(arena.field_a(h))
+            if (fe is not None
+                    and (fe.name.syntactic_eq(_OUT_PARAM)
+                         or fe.name.syntactic_eq(_SEMI_OUT_PARAM))
+                    and _is_verified_type_annotation(
+                        fe, 1, declarations, current, dag,
+                    )):
+                h = arena.field_b(h)
+                continue
+            return h
+        return h
+
+    def _local_for(self, domain_h):
+        """A free variable `ExprId` standing for a binder of type ``domain_h``."""
+        return _local_id(self.checker, self._strip_annotations(domain_h))
+
+    def _enter_stage(self, stage):
+        checker = self.checker
+        prev_block = checker.stage_block
+        prev_levels = checker.allowed_levels
+        prev_stage = self.stage
+        self.stage = stage
+        checker.stage_block = self
+        checker.allowed_levels = self.level_names
+        return prev_block, prev_levels, prev_stage
+
+    def _leave_stage(self, prev_block, prev_levels, prev_stage):
+        checker = self.checker
+        self.stage = prev_stage
+        checker.allowed_levels = prev_levels
+        checker.stage_block = prev_block
+
+    def _whnf_forall(self, cur, pending):
+        """Ensure ``cur`` is a `KIND_FORALL`, flushing ``pending`` and running
+        `whnf` if needed; return 0 if ``cur`` is still not a `KIND_FORALL`."""
+        checker = self.checker
+        arena = checker.arena
+        if is_leaf(cur) or arena.kind(cur) != KIND_FORALL:
+            if pending:
+                cur = _inst_multi_id(arena, cur, pending)
+                del pending[:]
+            cur = checker.whnf(cur)
+            if is_leaf(cur) or arena.kind(cur) != KIND_FORALL:
+                return 0
+        return cur
+
     # -- the block's members ------------------------------------------
 
     def is_declared_name(self, name):
@@ -253,8 +276,8 @@ class _Block(object):
         arena = self.checker.arena
         found = False
         if is_leaf(h):
-            e = arena.leaves[leaf_index(h)]
-            if isinstance(e, Const):
+            e = arena.const_leaf(h)
+            if e is not None:
                 found = self.is_declared_name(e.name)
         else:
             k = arena.kind(h)
@@ -351,12 +374,7 @@ class _Block(object):
             )
         self.num_declared = len(self.members)
 
-        prev_block = checker.stage_block
-        prev_levels = checker.allowed_levels
-        prev_stage = self.stage
-        self.stage = STAGE_PRE_BLOCK
-        checker.stage_block = self
-        checker.allowed_levels = self.level_names
+        prev_block, prev_levels, prev_stage = self._enter_stage(STAGE_PRE_BLOCK)
         try:
             for i in range(self.num_declared):
                 member_decl = self.members[i].decl
@@ -366,33 +384,28 @@ class _Block(object):
                         "the type of an inductive may not mention the "
                         "types being declared",
                     )
-                err = checker.ensure_sort_decl(member_decl)
+                err = checker.ensure_sort_decl(member_decl, decl_type_h)
                 if err is not None:
                     raise err
         finally:
-            self.stage = prev_stage
-            checker.allowed_levels = prev_levels
-            checker.stage_block = prev_block
+            self._leave_stage(prev_block, prev_levels, prev_stage)
 
         cur = self.members[0].decl_type_h
         pending = []
         for _ in range(self.num_params):
-            if is_leaf(cur) or arena.kind(cur) != KIND_FORALL:
-                if pending:
-                    cur = _inst_multi_id(arena, cur, pending)
-                    del pending[:]
-                cur = checker.whnf(cur)
-            if is_leaf(cur) or arena.kind(cur) != KIND_FORALL:
+            cur = self._whnf_forall(cur, pending)
+            if cur == 0:
                 raise self.fail("the type has fewer binders than parameters")
             btype_h = arena.field_a(cur)
             if pending:
                 btype_h = _inst_multi_id(arena, btype_h, pending)
-            param = _local_for_id(
-                checker, btype_h, declarations, self.first, self.env.dag,
-            )
+            param = self._local_for(btype_h)
             self.params.append(param)
             pending.append(param)
             cur = arena.field_b(cur)
+        self.members[0].after_params_h = (
+            _inst_multi_id(arena, cur, pending) if pending else cur
+        )
         for i in range(self.num_declared):
             self.members[i].args = self.params
 
@@ -491,7 +504,7 @@ class _Block(object):
                     self.check_uniform_occurrences(type_h, ctor_decl)
                 self.find_nested(type_h)
                 member.ctors.append(
-                    _Ctor(ctor_decl, member.levels, type_h),
+                    _Ctor(ctor_decl, ctor_decl_type_h, member.levels, type_h),
                 )
             qhead += 1
 
@@ -504,8 +517,8 @@ class _Block(object):
             return
         arena = self.checker.arena
         if is_leaf(h):
-            e = arena.leaves[leaf_index(h)]
-            if isinstance(e, Const) and self.is_declared_name(e.name):
+            e = arena.const_leaf(h)
+            if e is not None and self.is_declared_name(e.name):
                 if self.num_params > 0 or not _levels_eq(e.levels, self.levels):
                     raise InvalidConstructorResult(
                         self.env.declarations,
@@ -515,9 +528,9 @@ class _Block(object):
         k = arena.kind(h)
         if k == KIND_APP or k == KIND_APPS:
             head_h, args = _args_of_id(arena, h)
-            if is_leaf(head_h):
-                he = arena.leaves[leaf_index(head_h)]
-                if isinstance(he, Const) and self.is_declared_name(he.name):
+            he = arena.const_leaf(head_h)
+            if he is not None:
+                if self.is_declared_name(he.name):
                     ok = (
                         len(args) >= self.num_params
                         and _levels_eq(he.levels, self.levels)
@@ -535,8 +548,6 @@ class _Block(object):
                     for i in range(self.num_params, len(args)):
                         self.check_uniform_occurrences(args[i], ctor_decl)
                     return
-                if not isinstance(he, Const):
-                    self.check_uniform_occurrences(head_h, ctor_decl)
             else:
                 self.check_uniform_occurrences(head_h, ctor_decl)
             for each in args:
@@ -588,10 +599,8 @@ class _Block(object):
         checker = self.checker
         arena = checker.arena
         head_h, args = _args_of_id(arena, h)
-        if not is_leaf(head_h):
-            return False
-        head = arena.leaves[leaf_index(head_h)]
-        if not isinstance(head, Const):
+        head = arena.const_leaf(head_h)
+        if head is None:
             return False
         if self.is_declared_name(head.name):
             return False
@@ -675,10 +684,8 @@ class _Block(object):
         """
         arena = self.checker.arena
         head_h, args = _args_of_id(arena, h)
-        if not is_leaf(head_h):
-            return -1
-        head = arena.leaves[leaf_index(head_h)]
-        if not isinstance(head, Const):
+        head = arena.const_leaf(head_h)
+        if head is None:
             return -1
         for i in range(len(self.members)):
             member = self.members[i]
@@ -700,43 +707,36 @@ class _Block(object):
         arena = checker.arena
         for i in range(len(self.members)):
             member = self.members[i]
-            cur = member.decl_type_h
-            pending = []
-            for arg in member.args:
-                if is_leaf(cur) or arena.kind(cur) != KIND_FORALL:
-                    if pending:
-                        cur = _inst_multi_id(arena, cur, pending)
-                        del pending[:]
-                    cur = checker.whnf(cur)
-                if is_leaf(cur) or arena.kind(cur) != KIND_FORALL:
-                    raise self.fail(
-                        "%s has fewer binders than parameters"
-                        % member.name.str(),
-                    )
-                if 0 < i < self.num_declared:
-                    dom = (
-                        _inst_multi_id(arena, arena.field_a(cur), pending)
-                        if pending else arena.field_a(cur)
-                    )
-                    if not checker.def_eq(
-                        _consume_type_annotations_id(
-                            arena, dom, checker.declarations, self.first,
-                            self.env.dag,
-                        ),
-                        _local_type_id(arena, arg),
-                    ):
+            if member.after_params_h != 0:
+                type_h = member.after_params_h
+            else:
+                cur = member.decl_type_h
+                pending = []
+                for arg in member.args:
+                    cur = self._whnf_forall(cur, pending)
+                    if cur == 0:
                         raise self.fail(
-                            "the types of the block differ in parameter types",
+                            "%s has fewer binders than parameters"
+                            % member.name.str(),
                         )
-                pending.append(arg)
-                cur = arena.field_b(cur)
-            type_h = _inst_multi_id(arena, cur, pending) if pending else cur
+                    if 0 < i < self.num_declared:
+                        dom = (
+                            _inst_multi_id(arena, arena.field_a(cur), pending)
+                            if pending else arena.field_a(cur)
+                        )
+                        if not checker.def_eq(
+                            self._strip_annotations(dom),
+                            _local_type_id(arena, arg),
+                        ):
+                            raise self.fail(
+                                "the types of the block differ in parameter types",
+                            )
+                    pending.append(arg)
+                    cur = arena.field_b(cur)
+                type_h = _inst_multi_id(arena, cur, pending) if pending else cur
             type_h = checker.whnf(type_h)
             while not is_leaf(type_h) and arena.kind(type_h) == KIND_FORALL:
-                index = _local_for_id(
-                    checker, arena.field_a(type_h), checker.declarations,
-                    self.first, self.env.dag,
-                )
+                index = self._local_for(arena.field_a(type_h))
                 member.indices.append(index)
                 type_h = checker.whnf(
                     arena.instantiate(arena.field_b(type_h), index),
@@ -791,10 +791,7 @@ class _Block(object):
                         _inst_multi_id(arena, arena.field_a(cur), fields)
                         if fields else arena.field_a(cur)
                     )
-                    field = _local_for_id(
-                        checker, field_type_h, checker.declarations,
-                        self.first, self.env.dag,
-                    )
+                    field = self._local_for(field_type_h)
                     fields.append(field)
                     if self.has_occurrence(field_type_h):
                         recursive = True
@@ -821,14 +818,13 @@ class _Block(object):
                         % (ctor.name.str(), member.name.str()),
                     )
                 if declared:
-                    prev_block = checker.stage_block
-                    prev_levels = checker.allowed_levels
-                    prev_stage = self.stage
-                    self.stage = STAGE_IND_ONLY
-                    checker.stage_block = self
-                    checker.allowed_levels = self.level_names
+                    prev_block, prev_levels, prev_stage = self._enter_stage(
+                        STAGE_IND_ONLY,
+                    )
                     try:
-                        err = checker.ensure_sort_decl(ctor.decl)
+                        err = checker.ensure_sort_decl(
+                            ctor.decl, ctor.decl_type_h,
+                        )
                         if err is not None:
                             raise err
                         if not self.result_level.eq(LEVEL_ZERO):
@@ -849,9 +845,7 @@ class _Block(object):
                                         inductive_level=self.result_level,
                                     )
                     finally:
-                        self.stage = prev_stage
-                        checker.allowed_levels = prev_levels
-                        checker.stage_block = prev_block
+                        self._leave_stage(prev_block, prev_levels, prev_stage)
                 _, args = _args_of_id(arena, type_h)
                 ctor.result_indices = _drop(args, len(member.args))
         for i in range(self.num_declared):
@@ -886,10 +880,7 @@ class _Block(object):
                         "field #%d of %s has a non-positive occurrence of "
                         "the types being declared" % (number, ctor.name.str()),
                     )
-                x = _local_for_id(
-                    checker, dom_h, checker.declarations, self.first,
-                    self.env.dag,
-                )
+                x = self._local_for(dom_h)
                 xs.append(x)
                 type_h = checker.whnf(
                     arena.instantiate(arena.field_b(type_h), x),
@@ -901,14 +892,12 @@ class _Block(object):
                     return
                 if declared:
                     head_h, _ = _args_of_id(arena, type_h)
-                    if is_leaf(head_h):
-                        head = arena.leaves[leaf_index(head_h)]
-                        if (isinstance(head, Const)
-                                and self.is_declared_name(head.name)):
-                            raise InvalidConstructorResult(
-                                self.env.declarations,
-                                _decl_type(ctor.decl, self.env.dag),
-                            )
+                    head = arena.const_leaf(head_h)
+                    if head is not None and self.is_declared_name(head.name):
+                        raise InvalidConstructorResult(
+                            self.env.declarations,
+                            _decl_type(ctor.decl, self.env.dag),
+                        )
                     raise NonPositiveOccurrence(
                         self.env.declarations,
                         _ctor_field_type_expr(

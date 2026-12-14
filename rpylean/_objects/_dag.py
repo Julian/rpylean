@@ -218,18 +218,7 @@ class FlatDAG(object):
         self._promote_stack = None
         self._intern_next = 1
         self._intern_mode = False
-        try:
-            self.let_pairs = _alloc_u32_uninit(256 << 1)
-            self.let_cap = 256
-            self.proj_pairs = _alloc_u32_uninit(256 << 1)
-            self.proj_cap = 256
-            self.level_ids = _alloc_u32_uninit(1024)
-            self.level_ids_cap = 1024
-            self._freed = False
-        except BaseException:
-            self._freed = False
-            self.free()
-            raise
+        self._freed = False
 
     def __init__(self, initial_cap, names, levels, max_fallback_bytes=0):
         self._freed = True
@@ -565,6 +554,10 @@ class FlatDAG(object):
     @dont_inline
     def _grow_let_pairs(self):
         old_cap = self.let_cap
+        if old_cap == 0:
+            self.let_pairs = _alloc_u32_uninit(32 << 1)
+            self.let_cap = 32
+            return
         new_cap = old_cap << 1
         self.let_pairs = _grow_u32_uninit(
             self.let_pairs, old_cap << 1, new_cap << 1,
@@ -574,6 +567,10 @@ class FlatDAG(object):
     @dont_inline
     def _grow_proj_pairs(self):
         old_cap = self.proj_cap
+        if old_cap == 0:
+            self.proj_pairs = _alloc_u32_uninit(32 << 1)
+            self.proj_cap = 32
+            return
         new_cap = old_cap << 1
         self.proj_pairs = _grow_u32_uninit(
             self.proj_pairs, old_cap << 1, new_cap << 1,
@@ -583,6 +580,13 @@ class FlatDAG(object):
     @dont_inline
     def _grow_level_ids(self, needed):
         old_cap = self.level_ids_cap
+        if old_cap == 0:
+            new_cap = 64
+            while new_cap < needed:
+                new_cap <<= 1
+            self.level_ids = _alloc_u32_uninit(new_cap)
+            self.level_ids_cap = new_cap
+            return
         new_cap = old_cap
         while new_cap < needed:
             new_cap <<= 1

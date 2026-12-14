@@ -249,8 +249,18 @@ class Environment(object):
             self.dag.free()
             self.set_dag(None)
 
+    def _clear_recursor_cache(self):
+        """Free any cached `RecursorSpec` block-shared `FlatDAG` and clear
+        the inductive recursor cache."""
+        specs = self._inductive_cache_specs
+        if specs:
+            specs[0].dag.free()
+        self._inductive_cache_first = None
+        self._inductive_cache_specs = None
+
     def close(self):
         """Release unmanaged resources owned by this environment."""
+        self._clear_recursor_cache()
         self.release_dag()
 
     def _raise_already_declared(self, name):
@@ -388,7 +398,13 @@ class Environment(object):
         return None
 
     def cache_recursors(self, first, specs):
-        """Remember the generated `RecursorSpec` list for inductive block ``first``."""
+        """Remember the generated `RecursorSpec` list for inductive block ``first``,
+        freeing any previously cached block's `FlatDAG`."""
+        old = self._inductive_cache_specs
+        if old:
+            old_dag = old[0].dag
+            if not specs or specs[0].dag is not old_dag:
+                old_dag.free()
         self._inductive_cache_first = first
         self._inductive_cache_specs = specs
 
@@ -563,8 +579,7 @@ class Environment(object):
             # collect now so the next decl starts from a shrunken heap
             # instead of riding the high-water mark into swap.
             self._scalar_vm = None
-            self._inductive_cache_first = None
-            self._inductive_cache_specs = None
+            self._clear_recursor_cache()
             rgc.collect()
         if measure:
             live_memory = rgcstats.live_memory()

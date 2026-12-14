@@ -662,14 +662,13 @@ class KernelChecker(object):
             self.arena.import_expr(expr), expr, None, -1,
         )
 
-    def ensure_sort_decl(self, decl):
+    def ensure_sort_decl(self, decl, type_h=0):
         """Verify ``decl``'s type (in `FlatDAG` or AST) has a `Sort` type."""
         if decl.type is None and decl.type_id >= 0:
             dag = self.env.dag
             assert dag is not None
-            return self._ensure_sort_handle(
-                self.arena.import_dag(dag, decl.type_id), None, dag, decl.type_id,
-            )
+            h = type_h if type_h != 0 else self.arena.import_dag(dag, decl.type_id)
+            return self._ensure_sort_handle(h, None, dag, decl.type_id)
         return self.ensure_sort_expr(decl.type)
 
     def def_eq_expr(self, expr1, expr2):

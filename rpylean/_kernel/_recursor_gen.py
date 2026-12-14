@@ -8,10 +8,13 @@ from rpython.rlib.objectmodel import specialize
 from rpylean._env._lookup import find_decl
 from rpylean._kernel._ll import (
     _ANON_BINDER,
+    _inst_fvars_rev,
     _s32,
     _u32,
     leaf_index,
 )
+from rpylean._objects._dag import FlatDAG
+from rpylean.exceptions import IncorrectLevelCount
 from rpylean.objects import (
     Inductive,
     LEVEL_ZERO,
@@ -50,7 +53,7 @@ def _local_type_id(arena, fv):
 def _inst_multi_id(arena, h, vals):
     """Simultaneously instantiate outer bound variables `BVar(n-1)..BVar(0)`
     with `vals[0..n-1]` (outermost first) in `ExprArena`."""
-    return arena.instantiate_multi_rev(h, vals, len(vals), 0)
+    return _inst_fvars_rev(arena, h, vals, len(vals))
 
 
 def _mk_binders_id(arena, fvars, body_h, is_forall):
@@ -74,9 +77,23 @@ def _mk_binders_id(arena, fvars, body_h, is_forall):
 
 
 def _mk_app_id(arena, fn_h, args):
-    for each in args:
-        fn_h = arena.cons_app(fn_h, each)
-    return fn_h
+    n = len(args)
+    if n == 0:
+        return fn_h
+    if n == 1:
+        return arena.cons_app(fn_h, args[0])
+    mark = arena._spine_top
+    arena.ensure_spine_room(n)
+    buf = arena._spine_buf
+    i = 0
+    while i < n:
+        buf[mark + i] = _u32(args[n - 1 - i])
+        i += 1
+    arena._spine_top = mark + n
+    try:
+        return arena.cons_apps_buf(fn_h, arena._spine_buf, mark, n)
+    finally:
+        arena.unapp_pop(mark)
 
 
 def _args_of_id(arena, h):
@@ -123,8 +140,24 @@ def _decl_type_id(checker, decl, levels=None):
     assert dag is not None and decl.type_id >= 0
     if levels is None:
         return arena.import_dag(dag, decl.type_id)
-    const = decl.name.const(levels)
-    return arena.import_const_dag(const, decl, dag, decl.type_id)
+    if len(levels) != len(decl.levels):
+        raise IncorrectLevelCount(decl.name, len(decl.levels), len(levels))
+    return arena.import_dag_levels(dag, decl.type_id, decl.levels, levels)
+
+
+def _matches_block_recursor(decl, first, all_names, check_safety):
+    """Whether ``decl`` is a `Recursor` belonging to ``first``'s inductive
+    block."""
+    dk = decl.kind
+    if not isinstance(dk, Recursor):
+        return False
+    if check_safety and decl.safety != first.safety:
+        return False
+    if not _names_eq(dk.all, all_names):
+        return False
+    if first.group >= 0 and decl.group != first.group:
+        return False
+    return True
 
 
 class _Member(object):
@@ -135,8 +168,8 @@ class _Member(object):
     """
 
     _attrs_ = [
-        'decl', 'decl_type_h', 'kind', 'name', 'levels', 'args', 'rec_name',
-        'ctors', 'indices', 'major', 'motive',
+        'decl', 'decl_type_h', 'after_params_h', 'kind', 'name', 'levels',
+        'args', 'rec_name', 'ctors', 'indices', 'major', 'motive',
     ]
 
     def __init__(self, decl, decl_type_h, levels, args, rec_name):
@@ -144,6 +177,7 @@ class _Member(object):
         assert isinstance(kind, Inductive)
         self.decl = decl
         self.decl_type_h = decl_type_h
+        self.after_params_h = 0
         self.kind = kind
         self.name = decl.name
         self.levels = levels
@@ -155,20 +189,21 @@ class _Member(object):
         self.motive = 0
 
     def const_id(self, arena):
-        return arena.leaf_for(self.name.const(self.levels))
+        return arena.const_for(self.name, self.levels)
 
 
 class _Ctor(object):
     """A constructor of a member, its type instantiated at the member."""
 
     _attrs_ = [
-        'decl', 'name', 'levels', 'type_h', 'fields',
+        'decl', 'decl_type_h', 'name', 'levels', 'type_h', 'fields',
         'rec_fields', 'rec_xs', 'rec_member', 'rec_indices',
         'result_indices',
     ]
 
-    def __init__(self, decl, levels, type_h):
+    def __init__(self, decl, decl_type_h, levels, type_h):
         self.decl = decl
+        self.decl_type_h = decl_type_h
         self.name = decl.name
         self.levels = levels
         self.type_h = type_h
@@ -183,20 +218,24 @@ class _Ctor(object):
 
 
 class RecursorSpec(object):
-    """A recursor as its inductive block determines it."""
+    """A recursor as its inductive block determines it, stored in a
+    block-shared `FlatDAG`."""
 
     _attrs_ = [
-        'name', 'elim_name', 'type', 'rules', 'k',
+        'name', 'elim_name', 'dag', 'type_id', 'rules', 'k',
         'num_params', 'num_indices', 'num_motives', 'num_minors',
     ]
 
-    def __init__(self, name, elim_name, type, rules, k,
+    def __init__(self, name, elim_name, dag, type_id, rules, k,
                  num_params, num_indices, num_motives, num_minors):
         self.name = name
         #: The universe parameter eliminated into, or None for a
         #: recursor which eliminates only into `Prop`.
         self.elim_name = elim_name
-        self.type = type
+        #: Block-shared unmanaged `FlatDAG` owning `type_id` and every
+        #: `rule.rhs_id` for this inductive block.
+        self.dag = dag
+        self.type_id = type_id
         self.rules = rules
         self.k = k
         self.num_params = num_params
@@ -218,9 +257,14 @@ class RecursorSpec(object):
                 i += 1
         else:
             levels = ind_decl.levels
+        dag = self.dag
+        rules = [
+            RecRule(r.ctor_name, r.num_fields, dag.materialize(r.rhs_id))
+            for r in self.rules
+        ]
         return self.name.recursor(
-            type=self.type,
-            rules=list(self.rules),
+            type=dag.materialize(self.type_id),
+            rules=rules,
             num_motives=self.num_motives,
             num_params=self.num_params,
             num_indices=self.num_indices,
@@ -296,7 +340,7 @@ class _RecursorGenMixin(object):
         checker = self.checker
         arena = checker.arena
         members = self.members
-        elim_sort_h = arena.leaf_for(self.elim_level.sort())
+        elim_sort_h = arena.sort_for(self.elim_level)
         for i in range(len(members)):
             member = members[i]
             major_type_h = _mk_app_id(
@@ -328,7 +372,7 @@ class _RecursorGenMixin(object):
                     arena,
                     _mk_app_id(
                         arena,
-                        arena.leaf_for(ctor.name.const(ctor.levels)),
+                        arena.const_for(ctor.name, ctor.levels),
                         member.args,
                     ),
                     ctor.fields,
@@ -357,66 +401,76 @@ class _RecursorGenMixin(object):
         minor_index = 0
         k = self.is_k_target()
         prefix_binders = self.params + motives + minors
-        for member in members:
-            type_h = arena.cons_app(
-                _mk_app_id(arena, member.motive, member.indices),
-                member.major,
-            )
-            type_h = _mk_binders_id(
-                arena,
-                prefix_binders + member.indices + [member.major],
-                type_h,
-                True,
-            )
-
-            rules = []
-            for ctor in member.ctors:
-                ihs = []
-                for j in range(len(ctor.rec_fields)):
-                    target = members[ctor.rec_member[j]]
-                    xs = ctor.rec_xs[j]
-                    rec_h = arena.leaf_for(target.rec_name.const(rec_levels))
-                    rec_h = _mk_app_id(arena, rec_h, self.params)
-                    rec_h = _mk_app_id(arena, rec_h, motives)
-                    rec_h = _mk_app_id(arena, rec_h, minors)
-                    rec_h = _mk_app_id(arena, rec_h, ctor.rec_indices[j])
-                    rec_h = arena.cons_app(
-                        rec_h, _mk_app_id(arena, ctor.rec_fields[j], xs),
-                    )
-                    ihs.append(_mk_binders_id(arena, xs, rec_h, False))
-                rhs_h = _mk_app_id(
+        spec_dag = FlatDAG.new_interning(32)
+        memo = {}
+        try:
+            for member in members:
+                type_h = arena.cons_app(
+                    _mk_app_id(arena, member.motive, member.indices),
+                    member.major,
+                )
+                type_h = _mk_binders_id(
                     arena,
-                    _mk_app_id(arena, minors[minor_index], ctor.fields),
-                    ihs,
+                    prefix_binders + member.indices + [member.major],
+                    type_h,
+                    True,
                 )
-                rhs_h = _mk_binders_id(
-                    arena, prefix_binders + ctor.fields, rhs_h, False,
-                )
-                rules.append(
-                    RecRule(ctor.name, len(ctor.fields), arena.export_expr(rhs_h)),
-                )
-                minor_index += 1
 
-            existing = find_decl(self.checker.declarations, member.rec_name)
-            if existing is not None:
-                ek = existing.kind
-                if (not isinstance(ek, Recursor)
-                        or not _names_eq(ek.all, self.first_kind.all)
-                        or (self.first.group >= 0
-                            and existing.group != self.first.group)):
+                rules = []
+                for ctor in member.ctors:
+                    ihs = []
+                    for j in range(len(ctor.rec_fields)):
+                        target = members[ctor.rec_member[j]]
+                        xs = ctor.rec_xs[j]
+                        rec_h = arena.const_for(target.rec_name, rec_levels)
+                        rec_h = _mk_app_id(arena, rec_h, self.params)
+                        rec_h = _mk_app_id(arena, rec_h, motives)
+                        rec_h = _mk_app_id(arena, rec_h, minors)
+                        rec_h = _mk_app_id(arena, rec_h, ctor.rec_indices[j])
+                        rec_h = arena.cons_app(
+                            rec_h, _mk_app_id(arena, ctor.rec_fields[j], xs),
+                        )
+                        ihs.append(_mk_binders_id(arena, xs, rec_h, False))
+                    rhs_h = _mk_app_id(
+                        arena,
+                        _mk_app_id(arena, minors[minor_index], ctor.fields),
+                        ihs,
+                    )
+                    rhs_h = _mk_binders_id(
+                        arena, prefix_binders + ctor.fields, rhs_h, False,
+                    )
+                    rhs_id = arena.export_to_dag(rhs_h, spec_dag, memo)
+                    rules.append(
+                        RecRule(ctor.name, len(ctor.fields), None, rhs_id=rhs_id),
+                    )
+                    minor_index += 1
+
+                existing = find_decl(self.checker.declarations, member.rec_name)
+                if existing is not None and not _matches_block_recursor(
+                    existing, self.first, self.first_kind.all, False,
+                ):
                     raise self.fail(
                         "recursor name %s is already used by another "
                         "declaration" % member.rec_name.str(),
                     )
-            specs.append(RecursorSpec(
-                name=member.rec_name,
-                elim_name=self.elim_name,
-                type=arena.export_expr(type_h),
-                rules=rules,
-                k=k,
-                num_params=self.num_params,
-                num_indices=len(member.indices),
-                num_motives=len(motives),
-                num_minors=len(minors),
-            ))
+                type_id = arena.export_to_dag(type_h, spec_dag, memo)
+                specs.append(RecursorSpec(
+                    name=member.rec_name,
+                    elim_name=self.elim_name,
+                    dag=spec_dag,
+                    type_id=type_id,
+                    rules=rules,
+                    k=k,
+                    num_params=self.num_params,
+                    num_indices=len(member.indices),
+                    num_motives=len(motives),
+                    num_minors=len(minors),
+                ))
+        except BaseException:
+            spec_dag.free()
+            raise
+        if not specs:
+            spec_dag.free()
+        else:
+            spec_dag.clear_intern_maps()
         return specs

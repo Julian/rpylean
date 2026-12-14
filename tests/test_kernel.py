@@ -3711,3 +3711,348 @@ class TestWhnfFastDeltaCowSafety(object):
                 assert big_proj.kind._cache is None
         finally:
             env.close()
+
+
+class TestExportToDagAndIsolatedImport(object):
+    def test_flat_dag_lazy_aux_tables_grow_from_zero(self):
+        from rpylean._objects._dag import FlatDAG
+
+        u_name = Name.simple("u")
+        v_name = Name.simple("v")
+        u_lvl = u_name.as_level_param()
+        v_lvl = v_name.as_level_param()
+        f_name = Name.simple("f")
+        s_name = Name.simple("Prod")
+
+        # Empty DAG starts with all three aux tables unallocated (cap == 0).
+        dag_empty = FlatDAG.new_interning(16)
+        assert dag_empty.let_cap == 0
+        assert dag_empty.proj_cap == 0
+        assert dag_empty.level_ids_cap == 0
+        dag_empty.free()
+        dag_empty.free()  # idempotent
+
+        # Growing each aux table from cap=0 -> initial (32/32/64) -> doubled.
+        dag = FlatDAG(16, [Name.ANONYMOUS, f_name, s_name], [LEVEL_ZERO, u_lvl, v_lvl])
+        try:
+            assert dag.let_cap == 0
+            assert dag.proj_cap == 0
+            assert dag.level_ids_cap == 0
+
+            dag.set_bvar(0, 0)
+            dag.set_sort(1, 0, False)
+            nid = 2
+            # 35 lets -> triggers 0 -> 32 -> 64
+            for _ in range(35):
+                dag.set_let(nid, 0, 1, 0, 0)
+                nid += 1
+            assert dag.let_cap == 64
+            assert dag.let_len == 35
+            assert dag.proj_cap == 0
+            assert dag.level_ids_cap == 0
+
+            # 35 projs -> triggers 0 -> 32 -> 64
+            for idx in range(35):
+                dag.set_proj(nid, 2, idx, 0)
+                nid += 1
+            assert dag.proj_cap == 64
+            assert dag.proj_len == 35
+            assert dag.level_ids_cap == 0
+
+            # 25 const2s (75 u32s) -> triggers 0 -> 64 -> 128
+            for _ in range(25):
+                dag.set_const2(nid, 1, 1, 2, True)
+                nid += 1
+            assert dag.level_ids_cap == 128
+            assert dag.level_ids_len == 75
+
+            # Spot-check materialization of grown entries.
+            from rpylean.objects import Const, Let, Proj
+            assert syntactic_eq(dag.materialize(36), Let(Name.ANONYMOUS, PROP, b0, b0))
+            assert syntactic_eq(dag.materialize(71), Proj(s_name, 34, b0))
+            assert syntactic_eq(dag.materialize(nid - 1), Const(f_name, [u_lvl, v_lvl]))
+        finally:
+            dag.free()
+            assert dag.let_cap == 0
+            assert dag.proj_cap == 0
+            assert dag.level_ids_cap == 0
+
+    def test_const_for_and_import_dag_levels(self):
+        from rpylean._objects._dag import FlatDAG
+
+        us = [Name.simple("u%d" % i) for i in range(4)]
+        ps = [nm.as_level_param() for nm in us]
+        ls = [LEVEL_ZERO, LEVEL_ONE, LEVEL_ONE.succ(), LEVEL_ONE.succ().succ()]
+        cname = Name.simple("PolyC")
+
+        dag = FlatDAG.new_interning(32)
+        try:
+            with ExprArena(capacity=64) as arena:
+                for k in range(4):
+                    c = cname.const(ps[:k])
+                    assert arena.const_for(cname, ps[:k]) == arena.leaf_for(c)
+                    cid = dag.intern_expr(c)
+                    # Identity substitution matches import_dag
+                    assert arena.import_dag_levels(dag, cid, us[:k], ps[:k]) == arena.import_dag(dag, cid)
+                    # Non-identity substitution matches expected Const
+                    h_sub = arena.import_dag_levels(dag, cid, us[:k], ls[:k])
+                    assert h_sub == arena.const_for(cname, ls[:k])
+        finally:
+            dag.free()
+
+    def test_export_to_dag_and_import_dag_isolated_all_kinds_and_level_renaming(self):
+        from rpylean._kernel._ll import _next_cache_gen
+        from rpylean._objects._dag import FlatDAG
+        from rpylean.objects import Binder, ForAll, Lambda, Let, Proj
+
+        u_name = Name.simple("u")
+        v_name = Name.simple("v")
+        w_name = Name.simple("w")
+        r_name = Name.simple("r")
+        u_lvl = u_name.as_level_param()
+        v_lvl = v_name.as_level_param()
+        w_lvl = w_name.as_level_param()
+        r_lvl = r_name.as_level_param()
+
+        c0 = Name.simple("C0").const()
+        c1 = Name.simple("C1").const([u_lvl])
+        c2 = Name.simple("C2").const([u_lvl, v_lvl])
+        c3 = Name.simple("C3").const([u_lvl, v_lvl, w_lvl])
+        s_u = u_lvl.sort()
+        s_0 = PROP
+        ln = LitNat.int(42)
+        ls = LitStr("hello")
+        b_big = BVar(270)
+
+        # 1-arg App (KIND_APP) and 4-arg App (KIND_APPS)
+        app1 = c0.app(ln)
+        app4 = c1.app(c0, c2, c3, ls)
+
+        # All 4 binder styles on Lambda & ForAll
+        b_def = Binder.default(Name.ANONYMOUS, s_u)
+        b_imp = Binder.implicit(Name.ANONYMOUS, s_0)
+        b_inst = Binder.instance(Name.ANONYMOUS, c0)
+        b_str = Binder.strict_implicit(Name.ANONYMOUS, c1)
+
+        lam_all = Lambda(
+            b_def,
+            Lambda(b_imp, Lambda(b_inst, Lambda(b_str, app4.app(b0, b1, b2, b3_)))),
+        )
+        pi_all = ForAll(
+            b_def,
+            ForAll(b_imp, ForAll(b_inst, ForAll(b_str, b_big))),
+        )
+
+        # Normal Proj + overflow Proj (fidx >= 1024) + Let
+        proj_norm = S.proj(1, app1)
+        proj_ovf = S.proj(1025, app4)
+        let_expr = Let(Name.ANONYMOUS, s_u, c2, proj_norm.app(b0))
+
+        # Shared subterm inside one expression and across two expressions
+        shared = c0.app(c1, ln)
+        root1 = f.const().app(shared, shared, lam_all, proj_ovf, let_expr)
+        root2 = g.const().app(shared, pi_all)
+
+        dag = FlatDAG.new_interning(16)
+        try:
+            with ExprArena(capacity=128) as arena:
+                h1 = arena.import_expr(root1)
+                h2 = arena.import_expr(root2)
+                h_shared = arena.import_expr(shared)
+
+                memo = {}
+                nid1 = arena.export_to_dag(h1, dag, memo)
+                nid2 = arena.export_to_dag(h2, dag, memo)
+                dag.clear_intern_maps()
+
+                # Shared subterm must have DAG_SHARED_BIT stamped.
+                assert dag.is_shared(memo[h_shared])
+
+                # Materialization preserves structure and binder styles.
+                m1 = dag.materialize(nid1)
+                m2 = dag.materialize(nid2)
+                assert syntactic_eq(m1, root1)
+                assert syntactic_eq(m2, root2)
+                # Check all 4 binder styles survived round-trip on pi_all.
+                m_pi = m2.arg
+                assert isinstance(m_pi, ForAll) and m_pi.binder_style() == b_def.style()
+                assert isinstance(m_pi.body, ForAll) and m_pi.body.binder_style() == b_imp.style()
+                assert isinstance(m_pi.body.body, ForAll) and m_pi.body.body.binder_style() == b_inst.style()
+                assert isinstance(m_pi.body.body.body, ForAll) and m_pi.body.body.body.binder_style() == b_str.style()
+
+                # Isolated import without level renaming round-trips to exact same handles.
+                sgen1 = _next_cache_gen()
+                assert arena.import_dag_isolated(dag, nid1, sgen1) == h1
+                assert arena.import_dag_isolated(dag, nid2, sgen1) == h2
+
+                # Isolated import with level renaming `u -> r` matches AST subst_levels.
+                sgen2 = _next_cache_gen()
+                lgen2 = _next_cache_gen()
+                h1_ren = arena.import_dag_isolated(
+                    dag, nid1, sgen2, [u_name], [r_lvl], lgen2,
+                )
+                h2_ren = arena.import_dag_isolated(
+                    dag, nid2, sgen2, [u_name], [r_lvl], lgen2,
+                )
+                expected1_ren = arena.import_expr(root1.subst_levels({u_name: r_lvl}))
+                expected2_ren = arena.import_expr(root2.subst_levels({u_name: r_lvl}))
+                assert h1_ren == expected1_ren
+                assert h2_ren == expected2_ren
+        finally:
+            dag.free()
+
+    def test_dag_p_anti_aliasing_env_dag_and_spec_dag_same_ids(self):
+        from rpylean._kernel._ll import _next_cache_gen
+        from rpylean._objects._dag import DAG_SHARED_BIT, FlatDAG
+
+        u_name = Name.simple("u")
+        v_name = Name.simple("v")
+        u_lvl = u_name.as_level_param()
+        v_lvl = v_name.as_level_param()
+
+        a_name = Name.simple("EnvA")
+        b_name = Name.simple("EnvB")
+        x_name = Name.simple("SpecX")
+        y_name = Name.simple("SpecY")
+
+        # Populate two independent FlatDAGs with DIFFERENT shared nodes at the
+        # EXACT SAME node IDs (1..5):
+        #   1: shared closed Const (EnvA vs SpecX)
+        #   2: shared closed Const (EnvB vs SpecY)
+        #   3: shared closed App(1, 2)
+        #   4: shared poly Sort(u) vs Const(SpecX, [u])
+        #   5: shared poly App(App(1, 3), 4) (spine mixing closed + poly shared children!)
+        env_dag = FlatDAG(16, [Name.ANONYMOUS, a_name, b_name], [LEVEL_ZERO, u_lvl])
+        spec_dag = FlatDAG(16, [Name.ANONYMOUS, x_name, y_name], [LEVEL_ZERO, u_lvl])
+        try:
+            env_dag.set_const0(1, 1, DAG_SHARED_BIT)
+            env_dag.set_const0(2, 2, DAG_SHARED_BIT)
+            env_dag.set_app(3, 1, 2, DAG_SHARED_BIT)
+            env_dag.set_sort(4, 1, True, DAG_SHARED_BIT)
+            env_dag.set_app(6, 1, 3, 0)
+            env_dag.set_app(5, 6, 4, DAG_SHARED_BIT)
+
+            spec_dag.set_const0(1, 1, DAG_SHARED_BIT)
+            spec_dag.set_const0(2, 2, DAG_SHARED_BIT)
+            spec_dag.set_app(3, 1, 2, DAG_SHARED_BIT)
+            spec_dag.set_const1(4, 1, 1, True, DAG_SHARED_BIT)
+            spec_dag.set_app(6, 1, 3, 0)
+            spec_dag.set_app(5, 6, 4, DAG_SHARED_BIT)
+
+            with ExprArena(capacity=128) as arena:
+                # Expected handles built directly via arena constructors.
+                h_env_1 = arena.const0_for(a_name)
+                h_env_2 = arena.const0_for(b_name)
+                h_env_3 = arena.cons_app(h_env_1, h_env_2)
+                h_env_5_v = arena.cons_app(
+                    arena.cons_app(h_env_1, h_env_3), arena.sort_for(v_lvl),
+                )
+
+                h_spec_1 = arena.const0_for(x_name)
+                h_spec_2 = arena.const0_for(y_name)
+                h_spec_3 = arena.cons_app(h_spec_1, h_spec_2)
+                h_spec_5_v = arena.cons_app(
+                    arena.cons_app(h_spec_1, h_spec_3),
+                    arena.const_for(x_name, [v_lvl]),
+                )
+
+                # 1. Populate `_dag_p` from `env_dag` (both closed and u->v).
+                assert arena.import_dag(env_dag, 1) == h_env_1
+                assert arena.import_dag(env_dag, 3) == h_env_3
+                assert arena.import_dag_levels(env_dag, 5, [u_name], [v_lvl]) == h_env_5_v
+
+                # 2. Import colliding IDs from `spec_dag` in the SAME arena epoch
+                #    under BOTH closed mode and the SAME `u -> v` substitution.
+                sgen = _next_cache_gen()
+                lgen = _next_cache_gen()
+                assert arena.import_dag_isolated(spec_dag, 1, sgen) == h_spec_1
+                assert arena.import_dag_isolated(spec_dag, 3, sgen) == h_spec_3
+                assert arena.import_dag_isolated(
+                    spec_dag, 5, sgen, [u_name], [v_lvl], lgen,
+                ) == h_spec_5_v
+                # Second call with same (sgen, lgen) hits `_dag_p` cleanly.
+                assert arena.import_dag_isolated(
+                    spec_dag, 5, sgen, [u_name], [v_lvl], lgen,
+                ) == h_spec_5_v
+
+                # 3. `env_dag` entries remain completely uncorrupted!
+                assert arena.import_dag(env_dag, 1) == h_env_1
+                assert arena.import_dag(env_dag, 3) == h_env_3
+                assert arena.import_dag_levels(env_dag, 5, [u_name], [v_lvl]) == h_env_5_v
+        finally:
+            env_dag.free()
+            spec_dag.free()
+
+    def test_dag_p_exhausted_gen_minus_one_never_aliases(self):
+        from rpylean._objects._dag import DAG_SHARED_BIT, FlatDAG
+
+        u_name = Name.simple("u")
+        v_name = Name.simple("v")
+        u_lvl = u_name.as_level_param()
+        v_lvl = v_name.as_level_param()
+        a_name = Name.simple("ExhA")
+        b_name = Name.simple("ExhB")
+        x_name = Name.simple("ExhX")
+        y_name = Name.simple("ExhY")
+
+        dag1 = FlatDAG(16, [Name.ANONYMOUS, a_name, b_name], [LEVEL_ZERO, u_lvl])
+        dag2 = FlatDAG(16, [Name.ANONYMOUS, x_name, y_name], [LEVEL_ZERO, u_lvl])
+        try:
+            # Colliding shared node IDs (1..6) in two distinct FlatDAGs.
+            dag1.set_const0(1, 1, DAG_SHARED_BIT)
+            dag1.set_const0(2, 2, DAG_SHARED_BIT)
+            dag1.set_app(3, 1, 2, DAG_SHARED_BIT)
+            dag1.set_sort(4, 1, True, DAG_SHARED_BIT)
+            dag1.set_app(6, 1, 3, 0)
+            dag1.set_app(5, 6, 4, DAG_SHARED_BIT)
+
+            dag2.set_const0(1, 1, DAG_SHARED_BIT)
+            dag2.set_const0(2, 2, DAG_SHARED_BIT)
+            dag2.set_app(3, 1, 2, DAG_SHARED_BIT)
+            dag2.set_const1(4, 1, 1, True, DAG_SHARED_BIT)
+            dag2.set_app(6, 1, 3, 0)
+            dag2.set_app(5, 6, 4, DAG_SHARED_BIT)
+
+            with ExprArena(capacity=128) as arena:
+                h1_1 = arena.const0_for(a_name)
+                h1_2 = arena.const0_for(b_name)
+                h1_3 = arena.cons_app(h1_1, h1_2)
+                h1_5_v = arena.cons_app(
+                    arena.cons_app(h1_1, h1_3), arena.sort_for(v_lvl),
+                )
+
+                h2_1 = arena.const0_for(x_name)
+                h2_2 = arena.const0_for(y_name)
+                h2_3 = arena.cons_app(h2_1, h2_2)
+                h2_5_v = arena.cons_app(
+                    arena.cons_app(h2_1, h2_3),
+                    arena.const_for(x_name, [v_lvl]),
+                )
+
+                # Importing dag1 and dag2 both with exhausted sgen=-1 (closed)
+                # must bypass `_dag_p` and never alias.
+                assert arena.import_dag_isolated(dag1, 1, -1) == h1_1
+                assert arena.import_dag_isolated(dag1, 3, -1) == h1_3
+                assert arena.import_dag_isolated(dag2, 1, -1) == h2_1
+                assert arena.import_dag_isolated(dag2, 3, -1) == h2_3
+                assert arena._dag_p_get(1, -1) == 0
+                assert arena._dag_p_get(3, -1) == 0
+
+                # Same under level substitution with exhausted sgen=-1, lgen=-1.
+                assert arena.import_dag_isolated(
+                    dag1, 5, -1, [u_name], [v_lvl], -1,
+                ) == h1_5_v
+                assert arena.import_dag_isolated(
+                    dag2, 5, -1, [u_name], [v_lvl], -1,
+                ) == h2_5_v
+                assert arena._dag_p_get(4, -1) == 0
+                assert arena._dag_p_get(5, -1) == 0
+
+                # Direct `_dag_t_put` with dgen <= 0 is also a no-op.
+                arena._dag_t_put(3, -1, h1_3)
+                arena._dag_t_put(3, 0, h1_3)
+                assert arena._dag_t_get(3, -1) == 0
+                assert arena._dag_t_get(3, 0) == 0
+        finally:
+            dag1.free()
+            dag2.free()

@@ -2,7 +2,7 @@
 Direct `FlatDAG` -> `ExprArena` import and generation-cache mixin.
 """
 
-from rpython.rlib.objectmodel import always_inline, dont_inline
+from rpython.rlib.objectmodel import always_inline, dont_inline, try_inline
 from rpython.rlib.rarithmetic import intmask
 
 from rpylean.exceptions import IncorrectLevelCount
@@ -26,10 +26,19 @@ from rpylean._objects._dag import (
 from rpylean.objects import (
     Const,
     LevelParam,
+    LitNat,
+    LitStr,
     Name,
+    Sort,
 )
 
 from rpylean._kernel._ll import (
+    KIND_APP,
+    KIND_APPS,
+    KIND_FORALL,
+    KIND_LAMBDA,
+    KIND_LET,
+    KIND_PROJ,
     _ANON_BINDER,
     _LGEN_MASK,
     _alloc_u32_uninit,
@@ -39,6 +48,8 @@ from rpylean._kernel._ll import (
     _s32,
     _subst_lvl_inline,
     _u32,
+    is_leaf,
+    leaf_index,
 )
 
 _DAG_P_SETS = 1 << 14
@@ -78,7 +89,9 @@ def _import_dag_closed_child(self, dag, nodes, nid, nhdr, sgen, save_top):
 
 
 @always_inline
-def _import_dag_lvl_child(self, dag, nid, nhdr, params, clevels, lgen, save_top):
+def _import_dag_lvl_child(
+    self, dag, nid, nhdr, params, clevels, sgen, lgen, save_top,
+):
     """Fast inline dispatch for a level-polymorphic `FlatDAG` child."""
     h = self._dag_p_get(nid, lgen) if (nhdr & DAG_SHARED_BIT) != 0 else 0
     if h != 0:
@@ -87,9 +100,11 @@ def _import_dag_lvl_child(self, dag, nid, nhdr, params, clevels, lgen, save_top)
         self._dag_spine_len = save_top
     if (nhdr & DAG_TAG_MASK) != DAG_APP:
         return self._import_dag_with_levels_non_app(
-            dag, nid, nhdr, params, clevels, lgen,
+            dag, nid, nhdr, params, clevels, sgen, lgen,
         )
-    return self._import_dag_with_levels_app(dag, nid, nhdr, params, clevels, lgen)
+    return self._import_dag_with_levels_app(
+        dag, nid, nhdr, params, clevels, sgen, lgen,
+    )
 
 
 class _ImportDagMixin(object):
@@ -251,6 +266,8 @@ class _ImportDagMixin(object):
 
     @always_inline
     def _dag_p_put(self, eidx, gen, h):
+        if gen <= 0:
+            return
         key = (gen << 32) | eidx
         base = (intmask(eidx * 2654435761) >> 16) & _DAG_P_BASE_MASK
         p = self._dag_p
@@ -282,6 +299,8 @@ class _ImportDagMixin(object):
 
     @always_inline
     def _dag_t_put(self, eidx, dgen, h):
+        if dgen <= 0:
+            return
         key = (dgen << 32) | eidx
         base = (intmask(eidx * 2654435761) >> 17) & _DAG_T_BASE_MASK
         t = self._dag_t
@@ -301,12 +320,11 @@ class _ImportDagMixin(object):
         t[base + 1] = h
 
     @dont_inline
-    def _import_dag_leaf(self, dag, eidx, hdr, base):
+    def _import_dag_leaf(self, dag, eidx, hdr, base, sgen):
         nodes = dag.nodes
         tag = hdr & DAG_TAG_MASK
         if tag == DAG_BVAR:
             return self.bvar(_s32(nodes[base + 1]))
-        sgen = self._arena_gen
         if tag == DAG_SORT:
             h = self.sort_for(dag.levels[_s32(nodes[base + 1])])
         elif tag == DAG_CONST:
@@ -343,7 +361,7 @@ class _ImportDagMixin(object):
         base = eidx * 3
         tag = hdr & DAG_TAG_MASK
         if tag == DAG_BVAR or tag == DAG_SORT or tag == DAG_CONST or tag == DAG_LIT:
-            return self._import_dag_leaf(dag, eidx, hdr, base)
+            return self._import_dag_leaf(dag, eidx, hdr, base, sgen)
         nodes = dag.nodes
         if tag == DAG_LAM or tag == DAG_FORALL:
             ty_h = self._import_dag_rec(dag, _s32(nodes[base + 1]), sgen)
@@ -465,7 +483,9 @@ class _ImportDagMixin(object):
             self._dag_spine_len = mark
 
     @dont_inline
-    def _import_dag_with_levels_non_app(self, dag, eidx, hdr, params, clevels, lgen):
+    def _import_dag_with_levels_non_app(
+        self, dag, eidx, hdr, params, clevels, sgen, lgen,
+    ):
         nodes = dag.nodes
         base = eidx * 3
         tag = hdr & DAG_TAG_MASK
@@ -506,10 +526,10 @@ class _ImportDagMixin(object):
             h = self.sort_for(lvl)
         elif tag == DAG_LAM or tag == DAG_FORALL:
             ty_h = self._import_dag_with_levels(
-                dag, _s32(nodes[base + 1]), params, clevels, lgen,
+                dag, _s32(nodes[base + 1]), params, clevels, sgen, lgen,
             )
             body_h = self._import_dag_with_levels(
-                dag, _s32(nodes[base + 2]), params, clevels, lgen,
+                dag, _s32(nodes[base + 2]), params, clevels, sgen, lgen,
             )
             if tag == DAG_LAM:
                 h = self.lam(_ANON_BINDER, ty_h, body_h)
@@ -517,7 +537,7 @@ class _ImportDagMixin(object):
                 h = self.forall(_ANON_BINDER, ty_h, body_h)
         elif tag == DAG_PROJ:
             sh = self._import_dag_with_levels(
-                dag, _s32(nodes[base + 1]), params, clevels, lgen,
+                dag, _s32(nodes[base + 1]), params, clevels, sgen, lgen,
             )
             pidx = _s32(nodes[base + 2])
             ppairs = dag.proj_pairs
@@ -529,25 +549,26 @@ class _ImportDagMixin(object):
             pidx = _s32(nodes[base + 2])
             lpairs = dag.let_pairs
             th = self._import_dag_with_levels(
-                dag, _s32(nodes[base + 1]), params, clevels, lgen,
+                dag, _s32(nodes[base + 1]), params, clevels, sgen, lgen,
             )
             vh = self._import_dag_with_levels(
-                dag, _s32(lpairs[pidx << 1]), params, clevels, lgen,
+                dag, _s32(lpairs[pidx << 1]), params, clevels, sgen, lgen,
             )
             bh = self._import_dag_with_levels(
-                dag, _s32(lpairs[(pidx << 1) + 1]), params, clevels, lgen,
+                dag, _s32(lpairs[(pidx << 1) + 1]), params, clevels, sgen, lgen,
             )
             h = self.let(Name.ANONYMOUS, th, vh, bh)
         else:
-            return self._import_dag_leaf(dag, eidx, hdr, base)
+            return self._import_dag_leaf(dag, eidx, hdr, base, sgen)
         if (hdr & DAG_SHARED_BIT) != 0:
             self._dag_p_put(eidx, lgen, h)
         return h
 
-    def _import_dag_with_levels_app(self, dag, eidx, hdr, params, clevels, lgen):
+    def _import_dag_with_levels_app(
+        self, dag, eidx, hdr, params, clevels, sgen, lgen,
+    ):
         nodes = dag.nodes
         ebase = eidx * 3
-        sgen = self._arena_gen
         fn_id = _s32(nodes[ebase + 1])
         fbase = fn_id * 3
         fn_hdr = _s32(nodes[fbase])
@@ -584,7 +605,7 @@ class _ImportDagMixin(object):
                     if (chdr & DAG_TAG_MASK) != DAG_APP:
                         self._dag_spine_len = top
                         head = self._import_dag_with_levels_non_app(
-                            dag, cur, chdr, params, clevels, lgen,
+                            dag, cur, chdr, params, clevels, sgen, lgen,
                         )
                         break
                     if top >= self._dag_spine_cap:
@@ -605,7 +626,7 @@ class _ImportDagMixin(object):
                     else:
                         arg_h = _import_dag_lvl_child(
                             self, dag, arg_id, arghdr,
-                            params, clevels, lgen, top,
+                            params, clevels, sgen, lgen, top,
                         )
                     self._dag_spine[k] = _u32(arg_h)
                     k -= 1
@@ -616,7 +637,7 @@ class _ImportDagMixin(object):
                 return head
         else:
             fn_h = _import_dag_lvl_child(
-                self, dag, fn_id, fn_hdr, params, clevels, lgen, -1,
+                self, dag, fn_id, fn_hdr, params, clevels, sgen, lgen, -1,
             )
         arg_id = _s32(nodes[ebase + 2])
         arghdr = _s32(nodes[arg_id * 3])
@@ -626,49 +647,232 @@ class _ImportDagMixin(object):
             )
         else:
             arg_h = _import_dag_lvl_child(
-                self, dag, arg_id, arghdr, params, clevels, lgen, -1,
+                self, dag, arg_id, arghdr, params, clevels, sgen, lgen, -1,
             )
         head = self._cons_app_fast(fn_h, arg_h)
         if (hdr & DAG_SHARED_BIT) != 0:
             self._dag_p_put(eidx, lgen, head)
         return head
 
-    def _import_dag_with_levels(self, dag, eidx, params, clevels, lgen):
+    def _import_dag_with_levels(self, dag, eidx, params, clevels, sgen, lgen):
         hdr = _s32(dag.nodes[eidx * 3])
         if (hdr & DAG_LP_BIT) == 0:
-            return self._import_dag_rec(dag, eidx, self._arena_gen)
+            return self._import_dag_rec(dag, eidx, sgen)
         if (hdr & DAG_SHARED_BIT) != 0:
             h = self._dag_p_get(eidx, lgen)
             if h != 0:
                 return h
         if (hdr & DAG_TAG_MASK) != DAG_APP:
             return self._import_dag_with_levels_non_app(
-                dag, eidx, hdr, params, clevels, lgen,
+                dag, eidx, hdr, params, clevels, sgen, lgen,
             )
-        return self._import_dag_with_levels_app(dag, eidx, hdr, params, clevels, lgen)
+        return self._import_dag_with_levels_app(
+            dag, eidx, hdr, params, clevels, sgen, lgen,
+        )
 
-    def import_const_dag(self, const, decl, dag, root_id):
-        """Import ``root_id`` from `FlatDAG`, substituting ``decl.levels`` ->
-        ``const.levels``."""
+    @try_inline
+    def import_dag_levels(self, dag, root_id, params, clevels):
+        """Import ``root_id`` from `env.dag`, substituting ``params`` ->
+        ``clevels`` (which must have equal length) without allocating a
+        throwaway `Const`."""
         if not self._dag_p:
             self._ensure_dag_caches()
-        params = decl.levels
-        clevels = const.levels
         n = len(params)
-        if len(clevels) != n:
-            raise IncorrectLevelCount(const.name, n, len(clevels))
         if n == 0 or not dag.has_level_param(root_id):
             return self.import_dag(dag, root_id)
         if _is_identity_levels(params, clevels, n):
             return self.import_dag(dag, root_id)
         lgen = self._level_cache_gen(params, clevels)
+        sgen = self._arena_gen
         mark = self._dag_spine_len
         try:
             return self._import_dag_with_levels(
-                dag, root_id, params, clevels, lgen,
+                dag, root_id, params, clevels, sgen, lgen,
             )
         finally:
             self._dag_spine_len = mark
+
+    def import_const_dag(self, const, decl, dag, root_id):
+        """Import ``root_id`` from `FlatDAG`, substituting ``decl.levels`` ->
+        ``const.levels``."""
+        params = decl.levels
+        clevels = const.levels
+        if len(clevels) != len(params):
+            raise IncorrectLevelCount(const.name, len(params), len(clevels))
+        return self.import_dag_levels(dag, root_id, params, clevels)
+
+    def import_dag_isolated(
+        self, dag, root_id, sgen, params=None, clevels=None, lgen=0,
+    ):
+        """Import ``root_id`` from an auxiliary `FlatDAG` (such as a cached
+        recursor spec DAG) using caller-owned cache generation ``sgen`` (and
+        ``lgen`` when ``params is not None``) so node IDs cannot alias
+        `env.dag` entries in `_dag_p`."""
+        if not self._dag_p:
+            self._ensure_dag_caches()
+        if sgen == 0:
+            sgen = _next_cache_gen()
+        mark = self._dag_spine_len
+        try:
+            if (params is None or clevels is None or len(params) == 0
+                    or not dag.has_level_param(root_id)
+                    or _is_identity_levels(params, clevels, len(params))):
+                return self._import_dag_rec(dag, root_id, sgen)
+            if lgen == 0:
+                lgen = _next_cache_gen()
+            return self._import_dag_with_levels(
+                dag, root_id, params, clevels, sgen, lgen,
+            )
+        finally:
+            self._dag_spine_len = mark
+
+    def _export_leaf_to_dag(self, h, dag, memo):
+        bid = self.bvar_id(h)
+        if bid >= 0:
+            nid = dag._intern_next
+            dag._intern_next = nid + 1
+            dag.set_bvar(nid, bid, 0)
+            memo[h] = nid
+            return nid
+        e = self.leaves[leaf_index(h)]
+        nid = dag._intern_next
+        dag._intern_next = nid + 1
+        if isinstance(e, Const):
+            nidx = dag._intern_name(e.name)
+            lvls = e.levels
+            nl = len(lvls)
+            if nl == 0:
+                dag.set_const0(nid, nidx, 0)
+            elif nl == 1:
+                l0 = lvls[0]
+                dag.set_const1(
+                    nid, nidx, dag._intern_level(l0), l0.has_param, 0,
+                )
+            elif nl == 2:
+                l0 = lvls[0]
+                l1 = lvls[1]
+                dag.set_const2(
+                    nid, nidx,
+                    dag._intern_level(l0), dag._intern_level(l1),
+                    l0.has_param or l1.has_param, 0,
+                )
+            else:
+                lidxs = [dag._intern_level(lv) for lv in lvls]
+                dag.set_const_many(nid, nidx, lidxs, e.has_level_param(), 0)
+        elif isinstance(e, Sort):
+            lvl = e.level
+            dag.set_sort(nid, dag._intern_level(lvl), lvl.has_param, 0)
+        elif isinstance(e, LitNat) or isinstance(e, LitStr):
+            dag.set_lit(nid, e, 0)
+        else:
+            raise AssertionError("cannot export non-closed arena leaf to FlatDAG")
+        memo[h] = nid
+        return nid
+
+    def export_to_dag(self, root_h, dag, memo):
+        """Iteratively export closed arena handle ``root_h`` into ``dag`` in
+        post-order, preserving DAG sharing via ``memo`` and stamping
+        `DAG_SHARED_BIT` on shared hits."""
+        existing = memo.get(root_h, -1)
+        if existing >= 0:
+            base = existing * 3
+            dag.nodes[base] = _u32(_s32(dag.nodes[base]) | DAG_SHARED_BIT)
+            return existing
+        if is_leaf(root_h):
+            return self._export_leaf_to_dag(root_h, dag, memo)
+        stack = [root_h]
+        while stack:
+            item = stack.pop()
+            if item >= 0:
+                h = item
+                got = memo.get(h, -1)
+                if got >= 0:
+                    base = got * 3
+                    dag.nodes[base] = _u32(_s32(dag.nodes[base]) | DAG_SHARED_BIT)
+                    continue
+                if is_leaf(h):
+                    self._export_leaf_to_dag(h, dag, memo)
+                    continue
+                stack.append(~h)
+                kind = self.kind(h)
+                if kind == KIND_APP or kind == KIND_LAMBDA or kind == KIND_FORALL:
+                    stack.append(self.field_b(h))
+                    stack.append(self.field_a(h))
+                elif kind == KIND_APPS:
+                    off = self.field_b(h)
+                    n = self.info(h)
+                    i = 0
+                    while i < n:
+                        stack.append(_s32(self.app_args[off + i]))
+                        i += 1
+                    stack.append(self.field_a(h))
+                elif kind == KIND_PROJ:
+                    stack.append(self.field_a(h))
+                elif kind == KIND_LET:
+                    pair = self.field_b(h)
+                    stack.append(self.field_b(pair))
+                    stack.append(self.field_a(pair))
+                    stack.append(self.field_a(h))
+                else:
+                    raise AssertionError("invalid arena record kind %d" % kind)
+            else:
+                h = ~item
+                if h in memo:
+                    continue
+                kind = self.kind(h)
+                if kind == KIND_APP:
+                    fid = memo[self.field_a(h)]
+                    aid = memo[self.field_b(h)]
+                    nid = dag._intern_next
+                    dag._intern_next = nid + 1
+                    dag.set_app(nid, fid, aid, 0)
+                    memo[h] = nid
+                elif kind == KIND_APPS:
+                    cur_id = memo[self.field_a(h)]
+                    off = self.field_b(h)
+                    n = self.info(h)
+                    i = n - 1
+                    while i >= 0:
+                        arg_id = memo[_s32(self.app_args[off + i])]
+                        nid = dag._intern_next
+                        dag._intern_next = nid + 1
+                        dag.set_app(nid, cur_id, arg_id, 0)
+                        cur_id = nid
+                        i -= 1
+                    memo[h] = cur_id
+                elif kind == KIND_LAMBDA or kind == KIND_FORALL:
+                    tid = memo[self.field_a(h)]
+                    bid = memo[self.field_b(h)]
+                    b = self.binder_of(h)
+                    nid = dag._intern_next
+                    dag._intern_next = nid + 1
+                    tag = DAG_LAM if kind == KIND_LAMBDA else DAG_FORALL
+                    bnidx = dag._intern_name(b.name) if dag.binder_names else 0
+                    dag.set_binder(nid, tag, b.style(), bnidx, tid, bid, 0)
+                    memo[h] = nid
+                elif kind == KIND_PROJ:
+                    sid = memo[self.field_a(h)]
+                    nid = dag._intern_next
+                    dag._intern_next = nid + 1
+                    nidx = dag._intern_name(self.name_of(h))
+                    dag.set_proj(nid, nidx, self.proj_index(h), sid, 0)
+                    memo[h] = nid
+                elif kind == KIND_LET:
+                    pair = self.field_b(h)
+                    tid = memo[self.field_a(h)]
+                    vid = memo[self.field_a(pair)]
+                    bid = memo[self.field_b(pair)]
+                    nid = dag._intern_next
+                    dag._intern_next = nid + 1
+                    bnidx = (
+                        dag._intern_name(self.name_of(h))
+                        if dag.binder_names else 0
+                    )
+                    dag.set_let(nid, bnidx, tid, vid, bid, 0)
+                    memo[h] = nid
+                else:
+                    raise AssertionError("invalid arena record kind %d" % kind)
+        return memo[root_h]
 
     def import_dag_fvars_buf(self, dag, eidx, nf, fgen=0):
         """Import `FlatDAG` node ``eidx``, substituting loose bvars `0..nf-1`
@@ -745,7 +949,7 @@ def _install_import_dag_subst(arena_cls):
             if not is_fvars and lgen != 0 and (nhdr & DAG_LP_BIT) != 0:
                 return _import_dag_lvl_child(
                     self, dag, nid, nhdr,
-                    self._cs_params, self._cs_clevels, lgen, save_top,
+                    self._cs_params, self._cs_clevels, sgen, lgen, save_top,
                 )
             return _import_dag_closed_child(
                 self, dag, nodes, nid, nhdr, sgen, save_top,
@@ -804,7 +1008,8 @@ def _install_import_dag_subst(arena_cls):
                     if (bhdr >> DAG_LBR_SHIFT) <= ndepth:
                         if not is_fvars and lgen != 0 and (bhdr & DAG_LP_BIT) != 0:
                             body_h = self._import_dag_with_levels(
-                                dag, body_id, self._cs_params, self._cs_clevels, lgen,
+                                dag, body_id, self._cs_params, self._cs_clevels,
+                                sgen, lgen,
                             )
                         else:
                             body_h = self._import_dag_rec(dag, body_id, sgen)
@@ -841,7 +1046,8 @@ def _install_import_dag_subst(arena_cls):
                     if (bhdr >> DAG_LBR_SHIFT) <= ndepth:
                         if not is_fvars and lgen != 0 and (bhdr & DAG_LP_BIT) != 0:
                             bh = self._import_dag_with_levels(
-                                dag, body_id, self._cs_params, self._cs_clevels, lgen,
+                                dag, body_id, self._cs_params, self._cs_clevels,
+                                sgen, lgen,
                             )
                         else:
                             bh = self._import_dag_rec(dag, body_id, sgen)
@@ -855,7 +1061,7 @@ def _install_import_dag_subst(arena_cls):
                         )
                     h = self.let(Name.ANONYMOUS, th, vh, bh)
                 else:
-                    return self._import_dag_leaf(dag, eidx, hdr, base)
+                    return self._import_dag_leaf(dag, eidx, hdr, base, sgen)
                 if (hdr & DAG_SHARED_BIT) != 0:
                     self._dag_t_put(eidx, dgen, h)
                 return h
@@ -990,11 +1196,13 @@ def _install_import_dag_subst(arena_cls):
             def _rec(self, dag, eidx, depth, dgen, lgen):
                 hdr = _s32(dag.nodes[eidx * 3])
                 if _is_closed(hdr, depth):
+                    sgen = self._arena_gen
                     if not is_fvars and lgen != 0 and (hdr & DAG_LP_BIT) != 0:
                         return self._import_dag_with_levels(
-                            dag, eidx, self._cs_params, self._cs_clevels, lgen,
+                            dag, eidx, self._cs_params, self._cs_clevels,
+                            sgen, lgen,
                         )
-                    return self._import_dag_rec(dag, eidx, self._arena_gen)
+                    return self._import_dag_rec(dag, eidx, sgen)
                 if (hdr & DAG_SHARED_BIT) != 0:
                     th = self._dag_t_get(eidx, dgen)
                     if th != 0:

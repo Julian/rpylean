@@ -21,19 +21,17 @@ from rpylean._kernel._inductive_block import (  # noqa: F401
     _validate_block_decl,
 )
 from rpylean._env._lookup import _decl_visible, find_decl
+from rpylean._kernel._ll import _next_cache_gen
 from rpylean._kernel._recursor_gen import (
     _decl_type,
-    _names_eq,
+    _matches_block_recursor,
 )
 from rpylean.exceptions import (
     InvalidConstructorResult,
     InvalidInductive,
     InvalidRecursorRule,
 )
-from rpylean.objects import (
-    Inductive,
-    Recursor,
-)
+from rpylean.objects import Inductive
 
 
 def generate(first, checker):
@@ -118,18 +116,18 @@ def check_inductive(kind, checker):
     return None
 
 
-def check_constructor(kind, type, checker):
+def check_constructor(kind, checker):
     """Type-check a `Constructor` declaration kind."""
     decls = checker.declarations
     ind_decl = find_decl(decls, kind.induct)
     if ind_decl is None or not _decl_visible(checker.decl, ind_decl):
         return InvalidConstructorResult(
-            decls, type if type is not None else _decl_type(checker.decl, checker.env.dag),
+            decls, _decl_type(checker.decl, checker.env.dag),
         )
     ind_kind = ind_decl.kind
     if not isinstance(ind_kind, Inductive):
         return InvalidConstructorResult(
-            decls, type if type is not None else _decl_type(checker.decl, checker.env.dag),
+            decls, _decl_type(checker.decl, checker.env.dag),
         )
     if not ind_kind.all:
         return InvalidInductive(decls, "inductive block is empty")
@@ -138,7 +136,7 @@ def check_constructor(kind, type, checker):
     )
     if err_code != _BLK_OK:
         return InvalidConstructorResult(
-            decls, type if type is not None else _decl_type(checker.decl, checker.env.dag),
+            decls, _decl_type(checker.decl, checker.env.dag),
         )
     for i in range(len(ind_kind.ctor_names)):
         if ind_kind.ctor_names[i].syntactic_eq(checker.decl.name):
@@ -150,7 +148,7 @@ def check_constructor(kind, type, checker):
                 )
             return None
     return InvalidConstructorResult(
-        decls, type if type is not None else _decl_type(checker.decl, checker.env.dag),
+        decls, _decl_type(checker.decl, checker.env.dag),
     )
 
 
@@ -196,17 +194,11 @@ def check_recursor(kind, checker):
         for i in range(num_declared, len(specs)):
             aux_name = specs[i].name
             aux = find_decl(decls, aux_name)
-            if aux is None or not _decl_visible(checker.decl, aux):
-                return InvalidRecursorRule(
-                    decls,
-                    "nested recursor %s is missing or invalid for %s"
-                    % (aux_name.str(), kind.all[0].str()),
-                )
-            aux_kind = aux.kind
-            if (not isinstance(aux_kind, Recursor)
-                    or aux.safety != first.safety
-                    or not _names_eq(aux_kind.all, first_kind.all)
-                    or (first.group >= 0 and aux.group != first.group)):
+            if (aux is None
+                    or not _decl_visible(checker.decl, aux)
+                    or not _matches_block_recursor(
+                        aux, first, first_kind.all, True,
+                    )):
                 return InvalidRecursorRule(
                     decls,
                     "nested recursor %s is missing or invalid for %s"
@@ -214,8 +206,8 @@ def check_recursor(kind, checker):
                 )
 
     levels = checker.decl.levels
-    expected_type = spec.type
-    substs = None
+    elim_params = None
+    elim_levels = None
     offset = 0
     if spec.elim_name is not None:
         offset = 1
@@ -231,8 +223,8 @@ def check_recursor(kind, checker):
                     decls, "recursor repeats a universe parameter",
                 )
         if not elim.syntactic_eq(spec.elim_name):
-            substs = {spec.elim_name: elim.as_level_param()}
-            expected_type = expected_type.subst_levels(substs)
+            elim_params = [spec.elim_name]
+            elim_levels = [elim.as_level_param()]
     elif len(levels) != len(first.levels):
         return InvalidRecursorRule(
             decls, "recursor may only eliminate into Prop",
@@ -266,7 +258,11 @@ def check_recursor(kind, checker):
     dag = checker.env.dag
     assert dag is not None and checker.decl.type_id >= 0
     type_h = arena.import_dag(dag, checker.decl.type_id)
-    expected_h = arena.import_expr(expected_type)
+    sgen = _next_cache_gen()
+    lgen = _next_cache_gen() if elim_params is not None else 0
+    expected_h = arena.import_dag_isolated(
+        spec.dag, spec.type_id, sgen, elim_params, elim_levels, lgen,
+    )
     if type_h != expected_h:
         if checker.infer_sort(type_h) is None or not checker.def_eq(
             type_h, expected_h,
@@ -302,10 +298,9 @@ def check_recursor(kind, checker):
                     expected.num_fields,
                 ),
             )
-        rhs = expected.rhs
-        if substs is not None:
-            rhs = rhs.subst_levels(substs)
-        rhs_h = arena.import_expr(rhs)
+        rhs_h = arena.import_dag_isolated(
+            spec.dag, expected.rhs_id, sgen, elim_params, elim_levels, lgen,
+        )
         assert dag is not None and rule.rhs_id >= 0
         rule_rhs_h = arena.import_dag(dag, rule.rhs_id)
         if rule_rhs_h != rhs_h:

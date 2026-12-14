@@ -2941,3 +2941,195 @@ class TestWaveB2Fixes(object):
         cb2 = init_ctor_body(chain[2].kind, env.store)
         assert cb2.m == 1
         assert cb2.bvar_field(0, dag=env.dag) == 0
+
+
+class TestRecursorSpecFlatDagSeam(object):
+    def test_zero_export_import_expr_during_inductive_and_recursor_check(self):
+        from StringIO import StringIO
+        from rpylean._kernel._arena import ExprArena
+        from rpylean.parser import EnvironmentBuilder, validate_export_metadata
+
+        u_name = Name.simple("u")
+        u_lvl = u_name.as_level_param()
+        m_name = Name.simple("motive_u")
+        m_lvl = m_name.as_level_param()
+        type_u = u_lvl.succ().sort()
+
+        # 1. Polymorphic recursive inductive `MyList.{u}` with default elim param.
+        a_fv = a.binder(type=type_u).fvar()
+        MyList = Name.simple("MyList")
+        ml_nil = MyList.child("nil").constructor(
+            levels=[u_name],
+            type=forall(a_fv)(MyList.const([u_lvl]).app(a_fv)),
+            num_params=1,
+            cidx=0,
+        )
+        ml_cons = MyList.child("cons").constructor(
+            levels=[u_name],
+            type=forall(a_fv)(
+                arrow(
+                    a_fv,
+                    MyList.const([u_lvl]).app(a_fv),
+                    MyList.const([u_lvl]).app(a_fv),
+                ),
+            ),
+            num_params=1,
+            cidx=1,
+        )
+        ml_decl = MyList.inductive(
+            levels=[u_name],
+            type=arrow(type_u, type_u),
+            constructors=[ml_nil, ml_cons],
+            num_params=1,
+            is_recursive=True,
+        )
+
+        # 2. Polymorphic inductive `MyBox.{u}` whose recursor uses a RENAMED
+        #    elimination universe parameter `motive_u` (forces level substitution
+        #    through `import_dag_isolated`).
+        MyBox = Name.simple("MyBox")
+        mb_mk = MyBox.child("mk").constructor(
+            levels=[u_name],
+            type=forall(a_fv, x.binder(type=a_fv))(MyBox.const([u_lvl]).app(a_fv)),
+            num_params=1,
+            cidx=0,
+        )
+        mb_decl = MyBox.structure(
+            levels=[u_name],
+            type=arrow(type_u, type_u),
+            constructor=mb_mk,
+        )
+
+        src_env = Environment.having([ml_decl, mb_decl])
+        try:
+            src_env.add_recursors(ml_decl)
+            box_recs = src_env.recursors_for(mb_decl)
+            assert len(box_recs) == 1
+            br = box_recs[0]
+            assert len(br.levels) == 2
+            orig_elim = br.levels[0]
+            assert orig_elim != m_name
+            subst = {orig_elim: m_lvl}
+            renamed_box_rec = br.name.recursor(
+                type=br.type.subst_levels(subst),
+                rules=[
+                    RecRule(r.ctor_name, r.num_fields, r.rhs.subst_levels(subst))
+                    for r in br.kind.rules
+                ],
+                num_motives=br.kind.num_motives,
+                num_params=br.kind.num_params,
+                num_indices=br.kind.num_indices,
+                num_minors=br.kind.num_minors,
+                k=br.kind.k,
+                all=list(br.kind.all),
+                levels=[m_name, u_name],
+                is_unsafe=br.is_unsafe(),
+            )
+            src_env.register_declaration(renamed_box_rec, group=mb_decl.group)
+            ndjson = src_env.to_export_str()
+        finally:
+            src_env.close()
+
+        stream = StringIO(ndjson)
+        validate_export_metadata(stream)
+        builder = EnvironmentBuilder(keep_binder_names=False, materialize_decls=False)
+        builder.consume(stream)
+        dag_env = builder.env
+        try:
+            # Every loaded declaration is FlatDAG-only (`decl.type is None`).
+            for d in dag_env.declarations.itervalues():
+                assert d.type is None and d.type_id >= 0
+
+            counts = [0, 0]
+            orig_export = ExprArena.export_expr
+            orig_import = ExprArena.import_expr
+
+            def spy_export(self, h):
+                counts[0] += 1
+                return orig_export(self, h)
+
+            def spy_import(self, e):
+                counts[1] += 1
+                return orig_import(self, e)
+
+            ExprArena.export_expr = spy_export
+            ExprArena.import_expr = spy_import
+            try:
+                for name in (
+                    MyList, MyList.child("nil"), MyList.child("cons"), MyList.child("rec"),
+                    MyBox, MyBox.child("mk"), MyBox.child("rec"),
+                ):
+                    res = dag_env.type_check_one(dag_env[name], measure=False)
+                    assert res.error is None, "%s failed: %r" % (name.str(), res.error)
+            finally:
+                ExprArena.export_expr = orig_export
+                ExprArena.import_expr = orig_import
+
+            assert counts == [0, 0], "unexpected AST seam calls: %r" % (counts,)
+        finally:
+            dag_env.close()
+
+    def test_recursors_for_add_recursors_non_mutation_and_cache_eviction(self):
+        IndA = Name.simple("CacheIndA")
+        a_mk = IndA.child("mk").constructor(type=IndA.const())
+        ind_a = IndA.structure(type=TYPE, constructor=a_mk)
+
+        IndB = Name.simple("CacheIndB")
+        b_mk = IndB.child("mk").constructor(type=arrow(IndA.const(), IndB.const()))
+        ind_b = IndB.structure(type=TYPE, constructor=b_mk)
+
+        env = Environment.having([ind_a, ind_b])
+        try:
+            # First `recursors_for(ind_a)` caches block-shared FlatDAG spec.
+            recs_a1 = env.recursors_for(ind_a)
+            specs_a = env.cached_recursors(ind_a)
+            assert specs_a is not None and len(specs_a) == 1
+            dag_a = specs_a[0].dag
+            assert not dag_a._freed
+            assert specs_a[0].type_id >= 0
+            assert len(specs_a[0].rules) == 1
+            assert specs_a[0].rules[0].rhs is None
+            assert specs_a[0].rules[0].rhs_id >= 0
+
+            # Second `recursors_for(ind_a)` reuses cache without mutating spec.rules.
+            recs_a2 = env.recursors_for(ind_a)
+            assert env.cached_recursors(ind_a) is specs_a
+            assert specs_a[0].rules[0].rhs is None
+            assert syntactic_eq(recs_a1[0].type, recs_a2[0].type)
+            assert syntactic_eq(recs_a1[0].kind.rules[0].rhs, recs_a2[0].kind.rules[0].rhs)
+
+            # `add_recursors(ind_a)` registers cleanly without mutating spec.rules.
+            added_a = env.add_recursors(ind_a)
+            assert len(added_a) == 1
+            assert specs_a[0].rules[0].rhs is None
+            assert not dag_a._freed
+            assert env.check_decl(ind_a) is None
+            assert env.check_decl(added_a[0]) is None
+
+            # Generating recursors for `ind_b` evicts `ind_a` and frees `dag_a`.
+            added_b = env.add_recursors(ind_b)
+            assert len(added_b) == 1
+            assert dag_a._freed is True
+            assert dag_a.cap == 0
+
+            specs_b = env.cached_recursors(ind_b)
+            assert specs_b is not None
+            dag_b = specs_b[0].dag
+            assert dag_b is not dag_a
+            assert not dag_b._freed
+            assert env.check_decl(ind_b) is None
+            assert env.check_decl(added_b[0]) is None
+
+            # Re-caching the same `specs_b` does NOT free `dag_b`.
+            env.cache_recursors(ind_b, specs_b)
+            assert not dag_b._freed
+
+            # `env.close()` frees `dag_b` and clears cache; second close is idempotent.
+            env.close()
+            assert dag_b._freed is True
+            assert dag_b.cap == 0
+            assert env._inductive_cache_first is None
+            assert env._inductive_cache_specs is None
+            env.close()
+        finally:
+            env.close()
