@@ -55,7 +55,7 @@ from rpylean._objects._dag_scratch import (  # noqa: F401
     _FlatDAGScratchMixin,
     _alloc_compacting_buffers,
 )
-from rpylean._objects._dag_tags import (  # noqa: F401
+from rpylean._objects._dag_tags import (
     DAG_APP,
     DAG_BVAR,
     DAG_CONST,

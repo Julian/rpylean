@@ -630,6 +630,7 @@ class Exporter(object):
         if dag is self.dag:
             id_cache = self._dag_expr_ids
         else:
+            assert dag is self._ast_dag
             id_cache = self._ast_expr_ids
             assert id_cache is not None
         cached = id_cache.get(root_nid, -1)
