@@ -75,6 +75,23 @@ def _expand_litnat_one_step(arena, lit):
 
 
 @dont_inline
+def _expand_litstr_loop(arena, codepoints, cons_head, char_of_nat_h, char_h,
+                        expr_h, smark):
+    i = len(codepoints) - 1
+    while i >= 0:
+        char_expr_h = arena.cons_app(
+            char_of_nat_h, arena.lit_for(_mk_litnat(rbigint.fromint(codepoints[i]))),
+        )
+        buf = arena._spine_buf
+        buf[smark] = _u32(expr_h)
+        buf[smark + 1] = _u32(char_expr_h)
+        buf[smark + 2] = _u32(char_h)
+        expr_h = arena.cons_apps_buf(cons_head, buf, smark, 3)
+        i -= 1
+    return expr_h
+
+
+@dont_inline
 def _expand_litstr(arena, lit):
     """Expand a `LitStr` to `String.ofList (List.cons (Char.ofNat c) ... List.nil)`
     directly into ``arena`` handles without building AST `App` trees."""
@@ -83,25 +100,17 @@ def _expand_litstr(arena, lit):
         arena._const_leaf1(_LIST_NIL_NAME, LEVEL_ZERO), char_h,
     )
     codepoints = decode_codepoints(lit.val)
-    n = len(codepoints)
-    if n > 0:
+    if len(codepoints) > 0:
         cons_head = arena._const_leaf1(_LIST_CONS_NAME, LEVEL_ZERO)
         char_of_nat_h = arena.const0_for(_CHAR_OF_NAT_NAME)
         smark = arena._spine_top
         arena.ensure_spine_room(3)
         arena._spine_top = smark + 3
         try:
-            i = n - 1
-            while i >= 0:
-                char_expr_h = arena.cons_app(
-                    char_of_nat_h, arena.lit_for(LitNat.int(codepoints[i])),
-                )
-                buf = arena._spine_buf
-                buf[smark] = _u32(expr_h)
-                buf[smark + 1] = _u32(char_expr_h)
-                buf[smark + 2] = _u32(char_h)
-                expr_h = arena.cons_apps_buf(cons_head, buf, smark, 3)
-                i -= 1
+            expr_h = _expand_litstr_loop(
+                arena, codepoints, cons_head, char_of_nat_h, char_h,
+                expr_h, smark,
+            )
         finally:
             arena.unapp_pop(smark)
     return arena.cons_app(arena.const0_for(_STRING_OF_LIST_NAME), expr_h)

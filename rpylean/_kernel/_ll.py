@@ -3,7 +3,7 @@ Low-level handle layout, unmanaged C array primitives, level helpers,
 and open-addressed hash tables for `rpylean._kernel`.
 """
 
-from rpython.rlib.objectmodel import always_inline
+from rpython.rlib.objectmodel import always_inline, try_inline
 from rpython.rlib.rarithmetic import intmask, r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
@@ -282,7 +282,7 @@ _LEAF_INFER_SEEN = 0x7FFFFFF0
 _LEAF_INFER_PROMOTE = 0x7FFFFFF1
 
 
-@always_inline
+@try_inline
 def _inst_fvars_rev(arena, h, fvars, nf):
     """Instantiate loose BVars in ``h`` with reversed ``fvars[0:nf]``
     (innermost at ``fvars[nf - 1]``), with an inline leaf-BVar fast path."""
