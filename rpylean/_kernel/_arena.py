@@ -3,7 +3,6 @@
 table, parallel SoA memo arrays, and `Expr <-> ExprId` boundary mixins.
 """
 
-from rpython.rlib.debug import make_sure_not_resized
 from rpython.rlib.objectmodel import (
     always_inline,
     dont_inline,
@@ -93,7 +92,9 @@ from rpylean._kernel._leaves import (
     _LIT_CACHE_SIZE,
     _SORT_CACHE_SIZE,
     _LeavesMixin,
+    _grow_fixed_list,
     _install_const_leaf_probes,
+    _new_fixed_list,
 )
 from rpylean._kernel._pateq import (
     _PatEqMixin,
@@ -177,7 +178,7 @@ class ExprArena(object):
         '_call_memo', '_bind_lo', '_bind_span', '_inst_all_closed',
         # Pattern equality matching (_PatEqMixin)
         '_pe_params', '_pe_clevels',
-        # AST import/export & COW caches (_ImportMixin)
+        # AST import/export & depth/level generation caches (_ImportMixin)
         '_fvar_buf', '_fvar_buf_cap', '_fvar_nf',
         '_fvar_gens', '_fvar_gens_len',
         '_cs_gens', '_cs_gens_len',
@@ -235,7 +236,8 @@ class ExprArena(object):
         self._fvar_uid = U32Map(1 << 8, keep_cap=1 << 12)
         #: `(e.hash() & 0x7FFFFFFF or 1) -> first canonical leaf handle`.
         self._content_head = U32Map(1 << 11, keep_cap=1 << 15)
-        #: Unique generation tag stamping `Expr._cache` for this arena epoch.
+        #: Unique generation tag stamping arena-local leaf and `FlatDAG`
+        #: import caches for this arena epoch.
         self._arena_gen = _next_cache_gen()
         self._fvar_buf_cap = 64
         self._fvar_buf = _alloc_u32_uninit(self._fvar_buf_cap)
@@ -251,36 +253,20 @@ class ExprArena(object):
         self._pe_params = None
         self._pe_clevels = None
         #: Direct-mapped per-epoch level-substitution generation caches so
-        #: polymorphic DAG subterms shared across declarations at the same
-        #: concrete universe levels reuse `Expr._cache` hits.
-        lgen1_p = [None] * _LGEN_SIZE
-        lgen1_l = [None] * _LGEN_SIZE
-        make_sure_not_resized(lgen1_p)
-        make_sure_not_resized(lgen1_l)
-        self._lgen1_p = lgen1_p
-        self._lgen1_l = lgen1_l
+        #: polymorphic `FlatDAG` subterms shared across declarations at the
+        #: same concrete universe levels reuse `_dag_p`/`_dag_t` cache hits.
+        self._lgen1_p = _new_fixed_list(_LGEN_SIZE, None)
+        self._lgen1_l = _new_fixed_list(_LGEN_SIZE, None)
         self._lgen1_g = _alloc_words(_LGEN_SIZE)
         self._lgen1_dirty = False
-        lgen2_p0 = [None] * _LGEN_SIZE
-        lgen2_p1 = [None] * _LGEN_SIZE
-        lgen2_l0 = [None] * _LGEN_SIZE
-        lgen2_l1 = [None] * _LGEN_SIZE
-        make_sure_not_resized(lgen2_p0)
-        make_sure_not_resized(lgen2_p1)
-        make_sure_not_resized(lgen2_l0)
-        make_sure_not_resized(lgen2_l1)
-        self._lgen2_p0 = lgen2_p0
-        self._lgen2_p1 = lgen2_p1
-        self._lgen2_l0 = lgen2_l0
-        self._lgen2_l1 = lgen2_l1
+        self._lgen2_p0 = _new_fixed_list(_LGEN_SIZE, None)
+        self._lgen2_p1 = _new_fixed_list(_LGEN_SIZE, None)
+        self._lgen2_l0 = _new_fixed_list(_LGEN_SIZE, None)
+        self._lgen2_l1 = _new_fixed_list(_LGEN_SIZE, None)
         self._lgen2_g = _alloc_words(_LGEN_SIZE)
         self._lgen2_dirty = False
-        lgenN_p = [None] * _LGEN_SIZE
-        lgenN_l = [None] * _LGEN_SIZE
-        make_sure_not_resized(lgenN_p)
-        make_sure_not_resized(lgenN_l)
-        self._lgenN_p = lgenN_p
-        self._lgenN_l = lgenN_l
+        self._lgenN_p = _new_fixed_list(_LGEN_SIZE, None)
+        self._lgenN_l = _new_fixed_list(_LGEN_SIZE, None)
         self._lgenN_g = _alloc_words(_LGEN_SIZE)
         self._lgenN_dirty = False
         self.record_nodes = True
@@ -297,21 +283,13 @@ class ExprArena(object):
         self.app_args_len = 0
         self.nother = 0
         self.nleaves = 0
-        leaves = [PROP] * self.leaf_cap
-        leaf_decl = [None] * self.leaf_cap
-        make_sure_not_resized(leaves)
-        make_sure_not_resized(leaf_decl)
-        self.leaves = leaves
-        self.leaf_decl = leaf_decl
+        self.leaves = _new_fixed_list(self.leaf_cap, PROP)
+        self.leaf_decl = _new_fixed_list(self.leaf_cap, None)
         #: Binder infos (`Binder`s, for the name and style) and
         #: `Name`s (for projections and lets), by `F_INFO` index.
-        infos = [None] * 1024
-        make_sure_not_resized(infos)
-        self.infos = infos
+        self.infos = _new_fixed_list(1024, None)
         self.ninfos = 0
-        names = [Name.ANONYMOUS] * 64
-        make_sure_not_resized(names)
-        self.names = names
+        self.names = _new_fixed_list(64, Name.ANONYMOUS)
         # Slot 0 is reserved for `Name.ANONYMOUS` so warm-mode `KIND_LET`
         # records can store `info=0` without consuming fast `_PROJ_OVF_NAME` IDs.
         self.nnames = 1
@@ -320,34 +298,18 @@ class ExprArena(object):
         self._bvar_leaves = {}
         self.nodes = []
         self._expr_cache = None
-        sort_lvl = [None] * _SORT_CACHE_SIZE
-        make_sure_not_resized(sort_lvl)
-        self._sort_lvl = sort_lvl
+        self._sort_lvl = _new_fixed_list(_SORT_CACHE_SIZE, None)
         self._sort_val = _alloc_words(_SORT_CACHE_SIZE)
-        c0_name = [None] * _C0_CACHE_SIZE
-        make_sure_not_resized(c0_name)
-        self._c0_name = c0_name
+        self._c0_name = _new_fixed_list(_C0_CACHE_SIZE, None)
         self._c0_val = _alloc_words(_C0_CACHE_SIZE)
-        c1_name = [None] * _C1_CACHE_SIZE
-        c1_l0 = [None] * _C1_CACHE_SIZE
-        make_sure_not_resized(c1_name)
-        make_sure_not_resized(c1_l0)
-        self._c1_name = c1_name
-        self._c1_l0 = c1_l0
+        self._c1_name = _new_fixed_list(_C1_CACHE_SIZE, None)
+        self._c1_l0 = _new_fixed_list(_C1_CACHE_SIZE, None)
         self._c1_val = _alloc_words(_C1_CACHE_SIZE)
-        c2_name = [None] * _C2_CACHE_SIZE
-        c2_l0 = [None] * _C2_CACHE_SIZE
-        c2_l1 = [None] * _C2_CACHE_SIZE
-        make_sure_not_resized(c2_name)
-        make_sure_not_resized(c2_l0)
-        make_sure_not_resized(c2_l1)
-        self._c2_name = c2_name
-        self._c2_l0 = c2_l0
-        self._c2_l1 = c2_l1
+        self._c2_name = _new_fixed_list(_C2_CACHE_SIZE, None)
+        self._c2_l0 = _new_fixed_list(_C2_CACHE_SIZE, None)
+        self._c2_l1 = _new_fixed_list(_C2_CACHE_SIZE, None)
         self._c2_val = _alloc_words(_C2_CACHE_SIZE)
-        lit_obj = [None] * _LIT_CACHE_SIZE
-        make_sure_not_resized(lit_obj)
-        self._lit_obj = lit_obj
+        self._lit_obj = _new_fixed_list(_LIT_CACHE_SIZE, None)
         self._lit_val = _alloc_words(_LIT_CACHE_SIZE)
         self._dag_p = lltype.nullptr(_SIGNED_ARRAY)
         self._dag_t = lltype.nullptr(_SIGNED_ARRAY)
@@ -477,12 +439,8 @@ class ExprArena(object):
     def _shrink_leaves(self, cap):
         self._free_leaves()
         self._alloc_leaves(cap)
-        leaves = [PROP] * cap
-        leaf_decl = [None] * cap
-        make_sure_not_resized(leaves)
-        make_sure_not_resized(leaf_decl)
-        self.leaves = leaves
-        self.leaf_decl = leaf_decl
+        self.leaves = _new_fixed_list(cap, PROP)
+        self.leaf_decl = _new_fixed_list(cap, None)
         self.nleaves = 0
 
     def _forget(self):
@@ -499,9 +457,7 @@ class ExprArena(object):
         infos = self.infos
         ninfos = self.ninfos
         if len(infos) > 16384 and ninfos * 8 < len(infos):
-            new_infos = [None] * 2048
-            make_sure_not_resized(new_infos)
-            self.infos = new_infos
+            self.infos = _new_fixed_list(2048, None)
         else:
             i = 0
             while i < ninfos:
@@ -512,9 +468,7 @@ class ExprArena(object):
         if nnames > 1:
             names = self.names
             if len(names) > 4096 and nnames * 8 < len(names):
-                new_names = [Name.ANONYMOUS] * 256
-                make_sure_not_resized(new_names)
-                self.names = new_names
+                self.names = _new_fixed_list(256, Name.ANONYMOUS)
             else:
                 i = 1
                 while i < nnames:
@@ -1585,38 +1539,14 @@ class ExprArena(object):
         self._fvar_buf_cap = cap
         return self._fvar_buf
 
-    @dont_inline
-    def _grow_infos(self):
-        old = self.infos
-        n = len(old)
-        new = [None] * (n * 2)
-        make_sure_not_resized(new)
-        i = 0
-        while i < n:
-            new[i] = old[i]
-            i += 1
-        self.infos = new
-
     def _info_index(self, binder):
         i = self.ninfos
         if i == len(self.infos):
-            self._grow_infos()
+            self.infos = _grow_fixed_list(self.infos, i, None)
         self.infos[i] = binder
         self.ninfos = i + 1
         # 1-based so `0` unambiguously means `_NO_INFO` (anonymous binder).
         return i + 1
-
-    @dont_inline
-    def _grow_names(self):
-        old = self.names
-        n = len(old)
-        new = [Name.ANONYMOUS] * (n * 2)
-        make_sure_not_resized(new)
-        i = 0
-        while i < n:
-            new[i] = old[i]
-            i += 1
-        self.names = new
 
     def _name_index(self, name):
         if name.is_anonymous():
@@ -1626,7 +1556,7 @@ class ExprArena(object):
             return i
         i = self.nnames
         if i == len(self.names):
-            self._grow_names()
+            self.names = _grow_fixed_list(self.names, i, Name.ANONYMOUS)
         self.names[i] = name
         self.nnames = i + 1
         self._name_ids[name] = i

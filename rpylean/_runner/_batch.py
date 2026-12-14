@@ -152,6 +152,13 @@ class BaseRunner(DeclarationHook):
         returning (allowing proof-only `FlatDAG` scratch compaction)."""
         return False
 
+    def finish(self):
+        """Flush any buffered work at end-of-stream. Return truthy if aborted."""
+        return False
+
+    def abort(self):
+        """Clean up any in-flight background work on unexpected exception."""
+
 
 class StreamingRunner(BaseRunner):
     """Per-declaration filter + type-check, accumulating errors and failures."""

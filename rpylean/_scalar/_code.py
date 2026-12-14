@@ -4,7 +4,7 @@ JIT-traced scalar VM (`rpylean._scalar._vm`).
 """
 
 from rpython.rlib import jit
-from rpython.rlib.objectmodel import r_dict
+from rpython.rlib.objectmodel import always_inline, r_dict, specialize
 from rpython.rlib.rarithmetic import LONG_BIT
 
 from rpylean._env._analyses import (
@@ -377,6 +377,44 @@ def _wrap_closed(node, is_closed):
     return node
 
 
+_CK_OTHER = 0
+_CK_APP = 1
+_CK_LAM = 2
+_CK_LET = 3
+_CK_PROJ = 4
+
+_DAG_TO_CK = [_CK_OTHER] * 16
+_DAG_TO_CK[DAG_APP] = _CK_APP
+_DAG_TO_CK[DAG_LAM] = _CK_LAM
+_DAG_TO_CK[DAG_LET] = _CK_LET
+_DAG_TO_CK[DAG_PROJ] = _CK_PROJ
+
+_KIND_TO_CK = [_CK_OTHER] * 8
+_KIND_TO_CK[KIND_APP] = _CK_APP
+_KIND_TO_CK[KIND_APPS] = _CK_APP
+_KIND_TO_CK[KIND_LAMBDA] = _CK_LAM
+_KIND_TO_CK[KIND_LET] = _CK_LET
+_KIND_TO_CK[KIND_PROJ] = _CK_PROJ
+
+
+@always_inline
+def _push_unseen(stack_id, stack_st, memo, nid):
+    if nid not in memo:
+        stack_id.append(nid)
+        stack_st.append(0)
+
+
+@always_inline
+def _dag_unapp(dag, nid):
+    nodes = dag.nodes
+    cur = nid
+    rev_args = []
+    while (_s32(nodes[cur * 3]) & DAG_TAG_MASK) == DAG_APP:
+        rev_args.append(_s32(nodes[cur * 3 + 2]))
+        cur = _s32(nodes[cur * 3 + 1])
+    return cur, rev_args
+
+
 class _ConstCompiler(DeclKindWalker):
     """Compile a `Declaration` into its `CodeNode` by dispatching on `DeclarationKind`."""
 
@@ -677,25 +715,66 @@ class CodeCache(object):
     # never inserts a stack check into `eval_whnf` / `portal` via `DeclKindVisitor`.
     const_node.insert_stack_check_here = True
 
+    def _lower_const(self, const):
+        node = self.const_node(const)
+        sv = node.get_singleton_val()
+        if sv is not None:
+            return CVal(sv)
+        return node
+
+    def _lower_lit(self, lit):
+        cls = lit.__class__
+        if cls is LitNat:
+            assert isinstance(lit, LitNat)
+            return CVal(mk_const_nat_from_bigint(lit.val))
+        if cls is LitStr:
+            assert isinstance(lit, LitStr)
+            return CVal(self.litstr_val(lit))
+        return _C_ATOM
+
+    @specialize.arg(1)
+    def _lower_app(self, from_dag, dag, arena, fn_node, rev_args, memo, closed):
+        n = len(rev_args)
+        cargs = [None] * n
+        for i in range(n):
+            cargs[i] = memo[rev_args[n - 1 - i]]
+        if isinstance(fn_node, CCtor) and n == fn_node.total_arity:
+            fields_closed = True
+            np = fn_node.num_params
+            pmask = fn_node.prop_field_mask
+            for i in range(np, n):
+                fi = i - np
+                if fi < 61 and (pmask & (1 << fi)) != 0:
+                    continue
+                aid = rev_args[n - 1 - i]
+                if from_dag:
+                    is_open = dag.loose_bvar_range(aid) != 0
+                else:
+                    is_open = (
+                        arena.loose_bvar_range(aid) != 0
+                        or arena.has_fvar(aid)
+                    )
+                if is_open:
+                    fields_closed = False
+                    break
+            return _compile_full_ctor(fn_node, cargs, fields_closed)
+        return _wrap_closed(CApp(fn_node, cargs), closed)
+
+    def _lower_proj(self, struct_c, sname, fidx, closed):
+        if fidx < 0:
+            raise _EvalBail()
+        sid = self._intern_id(self._induct_ids, sname)
+        return _wrap_closed(CProj(struct_c, sid, fidx), closed)
+
     def _compile_leaf(self, e):
         cls = e.__class__
         if cls is BVar:
             assert isinstance(e, BVar)
             return _mk_bvar(e.id)
-        if cls is LitNat:
-            assert isinstance(e, LitNat)
-            return CVal(mk_const_nat_from_bigint(e.val))
-        if cls is LitStr:
-            assert isinstance(e, LitStr)
-            return CVal(self.litstr_val(e))
         if cls is Const:
             assert isinstance(e, Const)
-            node = self.const_node(e)
-            sv = node.get_singleton_val()
-            if sv is not None:
-                return CVal(sv)
-            return node
-        return _C_ATOM
+            return self._lower_const(e)
+        return self._lower_lit(e)
 
     @jit.dont_look_inside
     def ensure_def_body(self, def_node):
@@ -756,18 +835,14 @@ class CodeCache(object):
         finally:
             dag.free()
 
-    def _compile_dag_leaf(self, dag, nid, hdr, level_subst):
-        tag = hdr & DAG_TAG_MASK
+    def _compile_dag_leaf(self, dag, nid, level_subst):
         nodes = dag.nodes
+        hdr = _s32(nodes[nid * 3])
+        tag = hdr & DAG_TAG_MASK
         if tag == DAG_BVAR:
             return _mk_bvar(_s32(nodes[nid * 3 + 1]))
         if tag == DAG_LIT:
-            lit = dag.lits[_s32(nodes[nid * 3 + 1])]
-            if isinstance(lit, LitNat):
-                return CVal(mk_const_nat_from_bigint(lit.val))
-            if isinstance(lit, LitStr):
-                return CVal(self.litstr_val(lit))
-            return _C_ATOM
+            return self._lower_lit(dag.lits[_s32(nodes[nid * 3 + 1])])
         if tag == DAG_CONST:
             name = dag.get_name(_s32(nodes[nid * 3 + 1]))
             sub = (hdr >> DAG_SUB_SHIFT) & DAG_SUB_MASK
@@ -788,121 +863,107 @@ class CodeCache(object):
                     if level_subst is not None and lv.has_param:
                         lv = lv.subst_levels(level_subst)
                     lvls[i] = lv
-            node = self.const_node(_canonical_const(name.const(lvls)))
-            sv = node.get_singleton_val()
-            if sv is not None:
-                return CVal(sv)
-            return node
+            return self._lower_const(name.const(lvls))
         return _C_ATOM
 
-    @jit.dont_look_inside
-    def compile_dag(self, dag, root_id, level_subst):
-        """Iteratively compile a `FlatDAG` subgraph into immutable `CodeNode`s."""
-        nodes = dag.nodes
-        lpairs = dag.let_pairs
-        ppairs = dag.proj_pairs
-        memo = {}
-        stack_id = [root_id]
-        stack_st = [0]
+    @specialize.arg(1)
+    def _compile_worklist(
+        self, from_dag, root_id, dag, arena, level_subst,
+        memo, stack_id, stack_st,
+    ):
         while stack_id:
             nid = stack_id.pop()
             st = stack_st.pop()
             if nid in memo:
                 continue
-            hdr = _s32(nodes[nid * 3])
-            tag = hdr & DAG_TAG_MASK
-            if st == 0:
-                if tag == DAG_APP:
-                    cur = nid
-                    rev_args = []
-                    while (_s32(nodes[cur * 3]) & DAG_TAG_MASK) == DAG_APP:
-                        rev_args.append(_s32(nodes[cur * 3 + 2]))
-                        cur = _s32(nodes[cur * 3 + 1])
-                    stack_id.append(nid)
-                    stack_st.append(1)
-                    if cur not in memo:
-                        stack_id.append(cur)
-                        stack_st.append(0)
-                    for aid in rev_args:
-                        if aid not in memo:
-                            stack_id.append(aid)
-                            stack_st.append(0)
-                elif tag == DAG_LAM:
-                    bid = _s32(nodes[nid * 3 + 2])
-                    stack_id.append(nid)
-                    stack_st.append(1)
-                    if bid not in memo:
-                        stack_id.append(bid)
-                        stack_st.append(0)
-                elif tag == DAG_LET:
-                    pidx = _s32(nodes[nid * 3 + 2])
-                    vid = _s32(lpairs[pidx << 1])
-                    bid = _s32(lpairs[(pidx << 1) + 1])
-                    stack_id.append(nid)
-                    stack_st.append(1)
-                    if vid not in memo:
-                        stack_id.append(vid)
-                        stack_st.append(0)
-                    if bid not in memo:
-                        stack_id.append(bid)
-                        stack_st.append(0)
-                elif tag == DAG_PROJ:
-                    sid_node = _s32(nodes[nid * 3 + 1])
-                    stack_id.append(nid)
-                    stack_st.append(1)
-                    if sid_node not in memo:
-                        stack_id.append(sid_node)
-                        stack_st.append(0)
-                else:
-                    memo[nid] = self._compile_dag_leaf(dag, nid, hdr, level_subst)
+            if from_dag:
+                ck = _DAG_TO_CK[_s32(dag.nodes[nid * 3]) & DAG_TAG_MASK]
             else:
+                if st == 0 and is_leaf(nid):
+                    memo[nid] = self._compile_leaf(arena.leaf(nid))
+                    continue
+                ck = _KIND_TO_CK[arena.kind(nid)]
+            if ck == _CK_OTHER:
+                memo[nid] = (
+                    self._compile_dag_leaf(dag, nid, level_subst)
+                    if from_dag else _C_ATOM
+                )
+                continue
+            if st == 0:
+                stack_id.append(nid)
+                stack_st.append(1)
+                closed = False
+            elif from_dag:
                 closed = dag.loose_bvar_range(nid) == 0
-                if tag == DAG_APP:
-                    cur = nid
-                    rev_args = []
-                    while (_s32(nodes[cur * 3]) & DAG_TAG_MASK) == DAG_APP:
-                        rev_args.append(_s32(nodes[cur * 3 + 2]))
-                        cur = _s32(nodes[cur * 3 + 1])
-                    fn_node = memo[cur]
-                    n = len(rev_args)
-                    cargs = [None] * n
-                    for i in range(n):
-                        cargs[i] = memo[rev_args[n - 1 - i]]
-                    if isinstance(fn_node, CCtor) and n == fn_node.total_arity:
-                        fields_closed = True
-                        np = fn_node.num_params
-                        pmask = fn_node.prop_field_mask
-                        for i in range(np, n):
-                            fi = i - np
-                            if fi < 61 and (pmask & (1 << fi)) != 0:
-                                continue
-                            if dag.loose_bvar_range(rev_args[n - 1 - i]) != 0:
-                                fields_closed = False
-                                break
-                        memo[nid] = _compile_full_ctor(
-                            fn_node, cargs, fields_closed,
-                        )
-                    else:
-                        memo[nid] = _wrap_closed(CApp(fn_node, cargs), closed)
-                elif tag == DAG_LAM:
-                    memo[nid] = _mk_lam(memo[_s32(nodes[nid * 3 + 2])])
-                elif tag == DAG_LET:
-                    pidx = _s32(nodes[nid * 3 + 2])
-                    node = CLet(
-                        memo[_s32(lpairs[pidx << 1])],
-                        memo[_s32(lpairs[(pidx << 1) + 1])],
+            else:
+                closed = (
+                    nid != root_id
+                    and arena.loose_bvar_range(nid) == 0
+                    and not arena.has_fvar(nid)
+                )
+            if ck == _CK_APP:
+                cur, rev_args = (
+                    _dag_unapp(dag, nid) if from_dag else arena.unapp(nid)
+                )
+                if st == 0:
+                    _push_unseen(stack_id, stack_st, memo, cur)
+                    for aid in rev_args:
+                        _push_unseen(stack_id, stack_st, memo, aid)
+                else:
+                    memo[nid] = self._lower_app(
+                        from_dag, dag, arena, memo[cur], rev_args, memo, closed,
                     )
-                    memo[nid] = _wrap_closed(node, closed)
-                elif tag == DAG_PROJ:
-                    pidx = _s32(nodes[nid * 3 + 2])
-                    fidx = _s32(ppairs[(pidx << 1) + 1])
-                    if fidx < 0:
-                        raise _EvalBail()
-                    sname = dag.get_name(_s32(ppairs[pidx << 1]))
-                    sid = self._intern_id(self._induct_ids, sname)
-                    node = CProj(memo[_s32(nodes[nid * 3 + 1])], sid, fidx)
-                    memo[nid] = _wrap_closed(node, closed)
+            elif ck == _CK_LAM:
+                bid = (
+                    _s32(dag.nodes[nid * 3 + 2])
+                    if from_dag else arena.field_b(nid)
+                )
+                if st == 0:
+                    _push_unseen(stack_id, stack_st, memo, bid)
+                else:
+                    memo[nid] = _mk_lam(memo[bid])
+            elif ck == _CK_LET:
+                if from_dag:
+                    pidx = _s32(dag.nodes[nid * 3 + 2])
+                    vid = _s32(dag.let_pairs[pidx << 1])
+                    bid = _s32(dag.let_pairs[(pidx << 1) + 1])
+                else:
+                    pair = arena.field_b(nid)
+                    vid = arena.field_a(pair)
+                    bid = arena.field_b(pair)
+                if st == 0:
+                    _push_unseen(stack_id, stack_st, memo, vid)
+                    _push_unseen(stack_id, stack_st, memo, bid)
+                else:
+                    memo[nid] = _wrap_closed(
+                        CLet(memo[vid], memo[bid]), closed,
+                    )
+            elif ck == _CK_PROJ:
+                sid_node = (
+                    _s32(dag.nodes[nid * 3 + 1])
+                    if from_dag else arena.field_a(nid)
+                )
+                if st == 0:
+                    _push_unseen(stack_id, stack_st, memo, sid_node)
+                else:
+                    if from_dag:
+                        pidx = _s32(dag.nodes[nid * 3 + 2])
+                        fidx = _s32(dag.proj_pairs[(pidx << 1) + 1])
+                        sname = dag.get_name(_s32(dag.proj_pairs[pidx << 1]))
+                    else:
+                        fidx = arena.proj_index(nid)
+                        sname = arena.name_of(nid)
+                    memo[nid] = self._lower_proj(
+                        memo[sid_node], sname, fidx, closed,
+                    )
         return memo[root_id]
+
+    @jit.dont_look_inside
+    def compile_dag(self, dag, root_id, level_subst):
+        """Iteratively compile a `FlatDAG` subgraph into immutable `CodeNode`s."""
+        return self._compile_worklist(
+            True, root_id, dag, None, level_subst, {}, [root_id], [0],
+        )
 
     @jit.dont_look_inside
     def compile_expr_id(self, arena, root_id):
@@ -913,103 +974,9 @@ class CodeCache(object):
         stack_h.append(root_id)
         stack_st.append(0)
         try:
-            while stack_h:
-                h = stack_h.pop()
-                st = stack_st.pop()
-                if h in memo:
-                    continue
-                if st == 0:
-                    if is_leaf(h):
-                        memo[h] = self._compile_leaf(arena.leaf(h))
-                        continue
-                    kind = arena.kind(h)
-                    if kind == KIND_APP or kind == KIND_APPS:
-                        cur, rev_args_cur = arena.unapp(h)
-                        stack_h.append(h)
-                        stack_st.append(1)
-                        if cur not in memo:
-                            stack_h.append(cur)
-                            stack_st.append(0)
-                        for a in rev_args_cur:
-                            if a not in memo:
-                                stack_h.append(a)
-                                stack_st.append(0)
-                    elif kind == KIND_LAMBDA:
-                        body = arena.field_b(h)
-                        stack_h.append(h)
-                        stack_st.append(1)
-                        if body not in memo:
-                            stack_h.append(body)
-                            stack_st.append(0)
-                    elif kind == KIND_LET:
-                        pair = arena.field_b(h)
-                        val_h = arena.field_a(pair)
-                        body_h = arena.field_b(pair)
-                        stack_h.append(h)
-                        stack_st.append(1)
-                        if val_h not in memo:
-                            stack_h.append(val_h)
-                            stack_st.append(0)
-                        if body_h not in memo:
-                            stack_h.append(body_h)
-                            stack_st.append(0)
-                    elif kind == KIND_PROJ:
-                        s_h = arena.field_a(h)
-                        stack_h.append(h)
-                        stack_st.append(1)
-                        if s_h not in memo:
-                            stack_h.append(s_h)
-                            stack_st.append(0)
-                    else:
-                        memo[h] = _C_ATOM
-                else:
-                    kind = arena.kind(h)
-                    closed = (
-                        h != root_id
-                        and arena.loose_bvar_range(h) == 0
-                        and not arena.has_fvar(h)
-                    )
-                    if kind == KIND_APP or kind == KIND_APPS:
-                        cur, rev_args_cur = arena.unapp(h)
-                        fn_node = memo[cur]
-                        n = len(rev_args_cur)
-                        cargs = [None] * n
-                        for i in range(n):
-                            cargs[i] = memo[rev_args_cur[n - 1 - i]]
-                        if isinstance(fn_node, CCtor) and n == fn_node.total_arity:
-                            fields_closed = True
-                            np = fn_node.num_params
-                            pmask = fn_node.prop_field_mask
-                            for i in range(np, n):
-                                fi = i - np
-                                if fi < 61 and (pmask & (1 << fi)) != 0:
-                                    continue
-                                ah = rev_args_cur[n - 1 - i]
-                                if (arena.loose_bvar_range(ah) != 0
-                                        or arena.has_fvar(ah)):
-                                    fields_closed = False
-                                    break
-                            memo[h] = _compile_full_ctor(
-                                fn_node, cargs, fields_closed,
-                            )
-                        else:
-                            memo[h] = _wrap_closed(CApp(fn_node, cargs), closed)
-                    elif kind == KIND_LAMBDA:
-                        memo[h] = _mk_lam(memo[arena.field_b(h)])
-                    elif kind == KIND_LET:
-                        pair = arena.field_b(h)
-                        node = CLet(
-                            memo[arena.field_a(pair)], memo[arena.field_b(pair)],
-                        )
-                        memo[h] = _wrap_closed(node, closed)
-                    elif kind == KIND_PROJ:
-                        fidx = arena.proj_index(h)
-                        if fidx < 0:
-                            raise _EvalBail()
-                        sid = self._intern_id(self._induct_ids, arena.name_of(h))
-                        node = CProj(memo[arena.field_a(h)], sid, fidx)
-                        memo[h] = _wrap_closed(node, closed)
-            return memo[root_id]
+            return self._compile_worklist(
+                False, root_id, None, arena, None, memo, stack_h, stack_st,
+            )
         finally:
             if len(memo) > 2048:
                 self._ch_memo = {}

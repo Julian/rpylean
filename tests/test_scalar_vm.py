@@ -712,3 +712,257 @@ def test_scalar_vm_partial_definitions_bail_cleanly():
     # Unused partial argument in a call-by-need lambda is not forced.
     unused = fun(x.binder(NAT))(LitNat.int(42)).app(ping.const())
     assert syntactic_eq(env.eval_scalar(unused), LitNat.int(42))
+
+
+def test_compile_dag_and_compile_expr_id_parity():
+    """`compile_dag` and `compile_expr_id` produce matching `CodeNode` graphs
+    and identical evaluation results across `App`, `CCtor` (with `Prop`
+    erasure), `Lambda` (with let-floating), `Let`, `Proj`, closed subterms,
+    literals, and error bails."""
+    from rpylean._objects._dag import FlatDAG
+    from rpylean._scalar._code import (
+        CApp,
+        CBVar,
+        CFullCtor,
+        CLam,
+        CLet,
+        CProj,
+        CThunk,
+        CVal,
+        CodeCache,
+        Thunk,
+        VCtor1,
+        VCtor2,
+        VLitStr,
+        VSmallNat,
+        _C_ATOM,
+        _EvalBail,
+        _V_ATOM,
+    )
+    from rpylean._scalar._nodes import VBigNat, VCtor0
+    from rpylean._scalar._vm import eval_whnf
+    from rpylean.objects import Let, PROP
+
+    p, n, h, x, y, a = names("p", "n", "h", "x", "y", "a")
+    p_fv = p.binder(type=PROP).fvar()
+
+    # Non-Prop structure with a Nat field and a Prop field.
+    box_name = Name.simple("BoxProp")
+    box_mk = box_name.child("mk").constructor(
+        type=forall(p_fv, n.binder(type=NAT), h.binder(type=p_fv))(
+            box_name.app(p_fv),
+        ),
+        num_params=1,
+    )
+    box_ind = box_name.structure(
+        type=arrow(PROP, TYPE), constructor=box_mk, num_params=1,
+    )
+
+    # Non-Prop constructor whose only field is Prop (Decidable.isTrue pattern).
+    dec_name = Name.simple("MyDec")
+    dec_true = dec_name.child("isTrue").constructor(
+        type=forall(p_fv, h.binder(type=p_fv))(dec_name.app(p_fv)),
+        cidx=0,
+        num_params=1,
+    )
+    dec_ind = dec_name.inductive(
+        type=arrow(PROP, TYPE), constructors=[dec_true], num_params=1,
+    )
+
+    # Multi-argument user definition.
+    tri = Name.simple("tri").definition(
+        type=arrow(NAT, NAT, NAT, NAT),
+        value=fun(x.binder(NAT), y.binder(NAT), n.binder(NAT))(
+            NAT_ADD.app(NAT_MUL.app(BVar(2), BVar(1)), BVar(0)),
+        ),
+    )
+
+    P_ax = Name.simple("P").axiom(type=PROP)
+    hp_ax = Name.simple("hp").axiom(type=P_ax.const())
+
+    env = _bool_nat_env(extra=[box_ind, dec_ind, tri, P_ax, hp_ax])
+    cache = CodeCache(env.store)
+
+    def _assert_val_eq(va, vb):
+        assert type(va) is type(vb)
+        if isinstance(va, VSmallNat):
+            assert va.n == vb.n
+        elif isinstance(va, VBigNat):
+            assert va.big.eq(vb.big)
+        elif isinstance(va, VLitStr):
+            assert va.lit.val == vb.lit.val
+        elif isinstance(va, VCtor0):
+            assert va.ctor_node is vb.ctor_node
+        elif isinstance(va, VCtor1):
+            assert va.ctor_node is vb.ctor_node
+            _assert_slot_eq(va.f0, vb.f0)
+        elif isinstance(va, VCtor2):
+            assert va.ctor_node is vb.ctor_node
+            _assert_slot_eq(va.f0, vb.f0)
+            _assert_slot_eq(va.f1, vb.f1)
+        else:
+            assert va is vb
+
+    def _assert_slot_eq(sa, sb):
+        assert type(sa) is type(sb)
+        if isinstance(sa, Thunk):
+            assert sa.env is None and sb.env is None
+            _assert_code_eq(sa.code, sb.code)
+        else:
+            _assert_val_eq(sa, sb)
+
+    def _assert_code_eq(ca, cb):
+        assert type(ca) is type(cb)
+        assert ca.tag == cb.tag
+        assert ca._bvar_mask == cb._bvar_mask
+        if isinstance(ca, CThunk):
+            _assert_code_eq(ca.thunk.code, cb.thunk.code)
+        elif isinstance(ca, CApp):
+            _assert_code_eq(ca.fn, cb.fn)
+            assert len(ca.args) == len(cb.args)
+            for aa, ab in zip(ca.args, cb.args):
+                _assert_code_eq(aa, ab)
+        elif isinstance(ca, CLam):
+            assert ca.uses_arg == cb.uses_arg
+            assert (ca.closed_val is None) == (cb.closed_val is None)
+            _assert_code_eq(ca.body, cb.body)
+        elif isinstance(ca, CLet):
+            assert ca.uses_val == cb.uses_val
+            _assert_code_eq(ca.val_code, cb.val_code)
+            _assert_code_eq(ca.body, cb.body)
+        elif isinstance(ca, CProj):
+            assert ca.struct_id == cb.struct_id
+            assert ca.field_idx == cb.field_idx
+            _assert_code_eq(ca.struct_code, cb.struct_code)
+        elif isinstance(ca, CFullCtor):
+            assert ca.ctor_node is cb.ctor_node
+            assert len(ca.field_codes) == len(cb.field_codes)
+            for fa, fb in zip(ca.field_codes, cb.field_codes):
+                _assert_code_eq(fa, fb)
+        elif isinstance(ca, CBVar):
+            assert ca.idx == cb.idx
+        elif isinstance(ca, CVal):
+            _assert_val_eq(ca.val, cb.val)
+        else:
+            assert ca is cb
+
+    def _compile_both(kc, expr):
+        dag = FlatDAG.new_interning(64)
+        try:
+            nid = dag.intern_expr(expr)
+            assert nid >= 0
+            dag_code = cache.compile_dag(dag, nid, None)
+        finally:
+            dag.free()
+        eid_code = cache.compile_expr_id(kc.arena, kc.arena.import_expr(expr))
+        return dag_code, eid_code
+
+    nested_closed_app = NAT_ADD.app(
+        NAT_ADD.app(LitNat.int(10), LitNat.int(5)),
+        NAT_ADD.app(LitNat.int(20), LitNat.int(7)),
+    )
+    shared_sub = NAT_ADD.app(LitNat.int(10), LitNat.int(11))
+    shared_diamond = NAT_ADD.app(shared_sub, shared_sub)
+    tri_app = tri.app(LitNat.int(6), LitNat.int(7), LitNat.int(3))
+    box_closed_lit = box_mk.app(P_ax.const(), LitNat.int(42), hp_ax.const())
+    box_closed_app = box_mk.app(
+        P_ax.const(), NAT_ADD.app(LitNat.int(10), LitNat.int(32)), hp_ax.const(),
+    )
+    lam_dec_erased = fun(h.binder(type=P_ax.const()))(
+        dec_true.app(P_ax.const(), BVar(0)),
+    )
+    lam_box_open = fun(x.binder(NAT))(
+        box_mk.app(P_ax.const(), BVar(0), hp_ax.const()),
+    )
+    lam_let_float = fun(x.binder(NAT), y.binder(NAT))(
+        Let(
+            a, NAT, NAT_ADD.app(BVar(1), LitNat.int(1)),
+            NAT_ADD.app(BVar(0), BVar(1)),
+        ),
+    )
+    let_closed_val = Let(
+        x, NAT, NAT_ADD.app(LitNat.int(10), LitNat.int(11)),
+        NAT_ADD.app(BVar(0), BVar(0)),
+    )
+    proj_val = box_name.proj(0, box_closed_app)
+    proj_prop = box_name.proj(1, box_closed_lit)
+    succ_folded = NAT_SUCC.app(NAT_SUCC.app(LitNat.int(5)))
+
+    # (expr, dag_wraps_root_in_thunk, expected_eval_nat_or_None)
+    cases = [
+        (nested_closed_app, True, 42),
+        (shared_diamond, True, 42),
+        (tri_app, True, 45),
+        (box_closed_lit, False, None),
+        (box_closed_app, False, None),
+        (lam_dec_erased, False, None),
+        (lam_box_open, False, None),
+        (lam_let_float, False, None),
+        (lam_let_float.app(LitNat.int(10), LitNat.int(31)), True, 42),
+        (let_closed_val, True, 42),
+        (proj_val, True, 42),
+        (proj_prop, True, None),
+        (succ_folded, False, 7),
+        (BOOL_TRUE, False, None),
+        (BOOL_FALSE, False, None),
+        (NAT_ZERO, False, 0),
+        (LitNat.long(1 << 80), False, None),
+        (LitStr("hi"), False, None),
+        (TYPE, False, None),
+        (arrow(NAT, NAT), False, None),
+    ]
+
+    with env.checker() as tc:
+        for expr, dag_root_thunk, expected_nat in cases:
+            dag_code, eid_code = _compile_both(tc, expr)
+            if dag_root_thunk:
+                assert isinstance(dag_code, CThunk)
+                assert not isinstance(eid_code, CThunk)
+                _assert_code_eq(dag_code.thunk.code, eid_code)
+            else:
+                _assert_code_eq(dag_code, eid_code)
+
+            # Closed subterms inside CApp / CLet are CThunk-wrapped on both paths.
+            if expr is nested_closed_app:
+                assert isinstance(eid_code, CApp)
+                assert isinstance(eid_code.args[0], CThunk)
+                assert isinstance(eid_code.args[1], CThunk)
+            elif expr is shared_diamond:
+                assert isinstance(eid_code, CApp)
+                assert isinstance(eid_code.args[0], CThunk)
+                assert eid_code.args[0] is eid_code.args[1]
+                assert dag_code.thunk.code.args[0] is dag_code.thunk.code.args[1]
+            elif expr is let_closed_val:
+                assert isinstance(eid_code, CLet)
+                assert isinstance(eid_code.val_code, CThunk)
+            elif expr is lam_dec_erased:
+                assert isinstance(eid_code, CLam) and not eid_code.uses_arg
+                assert isinstance(eid_code.body, CVal)
+                assert isinstance(eid_code.body.val, VCtor1)
+                assert eid_code.body.val.f0 is _V_ATOM
+            elif expr is lam_box_open:
+                assert isinstance(eid_code, CLam) and eid_code.uses_arg
+                assert isinstance(eid_code.body, CFullCtor)
+                assert eid_code.body.field_codes[1] is _C_ATOM
+            elif expr is lam_let_float:
+                assert isinstance(eid_code, CLam)
+                assert isinstance(eid_code.body, CLet)
+                assert isinstance(eid_code.body.body, CLam)
+
+            # Evaluate non-lambda expressions through both compiled CodeNodes.
+            if not isinstance(eid_code, CLam):
+                v_dag = eval_whnf(dag_code, cache, tc)
+                v_eid = eval_whnf(eid_code, cache, tc)
+                _assert_val_eq(v_dag, v_eid)
+                if expected_nat is not None:
+                    assert isinstance(v_dag, VSmallNat)
+                    assert v_dag.n == expected_nat
+                if expr is proj_prop:
+                    assert v_dag is _V_ATOM
+
+        # Negative projection index raises `_EvalBail` identically on both paths.
+        bad_proj = box_name.proj(-1, box_closed_lit)
+        with pytest.raises(_EvalBail):
+            cache.compile_expr(bad_proj, None)
+        with pytest.raises(_EvalBail):
+            cache.compile_expr_id(tc.arena, tc.arena.import_expr(bad_proj))

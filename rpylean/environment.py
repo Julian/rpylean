@@ -67,20 +67,6 @@ class DeclarationHook(object):
         the current `FlatDAG` scratch snapshot."""
         return False
 
-    def should_skip(self, decl):
-        """Whether ``decl`` is filtered out before type-checking."""
-        return False
-
-    def uncount_skipped(self):
-        """Undo a prior seen-count increment when a skipped decl is re-queued."""
-
-    def finish(self):
-        """Flush any buffered work at end-of-stream. Return truthy if aborted."""
-        return False
-
-    def abort(self):
-        """Clean up any in-flight background work on unexpected exception."""
-
 
 def _check_duplicate_levels(name, levels):
     nl = len(levels)

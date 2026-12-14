@@ -1247,6 +1247,9 @@ class TestFFICollector(object):
         class Record(DeclarationHook):
             seen = ()
 
+            def should_skip(self, decl):
+                return False
+
             def on_declaration(self, decl):
                 self.seen += (decl,)
                 return False

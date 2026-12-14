@@ -387,7 +387,7 @@ class KernelChecker(object):
         )
 
     def _forget(self):
-        """Start over on everything the garbage collector looks after."""
+        """Populate well-known constant leaf handles for the current arena epoch."""
         arena = self.arena
         self.h_prop = arena.leaf_for(PROP)
         self.h_true = arena.leaf_for(BOOL_TRUE)
@@ -836,7 +836,7 @@ class KernelChecker(object):
         return self.def_eq(tcur_h, val_ty)
 
     def check_value_dag(self, dag, type_id, value_id, prop):
-        """Check a theorem/opaque whose type and proof live in `FlatDAG`."""
+        """Check a definition-like declaration whose type and value live in `FlatDAG`."""
         arena = self.arena
         if arena.record_nodes:
             return self.check_value(

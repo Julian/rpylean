@@ -9,6 +9,7 @@ from rpython.rlib.objectmodel import (
     always_inline,
     dont_inline,
     newlist_hint,
+    specialize,
     try_inline,
 )
 
@@ -62,6 +63,29 @@ _LIT_CACHE_SIZE = 64
 _LIT_CACHE_MASK = _LIT_CACHE_SIZE - 1
 
 
+@always_inline
+@specialize.call_location()
+def _new_fixed_list(size, fill):
+    """Allocate a fixed-size GC list pre-filled with ``fill``."""
+    res = [fill] * size
+    make_sure_not_resized(res)
+    return res
+
+
+@dont_inline
+@specialize.call_location()
+def _grow_fixed_list(old, count, fill):
+    """Double a fixed-size GC list, preserving ``old[:count]``."""
+    new_cap = len(old) * 2
+    new = [fill] * new_cap
+    make_sure_not_resized(new)
+    i = 0
+    while i < count:
+        new[i] = old[i]
+        i += 1
+    return new
+
+
 class _LeavesMixin(object):
     """Leaf table, arena-local leaf caches, and spine buffer helpers for `ExprArena`."""
 
@@ -81,19 +105,8 @@ class _LeavesMixin(object):
         self.leaf_eqv = _grow_u32(self.leaf_eqv, j, cap)
         self.leaf_head_kind = _grow_u32(self.leaf_head_kind, j, cap)
         self.leaf_prop_mask = _grow_words(self.leaf_prop_mask, j, cap)
-        old_leaves = self.leaves
-        old_decl = self.leaf_decl
-        new_leaves = [PROP] * cap
-        new_decl = [None] * cap
-        make_sure_not_resized(new_leaves)
-        make_sure_not_resized(new_decl)
-        k = 0
-        while k < j:
-            new_leaves[k] = old_leaves[k]
-            new_decl[k] = old_decl[k]
-            k += 1
-        self.leaves = new_leaves
-        self.leaf_decl = new_decl
+        self.leaves = _grow_fixed_list(self.leaves, j, PROP)
+        self.leaf_decl = _grow_fixed_list(self.leaf_decl, j, None)
         self.leaf_cap = cap
 
     def _new_leaf(self, e):
