@@ -37,6 +37,7 @@ RL_TRUNCATE_FILE = Ptr(FuncType([rffi.CCHARP, rffi.INT], rffi.INT))
 #: ``char *rl_compentry_func_t(const char *text, int state)``, the type of
 #: the ``rl_completion_entry_function`` generator we install.
 RL_COMPENTRY = Ptr(FuncType([rffi.CCHARP, rffi.INT], rffi.CCHARP))
+_COMPENTRY_SLOT = rffi.CArrayPtr(RL_COMPENTRY)
 
 #: Cap on the saved history file, so it doesn't grow without bound.
 HISTORY_MAX = 1000
@@ -178,6 +179,7 @@ class LineEditor(object):
         "_history_path",
         "format_prompt",
         "_last_history",
+        "_compentry_slot",
         "_closed",
     ]
     _immutable_fields_ = [
@@ -215,6 +217,7 @@ class LineEditor(object):
         self.format_prompt = format_prompt
         #: The last line added to history, to collapse adjacent duplicates.
         self._last_history = ""
+        self._compentry_slot = lltype.nullptr(_COMPENTRY_SLOT.TO)
         self._closed = False
 
     def close(self):
@@ -222,6 +225,9 @@ class LineEditor(object):
         if self._closed:
             return
         self._closed = True
+        if self._compentry_slot:
+            self._compentry_slot[0] = lltype.nullptr(RL_COMPENTRY.TO)
+            self._compentry_slot = lltype.nullptr(_COMPENTRY_SLOT.TO)
         _completion.matcher = _no_matches
         _completion.matches = []
         dlclose(self._handle)
@@ -244,12 +250,13 @@ class LineEditor(object):
         """Install TAB completion driven by ``matcher(prefix) -> [str]``."""
         try:
             slot = rffi.cast(
-                rffi.CArrayPtr(RL_COMPENTRY),
+                _COMPENTRY_SLOT,
                 dlsym(self._handle, "rl_completion_entry_function"),
             )
         except KeyError:
             return
         _completion.matcher = matcher
+        self._compentry_slot = slot
         slot[0] = llhelper(RL_COMPENTRY, _completion_generator)
 
     def add_history(self, line):

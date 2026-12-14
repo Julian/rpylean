@@ -489,7 +489,16 @@ def _install_infer_lambda_expected(checker_cls):
                 tcur = 0 if is_dag else exp_pat
                 tcur_id = dom_id if is_dag else 0
                 while m < k:
-                    domain = _inst_fvars_rev(arena, arena.field_a(vcur), fvars, m)
+                    # Kept inline rather than calling `@always_inline
+                    # _inst_fvars_rev`: RPython cannot inline an `@always_inline`
+                    # callee that may raise inside a `try: ... finally:` block.
+                    domain = arena.field_a(vcur)
+                    if m > 0 and arena.loose_bvar_range(domain) > 0:
+                        if is_leaf(domain):
+                            bid = (_s32(arena.leaf_meta[leaf_index(domain)]) >> 1) - 1
+                            domain = fvars[m - 1 - bid] if bid < m else arena.bvar(bid - m)
+                        else:
+                            domain = arena.instantiate_multi_rev(domain, fvars, m, 0)
                     if m > 0:
                         if is_dag:
                             if not arena.dag_inst_eq_buf(

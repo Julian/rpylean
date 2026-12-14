@@ -1,6 +1,6 @@
 """
 Core Lean `Name` representation, global hash-consed name tables, base
-`_Item` class, safety/cache-generation/COW flags, and `syntactic_eq`.
+`_Item` class, safety flags, and `syntactic_eq`.
 """
 
 from rpython.rlib.debug import make_sure_not_resized
@@ -24,30 +24,6 @@ SAFETY_UNSAFE = 2
 
 def _safety_of(is_unsafe):
     return SAFETY_UNSAFE if is_unsafe else SAFETY_SAFE
-
-
-# 30-bit cap: COW caches in `rpylean._kernel._ll` reserve bits 62..63 (`_COW_OVF_BIT`
-# and sign) and mask slot-0 generations with `_COW_GEN_MASK = 0x3FFFFFFF`.
-_CACHE_GEN_LIMIT = 1 << 30
-
-
-class _CacheGen(object):
-    _attrs_ = ['count']
-
-    def __init__(self):
-        self.count = 0
-
-
-_CACHE_GEN = _CacheGen()
-
-
-@always_inline
-def _next_cache_gen():
-    g = _CACHE_GEN.count + 1
-    if g < _CACHE_GEN_LIMIT:
-        _CACHE_GEN.count = g
-        return g
-    return -1
 
 
 @not_rpython

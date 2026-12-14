@@ -31,7 +31,6 @@ from rpylean.objects import (
     Constructor,
     Definition,
     Inductive,
-    LitNat,
     Name,
     Recursor,
     nat_binop_value,

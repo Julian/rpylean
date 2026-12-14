@@ -688,10 +688,11 @@ class Exporter(object):
         vid = self.expr_id(value)
         kind = decl.kind
         assert isinstance(kind, Definition)
+        all_names = kind.all
         all_json = (
             "[%d]" % nid
-            if kind.all is None
-            else self._name_ids_json(kind.all)
+            if all_names is None
+            else self._name_ids_json(all_names)
         )
         self.stream.write(
             '{"def":{"all":%s,"hints":%s,"levelParams":%s,'

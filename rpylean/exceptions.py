@@ -199,7 +199,7 @@ class UnknownQuotient(ExportError):
 
     _attrs_ = ['name']
 
-    def __init__(self, name, type=None):
+    def __init__(self, name):
         self.name = name
 
     def tokens(self):

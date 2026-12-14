@@ -32,11 +32,9 @@ from rpylean._rlib import rraw
 # ---- Lean 4 constructor tags ----------------------------------------------
 
 #: `List` (`Init.Prelude`): 0=nil, 1=cons(head, tail).
-LIST_TAG_NIL = 0
 LIST_TAG_CONS = 1
 
 #: `Lean.Name` (`Init.Prelude`): 0=anonymous, 1=str(pre, s), 2=num(pre, i).
-NAME_TAG_ANONYMOUS = 0
 NAME_TAG_STR = 1
 NAME_TAG_NUM = 2
 

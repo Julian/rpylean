@@ -40,7 +40,6 @@ from rpylean._objects._exprs import (
     _QUOT_LIFT_NAME,
     _QUOT_MK_NAME,
 )
-from rpylean._objects._names import _next_cache_gen
 from rpylean.objects import (
     BOOL_FALSE,
     BOOL_TRUE,
@@ -88,6 +87,7 @@ from rpylean._kernel._ll import (
     _LF_RECURSOR,
     _LF_SHORT_BOOL,
     _MEMO_LIMIT,
+    _next_cache_gen,
     _OPEN_RECORDS,
     _OR_NAME,
     _WARM_MAX_EQV,

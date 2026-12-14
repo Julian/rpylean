@@ -28,11 +28,7 @@ from rpylean._parser._lgz import (
     decode_lgz_stream,
     read_lgz_header,
 )
-from rpylean._parser._ltar_dict import (  # noqa: F401
-    LEANGZ_DICT_ID,
-    LEANGZ_DICT_SIZE,
-    load_zstd_dict,
-)
+from rpylean._parser._ltar_dict import load_zstd_dict
 from rpylean._rlib import rposix, rraw, rzstd
 from rpylean.exceptions import LtarError
 

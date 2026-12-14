@@ -3,7 +3,7 @@ Low-level handle layout, unmanaged C array primitives, level helpers,
 and open-addressed hash tables for `rpylean._kernel`.
 """
 
-from rpython.rlib.objectmodel import always_inline, try_inline
+from rpython.rlib.objectmodel import always_inline
 from rpython.rlib.rarithmetic import intmask, r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
@@ -141,6 +141,29 @@ _OTHER_SLOT_MASK = (1 << 20) - 1
 _BVAR_ARR_LEN = 256
 _LGEN_SIZE = 512
 _LGEN_MASK = _LGEN_SIZE - 1
+
+# 30-bit cap: keeps `(gen << 32) | id` non-negative in 64-bit signed words
+# (used by `_import_dag.py` and `_leaves.py` caches).
+_CACHE_GEN_LIMIT = 1 << 30
+
+
+class _CacheGen(object):
+    _attrs_ = ['count']
+
+    def __init__(self):
+        self.count = 0
+
+
+_CACHE_GEN = _CacheGen()
+
+
+@always_inline
+def _next_cache_gen():
+    g = _CACHE_GEN.count + 1
+    if g < _CACHE_GEN_LIMIT:
+        _CACHE_GEN.count = g
+        return g
+    return -1
 
 
 _LVL_TAG_CLOSED = rffi.cast(lltype.Signed, _LVL_CLOSED)
@@ -282,7 +305,7 @@ _LEAF_INFER_SEEN = 0x7FFFFFF0
 _LEAF_INFER_PROMOTE = 0x7FFFFFF1
 
 
-@try_inline
+@always_inline
 def _inst_fvars_rev(arena, h, fvars, nf):
     """Instantiate loose BVars in ``h`` with reversed ``fvars[0:nf]``
     (innermost at ``fvars[nf - 1]``), with an inline leaf-BVar fast path."""

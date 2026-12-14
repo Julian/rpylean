@@ -2891,7 +2891,6 @@ class TestKernelCheckerLifecycle(object):
 
     def test_pateq_and_d0_import_and_inst_multi_buf_cow_parity(self):
         from rpylean._kernel._ll import _u32
-        from rpylean._objects._names import _next_cache_gen
         from rpylean.objects import (
             LEVEL_ONE,
             LEVEL_ZERO,

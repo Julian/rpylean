@@ -319,10 +319,6 @@ class _WalkState(object):
             raise _lean.FFIError("read_level: unexpected Level.mvar in kernel term")
         raise _lean.FFIError("read_level: unexpected tag=%d" % tag)
 
-    def read_expr_to_dag(self, o, dag):
-        self.bind_dag(dag)
-        return self._read_expr_to_dag(o, dag)
-
     def _read_expr_to_dag(self, o, dag):
         if _lean.is_scalar(o):
             raise _lean.FFIError("read_expr: unexpected scalar")

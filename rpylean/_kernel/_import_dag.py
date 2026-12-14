@@ -23,7 +23,6 @@ from rpylean._objects._dag import (
     DAG_SUB_SHIFT,
     DAG_TAG_MASK,
 )
-from rpylean._objects._names import _next_cache_gen
 from rpylean.objects import (
     Const,
     LevelParam,
@@ -36,6 +35,7 @@ from rpylean._kernel._ll import (
     _alloc_u32_uninit,
     _alloc_words,
     _grow_u32_uninit,
+    _next_cache_gen,
     _s32,
     _subst_lvl_inline,
     _u32,

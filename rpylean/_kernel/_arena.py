@@ -12,7 +12,6 @@ from rpython.rlib.objectmodel import (
 from rpython.rlib.rarithmetic import intmask, r_uint
 from rpython.rtyper.lltypesystem import lltype
 
-from rpylean._objects._names import _next_cache_gen
 from rpylean.objects import (
     Name,
     PROP,
@@ -63,6 +62,7 @@ from rpylean._kernel._ll import (
     _TABLE_TAG_MASK,
     _U32_ARRAY,
     _WARM_MAX_LEAVES,
+    _next_cache_gen,
     _alloc_i32,
     _alloc_u32,
     _alloc_u32_uninit,
