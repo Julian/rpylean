@@ -361,3 +361,154 @@ class TestDumpAll(object):
         bad = Name.simple("BadFV").axiom(type=fv)
         with pytest.raises(RuntimeError):
             exporter.to_str([bad])
+
+
+class TestDependencyHelpers(object):
+    def _intern(self, dag, decl):
+        decl.type_id = dag.intern_expr(decl.type)
+        decl.kind.intern_into(dag)
+        return decl
+
+    def test_enqueue_dep_deduplicates_in_order(self):
+        from rpylean.exporter import enqueue_dep
+        from rpylean.objects import name_dict
+
+        a = Name.simple("A")
+        b = Name.simple("B")
+        out = []
+        seen = name_dict()
+        enqueue_dep(a, out, seen)
+        enqueue_dep(b, out, seen)
+        enqueue_dep(a, out, seen)
+        assert out == [a, b]
+
+    def test_collect_decl_deps_and_enqueuer_cover_all_kinds(self):
+        from rpython.rlib.rbigint import rbigint
+
+        from rpylean.exporter import DeclDepEnqueuer, collect_decl_deps
+        from rpylean.objects import App, FlatDAG, LitNat, LitStr, name_dict
+
+        dag = FlatDAG.new_interning(64)
+        try:
+            a = Name.simple("A")
+            b = Name.simple("B")
+            c = Name.simple("C")
+            box = Name.simple("Box")
+            peer = Name.simple("Peer")
+            rhs_dep = Name.simple("RhsDep")
+
+            # Definition with mutual `all`, Proj, LitNat, and LitStr deps.
+            dfn = self._intern(dag, Name.simple("D").definition(
+                type=a.const(),
+                value=App(
+                    box.proj(0, LitNat(rbigint.fromint(3))),
+                    LitStr("hi"),
+                ),
+                all=[Name.simple("D"), peer],
+            ))
+            queue = []
+            seen = name_dict()
+            lit_flags = [False, False]
+            collect_decl_deps(dfn, dag, queue, seen, lit_flags)
+            assert lit_flags == [True, True]
+            assert a in queue
+            assert box in queue
+            assert peer in queue
+            assert Name.simple("Nat") in queue
+            assert Name.simple("String") in queue
+            assert Name.from_str("String.ofList") in queue
+            assert Name.simple("List") in queue
+            assert Name.simple("Char") in queue
+            assert Name.from_str("Char.ofNat") in queue
+
+            # Theorem + Opaque (with value and with dropped value_id=-1).
+            opq_val = Name.simple("OpqVal")
+            thm = self._intern(dag, Name.simple("T").theorem(
+                type=a.const(), value=b.const(),
+            ))
+            thm_dropped = Name.simple("T2").theorem(
+                type=None, value=None, type_id=dag.intern_expr(c.const()),
+                value_id=-1,
+            )
+            opq = self._intern(dag, Name.simple("O").opaque(
+                type=a.const(), value=opq_val.const(),
+            ))
+            opq_dropped = Name.simple("O2").opaque(
+                type=None, value=None, type_id=dag.intern_expr(c.const()),
+                value_id=-1,
+            )
+            q2 = []
+            s2 = name_dict()
+            enq = DeclDepEnqueuer(dag, q2, s2)
+            for d in [thm, thm_dropped, opq, opq_dropped]:
+                enq.enqueue(d)
+            assert q2 == [a, b, c, opq_val]
+
+            # Inductive (mutual + nested recs + ctors), Constructor, Recursor.
+            ind1 = Name.simple("Ind1")
+            ind2 = Name.simple("Ind2")
+            mk1 = ind1.child("mk")
+            ind_decl = self._intern(dag, ind1.inductive(
+                type=TYPE,
+                all=[ind1, ind2],
+                num_nested=2,
+                ctor_names=[mk1],
+            ))
+            ctor_decl = self._intern(dag, mk1.constructor(
+                type=a.const(), induct=ind1,
+            ))
+            rec_decl = self._intern(dag, ind1.child("rec").recursor(
+                type=PROP,
+                all=[ind1, ind2],
+                rules=[RecRule(mk1, 0, rhs_dep.const())],
+            ))
+            q3 = []
+            s3 = name_dict()
+            collect_decl_deps(ind_decl, dag, q3, s3)
+            assert q3 == [
+                ind1, ind1.child("rec"),
+                ind2, ind2.child("rec"),
+                ind1.child("rec_1"), ind1.child("rec_2"),
+                mk1,
+            ]
+
+            q4 = []
+            s4 = name_dict()
+            collect_decl_deps(ctor_decl, dag, q4, s4)
+            assert q4 == [a, ind1]
+
+            q5 = []
+            s5 = name_dict()
+            collect_decl_deps(rec_decl, dag, q5, s5)
+            assert q5 == [ind1, ind2, mk1, rhs_dep]
+        finally:
+            dag.free()
+
+    def test_lit_prelude_roots_order_and_filtering(self):
+        from rpylean.exporter import lit_prelude_roots
+        from rpylean.objects import name_dict
+
+        nat = Name.simple("Nat")
+        string = Name.simple("String")
+        list_nm = Name.simple("List")
+        char = Name.simple("Char")
+        char_of_nat = Name.from_str("Char.ofNat")
+        str_of_list = Name.from_str("String.ofList")
+
+        decls = name_dict()
+        for nm in [nat, string, list_nm, char, char_of_nat, str_of_list]:
+            decls[nm] = nm.axiom(type=TYPE)
+
+        assert lit_prelude_roots(decls, [False, False]) == []
+        assert lit_prelude_roots(decls, [True, False]) == [nat]
+        assert lit_prelude_roots(decls, [False, True]) == [
+            string, list_nm, char, char_of_nat, str_of_list,
+        ]
+        assert lit_prelude_roots(decls, [True, True]) == [
+            nat, string, list_nm, char, char_of_nat, str_of_list,
+        ]
+
+        partial = name_dict()
+        partial[string] = decls[string]
+        partial[str_of_list] = decls[str_of_list]
+        assert lit_prelude_roots(partial, [True, True]) == [string, str_of_list]

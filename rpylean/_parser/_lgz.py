@@ -31,8 +31,8 @@ from rpylean._objects._lean_abi import (
     HINTS_TAG_OPAQUE,
     HINTS_TAG_REGULAR,
     SAFETY_FROM_LEAN,
+    def_mutual_all,
 )
-from rpylean._objects._names import SAFETY_PARTIAL
 from rpylean._parser._lgz_expr import _LgzExprMixin
 from rpylean._parser._lgz_ops import _LgzWireMixin
 from rpylean._parser._lgz_wire import (
@@ -328,20 +328,9 @@ class _LgzDecoder(object):
             if sb >= len(SAFETY_FROM_LEAN):
                 raise LtarError("unexpected DefinitionSafety byte %d" % sb)
             safety = SAFETY_FROM_LEAN[sb]
-            # Lean 4 emits 1-element mutualDefnDecl with safety=partial and
-            # all=[self] for private `partial` `_unsafe_rec` helpers (e.g.
-            # `Array.extract.loop._unsafe_rec` in `Init.Prelude`).
-            keep_all = (
-                len(all_names) > 1
-                or (
-                    safety == SAFETY_PARTIAL
-                    and len(all_names) == 1
-                    and all_names[0].syntactic_eq(name)
-                )
-            )
             decl = name.definition(
                 type=None, value=None, hint=hint, levels=levels,
-                safety=safety, all=all_names if keep_all else None,
+                safety=safety, all=def_mutual_all(name, safety, all_names),
                 value_id=value_id, type_id=type_id,
             )
         elif ci_tag == CI_TAG_THM:

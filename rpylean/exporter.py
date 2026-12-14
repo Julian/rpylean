@@ -59,6 +59,7 @@ from rpylean.objects import (
     SAFETY_UNSAFE,
     Constructor,
     DeclKindVisitor,
+    DeclKindWalker,
     Definition,
     Inductive,
     LevelIMax,
@@ -99,8 +100,17 @@ _LIST_NAME = Name.simple("List")
 _CHAR_NAME = Name.simple("Char")
 _CHAR_OF_NAT_NAME = _CHAR_NAME.child("ofNat")
 
+_LIT_STR_PRELUDE_NAMES = [
+    _STRING_NAME,
+    _LIST_NAME,
+    _CHAR_NAME,
+    _CHAR_OF_NAT_NAME,
+    _STRING_OF_LIST_NAME,
+]
 
-def _enqueue_dep(name, out, seen):
+
+def enqueue_dep(name, out, seen):
+    """Append ``name`` to ``out`` if not already recorded in ``seen``."""
     if name not in seen:
         seen[name] = True
         out.append(name)
@@ -125,7 +135,7 @@ def collect_dag_deps(dag, root_id, out, seen, lit_flags=None):
         base = nid * 3
         tag = _s32(nodes[base]) & DAG_TAG_MASK
         if tag == DAG_CONST:
-            _enqueue_dep(dag.get_name(_s32(nodes[base + 1])), out, seen)
+            enqueue_dep(dag.get_name(_s32(nodes[base + 1])), out, seen)
         elif tag == DAG_APP or tag == DAG_LAM or tag == DAG_FORALL:
             stack.append(_s32(nodes[base + 2]))
             stack.append(_s32(nodes[base + 1]))
@@ -136,20 +146,95 @@ def collect_dag_deps(dag, root_id, out, seen, lit_flags=None):
             stack.append(_s32(nodes[base + 1]))
         elif tag == DAG_PROJ:
             pidx = _s32(nodes[base + 2])
-            _enqueue_dep(dag.get_name(_s32(ppairs[pidx << 1])), out, seen)
+            enqueue_dep(dag.get_name(_s32(ppairs[pidx << 1])), out, seen)
             stack.append(_s32(nodes[base + 1]))
         elif tag == DAG_LIT and lit_flags is not None:
             lit = dag.lits[_s32(nodes[base + 1])]
             if isinstance(lit, LitNat):
                 lit_flags[0] = True
-                _enqueue_dep(_NAT_NAME, out, seen)
+                enqueue_dep(_NAT_NAME, out, seen)
             elif isinstance(lit, LitStr):
                 lit_flags[1] = True
-                _enqueue_dep(_STRING_NAME, out, seen)
-                _enqueue_dep(_STRING_OF_LIST_NAME, out, seen)
-                _enqueue_dep(_LIST_NAME, out, seen)
-                _enqueue_dep(_CHAR_NAME, out, seen)
-                _enqueue_dep(_CHAR_OF_NAT_NAME, out, seen)
+                for pname in _LIT_STR_PRELUDE_NAMES:
+                    enqueue_dep(pname, out, seen)
+
+
+class DeclDepEnqueuer(DeclKindWalker):
+    """Enqueue every declaration name referenced by a `Declaration` (type,
+    value, mutual block members, constructors, recursors, and literal prelude
+    dependencies when ``lit_flags`` is provided) into ``queue``, deduplicating
+    via ``seen``."""
+
+    _attrs_ = ['dag', 'queue', 'seen', 'lit_flags']
+
+    def __init__(self, dag, queue, seen, lit_flags=None):
+        self.dag = dag
+        self.queue = queue
+        self.seen = seen
+        self.lit_flags = lit_flags
+
+    def enqueue(self, decl):
+        collect_dag_deps(self.dag, decl.type_id, self.queue, self.seen, self.lit_flags)
+        decl.kind.accept(self)
+
+    def visit_definition(self, kind):
+        collect_dag_deps(self.dag, kind.value_id, self.queue, self.seen, self.lit_flags)
+        all_names = kind.all
+        if all_names is not None:
+            for n in all_names:
+                enqueue_dep(n, self.queue, self.seen)
+
+    def visit_theorem(self, kind):
+        if kind.value_id >= 0:
+            collect_dag_deps(self.dag, kind.value_id, self.queue, self.seen, self.lit_flags)
+
+    def visit_opaque(self, kind):
+        if kind.value_id >= 0:
+            collect_dag_deps(self.dag, kind.value_id, self.queue, self.seen, self.lit_flags)
+
+    def visit_inductive(self, kind):
+        for n in kind.all:
+            enqueue_dep(n, self.queue, self.seen)
+            enqueue_dep(n.child("rec"), self.queue, self.seen)
+        if kind.num_nested > 0 and kind.all:
+            first_ind = kind.all[0]
+            for k in range(1, kind.num_nested + 1):
+                enqueue_dep(first_ind.child("rec_%d" % k), self.queue, self.seen)
+        for cname in kind.ctor_names:
+            enqueue_dep(cname, self.queue, self.seen)
+
+    def visit_constructor(self, kind):
+        induct = kind.induct
+        if induct is not None:
+            enqueue_dep(induct, self.queue, self.seen)
+
+    def visit_recursor(self, kind):
+        for n in kind.all:
+            enqueue_dep(n, self.queue, self.seen)
+        for rule in kind.rules:
+            enqueue_dep(rule.ctor_name, self.queue, self.seen)
+            collect_dag_deps(self.dag, rule.rhs_id, self.queue, self.seen, self.lit_flags)
+
+
+def collect_decl_deps(decl, dag, queue, seen, lit_flags=None):
+    """Append every declaration name referenced by ``decl`` (whose expressions
+    live in ``dag``) into ``queue``, deduplicating via ``seen``."""
+    DeclDepEnqueuer(dag, queue, seen, lit_flags).enqueue(decl)
+
+
+@specialize.argtype(0)
+def lit_prelude_roots(decls, lit_flags):
+    """Return extra prelude root names present in ``decls`` that must be
+    emitted ahead of user roots whenever `LitNat` / `LitStr` terms appear
+    (indicated by ``lit_flags = [has_lit_nat, has_lit_str]``)."""
+    extra_roots = []
+    if lit_flags[0] and _NAT_NAME in decls:
+        extra_roots.append(_NAT_NAME)
+    if lit_flags[1]:
+        for name in _LIT_STR_PRELUDE_NAMES:
+            if name in decls:
+                extra_roots.append(name)
+    return extra_roots
 
 
 def _meta_line(lean_version, lean_githash):

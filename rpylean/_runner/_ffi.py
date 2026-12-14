@@ -9,18 +9,12 @@ from rpylean._rlib import rgcstats
 from rpylean.display import Printer
 from rpylean.environment import Environment, Resolver, using_resolver
 from rpylean.exporter import (
-    _CHAR_NAME,
-    _CHAR_OF_NAT_NAME,
-    _LIST_NAME,
-    _NAT_NAME,
-    _STRING_NAME,
-    _STRING_OF_LIST_NAME,
-    _enqueue_dep as _enqueue_name,
-    collect_dag_deps,
+    DeclDepEnqueuer,
+    enqueue_dep,
+    lit_prelude_roots,
 )
 from rpylean.ffi import FFI
 from rpylean.objects import (
-    DeclKindWalker,
     FlatDAG,
     name_dict,
 )
@@ -176,56 +170,6 @@ def _ffi_repl_file(
             env.close()
 
 
-class _DeclDepEnqueuer(DeclKindWalker):
-    _attrs_ = ['dag', 'queue', 'seen', 'lit_flags']
-
-    def __init__(self, dag, queue, seen, lit_flags):
-        self.dag = dag
-        self.queue = queue
-        self.seen = seen
-        self.lit_flags = lit_flags
-
-    def enqueue(self, decl):
-        collect_dag_deps(self.dag, decl.type_id, self.queue, self.seen, self.lit_flags)
-        decl.kind.accept(self)
-
-    def visit_definition(self, kind):
-        collect_dag_deps(self.dag, kind.value_id, self.queue, self.seen, self.lit_flags)
-        if kind.all is not None:
-            for n in kind.all:
-                _enqueue_name(n, self.queue, self.seen)
-
-    def visit_theorem(self, kind):
-        if kind.value_id >= 0:
-            collect_dag_deps(self.dag, kind.value_id, self.queue, self.seen, self.lit_flags)
-
-    def visit_opaque(self, kind):
-        if kind.value_id >= 0:
-            collect_dag_deps(self.dag, kind.value_id, self.queue, self.seen, self.lit_flags)
-
-    def visit_inductive(self, kind):
-        for n in kind.all:
-            _enqueue_name(n, self.queue, self.seen)
-            _enqueue_name(n.child("rec"), self.queue, self.seen)
-        if kind.num_nested > 0 and kind.all:
-            first_ind = kind.all[0]
-            for k in range(1, kind.num_nested + 1):
-                _enqueue_name(first_ind.child("rec_%d" % k), self.queue, self.seen)
-        for cname in kind.ctor_names:
-            _enqueue_name(cname, self.queue, self.seen)
-
-    def visit_constructor(self, kind):
-        if kind.induct is not None:
-            _enqueue_name(kind.induct, self.queue, self.seen)
-
-    def visit_recursor(self, kind):
-        for n in kind.all:
-            _enqueue_name(n, self.queue, self.seen)
-        for rule in kind.rules:
-            _enqueue_name(rule.ctor_name, self.queue, self.seen)
-            collect_dag_deps(self.dag, rule.rhs_id, self.queue, self.seen, self.lit_flags)
-
-
 def _load_export_closure(ffi_obj, env_obj, exporter, root_names, dag):
     """Demand-load ``root_names`` and their transitive dependencies into
     ``exporter``.
@@ -237,9 +181,9 @@ def _load_export_closure(ffi_obj, env_obj, exporter, root_names, dag):
     queue = []
     seen = name_dict()
     lit_flags = [False, False]  # [has_lit_nat, has_lit_str]
-    enqueuer = _DeclDepEnqueuer(dag, queue, seen, lit_flags)
+    enqueuer = DeclDepEnqueuer(dag, queue, seen, lit_flags)
     for name in root_names:
-        _enqueue_name(name, queue, seen)
+        enqueue_dep(name, queue, seen)
     i = 0
     while i < len(queue):
         name = queue[i]
@@ -251,17 +195,7 @@ def _load_export_closure(ffi_obj, env_obj, exporter, root_names, dag):
                 continue
             exporter.register(decl)
         enqueuer.enqueue(decl)
-    extra_roots = []
-    if lit_flags[0] and _NAT_NAME in exporter.decls:
-        extra_roots.append(_NAT_NAME)
-    if lit_flags[1]:
-        for name in [
-            _STRING_NAME, _LIST_NAME, _CHAR_NAME,
-            _CHAR_OF_NAT_NAME, _STRING_OF_LIST_NAME,
-        ]:
-            if name in exporter.decls:
-                extra_roots.append(name)
-    return extra_roots
+    return lit_prelude_roots(exporter.decls, lit_flags)
 
 
 def _ffi_export_load(

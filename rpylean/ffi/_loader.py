@@ -51,6 +51,7 @@ from __future__ import print_function
 from os.path import join
 import os
 
+from rpython.rlib.objectmodel import specialize
 from rpython.rlib.rdynload import RTLD_LAZY, dlclose, dlopen, dlsym
 from rpython.rlib.rfile import create_popen_file
 from rpython.rtyper.lltypesystem import lltype, rffi
@@ -117,6 +118,9 @@ OLEAN_LEVEL_PRIVATE = 2
 #: error-message `String`.
 IO_ERROR_USER = 18
 
+#: Shared libraries opened from ``<prefix>/lib/lean``, in dependency order.
+_LEAN_LIBS = ["Init_shared", "leanshared", "leanshared_1"]
+
 
 class FFI(object):
     """
@@ -143,29 +147,21 @@ class FFI(object):
         Talk to a Lean interpreter via FFI.
         """
         lib = join(prefix, "lib/lean")
-        init_shared = dlopen(
-            join(lib, shared_library_name("Init_shared")), RTLD_LAZY,
-        )
+        opened = []
         try:
-            leanshared = dlopen(
-                join(lib, shared_library_name("leanshared")), RTLD_LAZY,
-            )
+            for name in _LEAN_LIBS:
+                opened.append(
+                    dlopen(join(lib, shared_library_name(name)), RTLD_LAZY),
+                )
         except Exception:
-            dlclose(init_shared)
-            raise
-        try:
-            leanshared_1 = dlopen(
-                join(lib, shared_library_name("leanshared_1")), RTLD_LAZY,
-            )
-        except Exception:
-            dlclose(leanshared)
-            dlclose(init_shared)
+            while opened:
+                dlclose(opened.pop())
             raise
         return FFI(
             prefix=prefix,
-            Init_shared=init_shared,
-            leanshared=leanshared,
-            leanshared_1=leanshared_1,
+            Init_shared=opened[0],
+            leanshared=opened[1],
+            leanshared_1=opened[2],
             close=True,
         )
 
@@ -191,57 +187,49 @@ class FFI(object):
         ok = False
         self._walk.reset()
         try:
-            S = self.leanshared
-            rffi.cast(_lean.initialize_lean, dlsym(S, "lean_initialize"))()
-            self._dec_ref_cold = rffi.cast(_lean.dec_ref_cold,
-                                           dlsym(S, "lean_dec_ref_cold"))
-            self._cstr_to_nat = rffi.cast(_lean.cstr_to_nat,
-                                          dlsym(S, "lean_cstr_to_nat"))
+            self._sym(_lean.initialize_lean, "lean_initialize")()
+            self._dec_ref_cold = self._sym(_lean.dec_ref_cold, "lean_dec_ref_cold")
+            self._cstr_to_nat = self._sym(_lean.cstr_to_nat, "lean_cstr_to_nat")
 
             # Resolve and cache every function pointer we'll call repeatedly,
             # so per-call methods avoid re-dlsym'ing on hot paths like
             # `find_constant` and `each_constant`'s inner loop.
-            self._alloc_object = rffi.cast(_lean.alloc_object,
-                                           dlsym(S, "lean_alloc_object"))
-            self._mk_string_from_bytes = rffi.cast(
-                _lean.mk_string_from_bytes,
-                dlsym(S, "lean_mk_string_from_bytes"),
+            self._alloc_object = self._sym(_lean.alloc_object, "lean_alloc_object")
+            self._mk_string_from_bytes = self._sym(
+                _lean.mk_string_from_bytes, "lean_mk_string_from_bytes",
             )
-            self._name_mk_string = rffi.cast(_lean.name_mk_string,
-                                             dlsym(S, "lean_name_mk_string"))
-            self._name_mk_numeral = rffi.cast(_lean.name_mk_string,
-                                              dlsym(S, "lean_name_mk_numeral"))
-            self._array_empty = rffi.cast(_lean.array_empty_fn,
-                                          dlsym(S, "l_Array_empty"))
+            self._name_mk_string = self._sym(
+                _lean.name_mk_string, "lean_name_mk_string",
+            )
+            self._name_mk_numeral = self._sym(
+                _lean.name_mk_string, "lean_name_mk_numeral",
+            )
+            self._array_empty = self._sym(_lean.array_empty_fn, "l_Array_empty")
             self._empty_array = self._array_empty()
-            rffi.cast(
-                _lean.mark_persistent, dlsym(S, "lean_mark_persistent"),
-            )(self._empty_array)
-            self._array_push = rffi.cast(_lean.array_push,
-                                         dlsym(S, "lean_array_push"))
-            self._init_sp = rffi.cast(_lean.init_search_path,
-                                      dlsym(S, "l_Lean_initSearchPath"))
-            self._import_modules = rffi.cast(_lean.import_modules_fn,
-                                             dlsym(S, "l_Lean_importModules"))
-            self._run_frontend = rffi.cast(_lean.run_frontend_fn,
-                                           dlsym(S, "l_Lean_Elab_runFrontend"))
-            self._to_kernel_env = rffi.cast(
-                _lean.to_kernel_env,
-                dlsym(S, "lean_elab_environment_to_kernel_env"),
+            self._sym(_lean.mark_persistent, "lean_mark_persistent")(
+                self._empty_array,
             )
-            self._env_find = rffi.cast(_lean.environment_find,
-                                       dlsym(S, "lean_environment_find"))
-            self._options_empty = rffi.cast(rffi.CArrayPtr(_lean.Object),
-                                            dlsym(S, "l_Lean_Options_empty"))[0]
-            self._options_update_bool = rffi.cast(
-                _lean.options_update_bool,
-                dlsym(S, "lean_options_update_bool"),
+            self._array_push = self._sym(_lean.array_push, "lean_array_push")
+            self._init_sp = self._sym(_lean.init_search_path, "l_Lean_initSearchPath")
+            self._import_modules = self._sym(
+                _lean.import_modules_fn, "l_Lean_importModules",
             )
-            self._thunk_get_core = rffi.cast(_lean.thunk_get_core,
-                                             dlsym(S, "lean_thunk_get_core"))
-            self._finalize_tm = rffi.cast(
-                _lean.finalize_task_manager,
-                dlsym(S, "lean_finalize_task_manager"),
+            self._run_frontend = self._sym(
+                _lean.run_frontend_fn, "l_Lean_Elab_runFrontend",
+            )
+            self._to_kernel_env = self._sym(
+                _lean.to_kernel_env, "lean_elab_environment_to_kernel_env",
+            )
+            self._env_find = self._sym(_lean.environment_find, "lean_environment_find")
+            self._options_empty = self._global_obj("l_Lean_Options_empty")
+            self._options_update_bool = self._sym(
+                _lean.options_update_bool, "lean_options_update_bool",
+            )
+            self._thunk_get_core = self._sym(
+                _lean.thunk_get_core, "lean_thunk_get_core",
+            )
+            self._finalize_tm = self._sym(
+                _lean.finalize_task_manager, "lean_finalize_task_manager",
             )
 
             # `l_Lean_versionString` and `l_Lean_githash` are static data
@@ -250,28 +238,25 @@ class FFI(object):
             # String, then read its C string. They're initialised by
             # `lean_initialize` which we've already called.
             self.lean_version = _lean.string_cstr(
-                rffi.cast(rffi.CArrayPtr(_lean.Object),
-                          dlsym(S, "l_Lean_versionString"))[0],
+                self._global_obj("l_Lean_versionString"),
             )
-            self.lean_githash = _lean.string_cstr(
-                rffi.cast(rffi.CArrayPtr(_lean.Object),
-                          dlsym(S, "l_Lean_githash"))[0],
-            )
+            self.lean_githash = _lean.string_cstr(self._global_obj("l_Lean_githash"))
 
             # Search path & initializer execution must be set up while
             # `IO.initializing == true` (matching `src/util/shell.cpp`).
             if self.prefix is not None:
                 self._init_search_path(self.prefix)
-            self._enable_init = rffi.cast(
+            self._enable_init = self._sym(
                 _lean.enable_initializer_execution,
-                dlsym(S, "lean_enable_initializer_execution"),
+                "lean_enable_initializer_execution",
             )
             self._enable_initializer_execution()
 
-            rffi.cast(_lean.io_mark_end_initialization,
-                      dlsym(S, "lean_io_mark_end_initialization"))()
-            rffi.cast(_lean.init_task_manager,
-                      dlsym(S, "lean_init_task_manager"))()
+            self._sym(
+                _lean.io_mark_end_initialization,
+                "lean_io_mark_end_initialization",
+            )()
+            self._sym(_lean.init_task_manager, "lean_init_task_manager")()
             self._tm_started = True
             self._layout_self_test()
             ok = True
@@ -292,6 +277,17 @@ class FFI(object):
             dlclose(self.Init_shared)
 
     # ---- helpers --------------------------------------------------------
+
+    @specialize.arg(1)
+    def _sym(self, fn_type, name):
+        """Resolve a Lean function symbol from ``leanshared``."""
+        return rffi.cast(fn_type, dlsym(self.leanshared, name))
+
+    def _global_obj(self, name):
+        """Dereference a static ``lean_object *`` data slot in ``leanshared``."""
+        return rffi.cast(
+            rffi.CArrayPtr(_lean.Object), dlsym(self.leanshared, name),
+        )[0]
 
     def _layout_self_test(self):
         """
@@ -437,6 +433,15 @@ class FFI(object):
         if ran:
             self._deep_self_test_done = True
 
+    def _unwrap_elab_env(self, result, elab_env, require_nat):
+        """Own ``elab_env`` from ``result``, convert it to a
+        `Kernel.Environment`, and run `_maybe_deep_self_test`."""
+        self.inc(elab_env)
+        self.release(result)
+        kenv = self._to_kernel_env(elab_env)
+        self._maybe_deep_self_test(kenv, require_nat=require_nat)
+        return kenv
+
     def _build_skip_kernel_options(self):
         """Return a Lean `Options` with `debug.skipKernelTC := true`."""
         self.inc(self._options_empty)
@@ -546,12 +551,9 @@ class FFI(object):
         )
         if _lean.obj_tag(result) != 0:
             self._raise_io_error(result, "import")
-        elab_env = _lean.ctor_get(result, 0)
-        self.inc(elab_env)
-        self.release(result)
-        kenv = self._to_kernel_env(elab_env)
-        self._maybe_deep_self_test(kenv, require_nat=True)
-        return kenv
+        return self._unwrap_elab_env(
+            result, _lean.ctor_get(result, 0), require_nat=True,
+        )
 
     def elaborate_source(self, source, file_name="<stdin>",
                          module_name="_stdin", skip_kernel_tc=True):
@@ -609,12 +611,9 @@ class FFI(object):
         if _lean.obj_tag(opt_env) == 0:
             self.release(result)
             return lltype.nullptr(_lean.Object.TO)
-        elab_env = _lean.ctor_get(opt_env, 0)
-        self.inc(elab_env)
-        self.release(result)
-        kenv = self._to_kernel_env(elab_env)
-        self._maybe_deep_self_test(kenv, require_nat=False)
-        return kenv
+        return self._unwrap_elab_env(
+            result, _lean.ctor_get(opt_env, 0), require_nat=False,
+        )
 
     def find_constant(self, env, dotted_name):
         """

@@ -924,6 +924,73 @@ class TestLtarDecoder(object):
         assert _lean_abi.binder_style_from_lean(99) == _lean_abi.BINDER_STYLES[0]
         assert _lean_abi.SAFETY_FROM_LEAN == [SAFETY_UNSAFE, SAFETY_SAFE, SAFETY_PARTIAL]
 
+        # Shared DefinitionVal.all normalization (`def_mutual_all`)
+        a = Name.simple("A")
+        b = Name.simple("B")
+        for safety in (SAFETY_SAFE, SAFETY_PARTIAL, SAFETY_UNSAFE):
+            assert _lean_abi.def_mutual_all(a, safety, []) is None
+            assert _lean_abi.def_mutual_all(a, safety, [a, b]) == [a, b]
+        assert _lean_abi.def_mutual_all(a, SAFETY_SAFE, [a]) is None
+        assert _lean_abi.def_mutual_all(a, SAFETY_UNSAFE, [a]) is None
+        assert _lean_abi.def_mutual_all(a, SAFETY_PARTIAL, [a]) == [a]
+        assert _lean_abi.def_mutual_all(a, SAFETY_PARTIAL, [b]) is None
+
+    def test_lgz_def_mutual_all_normalization(self, tmpdir):
+        """LGZ uses `def_mutual_all`: keeps 1-element `all=[self]` only for
+        `partial` defs, drops it for `safe` and mismatched `partial` defs."""
+        w = _LgzWriter()
+        b = {}
+
+        def _cn(nm):
+            def _f():
+                b[nm] = w.share(lambda: (
+                    w.exprish(), w.name_str_e(lambda: w.i64(0), nm),
+                ))
+            return _f
+
+        def _def(nm, all_nm, safety_byte):
+            def _f():
+                w.ctor_hdr(1, 1, 0)  # defnInfo
+                w.ctor_hdr(0, 4, 1)  # DefinitionVal
+                w.ctor_hdr(0, 3, 0)  # ConstantVal
+                w.bref(b[nm])
+                w.i64(0)
+                w.exprish()
+                w.u8(0x0A)
+                w.i64(0)
+                w.exprish()
+                w.u8(0x0A)
+                w.i64(0)
+                w.i64(0)  # opaque hint
+                w.ctor_hdr(1, 2, 0)
+                w.bref(b[all_nm])
+                w.i64(0)
+                w.emit(chr(safety_byte) + "\x00" * 7)
+            return _f
+
+        _write_simple_module(
+            w,
+            [_cn("p_self"), _cn("s_self"), _cn("p_other")],
+            [
+                _def("p_self", "p_self", 2),
+                _def("s_self", "s_self", 1),
+                _def("p_other", "s_self", 2),
+            ],
+        )
+        p = str(tmpdir.join("def_mutual_all.ltar"))
+        with open(p, "wb") as f:
+            f.write(_pack_ltar([
+                {"name": "D.olean", "kind": 1, "payload": w.build_lgz2()},
+            ]))
+        res = _ltar.load_ltar_path(p)
+        try:
+            by_name = {d.name.str(): d for d in res.declarations}
+            assert by_name["p_self"].kind.all == [Name.simple("p_self")]
+            assert by_name["s_self"].kind.all is None
+            assert by_name["p_other"].kind.all is None
+        finally:
+            res.dag.free()
+
     def test_name_pool_single_intern_and_big_names_cache(self):
         """`_NamePool` interns each Name chain component exactly once and
         caches `to_dag[tid]` for both FlatNames entries and `big_names`."""

@@ -120,6 +120,7 @@ from rpylean._objects._lean_abi import (
     NAME_TAG_STR,
     SAFETY_FROM_LEAN,
     binder_style_from_lean as _binder_style,
+    def_mutual_all,
     limbs_to_bigint as _mpz_limbs_to_bigint,
 )
 from rpylean.ffi import _lltypes as _lean
@@ -214,12 +215,6 @@ def _read_level_list(walk, o):
         out.append(walk.read_level(_lean.ctor_get(o, 0)))
         o = _lean.ctor_get(o, 1)
     return out
-
-
-def _alloc_dag_slot(dag):
-    nid = dag._intern_next
-    dag._intern_next = nid + 1
-    return nid
 
 
 def _read_hints(o):
@@ -318,6 +313,11 @@ class _WalkState(object):
             raise _lean.FFIError("read_level: unexpected Level.mvar in kernel term")
         raise _lean.FFIError("read_level: unexpected tag=%d" % tag)
 
+    def _read_binder_name_idx(self, o, dag):
+        if not dag.binder_names:
+            return 0
+        return dag._intern_name(self.read_name(_lean.ctor_get(o, 0)))
+
     def _read_expr_to_dag(self, o, dag):
         if _lean.is_scalar(o):
             raise _lean.FFIError("read_expr: unexpected scalar")
@@ -333,7 +333,7 @@ class _WalkState(object):
         tag = _lean.ptr_tag(o)
         if tag == EXPR_TAG_BVAR:
             bidx = read_nat_int(_lean.ctor_get(o, 0))
-            nid = _alloc_dag_slot(dag)
+            nid = dag.alloc_intern_slot()
             dag.set_bvar(nid, bidx, DAG_SHARED_BIT)
             return nid
         if tag == EXPR_TAG_FVAR:
@@ -341,62 +341,38 @@ class _WalkState(object):
         if tag == EXPR_TAG_MVAR:
             raise _lean.FFIError("read_expr: unexpected Expr.mvar in kernel term")
         if tag == EXPR_TAG_SORT:
-            lvl = self.read_level(_lean.ctor_get(o, 0))
-            lidx = dag._intern_level(lvl)
-            nid = _alloc_dag_slot(dag)
-            dag.set_sort(nid, lidx, lvl.has_param, DAG_SHARED_BIT)
-            return nid
+            return dag.intern_sort(
+                self.read_level(_lean.ctor_get(o, 0)), DAG_SHARED_BIT,
+            )
         if tag == EXPR_TAG_CONST:
-            nidx = dag._intern_name(self.read_name(_lean.ctor_get(o, 0)))
-            lvls = _read_level_list(self, _lean.ctor_get(o, 1))
-            nl = len(lvls)
-            nid = _alloc_dag_slot(dag)
-            if nl == 0:
-                dag.set_const0(nid, nidx, DAG_SHARED_BIT)
-            elif nl == 1:
-                l0 = lvls[0]
-                dag.set_const1(
-                    nid, nidx, dag._intern_level(l0), l0.has_param, DAG_SHARED_BIT,
-                )
-            else:
-                lidxs = [0] * nl
-                has_lp = False
-                for i in range(nl):
-                    lv = lvls[i]
-                    if lv.has_param:
-                        has_lp = True
-                    lidxs[i] = dag._intern_level(lv)
-                dag.set_const_many(nid, nidx, lidxs, has_lp, DAG_SHARED_BIT)
-            return nid
+            return dag.intern_const(
+                self.read_name(_lean.ctor_get(o, 0)),
+                _read_level_list(self, _lean.ctor_get(o, 1)),
+                DAG_SHARED_BIT,
+            )
         if tag == EXPR_TAG_APP:
             fn_id = self._read_expr_to_dag(_lean.ctor_get(o, 0), dag)
             arg_id = self._read_expr_to_dag(_lean.ctor_get(o, 1), dag)
-            nid = _alloc_dag_slot(dag)
+            nid = dag.alloc_intern_slot()
             dag.set_app(nid, fn_id, arg_id, DAG_SHARED_BIT)
             return nid
         if tag == EXPR_TAG_LAM or tag == EXPR_TAG_FORALL:
-            bnidx = (
-                dag._intern_name(self.read_name(_lean.ctor_get(o, 0)))
-                if dag.binder_names else 0
-            )
+            bnidx = self._read_binder_name_idx(o, dag)
             tid = self._read_expr_to_dag(_lean.ctor_get(o, 1), dag)
             bid = self._read_expr_to_dag(_lean.ctor_get(o, 2), dag)
             style = _binder_style(_lean.ctor_get_byte(o, 3, 8))
-            nid = _alloc_dag_slot(dag)
+            nid = dag.alloc_intern_slot()
             dag.set_binder(
                 nid, DAG_LAM if tag == EXPR_TAG_LAM else DAG_FORALL,
                 style, bnidx, tid, bid, DAG_SHARED_BIT,
             )
             return nid
         if tag == EXPR_TAG_LET:
-            bnidx = (
-                dag._intern_name(self.read_name(_lean.ctor_get(o, 0)))
-                if dag.binder_names else 0
-            )
+            bnidx = self._read_binder_name_idx(o, dag)
             tid = self._read_expr_to_dag(_lean.ctor_get(o, 1), dag)
             vid = self._read_expr_to_dag(_lean.ctor_get(o, 2), dag)
             bid = self._read_expr_to_dag(_lean.ctor_get(o, 3), dag)
-            nid = _alloc_dag_slot(dag)
+            nid = dag.alloc_intern_slot()
             dag.set_let(nid, bnidx, tid, vid, bid, DAG_SHARED_BIT)
             return nid
         if tag == EXPR_TAG_LIT:
@@ -408,7 +384,7 @@ class _WalkState(object):
                 lit_obj = _mk_litstr(_lean.string_cstr(_lean.ctor_get(lit, 0)))
             else:
                 raise _lean.FFIError("read_expr: unexpected literal tag=%d" % ltag)
-            nid = _alloc_dag_slot(dag)
+            nid = dag.alloc_intern_slot()
             dag.set_lit(nid, lit_obj, DAG_SHARED_BIT)
             return nid
         if tag == EXPR_TAG_MDATA:  # drop the metadata, walk the inner expr
@@ -417,7 +393,7 @@ class _WalkState(object):
             snidx = dag._intern_name(self.read_name(_lean.ctor_get(o, 0)))
             idx = read_nat_int(_lean.ctor_get(o, 1))
             sid = self._read_expr_to_dag(_lean.ctor_get(o, 2), dag)
-            nid = _alloc_dag_slot(dag)
+            nid = dag.alloc_intern_slot()
             dag.set_proj(nid, snidx, idx, sid, DAG_SHARED_BIT)
             return nid
         raise _lean.FFIError("read_expr: unexpected tag=%d" % tag)
@@ -455,7 +431,7 @@ class _WalkState(object):
             safety = SAFETY_FROM_LEAN[safety_byte]
             return name.definition(
                 type=None, value=None, hint=hint, levels=levels,
-                safety=safety, all=all_names if len(all_names) > 1 else None,
+                safety=safety, all=def_mutual_all(name, safety, all_names),
                 value_id=value_id, type_id=type_id,
             )
         if tag == CI_TAG_THM:  # always safe
@@ -473,6 +449,10 @@ class _WalkState(object):
             )
         if tag == CI_TAG_QUOT:
             kind = _lean.ctor_get_byte(val, 1, 0)
+            if kind < 0 or kind > 3:
+                raise _lean.FFIError(
+                    "read_constant_info: unexpected QuotKind byte=%d" % kind
+                )
             return name.quotient(
                 type=None, kind=kind, levels=levels,
                 type_id=type_id,
@@ -606,6 +586,12 @@ def is_empty_imported_consts(kenv, thunk_get_core):
     return False
 
 
+def _push_array_rev(stack, arr):
+    """Push elements of a `Lean.Array` onto ``stack`` in reverse order."""
+    for i in range(_lean.array_size(arr) - 1, -1, -1):
+        stack.append(_lean.array_get(arr, i))
+
+
 def _walk_const_trie(root, callback):
     """Walk a `Lean.ConstTrie ConstantInfo`, returning True if stopped early."""
     stack = [root]
@@ -617,16 +603,12 @@ def _walk_const_trie(root, callback):
                                     _lean.ctor_get(node, 1)):
                 return True
         elif tag == 1:  # inner(key, children)
-            children = _lean.ctor_get(node, 1)
-            for i in range(_lean.array_size(children) - 1, -1, -1):
-                stack.append(_lean.array_get(children, i))
+            _push_array_rev(stack, _lean.ctor_get(node, 1))
         elif tag == 2:  # node(key, val, children)
             if callback.on_constant(_lean.ctor_get(node, 0),
                                     _lean.ctor_get(node, 1)):
                 return True
-            children = _lean.ctor_get(node, 2)
-            for i in range(_lean.array_size(children) - 1, -1, -1):
-                stack.append(_lean.array_get(children, i))
+            _push_array_rev(stack, _lean.ctor_get(node, 2))
         else:
             raise _lean.FFIError("unexpected ConstTrie tag=%d" % tag)
     return False
@@ -653,8 +635,7 @@ def _walk_imported_consts(imported, thunk_get_core, callback):
             children = _lean.ctor_get(node, 2)
             if tag == 2:  # lazy: Thunk (Array (ImportedTree α))
                 children = _thunk_get(thunk_get_core, children)
-            for i in range(_lean.array_size(children) - 1, -1, -1):
-                stack.append(_lean.array_get(children, i))
+            _push_array_rev(stack, children)
         else:
             raise _lean.FFIError("unexpected ImportedTree tag=%d" % tag)
     return False

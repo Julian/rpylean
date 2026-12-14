@@ -110,6 +110,19 @@ def binder_style_from_lean(tag):
     return _BINDER_DEFAULT
 
 
+def def_mutual_all(name, safety, all_names):
+    """Normalize `DefinitionVal.all` to `None` unless the definition is
+    part of a multi-member mutual block or a 1-element partial mutual
+    definition (e.g. private `_unsafe_rec` helpers in `Init.Prelude`)."""
+    if len(all_names) > 1 or (
+        safety == SAFETY_PARTIAL
+        and len(all_names) == 1
+        and all_names[0].syntactic_eq(name)
+    ):
+        return all_names
+    return None
+
+
 # ---- Shared divide-and-conquer 64-bit MPZ limb decoder --------------------
 
 @always_inline
