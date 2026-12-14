@@ -3,13 +3,18 @@ AST telescope and binder builders (`forall`, `fun`, `arrow`, `forall_fvars`,
 `fun_fvars`, `Telescope`) for constructing Lean expressions in Python/RPython.
 """
 
-from rpython.rlib.objectmodel import always_inline, not_rpython, r_dict
+from rpython.rlib.objectmodel import not_rpython, r_dict
 
 from rpylean._objects._exprs import (
+    App,
     Binder,
     FVar,
     ForAll,
+    FunBase,
     Lambda,
+    Let,
+    Proj,
+    _mk_bvar,
 )
 from rpylean._objects._names import (
     Name,
@@ -24,43 +29,65 @@ def _expr_depth_hash(a):
     return a[0].hash() ^ (a[1] * 1000003)
 
 
-class _DepthMemo(object):
-    """Per-call memo keyed by `(expr, depth)` using `r_dict` (never mutates
-    `Expr` instances)."""
-
-    _attrs_ = ['overflow']
-    base_gen = -1
-
-    def __init__(self):
-        self.overflow = None
-
-    def reset(self):
-        self.overflow = None
-
-    def gen(self, depth):
-        return -1
-
-    @always_inline
-    def get(self, expr, depth, dgen):
-        ov = self.overflow
-        if ov is not None:
-            return ov.get((expr, depth), None)
-        return None
-
-    @always_inline
-    def put(self, expr, depth, dgen, res):
-        ov = self.overflow
-        if ov is None:
-            ov = self.overflow = r_dict(_expr_depth_eq, _expr_depth_hash)
-        ov[(expr, depth)] = res
-
-
-def _bind_fvars_prefix(expr, fvar_idx, limit, depth, dgen, memo):
-    """DAG-memoized substitution of `fvars[0..limit-1]` with de Bruijn indices
-    starting at ``depth`` (innermost `fvars[limit-1]` -> ``depth``)."""
-    if limit <= 0 or not expr.has_fvar():
+def _bind_fvars_rec(expr, fvar_idx, limit, depth, memo):
+    if not expr.has_fvar():
         return expr
-    return expr._bind_fvars_prefix(fvar_idx, limit, depth, dgen, memo)
+    if isinstance(expr, FVar):
+        k = fvar_idx.get(expr.id, -1)
+        if 0 <= k < limit:
+            return _mk_bvar(depth + limit - 1 - k)
+        return expr
+    key = (expr, depth)
+    cached = memo.get(key, None)
+    if cached is not None:
+        return cached
+    if isinstance(expr, App):
+        new_fn = _bind_fvars_rec(expr.fn, fvar_idx, limit, depth, memo)
+        new_arg = _bind_fvars_rec(expr.arg, fvar_idx, limit, depth, memo)
+        res = (
+            expr if (new_fn is expr.fn and new_arg is expr.arg)
+            else new_fn.app(new_arg)
+        )
+    elif isinstance(expr, FunBase):
+        new_bt = _bind_fvars_rec(expr.type, fvar_idx, limit, depth, memo)
+        new_body = _bind_fvars_rec(expr.body, fvar_idx, limit, depth + 1, memo)
+        res = (
+            expr if (new_bt is expr.type and new_body is expr.body)
+            else expr._rebuild(new_bt, new_body)
+        )
+    elif isinstance(expr, Let):
+        new_type = _bind_fvars_rec(expr.type, fvar_idx, limit, depth, memo)
+        new_val = _bind_fvars_rec(expr.value, fvar_idx, limit, depth, memo)
+        new_body = _bind_fvars_rec(expr.body, fvar_idx, limit, depth + 1, memo)
+        if (new_type is expr.type
+                and new_val is expr.value
+                and new_body is expr.body):
+            res = expr
+        else:
+            res = expr.name.let(type=new_type, value=new_val, body=new_body)
+    elif isinstance(expr, Proj):
+        new_se = _bind_fvars_rec(
+            expr.struct_expr, fvar_idx, limit, depth, memo,
+        )
+        res = expr if new_se is expr.struct_expr else expr.with_expr(new_se)
+    else:
+        return expr
+    memo[key] = res
+    return res
+
+
+def _bind_fvars(expr, fvar_idx, limit):
+    """DAG-memoized substitution of `fvars[0..limit-1]` with de Bruijn indices
+    starting at 0 (innermost `fvars[limit-1]` -> 0)."""
+    if limit <= 0 or not fvar_idx or not expr.has_fvar():
+        return expr
+    if isinstance(expr, FVar):
+        k = fvar_idx.get(expr.id, -1)
+        if 0 <= k < limit:
+            return _mk_bvar(limit - 1 - k)
+        return expr
+    memo = r_dict(_expr_depth_eq, _expr_depth_hash)
+    return _bind_fvars_rec(expr, fvar_idx, limit, 0, memo)
 
 
 def _mk_binders(fvars, body, is_pi):
@@ -73,20 +100,15 @@ def _mk_binders(fvars, body, is_pi):
         assert isinstance(fvar, FVar)
         assert fvar.id not in fvar_idx
         fvar_idx[fvar.id] = i
-    memo = _DepthMemo()
-    body = _bind_fvars_prefix(body, fvar_idx, n, 0, memo.base_gen, memo)
+    body = _bind_fvars(body, fvar_idx, n)
     i = n - 1
     while i >= 0:
         fvar = fvars[i]
         assert isinstance(fvar, FVar)
         binder = fvar.binder
-        if i > 0 and binder.type.has_fvar():
-            memo.reset()
-            new_type = _bind_fvars_prefix(
-                binder.type, fvar_idx, i, 0, memo.base_gen, memo,
-            )
-            if new_type is not binder.type:
-                binder = binder.with_type(new_type)
+        new_type = _bind_fvars(binder.type, fvar_idx, i)
+        if new_type is not binder.type:
+            binder = binder.with_type(new_type)
         body = ForAll(binder, body) if is_pi else Lambda(binder, body)
         i -= 1
     return body
@@ -152,26 +174,14 @@ class Telescope(object):
                         % (item.binder.name.str(),),
                     )
                 fvar_idx[item.id] = i
-        if not fvar_idx:
-            result = body
-            for i in range(n - 1, -1, -1):
-                binder = items[i]
-                assert isinstance(binder, Binder)
-                result = ForAll(binder, result) if is_pi else Lambda(binder, result)
-            return result
-        memo = _DepthMemo()
-        result = _bind_fvars_prefix(body, fvar_idx, n, 0, memo.base_gen, memo)
+        result = _bind_fvars(body, fvar_idx, n)
         for i in range(n - 1, -1, -1):
             item = items[i]
             binder = item.binder if isinstance(item, FVar) else item
             assert isinstance(binder, Binder)
-            if i > 0 and binder.type.has_fvar():
-                memo.reset()
-                new_type = _bind_fvars_prefix(
-                    binder.type, fvar_idx, i, 0, memo.base_gen, memo,
-                )
-                if new_type is not binder.type:
-                    binder = binder.with_type(new_type)
+            new_type = _bind_fvars(binder.type, fvar_idx, i)
+            if new_type is not binder.type:
+                binder = binder.with_type(new_type)
             result = ForAll(binder, result) if is_pi else Lambda(binder, result)
         return result
 

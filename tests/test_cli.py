@@ -789,14 +789,14 @@ class TestCheckCLI(object):
         assert "Ok3 ... OK" in out_all
 
     def test_ffi_repl_closes_env_in_module_and_file_modes(self, monkeypatch):
-        import rpylean.cli as cli_mod
+        import rpylean._cli_ffi as cli_ffi_mod
         from rpylean._runner import _ffi as runner_ffi
 
         # 1. Module mode: `ffi_repl` must close the env returned by `_ffi_repl_modules`.
         mod_env = Environment()
         mod_env.ensure_dag()
         assert mod_env.dag is not None
-        monkeypatch.setattr(cli_mod, "_ffi_repl_modules", lambda prefix, targets: mod_env)
+        monkeypatch.setattr(cli_ffi_mod, "_ffi_repl_modules", lambda prefix, targets: mod_env)
         out, err = run(
             rpylean_cli,
             ["rpylean", "ffi", "--prefix", "/fake", "repl", "-m", "--command", "help", "Init"],
@@ -808,12 +808,12 @@ class TestCheckCLI(object):
         # Module mode still closes `env` even when `_run_repl` raises.
         mod_env2 = Environment()
         mod_env2.ensure_dag()
-        monkeypatch.setattr(cli_mod, "_ffi_repl_modules", lambda prefix, targets: mod_env2)
+        monkeypatch.setattr(cli_ffi_mod, "_ffi_repl_modules", lambda prefix, targets: mod_env2)
 
         def boom_repl(env, args, stdin, stdout, stderr):
             raise RuntimeError("boom")
 
-        monkeypatch.setattr(cli_mod, "_run_repl", boom_repl)
+        monkeypatch.setattr(cli_ffi_mod, "_run_repl", boom_repl)
         try:
             run(
                 rpylean_cli,

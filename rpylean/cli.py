@@ -10,31 +10,21 @@ import os
 
 from rpython.rlib.objectmodel import we_are_translated
 from rpython.rlib.rarithmetic import ovfcheck
-from rpython.rlib.rdynload import DLOpenError
 from rpython.rlib.streamio import fdopen_as_stream, open_file_as_stream
 
 from rpylean import __version__ as _VERSION, display, parser
+from rpylean._cli_ffi import (  # noqa: F401
+    _module_name_from_path,
+    register_ffi,
+)
 from rpylean._rlib import rgcstats, rsignal
 from rpylean._rlib.rcli import CLI, UsageError
 from rpylean._rlib.rterminal import terminal_width
 from rpylean._runner import _parallel
 from rpylean._runner._batch import MIN_FORK_DECLS, CheckRun
-from rpylean._runner._ffi import (  # noqa: F401
-    _FFICollector,
-    _ffi_check_files,
-    _ffi_check_modules,
-    _ffi_export_load,
-    _ffi_repl_file,
-    _ffi_repl_modules,
-)
+from rpylean._runner._ffi import _FFICollector  # noqa: F401
 from rpylean.display import Printer, decl_tokens, writer_from_arg
 from rpylean.exceptions import ExportError
-from rpylean.exporter import Exporter
-from rpylean.ffi import (
-    FFIError,
-    detect_prefix,
-    module_name_from_path as _module_name_from_path,
-)
 from rpylean.objects import Name, name_dict
 from rpylean.parser import EnvironmentBuilder, from_export
 
@@ -274,6 +264,64 @@ def _setup_writers(args, stdout, stderr):
     return stdoutw, stderrw
 
 
+def _prepare_check_run(args, stdout, stderr):
+    """Configure output writers, progress signal handler, and `CheckRun`."""
+    stdoutw, stderrw = _setup_writers(args, stdout, stderr)
+    # Wire ``kill -INFO <pid>`` (macOS) / ``kill -USR1 <pid>`` (Linux) to
+    # print a one-line progress dump from the checker. Cheap — one flag-test
+    # per declaration, zero work on the no-signal path.
+    rsignal.install_flag()
+    return _make_check_run(args, stdoutw, stderrw)
+
+
+def _raise_read_error(path, err):
+    raise UsageError("Could not read `%s`: %s" % (path, os.strerror(err.errno)))
+
+
+def _write_export_error(stderrw, err):
+    stderrw.writeline(err.tokens())
+    stderrw.write_plain("\n")
+
+
+def _open_export(path, stdin):
+    if path == "-":
+        return fdopen_as_stream(stdin.fileno(), "r", 0)
+    try:
+        return open_file_as_stream(path, "r", 0)
+    except OSError as err:
+        if err.errno == errno.ENOENT:
+            raise UsageError("`%s` does not exist." % (path,))
+        raise UsageError(
+            "Could not open `%s`: %s" % (path, os.strerror(err.errno))
+        )
+
+
+def environment_from(path, stdin):
+    if path != "-" and parser.is_ltar_file(path):
+        try:
+            return parser.from_ltar(path, keep_binder_names=True)
+        except OSError as err:
+            _raise_read_error(path, err)
+    file = _open_export(path, stdin)
+    try:
+        try:
+            return from_export(file, materialize_decls=False)
+        except OSError as err:
+            _raise_read_error(path, err)
+    finally:
+        if path != "-":
+            file.close()
+
+
+def _load_environment(path, stdin, stderrw):
+    """Load an export environment or report an `ExportError` and return None."""
+    try:
+        return environment_from(path=path, stdin=stdin)
+    except ExportError as err:
+        _write_export_error(stderrw, err)
+        return None
+
+
 JOBS = (
     "jobs",
     (
@@ -297,14 +345,7 @@ def check(self, args, stdin, stdout, stderr):
     if not args.varargs:
         self.usage_error("Expected an EXPORT_FILE")
 
-    stdoutw, stderrw = _setup_writers(args, stdout, stderr)
-
-    # Wire ``kill -INFO <pid>`` (macOS) / ``kill -USR1 <pid>`` (Linux) to
-    # print a one-line progress dump from the checker. Cheap — one flag-test
-    # per declaration, zero work on the no-signal path.
-    rsignal.install_flag()
-
-    run = _make_check_run(args, stdoutw, stderrw)
+    run = _prepare_check_run(args, stdout, stderr)
     failures = 0
     for path in args.varargs:
         start = time()
@@ -454,10 +495,8 @@ def dump(self, args, stdin, stdout, stderr):
     stdoutw, stderrw = _setup_writers(args, stdout, stderr)
 
     (path,) = args.args
-    try:
-        env = environment_from(path=path, stdin=stdin)
-    except ExportError as err:
-        _write_export_error(stderrw, err)
+    env = _load_environment(path, stdin, stderrw)
+    if env is None:
         return 1
     try:
         names = (
@@ -525,10 +564,10 @@ def _run_repl(environment, args, stdin, stdout, stderr):
 )
 def repl(self, args, stdin, stdout, stderr):
     (path,) = args.args
-    try:
-        environment = environment_from(path=path, stdin=stdin)
-    except ExportError as err:
-        _write_export_error(writer_from_arg(args.options["color"], stderr), err)
+    environment = _load_environment(
+        path, stdin, writer_from_arg(args.options["color"], stderr),
+    )
+    if environment is None:
         return 1
     try:
         return _run_repl(environment, args, stdin, stdout, stderr)
@@ -536,319 +575,10 @@ def repl(self, args, stdin, stdout, stderr):
         environment.close()
 
 
-ffi = cli.subcli(
-    "ffi",
-    help="Talk to a real Lean toolchain via FFI.",
-    options=[
-        (
-            "prefix",
-            "path to the Lean prefix to link against",
-        ),
-    ],
+ffi = register_ffi(
+    cli, CHECK_OPTIONS, CHECK_FLAGS, REPL_OPTIONS,
+    _prepare_check_run, _run_repl, _open_export, _raise_read_error,
 )
-
-FFI_SHARED_FLAGS = [
-    (
-        "module",
-        "treat arguments as Lean module names to import instead of .lean files",
-        "",
-        "yes",
-    ),
-    (
-        "stdin",
-        "read Lean source from standard input",
-        "",
-        "yes",
-    ),
-]
-FFI_SHORT_OPTIONS = [
-    ("m", "module"),
-]
-FFI_CHECK_FLAGS = CHECK_FLAGS + FFI_SHARED_FLAGS + [
-    (
-        "check-deps",
-        (
-            "also type-check imported declarations transitively referenced by "
-            "checked declarations"
-        ),
-        "",
-        "yes",
-    ),
-    (
-        "check-imports",
-        "also type-check all imported declarations, not just local ones",
-        "",
-        "yes",
-    ),
-]
-
-
-def _resolve_ffi_targets(
-    cmd, args, stderr, allow_multiple_files=True, allow_stdin=True,
-):
-    """Validate FFI target arguments and resolve the Lean toolchain prefix.
-
-    By default positional arguments are ``.lean`` source files (or ``-`` /
-    ``--stdin`` for standard input). With ``-m``/``--module``, positional
-    arguments are Lean module names to import.
-
-    Returns ``(is_module, targets, prefix)``. Raises ``UsageError`` on invalid
-    arguments; returns ``prefix=None`` (after writing a hint to ``stderr``)
-    if no Lean prefix can be found.
-    """
-    is_module = bool(args.options["module"])
-    use_stdin = bool(args.options["stdin"])
-    targets = args.varargs
-
-    if is_module and use_stdin:
-        cmd.usage_error("Cannot combine --module with --stdin")
-    if is_module:
-        if not targets:
-            cmd.usage_error("Expected a MODULE")
-    elif use_stdin:
-        if targets:
-            cmd.usage_error("Cannot pass file paths with --stdin")
-        targets = ["-"]
-    else:
-        if not targets:
-            cmd.usage_error("Expected a LEAN_FILE")
-        if not allow_multiple_files and len(targets) > 1:
-            cmd.usage_error("Expected a single LEAN_FILE")
-        stdin_count = 0
-        for each in targets:
-            if each == "-":
-                stdin_count += 1
-        if stdin_count > 1:
-            cmd.usage_error("Cannot specify stdin (`-`) more than once")
-
-    if not is_module and not allow_stdin:
-        for each in targets:
-            if each == "-":
-                cmd.usage_error(
-                    "Cannot start interactive REPL when reading Lean source "
-                    "from stdin; pass --command"
-                )
-
-    prefix = args.options["prefix"]
-    if prefix is None:
-        prefix = detect_prefix()
-    if prefix is None:
-        stderr.write(
-            "no --prefix, no $LEAN_PREFIX, and `lean` not on PATH\n"
-        )
-    return is_module, targets, prefix
-
-
-def _read_lean_source(path, stdin):
-    """Read Lean source text from ``path`` (or ``stdin`` when ``path == "-"``).
-
-    Returns ``(source, file_name, module_name)``.
-    """
-    stream = _open_export(path, stdin)
-    try:
-        chunks = []
-        try:
-            while True:
-                chunk = stream.read(65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-        except OSError as err:
-            _raise_read_error(path, err)
-    finally:
-        if path != "-":
-            stream.close()
-    file_name = "<stdin>" if path == "-" else path
-    return "".join(chunks), file_name, _module_name_from_path(path)
-
-
-@ffi.subcommand(
-    ["*TARGETS"],
-    name="check",
-    help=(
-        "Type-check Lean source files (or imported modules with -m/--module) "
-        "via FFI."
-    ),
-    options=CHECK_OPTIONS,
-    flags=FFI_CHECK_FLAGS,
-    short_options=FFI_SHORT_OPTIONS,
-)
-def ffi_check(self, args, stdin, stdout, stderr):
-    is_module, targets, prefix = _resolve_ffi_targets(
-        self, args, stderr, allow_multiple_files=True,
-    )
-    if prefix is None:
-        return 1
-
-    stdoutw, stderrw = _setup_writers(args, stdout, stderr)
-    rsignal.install_flag()
-
-    run = _make_check_run(args, stdoutw, stderrw)
-    check_deps = bool(args.options["check-deps"])
-    check_imports = bool(args.options["check-imports"])
-
-    if is_module:
-        sources = None
-    else:
-        # File mode: read source files before loading Lean so missing files
-        # fail immediately, then elaborate and check each file in one session.
-        sources = []
-        for path in targets:
-            sources.append(_read_lean_source(path, stdin))
-
-    try:
-        if is_module:
-            return _ffi_check_modules(
-                prefix, targets, run, check_deps, stderr,
-            )
-        return _ffi_check_files(
-            prefix, sources, run, check_deps, check_imports, stderr,
-        )
-    except DLOpenError as err:
-        return _report_ffi_error(err.msg, stderr, dlopen=True)
-    except FFIError as err:
-        return _report_ffi_error(err.msg, stderr)
-
-
-def _report_ffi_error(msg, stderr, dlopen=False):
-    if dlopen:
-        stderr.write("error: failed to load Lean libraries: %s\n" % (msg,))
-    else:
-        stderr.write("error: %s\n" % (msg,))
-    return 1
-
-
-@ffi.subcommand(
-    ["*TARGETS"],
-    name="repl",
-    help=(
-        "Open a REPL on a Lean source file (or imported modules with "
-        "-m/--module) via FFI."
-    ),
-    options=REPL_OPTIONS,
-    flags=FFI_SHARED_FLAGS,
-    short_options=FFI_SHORT_OPTIONS,
-)
-def ffi_repl(self, args, stdin, stdout, stderr):
-    is_module, targets, prefix = _resolve_ffi_targets(
-        self, args, stderr, allow_multiple_files=False,
-        allow_stdin=args.options["command"] is not None,
-    )
-    if prefix is None:
-        return 1
-
-    if not is_module:
-        source, file_name, module_name = _read_lean_source(targets[0], stdin)
-    else:
-        source, file_name, module_name = "", "", ""
-    try:
-        if is_module:
-            env = _ffi_repl_modules(prefix, targets)
-        else:
-            return _ffi_repl_file(
-                prefix, source, file_name, module_name,
-                _run_repl, args, stdin, stdout, stderr,
-            )
-    except DLOpenError as err:
-        return _report_ffi_error(err.msg, stderr, dlopen=True)
-    except FFIError as err:
-        return _report_ffi_error(err.msg, stderr)
-    try:
-        return _run_repl(env, args, stdin, stdout, stderr)
-    finally:
-        env.close()
-
-
-@ffi.subcommand(
-    ["*TARGETS"],
-    name="export",
-    help=(
-        "Emit lean4export-format NDJSON for a Lean source file (or imported "
-        "modules with -m/--module) via FFI."
-    ),
-    options=[
-        (
-            "filter",
-            (
-                "only emit the given declaration(s) (plus their transitive "
-                "dependencies), separated by commas"
-            ),
-        ),
-    ],
-    flags=FFI_SHARED_FLAGS,
-    short_options=FFI_SHORT_OPTIONS,
-)
-def ffi_export(self, args, stdin, stdout, stderr):
-    is_module, targets, prefix = _resolve_ffi_targets(
-        self, args, stderr, allow_multiple_files=False,
-    )
-    if prefix is None:
-        return 1
-
-    filter_names = None
-    if args.options["filter"] is not None:
-        filter_names = [Name.from_str(each)
-                        for each in args.options["filter"].split(",")]
-
-    source = ""
-    file_name = ""
-    module_name = ""
-    if not is_module:
-        source, file_name, module_name = _read_lean_source(targets[0], stdin)
-
-    exporter = Exporter(stdout)
-    try:
-        ok, emit_names = _ffi_export_load(
-            prefix, is_module, targets, source, file_name, module_name,
-            filter_names, exporter, stderr,
-        )
-    except DLOpenError as err:
-        return _report_ffi_error(err.msg, stderr, dlopen=True)
-    except FFIError as err:
-        return _report_ffi_error(err.msg, stderr)
-    if not ok:
-        return 1
-    exporter.export(emit_names)
-    return 0
-
-
-def _raise_read_error(path, err):
-    raise UsageError("Could not read `%s`: %s" % (path, os.strerror(err.errno)))
-
-
-def _write_export_error(stderrw, err):
-    stderrw.writeline(err.tokens())
-    stderrw.write_plain("\n")
-
-
-def _open_export(path, stdin):
-    if path == "-":
-        return fdopen_as_stream(stdin.fileno(), "r", 0)
-    try:
-        return open_file_as_stream(path, "r", 0)
-    except OSError as err:
-        if err.errno == errno.ENOENT:
-            raise UsageError("`%s` does not exist." % (path,))
-        raise UsageError(
-            "Could not open `%s`: %s" % (path, os.strerror(err.errno))
-        )
-
-
-def environment_from(path, stdin):
-    if path != "-" and parser.is_ltar_file(path):
-        try:
-            return parser.from_ltar(path, keep_binder_names=True)
-        except OSError as err:
-            _raise_read_error(path, err)
-    file = _open_export(path, stdin)
-    try:
-        try:
-            return from_export(file, materialize_decls=False)
-        except OSError as err:
-            _raise_read_error(path, err)
-    finally:
-        if path != "-":
-            file.close()
 
 
 if __name__ == "__main__":

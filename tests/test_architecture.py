@@ -184,9 +184,13 @@ def test_layer_boundaries():
             "_rlib", "display", "_runner", "objects", "exceptions",
             "environment", "exporter", "ffi", "kernel",
         ]),
+        "_cli_ffi": set([
+            "_runner", "objects", "exporter", "ffi",
+        ]),
         "cli": set([
             "_rlib", "display", "_runner", "objects", "exceptions",
-            "environment", "exporter", "ffi", "parser", "repl", "__version__",
+            "environment", "exporter", "ffi", "parser", "repl",
+            "_cli_ffi", "__version__",
         ]),
     }
 

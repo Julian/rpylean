@@ -1,6 +1,6 @@
 """
-Lean kernel `Expr` & `Binder` AST hierarchy, native `Nat` operations,
-AST sharing/caching helpers, and `Telescope` / `arrow` builders.
+Lean kernel `Expr` & `Binder` AST hierarchy, builtin constants, and
+AST sharing/caching helpers.
 """
 
 from rpython.rlib.debug import make_sure_not_resized
@@ -214,9 +214,10 @@ def _mk_const2(name, l0, l1):
 _LP_BIT = 1 << 62
 _STYLE_SHIFT = 60
 _CANON_BIT = 1 << 59
+_FVAR_BIT = 1 << 32
 _LOOSE_MASK = 0x03FFFFFF
 _LOOSE_SHIFTED_MASK = _LOOSE_MASK << 33
-_NON_STYLE_UPPER_MASK = _LOOSE_SHIFTED_MASK | (1 << 32) | _LP_BIT
+_NON_STYLE_UPPER_MASK = _LOOSE_SHIFTED_MASK | _FVAR_BIT | _LP_BIT
 
 _BINDER_DEFAULT = 0
 _BINDER_IMPLICIT = 1
@@ -238,30 +239,22 @@ class Binder(_Item):
 
     @staticmethod
     def default(name, type):
-        """
-        A default style binder.
-        """
+        """A default style binder."""
         return Binder(name, type, style=_BINDER_DEFAULT)
 
     @staticmethod
     def implicit(name, type):
-        """
-        An implicit style binder.
-        """
+        """An implicit style binder."""
         return Binder(name, type, style=_BINDER_IMPLICIT)
 
     @staticmethod
     def instance(name, type):
-        """
-        An instance-implicit style binder.
-        """
+        """An instance-implicit style binder."""
         return Binder(name, type, style=_BINDER_INSTANCE)
 
     @staticmethod
     def strict_implicit(name, type):
-        """
-        A strict implicit style binder.
-        """
+        """A strict implicit style binder."""
         return Binder(name, type, style=_BINDER_STRICT_IMPLICIT)
 
     def __init__(self, name, type, style=_BINDER_DEFAULT):
@@ -281,11 +274,6 @@ class Binder(_Item):
 
     def get_binder(self):
         return self
-
-    def hash(self):
-        h = self.name.hash() ^ self.type.hash()
-        h = (h * 1000003) ^ (self._pos_style & 3)
-        return h & 0xFFFFFFFF
 
     def __repr__(self):
         return "<Binder %s>" % (self.name.str())
@@ -335,11 +323,12 @@ class Binder(_Item):
         )
 
     def with_type(self, type):
-        """
-        Create a new binder of the same name and kind but with a new type.
-        """
-        binder = Binder(self.name, type, style=self._pos_style & 3)
+        """Create a new binder of the same name and kind with a new type."""
+        binder = instantiate(Binder)
+        binder.name = self.name
+        binder.type = type
         binder._pos_style = self._pos_style
+        binder._fvar = None
         return binder
 
 
@@ -350,8 +339,7 @@ class Expr(_Item):
     #   bits  0-31 : the content `hash()` (already masked to 32 bits)
     #   bit     32 : `has_fvar` (does any free variable occur)
     #   bits 33-58 : `loose_bvar_range` (largest loose de-Bruijn index + 1)
-    #   bit     59 : `_CANON_BIT` on `Const`/`Sort` (levels already normal);
-    #                `_SHARED_BIT` on compound nodes (may have in-degree > 1)
+    #   bit     59 : `_CANON_BIT` on `Const`/`Sort` (levels already normal)
     #   bits 60-61 : `binder_style` (0..3 on `FunBase`, 0 elsewhere)
     #   bit     62 : `has_level_param` (does any universe level param occur)
     #
@@ -389,6 +377,29 @@ class Expr(_Item):
         return (self._packed & _LP_BIT) != 0
 
     def incr_free_bvars(self, count, depth):
+        if self.loose_bvar_range() <= depth:
+            return self
+        if isinstance(self, BVar):
+            return _mk_bvar(self.id + count)
+        if isinstance(self, App):
+            return self.fn.incr_free_bvars(count, depth).app(
+                self.arg.incr_free_bvars(count, depth),
+            )
+        if isinstance(self, FunBase):
+            return self._rebuild(
+                self.type.incr_free_bvars(count, depth),
+                self.body.incr_free_bvars(count, depth + 1),
+            )
+        if isinstance(self, Let):
+            return self.name.let(
+                type=self.type.incr_free_bvars(count, depth),
+                value=self.value.incr_free_bvars(count, depth),
+                body=self.body.incr_free_bvars(count, depth + 1),
+            )
+        if isinstance(self, Proj):
+            return self.with_expr(
+                self.struct_expr.incr_free_bvars(count, depth),
+            )
         return self
 
     def unapp(self):
@@ -418,9 +429,48 @@ class Expr(_Item):
         return env.infer(self)
 
     def subst_levels(self, substs):
-        return self
-
-    def _bind_fvars_prefix(self, fvar_idx, limit, depth, dgen, memo):
+        if not self.has_level_param():
+            return self
+        if isinstance(self, Sort):
+            new_level = self.level.subst_levels(substs)
+            return self if new_level is self.level else new_level.sort()
+        if isinstance(self, Const):
+            levels = self.levels
+            n = len(levels)
+            new_levels = [LEVEL_ZERO] * n
+            changed = False
+            for i in range(n):
+                nl = levels[i].subst_levels(substs)
+                if nl is not levels[i]:
+                    changed = True
+                new_levels[i] = nl
+            return self.name.const(new_levels) if changed else self
+        if isinstance(self, App):
+            new_fn = self.fn.subst_levels(substs)
+            new_arg = self.arg.subst_levels(substs)
+            if new_fn is self.fn and new_arg is self.arg:
+                return self
+            return new_fn.app(new_arg)
+        if isinstance(self, FunBase):
+            new_type = self.type.subst_levels(substs)
+            new_body = self.body.subst_levels(substs)
+            if new_type is self.type and new_body is self.body:
+                return self
+            return self._rebuild(new_type, new_body)
+        if isinstance(self, Let):
+            new_type = self.type.subst_levels(substs)
+            new_value = self.value.subst_levels(substs)
+            new_body = self.body.subst_levels(substs)
+            if (new_type is self.type
+                    and new_value is self.value
+                    and new_body is self.body):
+                return self
+            return self.name.let(
+                type=new_type, value=new_value, body=new_body,
+            )
+        if isinstance(self, Proj):
+            new_expr = self.struct_expr.subst_levels(substs)
+            return self if new_expr is self.struct_expr else self.with_expr(new_expr)
         return self
 
     @unroll_safe
@@ -455,11 +505,6 @@ class BVar(Expr):
         assert isinstance(other, BVar)
         return self.id == other.id
 
-    def incr_free_bvars(self, count, depth):
-        if self.id >= depth:
-            return _mk_bvar(self.id + count)
-        return self
-
 
 class FVar(Expr):
     """An FVar which refers to its binder by identity."""
@@ -475,29 +520,19 @@ class FVar(Expr):
         self.id = id
         assert isinstance(binder, Binder)
         self.binder = binder
-        bf = 1
         # FVars are unique by id, so hashing on id alone is fine.
         self._uid = _next_uid()
-        self._packed = (((self.id * 1000003) ^ 0xF7A8) & 0xFFFFFFFF) | (bf << 32)
+        self._packed = (((self.id * 1000003) ^ 0xF7A8) & 0xFFFFFFFF) | _FVAR_BIT
 
     def __repr__(self):
         return "<FVar id={} binder={!r}>".format(self.id, self.binder)
 
-
     def str(self):
         return self.binder.name.user_name().str()
-
-
 
     def syntactic_eq(self, other):
         assert isinstance(other, FVar)
         return self.id == other.id and syntactic_eq(self.binder, other.binder)
-
-    def _bind_fvars_prefix(self, fvar_idx, limit, depth, dgen, memo):
-        k = fvar_idx.get(self.id, -1)
-        if 0 <= k < limit:
-            return _mk_bvar(depth + limit - 1 - k)
-        return self
 
 
 class LitStr(Expr):
@@ -507,8 +542,7 @@ class LitStr(Expr):
     def __init__(self, val):
         assert isinstance(val, str)
         self.val = val
-        bf = 0
-        self._packed = (((compute_hash(val) * 1000003) ^ 0x57A5) & 0xFFFFFFFF) | (bf << 32)
+        self._packed = ((compute_hash(val) * 1000003) ^ 0x57A5) & 0xFFFFFFFF
 
     def __repr__(self):
         return repr(self.val)
@@ -588,12 +622,6 @@ class Sort(Expr):
     def str(self):
         """Pretty format this Sort."""
         return Sort.format_level(self.level)
-
-    def subst_levels(self, substs):
-        new_level = self.level.subst_levels(substs)
-        if new_level is self.level:
-            return self
-        return new_level.sort()
 
     def syntactic_eq(self, other):
         assert isinstance(other, Sort)
@@ -690,73 +718,26 @@ class Const(Expr):
                 return False
         return True
 
-    @unroll_safe
-    def subst_levels(self, substs):
-        levels = self.levels
-        n = len(levels)
-        if n == 0:
-            return self
-        if n == 1:
-            l0 = levels[0]
-            nl0 = l0.subst_levels(substs)
-            if nl0 is l0:
-                return self
-            return _mk_const1(self.name, nl0)
-        if n == 2:
-            l0 = levels[0]
-            l1 = levels[1]
-            nl0 = l0.subst_levels(substs)
-            nl1 = l1.subst_levels(substs)
-            if nl0 is l0 and nl1 is l1:
-                return self
-            return _mk_const2(self.name, nl0, nl1)
-        new_levels = None
-        for i in range(n):
-            new_level = levels[i].subst_levels(substs)
-            if new_level is not levels[i]:
-                if new_levels is None:
-                    new_levels = [LEVEL_ZERO] * n
-                    j = 0
-                    while j < n:
-                        new_levels[j] = levels[j]
-                        j += 1
-                new_levels[i] = new_level
-        if new_levels is None:
-            return self
-        return self.name.const(new_levels)
-
-
 
 class _NameExprMethods(object):
     def app(self, *args):
-        """
-        Apply this name to the given argument(s).
-        """
+        """Apply this name to the given argument(s)."""
         return self.const().app(*args)
 
-
     def binder(self, type):
-        """
-        Bind this name in a (default) binder.
-        """
+        """Bind this name in a (default) binder."""
         return Binder.default(name=self, type=type)
 
     def implicit_binder(self, type):
-        """
-        Bind this name in an implicit binder.
-        """
+        """Bind this name in an implicit binder."""
         return Binder.implicit(name=self, type=type)
 
     def instance_binder(self, type):
-        """
-        Bind this name in an instance-implicit binder.
-        """
+        """Bind this name in an instance-implicit binder."""
         return Binder.instance(name=self, type=type)
 
     def strict_implicit_binder(self, type):
-        """
-        Bind this name in a strict implicit binder.
-        """
+        """Bind this name in a strict implicit binder."""
         return Binder.strict_implicit(name=self, type=type)
 
     def const_empty(self):
@@ -775,27 +756,20 @@ class _NameExprMethods(object):
 
     @unroll_safe
     def const(self, levels=None):
-        """
-        Construct a constant expression for this name.
-        """
+        """Construct a constant expression for this name."""
         if levels is None or len(levels) == 0:
             return self.const_empty()
         return _mk_const(self, levels)
 
-
     def let(self, type, value, body):
-        """
-        Construct a let expression with this name.
-        """
+        """Construct a let expression with this name."""
         assert isinstance(type, Expr)
         assert isinstance(value, Expr)
         assert isinstance(body, Expr)
         return Let(name=self, type=type, value=value, body=body)
 
     def proj(self, field_index, struct_expr):
-        """
-        Construct a projection with this name.
-        """
+        """Construct a projection with this name."""
         assert isinstance(struct_expr, Expr)
         return Proj(self, field_index, struct_expr)
 
@@ -845,8 +819,7 @@ class LitNat(Expr):
 
     def __init__(self, val):
         self.val = val
-        bf = 0
-        self._packed = (((val.hash() * 1000003) ^ 0x4A75) & 0xFFFFFFFF) | (bf << 32)
+        self._packed = ((val.hash() * 1000003) ^ 0x4A75) & 0xFFFFFFFF
 
     def __repr__(self):
         return "<LitNat %s>" % (self.val.str(),)
@@ -900,35 +873,8 @@ class Proj(Expr):
             | (sp & _NON_STYLE_UPPER_MASK)
         )
 
-    def incr_free_bvars(self, count, depth):
-        if self.loose_bvar_range() <= depth:
-            return self
-        return self.with_expr(self.struct_expr.incr_free_bvars(count, depth))
-
-    def subst_levels(self, substs):
-        if not self.has_level_param():
-            return self
-        new_expr = self.struct_expr.subst_levels(substs)
-        if new_expr is self.struct_expr:
-            return self
-        return self.with_expr(new_expr)
-
-    def _bind_fvars_prefix(self, fvar_idx, limit, depth, dgen, memo):
-        if not self.has_fvar():
-            return self
-        cached = memo.get(self, depth, dgen)
-        if cached is not None:
-            return cached
-        new_se = self.struct_expr._bind_fvars_prefix(
-            fvar_idx, limit, depth, dgen, memo,
-        )
-        res = self if new_se is self.struct_expr else self.with_expr(new_se)
-        memo.put(self, depth, dgen, res)
-        return res
-
     def with_expr(self, expr):
         return self.struct_name.proj(self.field_index, expr)
-
 
     def syntactic_eq(self, other):
         assert isinstance(other, Proj)
@@ -966,7 +912,7 @@ class FunBase(Expr):
             body_range = 0
         binder_range = (tp >> 33) & _LOOSE_MASK
         loose = binder_range if binder_range > body_range else body_range
-        flags = (tp | bp) & ((1 << 32) | _LP_BIT)
+        flags = (tp | bp) & (_FVAR_BIT | _LP_BIT)
         # Content hash: mix binder's name + type + body.
         h = (name.hash() * 1000003) ^ (tp & 0xFFFFFFFF)
         h = (h * 1000003) ^ (bp & 0xFFFFFFFF)
@@ -1007,44 +953,6 @@ class FunBase(Expr):
             and syntactic_eq(self.body, other.body)
         )
 
-    def incr_free_bvars(self, count, depth):
-        if self.loose_bvar_range() <= depth:
-            return self
-        return self._rebuild(
-            self.type.incr_free_bvars(count, depth),
-            self.body.incr_free_bvars(count, depth + 1),
-        )
-
-    def subst_levels(self, substs):
-        if not self.has_level_param():
-            return self
-        new_type = self.type.subst_levels(substs)
-        new_body = self.body.subst_levels(substs)
-        if new_type is self.type and new_body is self.body:
-            return self
-        return self._rebuild(new_type, new_body)
-
-    def _bind_fvars_prefix(self, fvar_idx, limit, depth, dgen, memo):
-        if not self.has_fvar():
-            return self
-        cached = memo.get(self, depth, dgen)
-        if cached is not None:
-            return cached
-        new_bt = self.type._bind_fvars_prefix(
-            fvar_idx, limit, depth, dgen, memo,
-        )
-        ndepth = depth + 1
-        ndgen = memo.gen(ndepth)
-        new_body = self.body._bind_fvars_prefix(
-            fvar_idx, limit, ndepth, ndgen, memo,
-        )
-        if new_bt is self.type and new_body is self.body:
-            res = self
-        else:
-            res = self._rebuild(new_bt, new_body)
-        memo.put(self, depth, dgen, res)
-        return res
-
 
 class ForAll(FunBase):
     _attrs_ = []
@@ -1076,34 +984,24 @@ class Let(Expr):
         self.type = type
         self.value = value
         self.body = body
-        body_range = body.loose_bvar_range() - 1
-        if body_range < 0:
-            body_range = 0
-        r = type.loose_bvar_range()
-        vr = value.loose_bvar_range()
+        tp = type._packed
+        vp = value._packed
+        bp = body._packed
+        r = (tp >> 33) & _LOOSE_MASK
+        vr = (vp >> 33) & _LOOSE_MASK
         if vr > r:
             r = vr
-        if body_range > r:
-            r = body_range
-        fvar = type.has_fvar() or value.has_fvar() or body.has_fvar()
-        bf = (r << 1) | (1 if fvar else 0)
-        lp = (type._packed | value._packed | body._packed) & _LP_BIT
-        h = (name.hash() * 1000003) ^ type.hash()
-        h = (h * 1000003) ^ value.hash()
-        h = (h * 1000003) ^ body.hash()
+        br = ((bp >> 33) & _LOOSE_MASK) - 1
+        if br > r:
+            r = br
+        flags = (tp | vp | bp) & (_FVAR_BIT | _LP_BIT)
+        h = (name.hash() * 1000003) ^ (tp & 0xFFFFFFFF)
+        h = (h * 1000003) ^ (vp & 0xFFFFFFFF)
+        h = (h * 1000003) ^ (bp & 0xFFFFFFFF)
         self._packed = (
             (((h * 1000003) ^ 0x1ED7) & 0xFFFFFFFF)
-            | (bf << 32)
-            | lp
-        )
-
-    def incr_free_bvars(self, count, depth):
-        if self.loose_bvar_range() <= depth:
-            return self
-        return self.name.let(
-            type=self.type.incr_free_bvars(count, depth),
-            value=self.value.incr_free_bvars(count, depth),
-            body=self.body.incr_free_bvars(count, depth + 1),
+            | (r << 33)
+            | flags
         )
 
     def syntactic_eq(self, other):
@@ -1114,47 +1012,6 @@ class Let(Expr):
             and syntactic_eq(self.value, other.value)
             and syntactic_eq(self.body, other.body)
         )
-
-
-    def subst_levels(self, substs):
-        if not self.has_level_param():
-            return self
-        new_type = self.type.subst_levels(substs)
-        new_value = self.value.subst_levels(substs)
-        new_body = self.body.subst_levels(substs)
-        if (new_type is self.type
-                and new_value is self.value
-                and new_body is self.body):
-            return self
-        return self.name.let(
-            type=new_type, value=new_value, body=new_body,
-        )
-
-    def _bind_fvars_prefix(self, fvar_idx, limit, depth, dgen, memo):
-        if not self.has_fvar():
-            return self
-        cached = memo.get(self, depth, dgen)
-        if cached is not None:
-            return cached
-        new_type = self.type._bind_fvars_prefix(
-            fvar_idx, limit, depth, dgen, memo,
-        )
-        new_val = self.value._bind_fvars_prefix(
-            fvar_idx, limit, depth, dgen, memo,
-        )
-        ndepth = depth + 1
-        ndgen = memo.gen(ndepth)
-        new_body = self.body._bind_fvars_prefix(
-            fvar_idx, limit, ndepth, ndgen, memo,
-        )
-        if (new_type is self.type
-                and new_val is self.value
-                and new_body is self.body):
-            res = self
-        else:
-            res = self.name.let(type=new_type, value=new_val, body=new_body)
-        memo.put(self, depth, dgen, res)
-        return res
 
 
 class App(Expr):
@@ -1170,7 +1027,7 @@ class App(Expr):
         fl = fp & _LOOSE_SHIFTED_MASK
         al = ap & _LOOSE_SHIFTED_MASK
         loose_sh = fl if fl > al else al
-        flags = (fp | ap) & ((1 << 32) | _LP_BIT)
+        flags = (fp | ap) & (_FVAR_BIT | _LP_BIT)
         h = ((fp & 0xFFFFFFFF) * 1000003) ^ (ap & 0xFFFFFFFF)
         self._packed = (
             (((h * 1000003) ^ 0xAB30) & 0xFFFFFFFF)
@@ -1178,12 +1035,10 @@ class App(Expr):
             | flags
         )
 
-
     def __repr__(self):
         current, args = self.unapp()
         args.reverse()
         return "<App fn={!r} args={!r}>".format(current, args)
-
 
     def syntactic_eq(self, other):
         # Iterative spine walk to avoid stack overflow on deep App trees
@@ -1195,40 +1050,6 @@ class App(Expr):
             lhs = lhs.fn
             rhs = rhs.fn
         return syntactic_eq(lhs, rhs)
-
-    def incr_free_bvars(self, count, depth):
-        if self.loose_bvar_range() <= depth:
-            return self
-        return self.fn.incr_free_bvars(count, depth).app(self.arg.incr_free_bvars(count, depth),
-        )
-
-    def subst_levels(self, substs):
-        if not self.has_level_param():
-            return self
-        new_fn = self.fn.subst_levels(substs)
-        new_arg = self.arg.subst_levels(substs)
-        if new_fn is self.fn and new_arg is self.arg:
-            return self
-        return new_fn.app(new_arg)
-
-    def _bind_fvars_prefix(self, fvar_idx, limit, depth, dgen, memo):
-        if not self.has_fvar():
-            return self
-        cached = memo.get(self, depth, dgen)
-        if cached is not None:
-            return cached
-        new_fn = self.fn._bind_fvars_prefix(
-            fvar_idx, limit, depth, dgen, memo,
-        )
-        new_arg = self.arg._bind_fvars_prefix(
-            fvar_idx, limit, depth, dgen, memo,
-        )
-        if new_fn is self.fn and new_arg is self.arg:
-            res = self
-        else:
-            res = new_fn.app(new_arg)
-        memo.put(self, depth, dgen, res)
-        return res
 
 
 _CHAR_CONST = Name.simple("Char").const()

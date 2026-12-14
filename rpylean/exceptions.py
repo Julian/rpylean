@@ -18,6 +18,18 @@ from rpylean.display import (
 from rpylean.objects import Name, SAFETY_UNSAFE
 
 
+def _invalid_decl_tokens(label, detail):
+    return [
+        ERROR.emit("Invalid declaration "),
+        DECL_NAME.emit(label),
+        PLAIN.emit(": "),
+    ] + detail
+
+
+def _named_error_tokens(prefix, name):
+    return [ERROR.emit(prefix), DECL_NAME.emit(name.str())]
+
+
 class _TokenError(Exception):
     _attrs_ = []
 
@@ -30,17 +42,26 @@ class _TokenError(Exception):
 
 
 class ExportError(_TokenError):
-    """
-    Something is wrong with the export file.
-    """
+    """Something is wrong with the export file."""
 
     _attrs_ = []
 
 
+class _MessageExportError(ExportError):
+    """An `ExportError` carrying a single formatted message string."""
+
+    _attrs_ = ['message']
+    _label = ""
+
+    def __init__(self, message):
+        self.message = message
+
+    def tokens(self):
+        return [ERROR.emit(self._label), PLAIN.emit(self.message)]
+
+
 class ExportVersionError(ExportError):
-    """
-    The export file version doesn't match one we know how to parse.
-    """
+    """The export file version doesn't match one we know how to parse."""
 
     _attrs_ = ['got', 'expected']
 
@@ -49,55 +70,31 @@ class ExportVersionError(ExportError):
         self.expected = expected
 
     def tokens(self):
+        got = "no export metadata" if self.got is None else self.got
         return [
             ERROR.emit(
                 "Expected export format version %s but got %s"
-                % (
-                    self.expected,
-                    "no export metadata" if self.got is None else self.got,
-                )
+                % (self.expected, got)
             ),
         ]
 
 
-class MalformedLine(ExportError):
-    """
-    A line in the export file doesn't parse.
-    """
+class MalformedLine(_MessageExportError):
+    """A line in the export file doesn't parse."""
 
-    _attrs_ = ['message']
-
-    def __init__(self, message):
-        self.message = message
-
-    def tokens(self):
-        return [
-            ERROR.emit("Malformed export line: "),
-            PLAIN.emit(self.message),
-        ]
+    _attrs_ = []
+    _label = "Malformed export line: "
 
 
-class LtarError(ExportError):
-    """
-    Something is wrong with an `.ltar` archive or its embedded `LGZ` stream.
-    """
+class LtarError(_MessageExportError):
+    """Something is wrong with an `.ltar` archive or its embedded `LGZ` stream."""
 
-    _attrs_ = ['message']
-
-    def __init__(self, message):
-        self.message = message
-
-    def tokens(self):
-        return [
-            ERROR.emit("Invalid ltar archive: "),
-            PLAIN.emit(self.message),
-        ]
+    _attrs_ = []
+    _label = "Invalid ltar archive: "
 
 
 class CyclicDeclarations(ExportError):
-    """
-    Declarations in an unordered environment contain a dependency cycle.
-    """
+    """Declarations in an unordered environment contain a dependency cycle."""
 
     _attrs_ = ['cycle']
 
@@ -105,9 +102,7 @@ class CyclicDeclarations(ExportError):
         self.cycle = cycle
 
     def tokens(self):
-        parts = [
-            ERROR.emit("Cyclic declaration dependency: "),
-        ]
+        parts = [ERROR.emit("Cyclic declaration dependency: ")]
         for i, name in enumerate(self.cycle):
             if i > 0:
                 parts.append(PLAIN.emit(" -> "))
@@ -116,9 +111,7 @@ class CyclicDeclarations(ExportError):
 
 
 class AlreadyDeclared(ExportError):
-    """
-    A declaration already exists in the environment.
-    """
+    """A declaration already exists in the environment."""
 
     _attrs_ = ['name', 'existing', 'constants']
 
@@ -132,17 +125,11 @@ class AlreadyDeclared(ExportError):
             reason = [ERROR.emit("already declared as ")] + (
                 decl_tokens(self.existing, self.constants)
             )
-        return [
-            ERROR.emit("Invalid declaration "),
-            DECL_NAME.emit(self.name.str()),
-            PLAIN.emit(": "),
-        ] + reason
+        return _invalid_decl_tokens(self.name.str(), reason)
 
 
 class DuplicateLevels(ExportError):
-    """
-    A declaration has duplicate level parameters.
-    """
+    """A declaration has duplicate level parameters."""
 
     _attrs_ = ['name', 'levels', 'duplicate']
 
@@ -153,15 +140,13 @@ class DuplicateLevels(ExportError):
 
     def tokens(self):
         level_strs = ", ".join([l.str() for l in self.levels])
-        return [
-            ERROR.emit("Invalid declaration "),
-            DECL_NAME.emit(
-                "%s.{%s}" % (self.name.str(), level_strs),
-            ),
-            PLAIN.emit(": "),
-            ERROR.emit("duplicate level parameter "),
-            DECL_NAME.emit(self.duplicate.str()),
-        ]
+        return _invalid_decl_tokens(
+            "%s.{%s}" % (self.name.str(), level_strs),
+            [
+                ERROR.emit("duplicate level parameter "),
+                DECL_NAME.emit(self.duplicate.str()),
+            ],
+        )
 
 
 class ReflexiveKError(ExportError):
@@ -179,14 +164,14 @@ class ReflexiveKError(ExportError):
         self.rec_name = rec_name
 
     def tokens(self):
-        return [
-            ERROR.emit("Invalid declaration "),
-            DECL_NAME.emit(self.name.str()),
-            PLAIN.emit(": "),
-            ERROR.emit("declaration is reflexive but recursor "),
-            DECL_NAME.emit(self.rec_name.str()),
-            ERROR.emit(" claims to support k-like reduction"),
-        ]
+        return _invalid_decl_tokens(
+            self.name.str(),
+            [
+                ERROR.emit("declaration is reflexive but recursor "),
+                DECL_NAME.emit(self.rec_name.str()),
+                ERROR.emit(" claims to support k-like reduction"),
+            ],
+        )
 
 
 class UnknownQuotient(ExportError):
@@ -203,10 +188,7 @@ class UnknownQuotient(ExportError):
         self.name = name
 
     def tokens(self):
-        return [
-            ERROR.emit("Unknown quotient declaration: "),
-            DECL_NAME.emit(self.name.str()),
-        ]
+        return _named_error_tokens("Unknown quotient declaration: ", self.name)
 
 
 def _render_budgeted(err):
@@ -244,9 +226,7 @@ def _error_diagnostic(declaration, name, expr, prefix, message, declarations):
 
 
 class KernelError(_TokenError):
-    """
-    An exception which might happen at (rpylean) runtime.
-    """
+    """An exception which might happen at (rpylean) runtime."""
 
     _attrs_ = []
     allow_cold_recheck = True
@@ -282,9 +262,7 @@ class _DiagnosticError(KernelError):
 
 
 class InvalidDeclaration(_DiagnosticError):
-    """
-    A type-checking error attributed to a specific declaration.
-    """
+    """A type-checking error attributed to a specific declaration."""
 
     _attrs_ = ['declaration', 'inner', 'declarations']
 
@@ -299,9 +277,7 @@ class InvalidDeclaration(_DiagnosticError):
 
 
 class UnknownDeclaration(KernelError):
-    """
-    A constant refers to a name that the environment does not declare.
-    """
+    """A constant refers to a name that the environment does not declare."""
 
     _attrs_ = ['name']
 
@@ -309,16 +285,11 @@ class UnknownDeclaration(KernelError):
         self.name = name
 
     def tokens(self):
-        return [
-            ERROR.emit("unknown declaration "),
-            DECL_NAME.emit(self.name.str()),
-        ]
+        return _named_error_tokens("unknown declaration ", self.name)
 
 
 class LooseBoundVariable(KernelError):
-    """
-    An expression contains an unbound de Bruijn variable.
-    """
+    """An expression contains an unbound de Bruijn variable."""
 
     _attrs_ = ['bvar_id']
 
@@ -326,15 +297,11 @@ class LooseBoundVariable(KernelError):
         self.bvar_id = bvar_id
 
     def tokens(self):
-        return [
-            ERROR.emit("loose bound variable #%d" % self.bvar_id),
-        ]
+        return [ERROR.emit("loose bound variable #%d" % self.bvar_id)]
 
 
 class UndeclaredLevelParam(KernelError):
-    """
-    A declaration mentions a universe parameter not listed in its levelParams.
-    """
+    """A declaration mentions a universe parameter not listed in its levelParams."""
 
     _attrs_ = ['param']
 
@@ -342,16 +309,11 @@ class UndeclaredLevelParam(KernelError):
         self.param = param
 
     def tokens(self):
-        return [
-            ERROR.emit("undeclared universe parameter "),
-            DECL_NAME.emit(self.param.str()),
-        ]
+        return _named_error_tokens("undeclared universe parameter ", self.param)
 
 
 class IncorrectLevelCount(KernelError):
-    """
-    A constant is instantiated with the wrong number of universe levels.
-    """
+    """A constant is instantiated with the wrong number of universe levels."""
 
     _attrs_ = ['name', 'expected', 'got']
 
@@ -361,21 +323,25 @@ class IncorrectLevelCount(KernelError):
         self.got = got
 
     def tokens(self):
-        return [
-            ERROR.emit("incorrect number of universe levels for "),
-            DECL_NAME.emit(self.name.str()),
-            ERROR.emit(
-                ": expected %d, got %d" % (self.expected, self.got)
-            ),
-        ]
+        return _named_error_tokens(
+            "incorrect number of universe levels for ", self.name,
+        ) + [ERROR.emit(": expected %d, got %d" % (self.expected, self.got))]
 
 
 class InvalidProjection(KernelError):
-    """
-    A projection expression is invalid.
-    """
+    """A projection expression is invalid."""
 
     _attrs_ = ['struct_name', 'field_index', 'expr', '_suffix']
+
+    UNKNOWN_STRUCTURE = 0
+    NOT_A_STRUCTURE_TYPE = 1
+    MISMATCHED_STRUCTURE = 2
+    NOT_AN_INDUCTIVE = 3
+    NOT_A_STRUCTURE = 4
+    INDEXED_STRUCTURE = 5
+    PARAM_COUNT_MISMATCH = 6
+    OUT_OF_BOUNDS = 7
+    NON_PROP_FIELD = 8
 
     def __init__(self, struct_name, field_index, expr, suffix_tokens):
         self.struct_name = struct_name
@@ -412,16 +378,6 @@ class InvalidProjection(KernelError):
                     return diag
         return KernelError.diagnostic_in(self, declaration, declarations)
 
-    UNKNOWN_STRUCTURE = 0
-    NOT_A_STRUCTURE_TYPE = 1
-    MISMATCHED_STRUCTURE = 2
-    NOT_AN_INDUCTIVE = 3
-    NOT_A_STRUCTURE = 4
-    INDEXED_STRUCTURE = 5
-    PARAM_COUNT_MISMATCH = 6
-    OUT_OF_BOUNDS = 7
-    NON_PROP_FIELD = 8
-
     @staticmethod
     def unknown_structure(struct_name, field_index, expr):
         """The projection names a structure not in the environment."""
@@ -433,76 +389,56 @@ class InvalidProjection(KernelError):
     def from_code(code, struct_name, field_index, expr,
                   extra1=0, extra2=0, other_name=None):
         """Build an `InvalidProjection` for kernel projection error ``code``."""
-        s = struct_name.str()
         if code == InvalidProjection.UNKNOWN_STRUCTURE:
-            suffix = [ERROR.emit("unknown structure "), DECL_NAME.emit(s)]
+            suffix = _named_error_tokens("unknown structure ", struct_name)
         elif code == InvalidProjection.NOT_A_STRUCTURE_TYPE:
-            suffix = [
-                ERROR.emit("the projected value's type is not "),
-                DECL_NAME.emit(s),
-            ]
+            suffix = _named_error_tokens(
+                "the projected value's type is not ", struct_name,
+            )
         elif code == InvalidProjection.MISMATCHED_STRUCTURE:
             assert other_name is not None
-            suffix = [
-                ERROR.emit("expected a value of type "),
-                DECL_NAME.emit(s),
-                ERROR.emit(", got one of type "),
-                DECL_NAME.emit(other_name.str()),
-            ]
-        elif code == InvalidProjection.NOT_AN_INDUCTIVE:
-            suffix = [
-                DECL_NAME.emit(s),
-                ERROR.emit(" is not an inductive type"),
-            ]
-        elif code == InvalidProjection.NOT_A_STRUCTURE:
-            suffix = [
-                DECL_NAME.emit(s),
-                ERROR.emit(
-                    " is not a structure (it has %d constructor%s)"
-                    % (extra1, "s" if extra1 != 1 else "")
-                ),
-            ]
-        elif code == InvalidProjection.INDEXED_STRUCTURE:
-            suffix = [
-                DECL_NAME.emit(s),
-                ERROR.emit(
-                    " is not a structure (it has %d %s)"
-                    % (extra1, "index" if extra1 == 1 else "indices")
-                ),
-            ]
-        elif code == InvalidProjection.PARAM_COUNT_MISMATCH:
-            suffix = [
-                DECL_NAME.emit(s),
-                ERROR.emit(
-                    " expects %d parameter%s, got %d"
-                    % (extra1, "" if extra1 == 1 else "s", extra2)
-                ),
-            ]
+            suffix = (
+                _named_error_tokens("expected a value of type ", struct_name)
+                + _named_error_tokens(", got one of type ", other_name)
+            )
         elif code == InvalidProjection.OUT_OF_BOUNDS:
-            if extra1 == 0:
-                info = "no fields"
-            elif extra1 == 1:
-                info = "only 1 field"
-            else:
-                info = "only %d fields" % extra1
-            suffix = [ERROR.emit("%s has %s" % (s, info))]
-        else:
-            assert code == InvalidProjection.NON_PROP_FIELD
+            info = (
+                "no fields" if extra1 == 0 else
+                "only 1 field" if extra1 == 1 else
+                "only %d fields" % extra1
+            )
+            suffix = [ERROR.emit("%s has %s" % (struct_name.str(), info))]
+        elif code == InvalidProjection.NON_PROP_FIELD:
             suffix = [
                 ERROR.emit(
                     "cannot project a non-propositional field"
                     " from a propositional structure"
                 ),
             ]
+        else:
+            if code == InvalidProjection.NOT_AN_INDUCTIVE:
+                tail = " is not an inductive type"
+            elif code == InvalidProjection.NOT_A_STRUCTURE:
+                tail = " is not a structure (it has %d constructor%s)" % (
+                    extra1, "s" if extra1 != 1 else "",
+                )
+            elif code == InvalidProjection.INDEXED_STRUCTURE:
+                tail = " is not a structure (it has %d %s)" % (
+                    extra1, "index" if extra1 == 1 else "indices",
+                )
+            else:
+                assert code == InvalidProjection.PARAM_COUNT_MISMATCH
+                tail = " expects %d parameter%s, got %d" % (
+                    extra1, "" if extra1 == 1 else "s", extra2,
+                )
+            suffix = [DECL_NAME.emit(struct_name.str()), ERROR.emit(tail)]
         return InvalidProjection(struct_name, field_index, expr, suffix)
 
 
 # ---- Type-checking errors (returned/raised by declaration checking) --------
 
 class CheckError(_DiagnosticError):
-    """
-    Base class for type-checking errors returned by declaration checking.
-    """
+    """Base class for type-checking errors returned by declaration checking."""
 
     _attrs_ = ['name', 'declaration', 'declarations', '_mark']
     _prefix = ""
@@ -545,6 +481,9 @@ class _NamedCheckError(CheckError):
 
     _attrs_ = []
 
+    def __init__(self, name=None):
+        self.name = name
+
     def as_diagnostic(self):
         text = self._message_text()
         if self.name is not None:
@@ -556,10 +495,36 @@ class _NamedCheckError(CheckError):
         return Diagnostic([], NO_SPAN, [MESSAGE.emit(text)])
 
 
+class _SummaryCheckError(CheckError):
+    _attrs_ = ['summary']
+
+    def __init__(self, declarations, summary, name=None):
+        CheckError.__init__(self, declarations, name)
+        self.summary = summary
+
+    def _message_text(self):
+        return self.summary
+
+
+class _InferredTypeError(CheckError):
+    """A `CheckError` on ``expr`` reporting its ``inferred_type``."""
+
+    _attrs_ = ['expr', 'inferred_type']
+    _prefix = "in "
+    _lead = ""
+    _tail = None
+
+    def __init__(self, declarations, expr, inferred_type, name=None):
+        CheckError.__init__(self, declarations, name, mark=expr)
+        self.expr = expr
+        self.inferred_type = inferred_type
+
+    def _message_tokens(self):
+        return self._expr_message(self._lead, self.inferred_type, self._tail)
+
+
 class TypeMismatch(CheckError):
-    """
-    A term does not type check.
-    """
+    """A term does not type check."""
 
     _attrs_ = ['term', 'expected_type', 'inferred_type']
     _prefix = "Type mismatch in "
@@ -580,9 +545,7 @@ class TypeMismatch(CheckError):
 
 
 class InvalidConstructorResult(CheckError):
-    """
-    A constructor's result type is not a valid application of its inductive.
-    """
+    """A constructor's result type is not a valid application of its inductive."""
 
     _attrs_ = ['ctor_type']
     _prefix = "Invalid constructor "
@@ -614,9 +577,7 @@ class InvalidQuotient(CheckError):
 
 
 class ConstructorFieldCountMismatch(CheckError):
-    """
-    A constructor's declared num_fields does not match its type's binders.
-    """
+    """A constructor's declared num_fields does not match its type's binders."""
 
     _attrs_ = ['ctor_type', 'declared', 'actual']
     _prefix = "Invalid constructor "
@@ -635,17 +596,6 @@ class ConstructorFieldCountMismatch(CheckError):
         )
 
 
-class _SummaryCheckError(CheckError):
-    _attrs_ = ['summary']
-
-    def __init__(self, declarations, summary, name=None):
-        CheckError.__init__(self, declarations, name)
-        self.summary = summary
-
-    def _message_text(self):
-        return self.summary
-
-
 class InvalidRecursorRule(_SummaryCheckError):
     """
     A recursor's rule doesn't match its inductive's structure: missing
@@ -658,9 +608,7 @@ class InvalidRecursorRule(_SummaryCheckError):
 
 
 class InvalidInductive(_SummaryCheckError):
-    """
-    An inductive block is one no recursor can be constructed for.
-    """
+    """An inductive block is one no recursor can be constructed for."""
 
     _attrs_ = []
     _prefix = "Invalid inductive "
@@ -705,16 +653,11 @@ class UnsafeReference(CheckError):
                 "`%s` is unsafe; only an unsafe declaration may use it"
                 % (target,)
             )
-        return (
-            "`%s` is partial; a safe declaration may not use it"
-            % (target,)
-        )
+        return "`%s` is partial; a safe declaration may not use it" % (target,)
 
 
 class NonPositiveOccurrence(CheckError):
-    """
-    A constructor field type has the inductive in a non-positive position.
-    """
+    """A constructor field type has the inductive in a non-positive position."""
 
     _attrs_ = ['field_type', 'field_number']
     _prefix = "Invalid constructor "
@@ -731,31 +674,16 @@ class NonPositiveOccurrence(CheckError):
         )
 
 
-class NotASort(CheckError):
-    """
-    An expression does not have a Sort (Type or Prop) as its type.
-    """
+class NotASort(_InferredTypeError):
+    """An expression does not have a Sort (Type or Prop) as its type."""
 
-    _attrs_ = ['expr', 'inferred_type']
-    _prefix = "in "
-
-    def __init__(self, declarations, expr, inferred_type, name=None):
-        CheckError.__init__(self, declarations, name, mark=expr)
-        self.expr = expr
-        self.inferred_type = inferred_type
-
-    def _message_tokens(self):
-        return self._expr_message(
-            "\nhas type\n  ",
-            self.inferred_type,
-            "\nbut is expected to be a Sort (Type or Prop)",
-        )
+    _attrs_ = []
+    _lead = "\nhas type\n  "
+    _tail = "\nbut is expected to be a Sort (Type or Prop)"
 
 
 class NotAProp(CheckError):
-    """
-    The type of a theorem is not a proposition (Sort 0).
-    """
+    """The type of a theorem is not a proposition (Sort 0)."""
 
     _attrs_ = ['expr', 'inferred_sort']
     _prefix = "in "
@@ -773,36 +701,22 @@ class NotAProp(CheckError):
         )
 
 
-class NotAFunction(CheckError):
-    """
-    A non-function expression is being applied to an argument.
-    """
+class NotAFunction(_InferredTypeError):
+    """A non-function expression is being applied to an argument."""
 
-    _attrs_ = ['expr', 'inferred_type']
-    _prefix = "in "
-
-    def __init__(self, declarations, expr, inferred_type, name=None):
-        CheckError.__init__(self, declarations, name, mark=expr)
-        self.expr = expr
-        self.inferred_type = inferred_type
-
-    def _message_tokens(self):
-        return self._expr_message(
-            "\nfunction expected, term has type\n  ", self.inferred_type,
-        )
+    _attrs_ = []
+    _lead = "\nfunction expected, term has type\n  "
 
 
 class DeepRecursion(_NamedCheckError):
-    """
-    Checking the declaration nested deeper than the stack allows.
-    """
+    """Checking the declaration nested deeper than the stack allows."""
 
     _attrs_ = ['operation']
 
     def __init__(self, operation, name=None):
+        _NamedCheckError.__init__(self, name)
         #: What was recursing: the kernel operation that ran out of stack.
         self.operation = operation
-        self.name = name
 
     def _message_text(self):
         return "deep recursion detected (in %s)" % self.operation
@@ -819,7 +733,7 @@ class WallTimeExceeded(_NamedCheckError):
     allow_cold_recheck = False
 
     def __init__(self, name, elapsed, max_wall_time):
-        self.name = name
+        _NamedCheckError.__init__(self, name)
         self.elapsed = elapsed
         self.max_wall_time = max_wall_time
 
@@ -842,7 +756,7 @@ class MemoryExceeded(_NamedCheckError):
     flush_caches_on_error = True
 
     def __init__(self, name, used, max_memory):
-        self.name = name
+        _NamedCheckError.__init__(self, name)
         self.used = used
         self.max_memory = max_memory
 
@@ -855,9 +769,7 @@ class MemoryExceeded(_NamedCheckError):
 
 
 class UniverseTooHigh(CheckError):
-    """
-    A constructor field's type lives in a universe too high for the inductive.
-    """
+    """A constructor field's type lives in a universe too high for the inductive."""
 
     _attrs_ = [
         'ctor_type', 'field_type',
