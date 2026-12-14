@@ -4,7 +4,7 @@ Type inference of Lean objects.
 
 import pytest
 
-from rpylean.environment import Environment
+from rpylean.environment import Environment, StreamTracer
 from rpylean.exceptions import (
     InvalidProjection,
     NotAFunction,
@@ -623,3 +623,27 @@ class TestInferOpen(object):
                 m._infer_open_app(h_bad_app, ctx, chain, True)
             assert store._spine_top == 0
             m._pop(ctx, 1)
+
+            # Multi-arg NotAFunction (n=3, fails at intermediate i=1) + spine cleanup
+            chain = m._push(ctx, 0, h_zero)
+            h_bad_multi = store.import_expr(
+                f_decl.const().app(b0, LitNat.int(1), LitNat.int(2)),
+            )
+            with pytest.raises(NotAFunction) as exc_info:
+                m._infer_open_app(h_bad_multi, ctx, chain, True)
+            assert exc_info.value.expr == f_decl.const().app(LitNat.int(0))
+            assert exc_info.value.inferred_type == NAT
+            assert store._spine_top == 0
+            m._pop(ctx, 1)
+
+        # _infer_open_app under tracer.recording (_def_eq_argcheck_traced branch)
+        tracer = StreamTracer()
+        traced_env = Environment.having([nat_decl, str_decl, f_decl], tracer=tracer)
+        with traced_env.checker() as tm:
+            tstore = tm.arena
+            tctx = []
+            tchain = tm._push(tctx, 0, tstore.import_expr(LitNat.int(0)))
+            th_app = tstore.import_expr(f_decl.const().app(b0))
+            assert tm.export_expr(tm._infer_open_app(th_app, tctx, tchain, True)) == NAT
+            assert "f #0" in tracer.argchecks
+            tm._pop(tctx, 1)

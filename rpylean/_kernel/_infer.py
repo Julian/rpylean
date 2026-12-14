@@ -530,92 +530,6 @@ class _InferMixin(object):
 
     # ---- projection inference --------------------------------------------
 
-    @always_inline
-    def _infer_proj_resolve_ctor(
-        self, h, struct_decl, struct_kind, ctx, chain, check,
-    ):
-        ctor_decl = struct_kind._proj_ctor
-        if ctor_decl is None:
-            ctor_decl = find_decl(self.declarations, struct_kind.ctor_names[0])
-            if ctor_decl is None:
-                self._raise_invalid_proj(
-                    InvalidProjection.UNKNOWN_STRUCTURE, h, ctx, chain,
-                )
-        if (not _decl_visible(self.decl, ctor_decl)
-                or (self.decl is not None and self.decl.group >= 0
-                    and ctor_decl.group == self.decl.group
-                    and self.stage_block is not None)):
-            self._raise_invalid_proj(
-                InvalidProjection.UNKNOWN_STRUCTURE, h, ctx, chain,
-            )
-        if check and self.decl is not None and ctor_decl.safety > self.decl.safety:
-            self._raise_unsafe_reference(ctor_decl.name.const(), ctor_decl)
-        if struct_kind._proj_ctor is None:
-            init_proj_cache(struct_kind, struct_decl, ctor_decl, self.env.dag)
-        return ctor_decl
-
-    @always_inline
-    def _infer_proj_is_prop(
-        self, struct_kind, struct_decl, head_const, struct_type,
-    ):
-        rsort = struct_kind._proj_result_sort
-        if rsort is not None and len(head_const.levels) == len(struct_decl.levels):
-            rlvl = rsort.level
-            if rlvl.is_not_zero():
-                return False
-            if not rsort.has_level_param():
-                return rlvl.eq(LEVEL_ZERO)
-            return _subst_level_fast(
-                rlvl, struct_decl.levels, head_const.levels,
-            ).eq(LEVEL_ZERO)
-        st_sort_h = self.whnf(self.infer(struct_type, False))
-        ind_sort = self.arena.sort_leaf(st_sort_h)
-        if ind_sort is None:
-            self._raise_not_a_sort(struct_type, st_sort_h)
-        return ind_sort.level.eq(LEVEL_ZERO)
-
-    @always_inline
-    def _infer_proj_fast(
-        self, struct_kind, field_ids, ctor_decl, head_const, struct_name,
-        struct, field_index, tmark, nt, ctx, chain,
-    ):
-        arena = self.arena
-        dag = self.env.dag
-        assert dag is not None
-        raw_ft_id = field_ids[field_index]
-        meta = _s32(dag.nodes[raw_ft_id * 3])
-        if (meta & DAG_TAG_MASK) == DAG_BVAR:
-            bid = _s32(dag.nodes[raw_ft_id * 3 + 1])
-            if bid >= field_index and bid - field_index < nt:
-                return arena.spine_arg(tmark + (bid - field_index))
-        if (meta >> DAG_LBR_SHIFT) == 0:
-            return arena.import_const_dag(head_const, ctor_decl, dag, raw_ft_id)
-        ft_h = arena.import_const_dag(head_const, ctor_decl, dag, raw_ft_id)
-        if field_index == 0:
-            if nt == 0:
-                return ft_h
-            if nt == 1:
-                return arena.instantiate(ft_h, arena.spine_arg(tmark), 0)
-            return arena.instantiate_multi_buf(ft_h, tmark, nt, 0)
-        uses = struct_kind._proj_field_uses_earlier
-        assert uses is not None
-        mat_struct = 0
-        if uses[field_index]:
-            mat_struct = self._materialize(struct, ctx, chain)
-        base = arena._spine_top
-        j = field_index - 1
-        while j >= 0:
-            if mat_struct != 0:
-                arena.spine_push(arena.proj(struct_name, j, mat_struct))
-            else:
-                arena.spine_push(self.h_prop)
-            j -= 1
-        j = 0
-        while j < nt:
-            arena.spine_push(arena.spine_arg(tmark + j))
-            j += 1
-        return arena.instantiate_multi_buf(ft_h, base, field_index + nt, 0)
-
     @dont_inline
     def _infer_proj_peel_params(
         self, h, ctor_decl, head_const, tmark, nt, ctx, chain,
@@ -661,10 +575,12 @@ class _InferMixin(object):
 
     @dont_inline
     def _infer_proj_peel_fields(
-        self, h, struct, struct_name, field_index, ctor_type,
-        is_prop_type, ctx, chain, check,
+        self, h, ctor_type, is_prop_type, ctx, chain, check,
     ):
         arena = self.arena
+        struct = arena.field_a(h)
+        field_index = arena.proj_index(h)
+        struct_name = arena.name_of(h)
         mat_struct = 0
         for i in range(field_index):
             if arena.kind(ctor_type) != KIND_FORALL:
@@ -755,30 +671,93 @@ class _InferMixin(object):
                 self._raise_invalid_proj(
                     InvalidProjection.OUT_OF_BOUNDS, h, ctx, chain, 0,
                 )
-            ctor_decl = self._infer_proj_resolve_ctor(
-                h, struct_decl, struct_kind, ctx, chain, check,
-            )
-            is_prop_type = self._infer_proj_is_prop(
-                struct_kind, struct_decl, head_const, struct_type,
-            )
+
+            ctor_decl = struct_kind._proj_ctor
+            if ctor_decl is None:
+                ctor_decl = find_decl(self.declarations, struct_kind.ctor_names[0])
+                if ctor_decl is None:
+                    self._raise_invalid_proj(
+                        InvalidProjection.UNKNOWN_STRUCTURE, h, ctx, chain,
+                    )
+            if (not _decl_visible(self.decl, ctor_decl)
+                    or (self.decl is not None and self.decl.group >= 0
+                        and ctor_decl.group == self.decl.group
+                        and self.stage_block is not None)):
+                self._raise_invalid_proj(
+                    InvalidProjection.UNKNOWN_STRUCTURE, h, ctx, chain,
+                )
+            if check and self.decl is not None and ctor_decl.safety > self.decl.safety:
+                self._raise_unsafe_reference(ctor_decl.name.const(), ctor_decl)
+            if struct_kind._proj_ctor is None:
+                init_proj_cache(struct_kind, struct_decl, ctor_decl, self.env.dag)
+
+            rsort = struct_kind._proj_result_sort
+            if rsort is not None and len(head_const.levels) == len(struct_decl.levels):
+                rlvl = rsort.level
+                if rlvl.is_not_zero():
+                    is_prop_type = False
+                elif not rsort.has_level_param():
+                    is_prop_type = rlvl.eq(LEVEL_ZERO)
+                else:
+                    is_prop_type = _subst_level_fast(
+                        rlvl, struct_decl.levels, head_const.levels,
+                    ).eq(LEVEL_ZERO)
+            else:
+                st_sort_h = self.whnf(self.infer(struct_type, False))
+                ind_sort = arena.sort_leaf(st_sort_h)
+                if ind_sort is None:
+                    self._raise_not_a_sort(struct_type, st_sort_h)
+                is_prop_type = ind_sort.level.eq(LEVEL_ZERO)
+
             field_ids = struct_kind._proj_field_ids
             if (not is_prop_type
                     and field_ids is not None
                     and nt == struct_kind.num_params
                     and 0 <= field_index < len(field_ids)
                     and len(head_const.levels) == len(ctor_decl.levels)):
-                return self._infer_proj_fast(
-                    struct_kind, field_ids, ctor_decl, head_const, struct_name,
-                    struct, field_index, tmark, nt, ctx, chain,
-                )
+                dag = self.env.dag
+                assert dag is not None
+                raw_ft_id = field_ids[field_index]
+                meta = _s32(dag.nodes[raw_ft_id * 3])
+                if (meta & DAG_TAG_MASK) == DAG_BVAR:
+                    bid = _s32(dag.nodes[raw_ft_id * 3 + 1])
+                    if bid >= field_index and bid - field_index < nt:
+                        return arena.spine_arg(tmark + (bid - field_index))
+                if (meta >> DAG_LBR_SHIFT) == 0:
+                    return arena.import_const_dag(head_const, ctor_decl, dag, raw_ft_id)
+                ft_h = arena.import_const_dag(head_const, ctor_decl, dag, raw_ft_id)
+                if field_index == 0:
+                    if nt == 0:
+                        return ft_h
+                    if nt == 1:
+                        return arena.instantiate(ft_h, arena.spine_arg(tmark), 0)
+                    return arena.instantiate_multi_buf(ft_h, tmark, nt, 0)
+                uses = struct_kind._proj_field_uses_earlier
+                assert uses is not None
+                mat_struct = 0
+                if uses[field_index]:
+                    mat_struct = self._materialize(struct, ctx, chain)
+                base = arena._spine_top
+                j = field_index - 1
+                while j >= 0:
+                    if mat_struct != 0:
+                        arena.spine_push(arena.proj(struct_name, j, mat_struct))
+                    else:
+                        arena.spine_push(self.h_prop)
+                    j -= 1
+                j = 0
+                while j < nt:
+                    arena.spine_push(arena.spine_arg(tmark + j))
+                    j += 1
+                return arena.instantiate_multi_buf(ft_h, base, field_index + nt, 0)
+
             ctor_type = self._infer_proj_peel_params(
                 h, ctor_decl, head_const, tmark, nt, ctx, chain,
             )
         finally:
             arena.unapp_pop(tmark)
         return self._infer_proj_peel_fields(
-            h, struct, struct_name, field_index, ctor_type,
-            is_prop_type, ctx, chain, check,
+            h, ctor_type, is_prop_type, ctx, chain, check,
         )
 
     def _is_prop(self, h, check):
