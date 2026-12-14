@@ -542,7 +542,7 @@ def shape_of_def(d, store):
     if cb is None:
         cb = init_ctor_body(d.kind, store)
     if cb.m >= 0:
-        return "DelegateCB" if getattr(cb, "delegate_const_id", -1) >= 0 else "DirectCB"
+        return "DelegateCB" if cb.delegate_decl is not None else "DirectCB"
     cur = d.kind.value
     if cur is None and d.kind.value_id >= 0 and store.dag is not None:
         cur = store.dag.materialize(d.kind.value_id)

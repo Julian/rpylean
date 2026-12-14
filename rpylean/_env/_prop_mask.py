@@ -6,8 +6,8 @@ proof-irrelevant arguments.
 
 from rpython.rlib.objectmodel import dont_inline
 
-from rpylean._env._proj_rule import simple_proj
 from rpylean._env._lookup import find_decl
+from rpylean._env._proj_rule import simple_proj
 from rpylean._rlib.rraw import s32 as _s32
 from rpylean._objects._dag import (
     DAG_APP,
