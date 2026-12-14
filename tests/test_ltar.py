@@ -775,8 +775,8 @@ class TestLtarDecoder(object):
                 w.emit("\x01" + "\x00" * 7)  # safe
 
             def _ci_thm():
-                w.ctor_hdr(2, 1, 0)  # thmInfo
-                w.ctor_hdr(0, 3, 0)  # TheoremVal
+                w.ctor_hdr(1, 1, 0)  # defnInfo
+                w.ctor_hdr(0, 4, 1)  # DefinitionVal
                 w.ctor_hdr(0, 3, 0)  # ConstantVal
                 w.bref(b["thm"])
                 w.bref(b["u_list"])
@@ -803,7 +803,9 @@ class TestLtarDecoder(object):
                 else:
                     w.name_str_e(lambda: w.bref(b["Chain"]), "thm_%d" % (k - 1))
                 w.bref(b["lvls_u"])
+                w.i64(1)  # abbrev
                 w.i64(0)  # all
+                w.emit("\x01" + "\x00" * 7)  # safe
 
             def _ci_uconst():
                 w.ctor_hdr(1, 1, 0)  # defnInfo
