@@ -5,7 +5,8 @@ and entry points).
 See https://ammkrn.github.io/type_checking_in_lean4/export_format.html
 
 Implementation is split across `rpylean._parser`:
-  - `_parser._general`:  ``rjson.Cursor`` NDJSON record decoder
+  - `_parser._inductive`: mutual-inductive & recursor validation and registration
+  - `_parser._general`:   ``rjson.Cursor`` NDJSON record decoder
   - `_parser._swar_ops`: SWAR constants and integer/string/EOL/binder primitives
   - `_parser._compact`:  SWAR leaf & rare-record compact parsers
   - `_parser._swar_dag`: SWAR prescan & parallel `FlatDAG` non-`App` helpers

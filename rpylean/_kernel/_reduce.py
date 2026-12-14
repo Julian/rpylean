@@ -309,17 +309,6 @@ class _ReduceMixin(object):
                     return ev
         return self.whnf(arg)
 
-    @always_inline
-    def _is_nat_zero(self, h):
-        if not is_leaf(h):
-            return False
-        if (self._leaf_flags(h) & _LF_NAT_ZERO) != 0:
-            return True
-        lit = self.arena.litnat_leaf(h)
-        if lit is not None:
-            return lit.val.eq(_BIG_ZERO)
-        return False
-
     def _nat_succ_pred(self, h):
         """The predecessor of a syntactic `Nat.succ pred` / non-zero
         literal, or 0."""
