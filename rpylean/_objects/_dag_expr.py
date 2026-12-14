@@ -6,7 +6,7 @@ Mixed into `FlatDAG` via `import_from_mixin` so interning maps, materialization
 caches, and slab pointers stay flat fields on `FlatDAG` with zero overhead.
 """
 
-from rpython.rlib.objectmodel import always_inline, dont_inline, r_dict
+from rpython.rlib.objectmodel import always_inline, dont_inline, r_dict, specialize
 
 from rpylean._objects._dag_tags import (
     DAG_APP,
@@ -182,6 +182,7 @@ class _FlatDAGExprMixin(object):
         self.set_sort(nid, lidx, level.has_param, sbit)
         return nid
 
+    @specialize.call_location()
     def intern_const(self, name, levels, sbit=0):
         """Intern a `DAG_CONST` node for ``(name, levels)`` and return its node index."""
         nid = self.alloc_intern_slot()
