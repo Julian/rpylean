@@ -1,5 +1,5 @@
 """
-AST and `ExprArena` -> `CodeNode` compiler (`CodeCache`) for rpylean's
+`FlatDAG` and `ExprArena` -> `CodeNode` compiler (`CodeCache`) for rpylean's
 JIT-traced scalar VM (`rpylean._scalar._vm`).
 """
 
@@ -20,9 +20,6 @@ from rpylean._objects._dag import (
     DAG_LET,
     DAG_LIT,
     DAG_PROJ,
-    DAG_SUB_MASK,
-    DAG_SUB_SHIFT,
-    DAG_TAG_MASK,
     FlatDAG,
 )
 from rpylean._objects._ir import (
@@ -85,7 +82,6 @@ from rpylean._objects._exprs import (
     _QUOT_MK_NAME,
     _canonical_const,
 )
-from rpylean._rlib.rraw import s32 as _s32
 from rpylean._rlib.rutf8 import decode_codepoints
 from rpylean.objects import (
     BOOL_FALSE,
@@ -173,6 +169,26 @@ def _rewrite_skip(node, d, is_swap):
     return (bm >> d) == 0
 
 
+def _push_rw(stack_n, stack_d, stack_st, node, depth, st):
+    stack_n.append(node)
+    stack_d.append(depth)
+    stack_st.append(st)
+
+
+def _rewrite_code_list(old_list, memo):
+    m = len(old_list)
+    new_list = [None] * m
+    changed = False
+    i = 0
+    while i < m:
+        nf = memo[old_list[i]]
+        if nf is not old_list[i]:
+            changed = True
+        new_list[i] = nf
+        i += 1
+    return new_list, changed
+
+
 def _rewrite_bvars(root, is_swap):
     """Iteratively rewrite free de Bruijn indices in a `CodeNode` DAG:
     - `is_swap=False`: shift down by 1 every free `BVar(idx)` with `idx > d`
@@ -213,52 +229,28 @@ def _rewrite_bvars(root, is_swap):
                     memo[n] = _mk_bvar(idx - 1) if idx > d else n
             elif tag == TAG_LAM:
                 assert isinstance(n, CLam)
-                stack_n.append(n)
-                stack_d.append(d)
-                stack_st.append(1)
-                stack_n.append(n.body)
-                stack_d.append(d + 1)
-                stack_st.append(0)
+                _push_rw(stack_n, stack_d, stack_st, n, d, 1)
+                _push_rw(stack_n, stack_d, stack_st, n.body, d + 1, 0)
             elif tag == TAG_APP:
                 assert isinstance(n, CApp)
-                stack_n.append(n)
-                stack_d.append(d)
-                stack_st.append(1)
-                stack_n.append(n.fn)
-                stack_d.append(d)
-                stack_st.append(0)
+                _push_rw(stack_n, stack_d, stack_st, n, d, 1)
+                _push_rw(stack_n, stack_d, stack_st, n.fn, d, 0)
                 for a in n.args:
-                    stack_n.append(a)
-                    stack_d.append(d)
-                    stack_st.append(0)
+                    _push_rw(stack_n, stack_d, stack_st, a, d, 0)
             elif tag == TAG_LET:
                 assert isinstance(n, CLet)
-                stack_n.append(n)
-                stack_d.append(d)
-                stack_st.append(1)
-                stack_n.append(n.val_code)
-                stack_d.append(d)
-                stack_st.append(0)
-                stack_n.append(n.body)
-                stack_d.append(d + 1)
-                stack_st.append(0)
+                _push_rw(stack_n, stack_d, stack_st, n, d, 1)
+                _push_rw(stack_n, stack_d, stack_st, n.val_code, d, 0)
+                _push_rw(stack_n, stack_d, stack_st, n.body, d + 1, 0)
             elif tag == TAG_PROJ:
                 assert isinstance(n, CProj)
-                stack_n.append(n)
-                stack_d.append(d)
-                stack_st.append(1)
-                stack_n.append(n.struct_code)
-                stack_d.append(d)
-                stack_st.append(0)
+                _push_rw(stack_n, stack_d, stack_st, n, d, 1)
+                _push_rw(stack_n, stack_d, stack_st, n.struct_code, d, 0)
             elif tag == TAG_FULL_CTOR:
                 assert isinstance(n, CFullCtor)
-                stack_n.append(n)
-                stack_d.append(d)
-                stack_st.append(1)
+                _push_rw(stack_n, stack_d, stack_st, n, d, 1)
                 for f in n.field_codes:
-                    stack_n.append(f)
-                    stack_d.append(d)
-                    stack_st.append(0)
+                    _push_rw(stack_n, stack_d, stack_st, f, d, 0)
             else:
                 memo[n] = n
         else:
@@ -269,18 +261,8 @@ def _rewrite_bvars(root, is_swap):
             elif tag == TAG_APP:
                 assert isinstance(n, CApp)
                 nfn = memo[n.fn]
-                changed = nfn is not n.fn
-                old_args = n.args
-                m = len(old_args)
-                new_args = [None] * m
-                i = 0
-                while i < m:
-                    na = memo[old_args[i]]
-                    if na is not old_args[i]:
-                        changed = True
-                    new_args[i] = na
-                    i += 1
-                memo[n] = CApp(nfn, new_args) if changed else n
+                new_args, changed = _rewrite_code_list(n.args, memo)
+                memo[n] = CApp(nfn, new_args) if (changed or nfn is not n.fn) else n
             elif tag == TAG_LET:
                 assert isinstance(n, CLet)
                 nv = memo[n.val_code]
@@ -297,17 +279,7 @@ def _rewrite_bvars(root, is_swap):
                 )
             elif tag == TAG_FULL_CTOR:
                 assert isinstance(n, CFullCtor)
-                old_fc = n.field_codes
-                m = len(old_fc)
-                new_fc = [None] * m
-                changed = False
-                i = 0
-                while i < m:
-                    nf = memo[old_fc[i]]
-                    if nf is not old_fc[i]:
-                        changed = True
-                    new_fc[i] = nf
-                    i += 1
+                new_fc, changed = _rewrite_code_list(n.field_codes, memo)
                 memo[n] = (
                     CFullCtor(n.ctor_node, new_fc) if changed else n
                 )
@@ -397,22 +369,22 @@ _KIND_TO_CK[KIND_LET] = _CK_LET
 _KIND_TO_CK[KIND_PROJ] = _CK_PROJ
 
 
+def _build_level_subst(decl, const):
+    if not decl.levels:
+        return None
+    if len(decl.levels) != len(const.levels):
+        raise _EvalBail()
+    level_subst = {}
+    for i in range(len(decl.levels)):
+        level_subst[decl.levels[i]] = const.levels[i]
+    return level_subst
+
+
 @always_inline
 def _push_unseen(stack_id, stack_st, memo, nid):
     if nid not in memo:
         stack_id.append(nid)
         stack_st.append(0)
-
-
-@always_inline
-def _dag_unapp(dag, nid):
-    nodes = dag.nodes
-    cur = nid
-    rev_args = []
-    while (_s32(nodes[cur * 3]) & DAG_TAG_MASK) == DAG_APP:
-        rev_args.append(_s32(nodes[cur * 3 + 2]))
-        cur = _s32(nodes[cur * 3 + 1])
-    return cur, rev_args
 
 
 class _ConstCompiler(DeclKindWalker):
@@ -499,11 +471,7 @@ class _ConstCompiler(DeclKindWalker):
         decl = self.decl
         name = const.name
         cache = self.cache
-        level_subst = None
-        if decl.levels:
-            level_subst = {}
-            for i in range(len(decl.levels)):
-                level_subst[decl.levels[i]] = const.levels[i]
+        level_subst = _build_level_subst(decl, const)
         nrules = len(kind.rules)
         rules_rhs = [None] * nrules
         rules_nfields = [0] * nrules
@@ -560,12 +528,9 @@ class _ConstCompiler(DeclKindWalker):
             dag = cache.store.dag
             for i in range(nrules):
                 r = kind.rules[i]
-                if dag is not None and r.rhs_id >= 0:
-                    rhs_node = cache.compile_dag(dag, r.rhs_id, level_subst)
-                elif r.rhs is not None:
-                    rhs_node = cache.compile_expr(r.rhs, level_subst)
-                else:
-                    raise _EvalBail()
+                rhs_node = cache._compile_dag_or_expr(
+                    dag, r.rhs_id, r.rhs, level_subst,
+                )
                 rules_rhs[i] = rhs_node
                 rules_is_rec[i] = _code_has_rec(rhs_node)
         except:
@@ -776,6 +741,13 @@ class CodeCache(object):
             return self._lower_const(e)
         return self._lower_lit(e)
 
+    def _compile_dag_or_expr(self, dag, nid, expr, level_subst):
+        if dag is not None and nid >= 0:
+            return self.compile_dag(dag, nid, level_subst)
+        if expr is not None:
+            return self.compile_expr(expr, level_subst)
+        raise _EvalBail()
+
     @jit.dont_look_inside
     def ensure_def_body(self, def_node):
         if def_node.is_compiled:
@@ -784,20 +756,10 @@ class CodeCache(object):
         const = def_node.const
         kind = decl.kind
         assert isinstance(kind, Definition)
-        level_subst = None
-        if decl.levels:
-            if len(decl.levels) != len(const.levels):
-                raise _EvalBail()
-            level_subst = {}
-            for i in range(len(decl.levels)):
-                level_subst[decl.levels[i]] = const.levels[i]
-        dag = self.store.dag
-        if dag is not None and kind.value_id >= 0:
-            body = self.compile_dag(dag, kind.value_id, level_subst)
-        else:
-            target = kind.get_delta_reduce_target(dag)
-            assert target is not None
-            body = self.compile_expr(target, level_subst)
+        level_subst = _build_level_subst(decl, const)
+        body = self._compile_dag_or_expr(
+            self.store.dag, kind.value_id, kind.value, level_subst,
+        )
         def_node.body = body
         def_node.is_compiled = True
         return body
@@ -814,11 +776,16 @@ class CodeCache(object):
             lst = _compile_full_ctor(nil_node, [char_node], True)
         else:
             lst = CApp(nil_node, [char_node])
+        cons_ctor = (
+            cons_node
+            if (isinstance(cons_node, CCtor) and cons_node.total_arity == 3)
+            else None
+        )
         codepoints = decode_codepoints(lit.val)
         for i in range(len(codepoints) - 1, -1, -1):
             ch = CApp(char_of_nat, [CVal(mk_const_small_nat(codepoints[i]))])
-            if isinstance(cons_node, CCtor) and cons_node.total_arity == 3:
-                lst = _compile_full_ctor(cons_node, [char_node, ch, lst], True)
+            if cons_ctor is not None:
+                lst = _compile_full_ctor(cons_ctor, [char_node, ch, lst], True)
             else:
                 lst = CApp(cons_node, [char_node, ch, lst])
         return CApp(str_of_list, [lst])
@@ -836,33 +803,19 @@ class CodeCache(object):
             dag.free()
 
     def _compile_dag_leaf(self, dag, nid, level_subst):
-        nodes = dag.nodes
-        hdr = _s32(nodes[nid * 3])
-        tag = hdr & DAG_TAG_MASK
+        tag = dag.tag(nid)
         if tag == DAG_BVAR:
-            return _mk_bvar(_s32(nodes[nid * 3 + 1]))
+            return _mk_bvar(dag.node_a(nid))
         if tag == DAG_LIT:
-            return self._lower_lit(dag.lits[_s32(nodes[nid * 3 + 1])])
+            return self._lower_lit(dag.node_lit(nid))
         if tag == DAG_CONST:
-            name = dag.get_name(_s32(nodes[nid * 3 + 1]))
-            sub = (hdr >> DAG_SUB_SHIFT) & DAG_SUB_MASK
-            if sub == 0:
-                lvls = []
-            elif sub == 1:
-                l0 = dag.levels[_s32(nodes[nid * 3 + 2])]
-                if level_subst is not None and l0.has_param:
-                    l0 = l0.subst_levels(level_subst)
-                lvls = [l0]
-            else:
-                start = _s32(nodes[nid * 3 + 2])
-                lids = dag.level_ids
-                nl = _s32(lids[start])
-                lvls = [None] * nl
-                for i in range(nl):
-                    lv = dag.levels[_s32(lids[start + 1 + i])]
-                    if level_subst is not None and lv.has_param:
-                        lv = lv.subst_levels(level_subst)
-                    lvls[i] = lv
+            name = dag.node_const_name(nid)
+            lvls = dag.node_const_levels(nid)
+            if level_subst is not None and lvls:
+                for i in range(len(lvls)):
+                    lv = lvls[i]
+                    if lv.has_param:
+                        lvls[i] = lv.subst_levels(level_subst)
             return self._lower_const(name.const(lvls))
         return _C_ATOM
 
@@ -877,7 +830,7 @@ class CodeCache(object):
             if nid in memo:
                 continue
             if from_dag:
-                ck = _DAG_TO_CK[_s32(dag.nodes[nid * 3]) & DAG_TAG_MASK]
+                ck = _DAG_TO_CK[dag.tag(nid)]
             else:
                 if st == 0 and is_leaf(nid):
                     memo[nid] = self._compile_leaf(arena.leaf(nid))
@@ -903,7 +856,7 @@ class CodeCache(object):
                 )
             if ck == _CK_APP:
                 cur, rev_args = (
-                    _dag_unapp(dag, nid) if from_dag else arena.unapp(nid)
+                    dag.unapp_ids(nid) if from_dag else arena.unapp(nid)
                 )
                 if st == 0:
                     _push_unseen(stack_id, stack_st, memo, cur)
@@ -914,19 +867,15 @@ class CodeCache(object):
                         from_dag, dag, arena, memo[cur], rev_args, memo, closed,
                     )
             elif ck == _CK_LAM:
-                bid = (
-                    _s32(dag.nodes[nid * 3 + 2])
-                    if from_dag else arena.field_b(nid)
-                )
+                bid = dag.node_b(nid) if from_dag else arena.field_b(nid)
                 if st == 0:
                     _push_unseen(stack_id, stack_st, memo, bid)
                 else:
                     memo[nid] = _mk_lam(memo[bid])
             elif ck == _CK_LET:
                 if from_dag:
-                    pidx = _s32(dag.nodes[nid * 3 + 2])
-                    vid = _s32(dag.let_pairs[pidx << 1])
-                    bid = _s32(dag.let_pairs[(pidx << 1) + 1])
+                    vid = dag.node_let_value(nid)
+                    bid = dag.node_let_body(nid)
                 else:
                     pair = arena.field_b(nid)
                     vid = arena.field_a(pair)
@@ -939,17 +888,13 @@ class CodeCache(object):
                         CLet(memo[vid], memo[bid]), closed,
                     )
             elif ck == _CK_PROJ:
-                sid_node = (
-                    _s32(dag.nodes[nid * 3 + 1])
-                    if from_dag else arena.field_a(nid)
-                )
+                sid_node = dag.node_a(nid) if from_dag else arena.field_a(nid)
                 if st == 0:
                     _push_unseen(stack_id, stack_st, memo, sid_node)
                 else:
                     if from_dag:
-                        pidx = _s32(dag.nodes[nid * 3 + 2])
-                        fidx = _s32(dag.proj_pairs[(pidx << 1) + 1])
-                        sname = dag.get_name(_s32(dag.proj_pairs[pidx << 1]))
+                        fidx = dag.node_proj_field_index(nid)
+                        sname = dag.node_proj_struct_name(nid)
                     else:
                         fidx = arena.proj_index(nid)
                         sname = arena.name_of(nid)

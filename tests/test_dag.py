@@ -748,7 +748,9 @@ class TestFlatDAG(object):
         x = Name.simple("x")
         dag = FlatDAG(8, [Name.ANONYMOUS, x], [LEVEL_ZERO])
         try:
+            assert not dag.has_binder_names()
             dag.enable_binder_names()
+            assert dag.has_binder_names()
             dag.set_sort(0, 0, False)
             dag.set_bvar(1, 0)
             dag.set_binder(2, DAG_LAM, _BINDER_DEFAULT, 1, 0, 1)
@@ -756,5 +758,42 @@ class TestFlatDAG(object):
             assert dag.loose_bvar_range(1) == 1
             assert dag.loose_bvar_range(2) == 0
             assert dag.binder_name(2) is x
+        finally:
+            dag.free()
+
+    def test_mixin_surface_intern_roundtrip_and_has_bvar_lt(self):
+        from rpylean._objects import _dag, _dag_expr, _dag_prop, _dag_tags
+
+        assert _dag.DAG_APP == _dag_tags.DAG_APP
+        assert _dag.DAG_SHARED_BIT == _dag_tags.DAG_SHARED_BIT
+        assert hasattr(FlatDAG, "propagate_up_to")
+        assert hasattr(FlatDAG, "free_prop_scratch")
+        assert hasattr(FlatDAG, "intern_expr")
+        assert hasattr(FlatDAG, "materialize")
+        assert hasattr(FlatDAG, "has_bvar_lt")
+        assert hasattr(_dag_prop._FlatDAGPropMixin, "propagate_up_to")
+        assert hasattr(_dag_expr._FlatDAGExprMixin, "intern_expr")
+
+        x = Name.simple("x")
+        y = Name.simple("y")
+        expr = Lambda(
+            Binder(x, LEVEL_ZERO.sort(), style=_BINDER_IMPLICIT),
+            Let(y, LEVEL_ZERO.sort(), _mk_bvar(0), App(_mk_bvar(0), _mk_bvar(1))),
+        )
+        dag = FlatDAG.new_interning(16)
+        try:
+            dag.enable_binder_names()
+            nid = dag.intern_expr(expr)
+            assert nid > 0
+            assert not dag.has_bvar_lt(nid, 1)
+            body_nid = dag.node_b(nid)
+            assert dag.has_bvar_lt(body_nid, 1)
+            assert not dag.has_bvar_lt(body_nid, 1, depth=1)
+            mat = dag.materialize(nid)
+            assert syntactic_eq(mat, expr)
+            assert isinstance(mat, Lambda)
+            assert mat.name == x
+            assert isinstance(mat.body, Let)
+            assert mat.body.name == y
         finally:
             dag.free()

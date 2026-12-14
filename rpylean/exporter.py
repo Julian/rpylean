@@ -45,8 +45,6 @@ from rpylean._objects._dag import (
     DAG_LIT,
     DAG_PROJ,
     DAG_SORT,
-    DAG_SUB_MASK,
-    DAG_SUB_SHIFT,
     DAG_TAG_MASK,
     FlatDAG,
 )
@@ -191,20 +189,20 @@ class _DeclDumper(DeclKindVisitor):
     def visit_definition(self, kind):
         decl = self.decl
         exp = self.exporter
-        vid = exp._begin_valued_decl(decl, kind.value_id, kind.value)
-        exp._emit_def(decl, vid, kind.hint)
+        vdag, vnid = exp._begin_valued_decl(decl, kind.value_id, kind.value)
+        exp._emit_def(decl, vdag, vnid, kind.hint)
 
     def visit_theorem(self, kind):
         decl = self.decl
         exp = self.exporter
-        vid = exp._begin_valued_decl(decl, kind.value_id, kind.value)
-        exp._emit_thm(decl, vid)
+        vdag, vnid = exp._begin_valued_decl(decl, kind.value_id, kind.value)
+        exp._emit_thm(decl, vdag, vnid)
 
     def visit_opaque(self, kind):
         decl = self.decl
         exp = self.exporter
-        vid = exp._begin_valued_decl(decl, kind.value_id, kind.value)
-        exp._emit_opaque(decl, vid)
+        vdag, vnid = exp._begin_valued_decl(decl, kind.value_id, kind.value)
+        exp._emit_opaque(decl, vdag, vnid)
 
     def visit_quotient(self, kind):
         decl = self.decl
@@ -248,7 +246,7 @@ class Exporter(object):
     """
 
     _attrs_ = [
-        'stream', 'dag', '_owns_dag',
+        'stream', 'dag', '_owns_dag', '_ast_dag', '_ast_expr_ids',
         'decls', '_order', '_visited', '_names',
         '_next_name', '_next_level', '_next_expr',
         '_level_ids', '_dag_expr_ids', '_expr_by_key',
@@ -261,6 +259,8 @@ class Exporter(object):
         self.stream = stream
         self.dag = dag
         self._owns_dag = False
+        self._ast_dag = None
+        self._ast_expr_ids = None
         self.decls = name_dict()                # name -> Declaration
         self._order = []                        # registration order of names
         self._visited = name_dict()             # name -> True (emitted)
@@ -294,11 +294,41 @@ class Exporter(object):
             self._owns_dag = True
         return dag
 
-    def _resolve_id(self, nid, expr):
-        if nid >= 0:
-            return nid
+    def _ensure_ast_dag(self):
+        dag = self.dag
+        if dag is None:
+            return self._ensure_dag()
+        if self._owns_dag and dag._intern_mode and dag.has_binder_names():
+            return dag
+        ast_dag = self._ast_dag
+        if ast_dag is None:
+            ast_dag = FlatDAG.new_interning(64)
+            ast_dag.enable_binder_names()
+            self._ast_dag = ast_dag
+            self._ast_expr_ids = {}
+        return ast_dag
+
+    def _resolve(self, nid, expr):
+        dag = self.dag
+        if dag is not None and nid >= 0:
+            if expr is None or dag.has_binder_names():
+                return dag, nid
         assert expr is not None
-        return self._ensure_dag().intern_expr(expr)
+        ast_dag = self._ensure_ast_dag()
+        resolved = ast_dag.intern_expr(expr)
+        if resolved < 0:
+            raise RuntimeError("emit_expr: unsupported expression")
+        return ast_dag, resolved
+
+    def _close_owned_dags(self):
+        if self._owns_dag and self.dag is not None:
+            self.dag.free()
+            self.dag = None
+            self._owns_dag = False
+        if self._ast_dag is not None:
+            self._ast_dag.free()
+            self._ast_dag = None
+            self._ast_expr_ids = None
 
     # ---- registration -------------------------------------------------
 
@@ -335,20 +365,21 @@ class Exporter(object):
             else:
                 self.dump_all()
         finally:
-            if self._owns_dag and self.dag is not None:
-                self.dag.free()
-                self.dag = None
-                self._owns_dag = False
+            self._close_owned_dags()
+
+    def _dump_expr_deps(self, nid, expr):
+        dag, resolved = self._resolve(nid, expr)
+        self.dump_deps(resolved, dag)
 
     def _begin_decl(self, decl):
         self._visited[decl.name] = True
-        self.dump_deps(self._resolve_id(decl.type_id, decl.type))
+        self._dump_expr_deps(decl.type_id, decl.type)
 
     def _begin_valued_decl(self, decl, value_id, value):
         self._begin_decl(decl)
-        vid = self._resolve_id(value_id, value)
-        self.dump_deps(vid)
-        return vid
+        vdag, vnid = self._resolve(value_id, value)
+        self.dump_deps(vnid, vdag)
+        return vdag, vnid
 
     def dump_all(self):
         """Emit every registered declaration in dependency order.
@@ -431,21 +462,23 @@ class Exporter(object):
         for n in kind.all:
             d = self.decls.get(n, None)
             if d is not None:
-                self.dump_deps(self._resolve_id(d.type_id, d.type))
+                self._dump_expr_deps(d.type_id, d.type)
         for (_n, cd) in ctor_pairs:
-            self.dump_deps(self._resolve_id(cd.type_id, cd.type))
+            self._dump_expr_deps(cd.type_id, cd.type)
         for rd in rec_decls:
-            self.dump_deps(self._resolve_id(rd.type_id, rd.type))
+            self._dump_expr_deps(rd.type_id, rd.type)
             rkind = rd.kind
             assert isinstance(rkind, Recursor)
             for rule in rkind.rules:
-                self.dump_deps(self._resolve_id(rule.rhs_id, rule.rhs))
+                self._dump_expr_deps(rule.rhs_id, rule.rhs)
         self._emit_inductive_block(decl, ctor_pairs, rec_decls)
 
-    def dump_deps(self, root_nid):
+    def dump_deps(self, root_nid, dag=None):
+        if dag is None:
+            dag = self._ensure_dag()
         names = []
         seen = name_dict()
-        collect_dag_deps(self._ensure_dag(), root_nid, names, seen, None)
+        collect_dag_deps(dag, root_nid, names, seen, None)
         for n in names:
             d = self.decls.get(n, None)
             if d is not None:
@@ -501,8 +534,8 @@ class Exporter(object):
         self._level_ids[level] = lid
         return lid
 
-    def _push_child(self, child_nid, stack_id, stack_state):
-        if self._dag_expr_ids.get(child_nid, -1) == -1:
+    def _push_child(self, child_nid, id_cache, stack_id, stack_state):
+        if id_cache.get(child_nid, -1) == -1:
             stack_id.append(child_nid)
             stack_state.append(0)
 
@@ -519,133 +552,125 @@ class Exporter(object):
         self._expr_by_key[body] = eid
         return eid
 
-    def expr_id(self, root_nid):
-        cached = self._dag_expr_ids.get(root_nid, -1)
+    def _emit_dag_leaf(self, dag, nid, tag):
+        if tag == DAG_CONST:
+            cnid = self.name_id(dag.node_const_name(nid))
+            sub = dag.node_sub(nid)
+            if sub == 0:
+                body = '"const":{"name":%d,"us":[]}' % cnid
+            elif sub == 1:
+                lid = self.level_id(dag.levels[dag.node_b(nid)])
+                body = '"const":{"name":%d,"us":[%d]}' % (cnid, lid)
+            else:
+                level_ids = [
+                    self.level_id(lv) for lv in dag.node_const_levels(nid)
+                ]
+                body = '"const":{"name":%d,"us":%s}' % (
+                    cnid, self._ids_list(level_ids),
+                )
+            return self._emit_or_reuse(body, False)
+        if tag == DAG_BVAR:
+            return self._emit_or_reuse('"bvar":%d' % dag.node_a(nid), False)
+        if tag == DAG_SORT:
+            lid = self.level_id(dag.node_sort_level(nid))
+            return self._emit_or_reuse('"sort":%d' % lid, True)
+        if tag == DAG_LIT:
+            lit = dag.node_lit(nid)
+            if isinstance(lit, LitNat):
+                body = '"natVal":%s' % json_string(lit.val.str())
+            elif isinstance(lit, LitStr):
+                body = '"strVal":%s' % json_string(lit.val)
+            else:
+                raise RuntimeError("emit_expr: unsupported literal")
+            return self._emit_or_reuse(body, True)
+        raise RuntimeError("emit_expr: unsupported expression")
+
+    def _emit_dag_compound(self, dag, nid, tag, id_cache):
+        if tag == DAG_APP:
+            fn = id_cache[dag.node_a(nid)]
+            arg = id_cache[dag.node_b(nid)]
+            return self._emit_or_reuse(
+                '"app":{"arg":%d,"fn":%d}' % (arg, fn), False,
+            )
+        if tag == DAG_LAM or tag == DAG_FORALL:
+            bnid = self.name_id(dag.binder_name(nid))
+            tid = id_cache[dag.node_a(nid)]
+            bid = id_cache[dag.node_b(nid)]
+            bi = _BINDER_INFO_NAMES[dag.node_sub(nid)]
+            key = "lam" if tag == DAG_LAM else "forallE"
+            body = (
+                '"%s":{"binderInfo":"%s","body":%d,'
+                '"name":%d,"type":%d}' % (key, bi, bid, bnid, tid)
+            )
+            return self._emit_or_reuse(body, tag == DAG_LAM)
+        if tag == DAG_LET:
+            lnid = self.name_id(dag.binder_name(nid))
+            tid = id_cache[dag.node_a(nid)]
+            vid = id_cache[dag.node_let_value(nid)]
+            bid = id_cache[dag.node_let_body(nid)]
+            body = (
+                '"letE":{"body":%d,"name":%d,"nondep":false,'
+                '"type":%d,"value":%d}' % (bid, lnid, tid, vid)
+            )
+            return self._emit_or_reuse(body, True)
+        if tag == DAG_PROJ:
+            sid = id_cache[dag.node_a(nid)]
+            tnid = self.name_id(dag.node_proj_struct_name(nid))
+            fidx = dag.node_proj_field_index(nid)
+            body = (
+                '"proj":{"idx":%d,"struct":%d,"typeName":%d}'
+                % (fidx, sid, tnid)
+            )
+            return self._emit_or_reuse(body, True)
+        raise RuntimeError("emit_expr: unsupported expression")
+
+    def expr_id(self, root_nid, dag=None):
+        if dag is None:
+            dag = self._ensure_dag()
+        if dag is self.dag:
+            id_cache = self._dag_expr_ids
+        else:
+            id_cache = self._ast_expr_ids
+            assert id_cache is not None
+        cached = id_cache.get(root_nid, -1)
         if cached != -1:
             return cached
-        dag = self._ensure_dag()
-        nodes = dag.nodes
-        lpairs = dag.let_pairs
-        ppairs = dag.proj_pairs
         stack_id = [root_nid]
         stack_state = [0]
         while stack_id:
             nid = stack_id.pop()
             state = stack_state.pop()
-            if self._dag_expr_ids.get(nid, -1) != -1:
+            if id_cache.get(nid, -1) != -1:
                 continue
-            base = nid * 3
-            hdr = _s32(nodes[base])
-            tag = hdr & DAG_TAG_MASK
+            tag = dag.tag(nid)
             if state == 0:
-                if tag == DAG_APP:
+                if tag == DAG_APP or tag == DAG_LAM or tag == DAG_FORALL:
+                    if tag != DAG_APP:
+                        self.name_id(dag.binder_name(nid))
                     stack_id.append(nid)
                     stack_state.append(1)
-                    self._push_child(_s32(nodes[base + 2]), stack_id, stack_state)
-                    self._push_child(_s32(nodes[base + 1]), stack_id, stack_state)
-                elif tag == DAG_CONST:
-                    cnid = self.name_id(dag.get_name(_s32(nodes[base + 1])))
-                    sub = (hdr >> DAG_SUB_SHIFT) & DAG_SUB_MASK
-                    if sub == 0:
-                        level_ids = []
-                    elif sub == 1:
-                        level_ids = [self.level_id(dag.levels[_s32(nodes[base + 2])])]
-                    else:
-                        start = _s32(nodes[base + 2])
-                        lids = dag.level_ids
-                        nl = _s32(lids[start])
-                        level_ids = [
-                            self.level_id(dag.levels[_s32(lids[start + 1 + i])])
-                            for i in range(nl)
-                        ]
-                    body = '"const":{"name":%d,"us":%s}' % (
-                        cnid, self._ids_list(level_ids),
-                    )
-                    self._dag_expr_ids[nid] = self._emit_or_reuse(body, False)
-                elif tag == DAG_BVAR:
-                    body = '"bvar":%d' % _s32(nodes[base + 1])
-                    self._dag_expr_ids[nid] = self._emit_or_reuse(body, False)
-                elif tag == DAG_LAM or tag == DAG_FORALL:
-                    self.name_id(dag.binder_name(nid))
-                    stack_id.append(nid)
-                    stack_state.append(1)
-                    self._push_child(_s32(nodes[base + 2]), stack_id, stack_state)
-                    self._push_child(_s32(nodes[base + 1]), stack_id, stack_state)
-                elif tag == DAG_SORT:
-                    lid = self.level_id(dag.levels[_s32(nodes[base + 1])])
-                    body = '"sort":%d' % lid
-                    self._dag_expr_ids[nid] = self._emit_or_reuse(body, True)
+                    self._push_child(dag.node_b(nid), id_cache, stack_id, stack_state)
+                    self._push_child(dag.node_a(nid), id_cache, stack_id, stack_state)
                 elif tag == DAG_LET:
                     self.name_id(dag.binder_name(nid))
-                    pidx = _s32(nodes[base + 2])
                     stack_id.append(nid)
                     stack_state.append(1)
-                    self._push_child(_s32(lpairs[(pidx << 1) + 1]), stack_id, stack_state)
-                    self._push_child(_s32(lpairs[pidx << 1]), stack_id, stack_state)
-                    self._push_child(_s32(nodes[base + 1]), stack_id, stack_state)
+                    self._push_child(
+                        dag.node_let_body(nid), id_cache, stack_id, stack_state,
+                    )
+                    self._push_child(
+                        dag.node_let_value(nid), id_cache, stack_id, stack_state,
+                    )
+                    self._push_child(dag.node_a(nid), id_cache, stack_id, stack_state)
                 elif tag == DAG_PROJ:
                     stack_id.append(nid)
                     stack_state.append(1)
-                    self._push_child(_s32(nodes[base + 1]), stack_id, stack_state)
-                elif tag == DAG_LIT:
-                    lit = dag.lits[_s32(nodes[base + 1])]
-                    if isinstance(lit, LitNat):
-                        body = '"natVal":%s' % json_string(lit.val.str())
-                    elif isinstance(lit, LitStr):
-                        body = '"strVal":%s' % json_string(lit.val)
-                    else:
-                        raise RuntimeError("emit_expr: unsupported literal")
-                    self._dag_expr_ids[nid] = self._emit_or_reuse(body, True)
+                    self._push_child(dag.node_a(nid), id_cache, stack_id, stack_state)
                 else:
-                    raise RuntimeError("emit_expr: unsupported expression")
+                    id_cache[nid] = self._emit_dag_leaf(dag, nid, tag)
             else:
-                if tag == DAG_APP:
-                    fn = self._dag_expr_ids[_s32(nodes[base + 1])]
-                    arg = self._dag_expr_ids[_s32(nodes[base + 2])]
-                    body = '"app":{"arg":%d,"fn":%d}' % (arg, fn)
-                    eid = self._emit_or_reuse(body, False)
-                elif tag == DAG_LAM or tag == DAG_FORALL:
-                    bnid = self.name_id(dag.binder_name(nid))
-                    tid = self._dag_expr_ids[_s32(nodes[base + 1])]
-                    bid = self._dag_expr_ids[_s32(nodes[base + 2])]
-                    bi = _BINDER_INFO_NAMES[(hdr >> DAG_SUB_SHIFT) & DAG_SUB_MASK]
-                    if tag == DAG_LAM:
-                        body = (
-                            '"lam":{"binderInfo":"%s","body":%d,'
-                            '"name":%d,"type":%d}' % (bi, bid, bnid, tid)
-                        )
-                        eid = self._emit_or_reuse(body, True)
-                    else:
-                        body = (
-                            '"forallE":{"binderInfo":"%s","body":%d,'
-                            '"name":%d,"type":%d}' % (bi, bid, bnid, tid)
-                        )
-                        eid = self._emit_or_reuse(body, False)
-                elif tag == DAG_LET:
-                    lnid = self.name_id(dag.binder_name(nid))
-                    pidx = _s32(nodes[base + 2])
-                    tid = self._dag_expr_ids[_s32(nodes[base + 1])]
-                    vid = self._dag_expr_ids[_s32(lpairs[pidx << 1])]
-                    bid = self._dag_expr_ids[_s32(lpairs[(pidx << 1) + 1])]
-                    body = (
-                        '"letE":{"body":%d,"name":%d,"nondep":false,'
-                        '"type":%d,"value":%d}' % (bid, lnid, tid, vid)
-                    )
-                    eid = self._emit_or_reuse(body, True)
-                elif tag == DAG_PROJ:
-                    pidx = _s32(nodes[base + 2])
-                    sid = self._dag_expr_ids[_s32(nodes[base + 1])]
-                    tnid = self.name_id(dag.get_name(_s32(ppairs[pidx << 1])))
-                    fidx = _s32(ppairs[(pidx << 1) + 1])
-                    body = (
-                        '"proj":{"idx":%d,"struct":%d,"typeName":%d}'
-                        % (fidx, sid, tnid)
-                    )
-                    eid = self._emit_or_reuse(body, True)
-                else:
-                    raise RuntimeError("emit_expr: unsupported expression")
-                self._dag_expr_ids[nid] = eid
-        return self._dag_expr_ids[root_nid]
+                id_cache[nid] = self._emit_dag_compound(dag, nid, tag, id_cache)
+        return id_cache[root_nid]
 
     # ---- declaration emit ---------------------------------------------
 
@@ -665,7 +690,8 @@ class Exporter(object):
     def _decl_header(self, decl):
         nid = self.name_id(decl.name)
         levels_json = self._ids_list(self._level_param_ids(decl.levels))
-        tid = self.expr_id(self._resolve_id(decl.type_id, decl.type))
+        tdag, tnid = self._resolve(decl.type_id, decl.type)
+        tid = self.expr_id(tnid, tdag)
         return nid, levels_json, tid
 
     def _emit_axiom(self, decl):
@@ -683,9 +709,9 @@ class Exporter(object):
             % (kind, levels_json, nid, tid),
         )
 
-    def _emit_def(self, decl, value, hint):
+    def _emit_def(self, decl, vdag, vnid, hint):
         nid, levels_json, tid = self._decl_header(decl)
-        vid = self.expr_id(value)
+        vid = self.expr_id(vnid, vdag)
         kind = decl.kind
         assert isinstance(kind, Definition)
         all_names = kind.all
@@ -701,18 +727,18 @@ class Exporter(object):
                levels_json, nid, _SAFETY_JSON[decl.safety], tid, vid),
         )
 
-    def _emit_thm(self, decl, value):
+    def _emit_thm(self, decl, vdag, vnid):
         nid, levels_json, tid = self._decl_header(decl)
-        vid = self.expr_id(value)
+        vid = self.expr_id(vnid, vdag)
         self.stream.write(
             '{"thm":{"all":[%d],"levelParams":%s,"name":%d,'
             '"type":%d,"value":%d}}\n'
             % (nid, levels_json, nid, tid, vid),
         )
 
-    def _emit_opaque(self, decl, value):
+    def _emit_opaque(self, decl, vdag, vnid):
         nid, levels_json, tid = self._decl_header(decl)
-        vid = self.expr_id(value)
+        vid = self.expr_id(vnid, vdag)
         self.stream.write(
             '{"opaque":{"all":[%d],"isUnsafe":%s,"levelParams":%s,'
             '"name":%d,"type":%d,"value":%d}}\n'
@@ -785,7 +811,8 @@ class Exporter(object):
         rule_parts = []
         for rule in kind.rules:
             ctor_id = self.name_id(rule.ctor_name)
-            rhs_id = self.expr_id(self._resolve_id(rule.rhs_id, rule.rhs))
+            rdag, rnid = self._resolve(rule.rhs_id, rule.rhs)
+            rhs_id = self.expr_id(rnid, rdag)
             rule_parts.append(
                 '{"ctor":%d,"nfields":%d,"rhs":%d}'
                 % (ctor_id, rule.num_fields, rhs_id),

@@ -966,3 +966,37 @@ def test_compile_dag_and_compile_expr_id_parity():
             cache.compile_expr(bad_proj, None)
         with pytest.raises(_EvalBail):
             cache.compile_expr_id(tc.arena, tc.arena.import_expr(bad_proj))
+
+
+def test_compile_dag_level_substitution_poly_consts():
+    """`compile_dag` substitutes universe parameters across 0-, 1-, and 2-level
+    constants without mutating shared `FlatDAG` level tables."""
+    from rpylean._objects._dag import FlatDAG
+    from rpylean._scalar._code import CodeCache
+    from rpylean._scalar._vm import eval_whnf
+
+    u, v = names("u", "v")
+    u_l, v_l = u.level(), v.level()
+    c1 = Name.simple("Poly1").definition(
+        type=NAT, value=LitNat.int(19), levels=[u],
+    )
+    c2 = Name.simple("Poly2").definition(
+        type=NAT, value=LitNat.int(23), levels=[u, v],
+    )
+    env = _bool_nat_env(extra=[c1, c2])
+    cache = CodeCache(env.store)
+
+    body_expr = NAT_ADD.app(
+        c1.const([u_l]),
+        c2.const([u_l, v_l]),
+    )
+    dag = FlatDAG.new_interning(32)
+    try:
+        nid = dag.intern_expr(body_expr)
+        assert nid > 0
+        code = cache.compile_dag(dag, nid, {u: LEVEL_ZERO, v: LEVEL_ONE})
+        with env.checker() as tc:
+            val = eval_whnf(code, cache, tc)
+            assert val.n == 42
+    finally:
+        dag.free()

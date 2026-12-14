@@ -21,15 +21,19 @@ Each parsed expression occupies 3 x u32 (12 bytes) in a contiguous raw C array
                  sub=3: b = start in `level_ids` (length-prefixed:
                         `level_ids[b] = count`, followed by `count` level ids)
     DAG_APP    : a = fn_id, b = arg_id
-    DAG_LAM    : a = type_id, b = body_id (binder name dropped)
-    DAG_FORALL : a = type_id, b = body_id (binder name dropped)
+    DAG_LAM    : a = type_id, b = body_id (binder name dropped unless opt-in)
+    DAG_FORALL : a = type_id, b = body_id (binder name dropped unless opt-in)
     DAG_LET    : a = type_id, b = pair_idx (in `let_pairs`: `(val_id, body_id)`)
     DAG_PROJ   : a = struct_id, b = pair_idx (in `proj_pairs`: `(name_idx, field_idx)`)
     DAG_LIT    : a = lit_idx (into `lits`)
 
-Zero RPython GC objects are allocated per expression node; `materialize(eidx)`
-reconstructs standard `Expr` AST nodes on demand (for diagnostics, analyses,
-and legacy AST paths).
+Zero RPython GC objects are allocated per expression node. Concerns are split
+across zero-overhead mixins (`import_from_mixin`):
+
+  - `_dag.py`         : core slab storage, lifecycle, setters, and accessors
+  - `_dag_scratch.py` : two-slab compacting scratch promotion and reset
+  - `_dag_prop.py`    : parallel-prescan bottom-up propagation
+  - `_dag_expr.py`    : `FlatDAG <-> Expr` intern/materialize codec & `has_bvar_lt`
 """
 
 from rpython.rlib.objectmodel import (
@@ -37,13 +41,12 @@ from rpython.rlib.objectmodel import (
     dont_inline,
     import_from_mixin,
     instantiate,
-    r_dict,
-    we_are_translated,
 )
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
-from rpylean._objects._dag_c import propagate_dag_run as _propagate_dag_run
+from rpylean._objects._dag_expr import _FlatDAGExprMixin
+from rpylean._objects._dag_prop import _FlatDAGPropMixin
 from rpylean._objects._dag_scratch import (  # noqa: F401
     DAG_COMPACT_MIN_NODES,
     DAG_PARALLEL_SCRATCH_RESET_THRESHOLD,
@@ -52,24 +55,25 @@ from rpylean._objects._dag_scratch import (  # noqa: F401
     _FlatDAGScratchMixin,
     _alloc_compacting_buffers,
 )
-from rpylean._objects._exprs import (
-    App,
-    BVar,
-    Binder,
-    Const,
-    FVar,
-    ForAll,
-    FunBase,
-    Lambda,
-    Let,
-    LitNat,
-    LitStr,
-    Proj,
-    Sort,
-    _mk_bvar,
-    _mk_const1,
-    _mk_const2,
-    expr_id_dict,
+from rpylean._objects._dag_tags import (  # noqa: F401
+    DAG_APP,
+    DAG_BVAR,
+    DAG_CONST,
+    DAG_DEAD,
+    DAG_FORALL,
+    DAG_FVAR,
+    DAG_LAM,
+    DAG_LBR_MAX,
+    DAG_LBR_SHIFT,
+    DAG_LET,
+    DAG_LIT,
+    DAG_LP_BIT,
+    DAG_PROJ,
+    DAG_SHARED_BIT,
+    DAG_SORT,
+    DAG_SUB_MASK,
+    DAG_SUB_SHIFT,
+    DAG_TAG_MASK,
 )
 from rpylean._objects._flat_names import (  # noqa: F401
     FlatNames,
@@ -77,7 +81,7 @@ from rpylean._objects._flat_names import (  # noqa: F401
     _MMAP_MIN_BYTES,
 )
 from rpylean._objects._levels import LEVEL_ZERO
-from rpylean._objects._names import Name, name_dict
+from rpylean._objects._names import Name
 from rpylean._rlib import rposix
 from rpylean._rlib.rraw import (
     SIGNED_ARRAY as _SIGNED_ARRAY,
@@ -86,53 +90,14 @@ from rpylean._rlib.rraw import (
     alloc_u32 as _alloc_u32,
     alloc_u32_mmap as _alloc_u32_mmap,
     alloc_u32_uninit as _alloc_u32_uninit,
-    alloc_u8 as _alloc_u8,
     free_u32 as _free_u32,
     free_u32_mmap as _free_u32_mmap,
-    free_u8 as _free_u8,
     grow_u32 as _grow_u32,
     grow_u32_mmap as _grow_u32_mmap,
     grow_u32_uninit as _grow_u32_uninit,
-    grow_u8 as _grow_u8,
     s32 as _s32,
     u32 as _u32,
 )
-
-
-DAG_DEAD = 0
-DAG_BVAR = 1
-DAG_SORT = 2
-DAG_CONST = 3
-DAG_APP = 4
-DAG_LAM = 5
-DAG_FORALL = 6
-DAG_LET = 7
-DAG_PROJ = 8
-DAG_LIT = 9
-DAG_FVAR = 10
-
-DAG_TAG_MASK = 0xF
-DAG_LP_BIT = 1 << 4
-DAG_SHARED_BIT = 1 << 5
-DAG_SUB_SHIFT = 6
-DAG_SUB_MASK = 3
-DAG_LBR_SHIFT = 8
-DAG_LBR_MAX = 0xFFFFFF
-
-
-def _lvl_id_eq(a, b):
-    return a is b
-
-
-def _lvl_id_hash(lvl):
-    return lvl.hash()
-
-
-def _mat_get(cache, local, cid):
-    res = cache.get(cid, None)
-    if res is None:
-        return local[cid]
-    return res
 
 
 class FlatDAG(object):
@@ -165,11 +130,14 @@ class FlatDAG(object):
         'compacting', 'live_len', 'scratch_base', 'scratch_ie_base',
         'scratch_hi', 'scratch_threshold', 'ie_to_live', 'ie_cache',
         'scratch_fwd', '_scratch_fwd_mmap_bytes', '_promote_stack',
+        # AST interning state (_FlatDAGExprMixin)
         '_intern_next', '_intern_mode', '_intern_name_map', '_intern_level_map',
         '_intern_expr_map', '_intern_binder_fvar_ids', '_intern_mark_binder_nid',
     ]
 
     import_from_mixin(_FlatDAGScratchMixin)
+    import_from_mixin(_FlatDAGPropMixin)
+    import_from_mixin(_FlatDAGExprMixin)
 
     def _init_fields(self, nodes, cap, mmap_bytes, names, levels):
         self._freed = True
@@ -274,24 +242,17 @@ class FlatDAG(object):
         if not self.binder_names and self.cap > 0:
             self.binder_names = _alloc_u32(self.cap)
 
+    @always_inline
+    def has_binder_names(self):
+        """Whether the opt-in binder-name side table is allocated."""
+        return True if self.binder_names else False
+
     def binder_name(self, nid):
         """Return the preserved binder `Name` for `nid`, or `Name.ANONYMOUS`."""
         bnames = self.binder_names
         if bnames:
             return self.get_name(_s32(bnames[nid]))
         return Name.ANONYMOUS
-
-    def free_prop_scratch(self):
-        """Release temporary propagation caches once preparsed consumption ends."""
-        if self._prop_lp:
-            _free_u8(self._prop_lp)
-            self._prop_lp = lltype.nullptr(_U8_ARRAY)
-        self._prop_lp_len = 0
-        self._prop_lp_cap = 0
-        if self._prop_name_ok:
-            _free_u8(self._prop_name_ok)
-            self._prop_name_ok = lltype.nullptr(_U8_ARRAY)
-        self._prop_name_cap = 0
 
     def free(self):
         if self._freed:
@@ -391,165 +352,6 @@ class FlatDAG(object):
             if rposix.munmap_raw(rffi.cast(rffi.VOIDP, tail_ptr), tail_bytes) == 0:
                 self._mmap_bytes = keep_bytes
                 self.cap = aligned
-
-    @dont_inline
-    def _sync_prop_level_lp(self, levels, llen):
-        if llen > self._prop_lp_cap:
-            new_cap = self._prop_lp_cap << 1 if self._prop_lp_cap > 0 else 4096
-            while new_cap < llen:
-                new_cap <<= 1
-            if self._prop_lp:
-                self._prop_lp = _grow_u8(self._prop_lp, self._prop_lp_len, new_cap)
-            else:
-                self._prop_lp = _alloc_u8(new_cap)
-            self._prop_lp_cap = new_cap
-        lp = self._prop_lp
-        k = self._prop_lp_len
-        while k < llen:
-            lp[k] = rffi.cast(rffi.UCHAR, 1 if levels[k].has_param else 0)
-            k += 1
-        self._prop_lp_len = llen
-
-    @dont_inline
-    def _mark_prop_name_ok(self, nidx):
-        if nidx >= self._prop_name_cap:
-            new_cap = self._prop_name_cap << 1 if self._prop_name_cap > 0 else 4096
-            while new_cap <= nidx:
-                new_cap <<= 1
-            if self._prop_name_ok:
-                self._prop_name_ok = _grow_u8(
-                    self._prop_name_ok, self._prop_name_cap, new_cap,
-                )
-            else:
-                self._prop_name_ok = _alloc_u8(new_cap)
-            self._prop_name_cap = new_cap
-        self._prop_name_ok[nidx] = rffi.cast(rffi.UCHAR, 1)
-
-    @dont_inline
-    def propagate_up_to(self, limit, rc_data, rc_len):
-        """Finalize `lbr`, `DAG_LP_BIT`, and `DAG_SHARED_BIT` for all
-        pre-parsed nodes in `[self.prop_hi .. limit]`."""
-        i = self.prop_hi
-        if i > limit:
-            return
-        if limit >= self.cap:
-            raise OutOfOrderDAG()
-        nodes = self.nodes
-        names = self.names
-        fn = self.flat_names
-        levels = self.levels
-        if we_are_translated() and self._prop_use_c:
-            llen = len(levels)
-            if llen > self._prop_lp_len:
-                self._sync_prop_level_lp(levels, llen)
-            while i <= limit:
-                res = _propagate_dag_run(
-                    nodes, rc_data, rc_len,
-                    self._prop_lp, llen,
-                    self._prop_name_ok, self._prop_name_cap,
-                    i, limit,
-                )
-                if res > limit:
-                    self.prop_hi = res
-                    return
-                if res == -1:
-                    raise OutOfOrderDAG()
-                if res < -1:
-                    # Out-of-order dead node with rc > 0: disable in-place
-                    # rc_data reuse and finish [(-2 - res) .. limit] in RPython.
-                    self._prop_use_c = False
-                    i = -2 - res
-                    break
-                i = res
-                nidx = _s32(nodes[i * 3 + 1])
-                if nidx < 0:
-                    raise OutOfOrderDAG()
-                if nidx >= len(names) or names[nidx] is Name.ANONYMOUS:
-                    if fn is None:
-                        raise OutOfOrderDAG()
-                    fn.materialize(nidx, names)
-                self._mark_prop_name_ok(nidx)
-            if self._prop_use_c:
-                self.prop_hi = i
-                return
-        levels_len = r_uint(len(levels))
-        base = i * 3
-        while i <= limit:
-            w0 = _s32(nodes[base])
-            tag = w0 & DAG_TAG_MASK
-            if tag == DAG_DEAD:
-                i += 1
-                base += 3
-                continue
-            sbit = (
-                DAG_SHARED_BIT
-                if (i < rc_len and rffi.cast(lltype.Signed, rc_data[i]) != 1)
-                else 0
-            )
-            if tag == DAG_APP:
-                a = _s32(nodes[base + 1])
-                b = _s32(nodes[base + 2])
-                if r_uint(a) >= r_uint(i) or r_uint(b) >= r_uint(i):
-                    raise OutOfOrderDAG()
-                ha = _s32(nodes[a * 3])
-                hb = _s32(nodes[b * 3])
-                if (ha & DAG_TAG_MASK) == DAG_DEAD or (hb & DAG_TAG_MASK) == DAG_DEAD:
-                    raise OutOfOrderDAG()
-                lbr_a = ha >> DAG_LBR_SHIFT
-                lbr_b = hb >> DAG_LBR_SHIFT
-                lbr = lbr_a if lbr_a >= lbr_b else lbr_b
-                lp = (ha | hb) & DAG_LP_BIT
-                nodes[base] = _u32(DAG_APP | lp | sbit | (lbr << DAG_LBR_SHIFT))
-            elif tag == DAG_LAM or tag == DAG_FORALL:
-                a = _s32(nodes[base + 1])
-                b = _s32(nodes[base + 2])
-                if r_uint(a) >= r_uint(i) or r_uint(b) >= r_uint(i):
-                    raise OutOfOrderDAG()
-                ha = _s32(nodes[a * 3])
-                hb = _s32(nodes[b * 3])
-                if (ha & DAG_TAG_MASK) == DAG_DEAD or (hb & DAG_TAG_MASK) == DAG_DEAD:
-                    raise OutOfOrderDAG()
-                lbr_a = ha >> DAG_LBR_SHIFT
-                lbr_b = (hb >> DAG_LBR_SHIFT) - 1
-                lbr = lbr_a if lbr_a >= lbr_b else lbr_b
-                lp = (ha | hb) & DAG_LP_BIT
-                nodes[base] = _u32((w0 & 0xCF) | lp | sbit | (lbr << DAG_LBR_SHIFT))
-            elif tag == DAG_CONST:
-                sub = (w0 >> DAG_SUB_SHIFT) & DAG_SUB_MASK
-                if sub == 0 or sub == 1:
-                    nidx = _s32(nodes[base + 1])
-                    if nidx > 0:
-                        if nidx >= len(names) or names[nidx] is Name.ANONYMOUS:
-                            if fn is None:
-                                raise OutOfOrderDAG()
-                            fn.materialize(nidx, names)
-                    elif nidx < 0:
-                        raise OutOfOrderDAG()
-                    if sub == 0:
-                        nodes[base] = _u32(DAG_CONST | sbit)
-                    else:
-                        l0 = _s32(nodes[base + 2])
-                        if r_uint(l0) >= levels_len:
-                            raise OutOfOrderDAG()
-                        lp = DAG_LP_BIT if levels[l0].has_param else 0
-                        nodes[base] = _u32(DAG_CONST | (1 << DAG_SUB_SHIFT) | lp | sbit)
-                # sub == 3 (const2+): already finalized by parent
-            elif tag == DAG_BVAR:
-                bid = _s32(nodes[base + 1])
-                lbr = bid + 1
-                if lbr > DAG_LBR_MAX:
-                    lbr = DAG_LBR_MAX
-                nodes[base] = _u32(DAG_BVAR | sbit | (lbr << DAG_LBR_SHIFT))
-            elif tag == DAG_SORT:
-                lidx = _s32(nodes[base + 1])
-                if r_uint(lidx) >= levels_len:
-                    raise OutOfOrderDAG()
-                lp = DAG_LP_BIT if levels[lidx].has_param else 0
-                nodes[base] = _u32(DAG_SORT | lp | sbit)
-            # DAG_LET, DAG_PROJ, DAG_LIT: already finalized by parent
-            i += 1
-            base += 3
-        self.prop_hi = i
 
     @dont_inline
     def _grow_let_pairs(self):
@@ -822,12 +624,26 @@ class FlatDAG(object):
         nodes[base + 1] = _u32(fidx)
         nodes[base + 2] = _u32(type_id if type_id >= 0 else 0)
 
+    def copy_node(self, dst_eidx, src_eidx, sbit=DAG_SHARED_BIT):
+        """Alias ``dst_eidx`` to a shallow copy of ``src_eidx`` (for `mdata`)."""
+        self.ensure(dst_eidx)
+        nodes = self.nodes
+        sbase = src_eidx * 3
+        dbase = dst_eidx * 3
+        shdr = _s32(nodes[sbase]) & ~DAG_SHARED_BIT
+        nodes[dbase] = _u32(shdr | sbit)
+        nodes[dbase + 1] = nodes[sbase + 1]
+        nodes[dbase + 2] = nodes[sbase + 2]
+
+    @always_inline
     def node_sub(self, nid):
         return (_s32(self.nodes[nid * 3]) >> DAG_SUB_SHIFT) & DAG_SUB_MASK
 
+    @always_inline
     def node_a(self, nid):
         return _s32(self.nodes[nid * 3 + 1])
 
+    @always_inline
     def node_b(self, nid):
         return _s32(self.nodes[nid * 3 + 2])
 
@@ -850,10 +666,12 @@ class FlatDAG(object):
         lvls = self.levels
         return [lvls[_s32(lids[b + 1 + i])] for i in range(cnt)]
 
+    @always_inline
     def node_let_value(self, nid):
         pidx = _s32(self.nodes[nid * 3 + 2])
         return _s32(self.let_pairs[pidx << 1])
 
+    @always_inline
     def node_let_body(self, nid):
         pidx = _s32(self.nodes[nid * 3 + 2])
         return _s32(self.let_pairs[(pidx << 1) + 1])
@@ -862,6 +680,7 @@ class FlatDAG(object):
         pidx = _s32(self.nodes[nid * 3 + 2])
         return self.get_name(_s32(self.proj_pairs[pidx << 1]))
 
+    @always_inline
     def node_proj_field_index(self, nid):
         pidx = _s32(self.nodes[nid * 3 + 2])
         return _s32(self.proj_pairs[(pidx << 1) + 1])
@@ -873,6 +692,7 @@ class FlatDAG(object):
         assert self.fvars is not None
         return self.fvars[_s32(self.nodes[nid * 3 + 1])]
 
+    @always_inline
     def node_fvar_type_id(self, nid):
         return _s32(self.nodes[nid * 3 + 2])
 
@@ -891,496 +711,3 @@ class FlatDAG(object):
             args.append(_s32(nodes[cur * 3 + 2]))
             cur = _s32(nodes[cur * 3 + 1])
         return cur, args
-
-    @dont_inline
-    def _has_bvar_lt_iter(self, nid, limit, depth):
-        nodes = self.nodes
-        stack = [(nid, depth)]
-        seen = None
-        steps = 0
-        while stack:
-            cur, d = stack.pop()
-            base = cur * 3
-            hdr = _s32(nodes[base])
-            if (hdr >> DAG_LBR_SHIFT) <= d:
-                continue
-            if d > 256:
-                return True
-            tag = hdr & DAG_TAG_MASK
-            if tag == DAG_BVAR:
-                bid = _s32(nodes[base + 1])
-                if d <= bid < d + limit:
-                    return True
-                continue
-            steps += 1
-            if steps > 8:
-                if seen is None:
-                    seen = {}
-                key = (cur, d)
-                if key in seen:
-                    continue
-                if len(seen) >= 8192:
-                    return True
-                seen[key] = True
-            if tag == DAG_APP:
-                stack.append((_s32(nodes[base + 2]), d))
-                stack.append((_s32(nodes[base + 1]), d))
-            elif tag == DAG_LAM or tag == DAG_FORALL:
-                stack.append((_s32(nodes[base + 2]), d + 1))
-                stack.append((_s32(nodes[base + 1]), d))
-            elif tag == DAG_LET:
-                pidx = _s32(nodes[base + 2])
-                lpairs = self.let_pairs
-                stack.append((_s32(lpairs[(pidx << 1) + 1]), d + 1))
-                stack.append((_s32(lpairs[pidx << 1]), d))
-                stack.append((_s32(nodes[base + 1]), d))
-            elif tag == DAG_PROJ:
-                stack.append((_s32(nodes[base + 1]), d))
-        return False
-
-    def has_bvar_lt(self, root_id, limit, depth=0):
-        """Whether node ``root_id`` contains a bound variable referring to
-        indices ``[depth, depth + limit)`` (conservatively `True` on deep or
-        very large DAGs)."""
-        if limit <= 0:
-            return False
-        nodes = self.nodes
-        nid = root_id
-        hdr = _s32(nodes[nid * 3])
-        if (hdr >> DAG_LBR_SHIFT) <= depth:
-            return False
-        while (hdr & DAG_TAG_MASK) == DAG_PROJ:
-            nid = _s32(nodes[nid * 3 + 1])
-            hdr = _s32(nodes[nid * 3])
-            if (hdr >> DAG_LBR_SHIFT) <= depth:
-                return False
-        tag = hdr & DAG_TAG_MASK
-        if tag == DAG_BVAR:
-            bid = _s32(nodes[nid * 3 + 1])
-            return depth <= bid < depth + limit
-        if tag == DAG_APP:
-            fn = _s32(nodes[nid * 3 + 1])
-            arg = _s32(nodes[nid * 3 + 2])
-            fhdr = _s32(nodes[fn * 3])
-            ahdr = _s32(nodes[arg * 3])
-            if (fhdr >> DAG_LBR_SHIFT) <= depth:
-                if (ahdr & DAG_TAG_MASK) == DAG_BVAR:
-                    bid = _s32(nodes[arg * 3 + 1])
-                    return depth <= bid < depth + limit
-            elif (ahdr >> DAG_LBR_SHIFT) <= depth:
-                if (fhdr & DAG_TAG_MASK) == DAG_BVAR:
-                    bid = _s32(nodes[fn * 3 + 1])
-                    return depth <= bid < depth + limit
-        return self._has_bvar_lt_iter(nid, limit, depth)
-
-    def lookup_interned_expr(self, expr):
-        emap = self._intern_expr_map
-        if emap is None:
-            return -1
-        return emap.get(expr, -1)
-
-    def get_intern_mark_binder_nid(self):
-        return self._intern_mark_binder_nid
-
-    def copy_node(self, dst_eidx, src_eidx, sbit=DAG_SHARED_BIT):
-        """Alias ``dst_eidx`` to a shallow copy of ``src_eidx`` (for `mdata`)."""
-        self.ensure(dst_eidx)
-        nodes = self.nodes
-        sbase = src_eidx * 3
-        dbase = dst_eidx * 3
-        shdr = _s32(nodes[sbase]) & ~DAG_SHARED_BIT
-        nodes[dbase] = _u32(shdr | sbit)
-        nodes[dbase + 1] = nodes[sbase + 1]
-        nodes[dbase + 2] = nodes[sbase + 2]
-
-    def clear_intern_maps(self):
-        """Release temporary interning hash tables after bulk loading."""
-        self._intern_name_map = None
-        self._intern_level_map = None
-        self._intern_expr_map = None
-        self._intern_binder_fvar_ids = None
-
-    def clear_mat_cache(self):
-        if self._mat_cache:
-            self._mat_cache = {}
-        self.clear_intern_maps()
-        self.fvars = None
-
-    @dont_inline
-    def _init_intern_name_map(self):
-        nmap = name_dict()
-        names = self.names
-        for i in range(1, len(names)):
-            nm = names[i]
-            if nm is not Name.ANONYMOUS:
-                nmap[nm] = i
-        self._intern_name_map = nmap
-        return nmap
-
-    def _intern_name(self, name):
-        if name is Name.ANONYMOUS:
-            return 0
-        nmap = self._intern_name_map
-        if nmap is None:
-            nmap = self._init_intern_name_map()
-        idx = nmap.get(name, -1)
-        if idx >= 0:
-            return idx
-        idx = len(self.names)
-        self.names.append(name)
-        nmap[name] = idx
-        return idx
-
-    @dont_inline
-    def _init_intern_level_map(self):
-        lmap = r_dict(_lvl_id_eq, _lvl_id_hash)
-        levels = self.levels
-        for i in range(1, len(levels)):
-            lv = levels[i]
-            if lv is not LEVEL_ZERO:
-                lmap[lv] = i
-        self._intern_level_map = lmap
-        return lmap
-
-    def _intern_level(self, lvl):
-        if lvl is LEVEL_ZERO:
-            return 0
-        lmap = self._intern_level_map
-        if lmap is None:
-            lmap = self._init_intern_level_map()
-        idx = lmap.get(lvl, -1)
-        if idx >= 0:
-            return idx
-        idx = len(self.levels)
-        self.levels.append(lvl)
-        lmap[lvl] = idx
-        return idx
-
-    def intern_expr(self, expr, allow_fvar=False, mark_binder=None):
-        """Intern an `Expr` AST into this `FlatDAG` (preserving sharing) and
-        return its node index, or ``-1`` if the expression cannot be
-        represented (e.g. contains `FVar` when ``allow_fvar`` is False, or
-        out-of-range indices)."""
-        emap = self._intern_expr_map
-        if emap is None:
-            emap = expr_id_dict()
-            self._intern_expr_map = emap
-        existing = emap.get(expr, -2)
-        if existing != -2:
-            if existing >= 0:
-                base = existing * 3
-                self.nodes[base] = _u32(_s32(self.nodes[base]) | DAG_SHARED_BIT)
-            return existing
-        stack_e = [expr]
-        stack_state = [0]
-        while stack_e:
-            e = stack_e.pop()
-            st = stack_state.pop()
-            if st == 0:
-                got = emap.get(e, -2)
-                if got != -2:
-                    if got >= 0:
-                        base = got * 3
-                        self.nodes[base] = _u32(_s32(self.nodes[base]) | DAG_SHARED_BIT)
-                    continue
-                if isinstance(e, App):
-                    stack_e.append(e)
-                    stack_state.append(1)
-                    stack_e.append(e.arg)
-                    stack_state.append(0)
-                    stack_e.append(e.fn)
-                    stack_state.append(0)
-                elif isinstance(e, Lambda) or isinstance(e, ForAll):
-                    stack_e.append(e)
-                    stack_state.append(1)
-                    stack_e.append(e.body)
-                    stack_state.append(0)
-                    stack_e.append(e.type)
-                    stack_state.append(0)
-                elif isinstance(e, Let):
-                    stack_e.append(e)
-                    stack_state.append(1)
-                    stack_e.append(e.body)
-                    stack_state.append(0)
-                    stack_e.append(e.value)
-                    stack_state.append(0)
-                    stack_e.append(e.type)
-                    stack_state.append(0)
-                elif isinstance(e, Proj):
-                    stack_e.append(e)
-                    stack_state.append(1)
-                    stack_e.append(e.struct_expr)
-                    stack_state.append(0)
-                elif isinstance(e, BVar):
-                    bid = e.id
-                    if bid < 0 or bid >= (1 << 31):
-                        emap[e] = -1
-                    else:
-                        nid = self._intern_next
-                        self._intern_next = nid + 1
-                        self.set_bvar(nid, bid, 0)
-                        emap[e] = nid
-                elif isinstance(e, Sort):
-                    nid = self._intern_next
-                    self._intern_next = nid + 1
-                    lidx = self._intern_level(e.level)
-                    self.set_sort(nid, lidx, e.level.has_param, 0)
-                    emap[e] = nid
-                elif isinstance(e, Const):
-                    nid = self._intern_next
-                    self._intern_next = nid + 1
-                    nidx = self._intern_name(e.name)
-                    lvls = e.levels
-                    nl = len(lvls)
-                    if nl == 0:
-                        self.set_const0(nid, nidx, 0)
-                    elif nl == 1:
-                        l0 = lvls[0]
-                        self.set_const1(nid, nidx, self._intern_level(l0), l0.has_param, 0)
-                    else:
-                        lidxs = [self._intern_level(lv) for lv in lvls]
-                        self.set_const_many(nid, nidx, lidxs, e.has_level_param(), 0)
-                    emap[e] = nid
-                elif isinstance(e, LitNat) or isinstance(e, LitStr):
-                    nid = self._intern_next
-                    self._intern_next = nid + 1
-                    self.set_lit(nid, e, 0)
-                    emap[e] = nid
-                elif allow_fvar and isinstance(e, FVar):
-                    b = e.binder
-                    if b is not None and b.type is not None:
-                        stack_e.append(e)
-                        stack_state.append(1)
-                        stack_e.append(b.type)
-                        stack_state.append(0)
-                    else:
-                        nid = self._intern_next
-                        self._intern_next = nid + 1
-                        self.set_fvar(nid, e, 0, 0)
-                        emap[e] = nid
-                else:
-                    emap[e] = -1
-            else:
-                if e in emap:
-                    continue
-                if isinstance(e, App):
-                    fid = emap[e.fn]
-                    aid = emap[e.arg]
-                    if fid < 0 or aid < 0:
-                        emap[e] = -1
-                    else:
-                        nid = self._intern_next
-                        self._intern_next = nid + 1
-                        self.set_app(nid, fid, aid, 0)
-                        emap[e] = nid
-                elif isinstance(e, FunBase):
-                    tid = emap[e.type]
-                    bid = emap[e.body]
-                    if tid < 0 or bid < 0:
-                        emap[e] = -1
-                    else:
-                        nid = self._intern_next
-                        self._intern_next = nid + 1
-                        tag = DAG_LAM if isinstance(e, Lambda) else DAG_FORALL
-                        bnidx = self._intern_name(e.name) if self.binder_names else 0
-                        self.set_binder(nid, tag, e.binder_style(), bnidx, tid, bid, 0)
-                        if allow_fvar or mark_binder is not None:
-                            b = e.get_binder()
-                            if allow_fvar:
-                                fid = b.fvar_id()
-                                if fid >= 0:
-                                    fmap = self._intern_binder_fvar_ids
-                                    if fmap is None:
-                                        fmap = {}
-                                        self._intern_binder_fvar_ids = fmap
-                                    fmap[nid] = fid
-                            if mark_binder is not None and b is mark_binder and self._intern_mark_binder_nid < 0:
-                                self._intern_mark_binder_nid = nid
-                        emap[e] = nid
-                elif isinstance(e, Let):
-                    tid = emap[e.type]
-                    vid = emap[e.value]
-                    bid = emap[e.body]
-                    if tid < 0 or vid < 0 or bid < 0:
-                        emap[e] = -1
-                    else:
-                        nid = self._intern_next
-                        self._intern_next = nid + 1
-                        bnidx = self._intern_name(e.name) if self.binder_names else 0
-                        self.set_let(nid, bnidx, tid, vid, bid, 0)
-                        emap[e] = nid
-                elif isinstance(e, Proj):
-                    sid = emap[e.struct_expr]
-                    fidx = e.field_index
-                    if sid < 0 or fidx < 0 or fidx >= (1 << 31):
-                        emap[e] = -1
-                    else:
-                        nid = self._intern_next
-                        self._intern_next = nid + 1
-                        nidx = self._intern_name(e.struct_name)
-                        self.set_proj(nid, nidx, fidx, sid, 0)
-                        emap[e] = nid
-                elif allow_fvar and isinstance(e, FVar):
-                    b = e.binder
-                    tid = emap[b.type] if (b is not None and b.type is not None) else 0
-                    nid = self._intern_next
-                    self._intern_next = nid + 1
-                    self.set_fvar(nid, e, tid if tid > 0 else 0, 0)
-                    emap[e] = nid
-        return emap[expr]
-
-    def _materialize_leaf(self, eidx, hdr, base):
-        nodes = self.nodes
-        tag = hdr & DAG_TAG_MASK
-        if tag == DAG_BVAR:
-            return _mk_bvar(_s32(nodes[base + 1]))
-        if tag == DAG_SORT:
-            lidx = _s32(nodes[base + 1])
-            lvl = self.levels[lidx] if lidx < len(self.levels) else LEVEL_ZERO
-            return lvl.sort()
-        if tag == DAG_CONST:
-            nidx = _s32(nodes[base + 1])
-            name = self.get_name(nidx)
-            sub = (hdr >> DAG_SUB_SHIFT) & DAG_SUB_MASK
-            if sub == 0:
-                return name.const()
-            levels = self.levels
-            if sub == 1:
-                return _mk_const1(name, levels[_s32(nodes[base + 2])])
-            start = _s32(nodes[base + 2])
-            lids = self.level_ids
-            cnt = _s32(lids[start])
-            if cnt == 2:
-                return _mk_const2(
-                    name,
-                    levels[_s32(lids[start + 1])],
-                    levels[_s32(lids[start + 2])],
-                )
-            lvls = [levels[_s32(lids[start + 1 + i])] for i in range(cnt)]
-            return Const(name, lvls)
-        if tag == DAG_LIT:
-            return self.lits[_s32(nodes[base + 1])]
-        raise AssertionError("invalid FlatDAG leaf tag %d at %d" % (tag, eidx))
-
-    @dont_inline
-    def materialize(self, root_id, cache_result=True):
-        """Iteratively materialize `FlatDAG` subgraph ``root_id`` into `Expr`
-        AST objects, preserving DAG sharing and `_SHARED_BIT`."""
-        cache = self._mat_cache
-        cached = cache.get(root_id, None)
-        if cached is not None:
-            return cached
-        nodes = self.nodes
-        hdr = _s32(nodes[root_id * 3])
-        tag = hdr & DAG_TAG_MASK
-        if tag == DAG_BVAR or tag == DAG_SORT or tag == DAG_CONST or tag == DAG_LIT:
-            res = self._materialize_leaf(root_id, hdr, root_id * 3)
-            if cache_result and (hdr & DAG_SHARED_BIT) != 0:
-                cache[root_id] = res
-            return res
-
-        # Iterative post-order traversal using an explicit work stack.
-        # Positive entries are unvisited node IDs; negative entries `~nid`
-        # mean all children of `nid` are now in `local`/`cache`.
-        local = {}
-        stack = [root_id]
-        while stack:
-            item = stack.pop()
-            if item >= 0:
-                nid = item
-                if nid in local or nid in cache:
-                    continue
-                base = nid * 3
-                nhdr = _s32(nodes[base])
-                ntag = nhdr & DAG_TAG_MASK
-                if (ntag == DAG_BVAR or ntag == DAG_SORT
-                        or ntag == DAG_CONST or ntag == DAG_LIT):
-                    res = self._materialize_leaf(nid, nhdr, base)
-                    if cache_result and (nhdr & DAG_SHARED_BIT) != 0:
-                        cache[nid] = res
-                    else:
-                        local[nid] = res
-                    continue
-                stack.append(~nid)
-                if ntag == DAG_APP or ntag == DAG_LAM or ntag == DAG_FORALL:
-                    c1 = _s32(nodes[base + 1])
-                    c2 = _s32(nodes[base + 2])
-                    if c2 not in local and c2 not in cache:
-                        stack.append(c2)
-                    if c1 not in local and c1 not in cache:
-                        stack.append(c1)
-                elif ntag == DAG_PROJ:
-                    c1 = _s32(nodes[base + 1])
-                    if c1 not in local and c1 not in cache:
-                        stack.append(c1)
-                elif ntag == DAG_LET:
-                    c1 = _s32(nodes[base + 1])
-                    pidx = _s32(nodes[base + 2])
-                    lpairs = self.let_pairs
-                    c2 = _s32(lpairs[pidx << 1])
-                    c3 = _s32(lpairs[(pidx << 1) + 1])
-                    if c3 not in local and c3 not in cache:
-                        stack.append(c3)
-                    if c2 not in local and c2 not in cache:
-                        stack.append(c2)
-                    if c1 not in local and c1 not in cache:
-                        stack.append(c1)
-                else:
-                    raise AssertionError(
-                        "invalid FlatDAG tag %d at %d" % (ntag, nid),
-                    )
-            else:
-                nid = ~item
-                if nid in local or nid in cache:
-                    continue
-                base = nid * 3
-                nhdr = _s32(nodes[base])
-                ntag = nhdr & DAG_TAG_MASK
-                if ntag == DAG_APP:
-                    c1 = _s32(nodes[base + 1])
-                    c2 = _s32(nodes[base + 2])
-                    res = App(
-                        _mat_get(cache, local, c1),
-                        _mat_get(cache, local, c2),
-                    )
-                elif ntag == DAG_LAM or ntag == DAG_FORALL:
-                    c1 = _s32(nodes[base + 1])
-                    c2 = _s32(nodes[base + 2])
-                    style = (nhdr >> DAG_SUB_SHIFT) & DAG_SUB_MASK
-                    ty_e = _mat_get(cache, local, c1)
-                    body_e = _mat_get(cache, local, c2)
-                    bname = self.binder_name(nid)
-                    if ntag == DAG_LAM:
-                        res = Lambda(Binder(bname, ty_e, style=style), body_e)
-                    else:
-                        res = ForAll(Binder(bname, ty_e, style=style), body_e)
-                elif ntag == DAG_PROJ:
-                    c1 = _s32(nodes[base + 1])
-                    pidx = _s32(nodes[base + 2])
-                    ppairs = self.proj_pairs
-                    snidx = _s32(ppairs[pidx << 1])
-                    fidx = _s32(ppairs[(pidx << 1) + 1])
-                    res = Proj(
-                        self.get_name(snidx), fidx, _mat_get(cache, local, c1),
-                    )
-                elif ntag == DAG_LET:
-                    c1 = _s32(nodes[base + 1])
-                    pidx = _s32(nodes[base + 2])
-                    lpairs = self.let_pairs
-                    c2 = _s32(lpairs[pidx << 1])
-                    c3 = _s32(lpairs[(pidx << 1) + 1])
-                    res = Let(
-                        self.binder_name(nid),
-                        _mat_get(cache, local, c1),
-                        _mat_get(cache, local, c2),
-                        _mat_get(cache, local, c3),
-                    )
-                else:
-                    raise AssertionError(
-                        "invalid FlatDAG tag %d at %d" % (ntag, nid),
-                    )
-                if cache_result and (nhdr & DAG_SHARED_BIT) != 0:
-                    cache[nid] = res
-                else:
-                    local[nid] = res
-        return _mat_get(cache, local, root_id)

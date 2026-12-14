@@ -3,6 +3,7 @@ Tests for `rpylean.exporter` (lean4export 3.1.0 NDJSON emission).
 """
 
 from StringIO import StringIO
+import pytest
 
 from rpylean import exporter
 from rpylean.environment import Environment
@@ -289,3 +290,71 @@ class TestDumpAll(object):
 
         for line in out.splitlines():
             check_sorted_keys(json.loads(line, object_pairs_hook=OrderedDict))
+
+    def test_mixed_borrowed_dag_and_ast_decl_preserves_dag_and_binders(self):
+        """Exporting an Environment with a borrowed non-interning FlatDAG plus
+        AST-only declarations must neither mutate the borrowed DAG nor lose
+        binder names."""
+        from rpylean.objects import syntactic_eq
+
+        ax = Name.simple("A1").axiom(type=TYPE)
+        dfn = Name.simple("D1").definition(type=TYPE, value=ax.const())
+        env = from_export_str(exporter.to_str([ax, dfn]))
+        try:
+            assert env.dag is not None
+            assert not env.dag._intern_mode
+            orig_type = env.dag.materialize(env["D1"].type_id)
+            orig_val = env.dag.materialize(env["D1"].kind.value_id)
+
+            alpha = Name.simple("alpha")
+            ast_thm = Name.simple("AstThm").theorem(
+                type=PROP,
+                value=Lambda(Binder.default(alpha, PROP), BVar(0)),
+            )
+            env.register_declaration(ast_thm)
+            assert ast_thm.type_id == -1
+            assert ast_thm.kind.value_id == -1
+
+            out = env.to_export_str()
+            # Borrowed env.dag nodes remained intact.
+            assert syntactic_eq(env.dag.materialize(env["D1"].type_id), orig_type)
+            assert syntactic_eq(env.dag.materialize(env["D1"].kind.value_id), orig_val)
+
+            rt = from_export_str(out)
+            try:
+                assert Name.simple("A1") in rt.declarations
+                assert Name.simple("D1") in rt.declarations
+                assert Name.simple("AstThm") in rt.declarations
+                rt_val = rt["AstThm"].kind.value
+                assert isinstance(rt_val, Lambda)
+                assert rt_val.name == alpha
+            finally:
+                rt.close()
+        finally:
+            env.close()
+
+    def test_environment_having_export_preserves_binder_names(self):
+        p = Name.simple("p")
+        thm = Name.simple("T").theorem(
+            type=PROP,
+            value=Lambda(Binder.default(p, PROP), BVar(0)),
+        )
+        env = Environment.having([thm])
+        try:
+            assert env.dag is not None
+            assert not env.dag.has_binder_names()
+            rt = from_export_str(env.to_export_str())
+            try:
+                rt_val = rt["T"].kind.value
+                assert isinstance(rt_val, Lambda)
+                assert rt_val.name == p
+            finally:
+                rt.close()
+        finally:
+            env.close()
+
+    def test_export_unsupported_fvar_raises_runtime_error(self):
+        fv = Name.simple("x").binder(PROP).fvar()
+        bad = Name.simple("BadFV").axiom(type=fv)
+        with pytest.raises(RuntimeError):
+            exporter.to_str([bad])
