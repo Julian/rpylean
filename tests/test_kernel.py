@@ -4047,12 +4047,8 @@ class TestExportToDagAndIsolatedImport(object):
                 ) == h2_5_v
                 assert arena._dag_p_get(4, -1) == 0
                 assert arena._dag_p_get(5, -1) == 0
-
-                # Direct `_dag_t_put` with dgen <= 0 is also a no-op.
-                arena._dag_t_put(3, -1, h1_3)
-                arena._dag_t_put(3, 0, h1_3)
-                assert arena._dag_t_get(3, -1) == 0
-                assert arena._dag_t_get(3, 0) == 0
+                assert arena._dag_p_get(4, 2) == 0
+                assert arena._dag_p_get(5, 2) == 0
         finally:
             dag1.free()
             dag2.free()

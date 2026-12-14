@@ -53,7 +53,7 @@ from rpylean._parser._lgz_wire import (
     _append_idx,
     _sc_byte,
     _unpack_u32_le_uint,
-    read_lgz_header,
+    read_lgz_header,  # noqa: F401
 )
 from rpylean._rlib import rposix
 from rpylean.exceptions import LtarError
