@@ -9,37 +9,16 @@ tables across all `.olean` entries in an `.ltar` archive.
 
 from __future__ import absolute_import
 
-import sys
+from rpython.rlib.objectmodel import import_from_mixin
+from rpython.rlib.rarithmetic import intmask, r_uint, r_ulonglong
 
-from rpython.rlib.objectmodel import (
-    always_inline,
-    dont_inline,
-    newlist_hint,
-    specialize,
-)
-from rpython.rlib.rarithmetic import intmask, ovfcheck, r_uint, r_ulonglong
-from rpython.rlib.rbigint import rbigint
-from rpython.rtyper.lltypesystem import lltype, rffi
-
-from rpylean._objects._dag import (
-    DAG_FORALL,
-    DAG_LAM,
-    DAG_SHARED_BIT,
-)
 from rpylean._objects._decls import (
     HINT_ABBREV,
     HINT_OPAQUE,
     RecRule,
     _freeze_level_names,
 )
-from rpylean._objects._exprs import (
-    _LOOSE_MASK,
-    _mk_litnat,
-    _mk_litstr,
-)
-from rpylean._objects._flat_names import FlatNames
 from rpylean._objects._lean_abi import (
-    BINDER_STYLES,
     CI_EXPECTED_NOBJS,
     CI_TAG_AXIOM,
     CI_TAG_CTOR,
@@ -48,393 +27,36 @@ from rpylean._objects._lean_abi import (
     CI_TAG_OPAQUE,
     CI_TAG_QUOT,
     CI_TAG_THM,
-    EXPR_TAG_APP,
-    EXPR_TAG_BVAR,
-    EXPR_TAG_CONST,
-    EXPR_TAG_FORALL,
-    EXPR_TAG_FVAR,
-    EXPR_TAG_LAM,
-    EXPR_TAG_LET,
-    EXPR_TAG_LIT,
-    EXPR_TAG_MDATA,
-    EXPR_TAG_MVAR,
-    EXPR_TAG_PROJ,
-    EXPR_TAG_SORT,
     HINTS_TAG_ABBREV,
     HINTS_TAG_OPAQUE,
     HINTS_TAG_REGULAR,
-    LEVEL_TAG_IMAX,
-    LEVEL_TAG_MAX,
-    LEVEL_TAG_MVAR,
-    LEVEL_TAG_PARAM,
-    LEVEL_TAG_SUCC,
-    LIST_TAG_CONS,
-    LIT_TAG_NAT,
-    LIT_TAG_STR,
-    NAME_TAG_NUM,
-    NAME_TAG_STR,
     SAFETY_FROM_LEAN,
-    limbs_to_bigint,
 )
-from rpylean._objects._levels import level_imax, level_max
-from rpylean._objects._names import SAFETY_PARTIAL, Name
-from rpylean._rlib import rposix, rraw
-from rpylean._rlib.rraw import (
-    U32_ARRAY as _U32_ARRAY,
-    U8_ARRAY as _U8_ARRAY,
-    alloc_u32_mmap as _alloc_u32_mmap,
-    alloc_u8_mmap as _alloc_u8_mmap,
-    free_u32_mmap as _free_u32_mmap,
-    free_u8_mmap as _free_u8_mmap,
-    grow_u32_mmap as _grow_u32_mmap,
-    grow_u8_mmap as _grow_u8_mmap,
-    s32 as _s32,
-    u32 as _u32,
+from rpylean._objects._names import SAFETY_PARTIAL
+from rpylean._parser._lgz_expr import _LgzExprMixin
+from rpylean._parser._lgz_ops import _LgzWireMixin
+from rpylean._parser._lgz_wire import (
+    _BK_CONSTANTS_ARR,
+    _BK_CVAL,
+    _BK_DECL,
+    _BK_NONE,
+    _BK_OBJ,
+    _BK_SCALAR,
+    _OP_ARRAY,
+    _OP_SCALAR_ZERO,
+    _OP_SHARE,
+    _SPECULATIVE_FALLBACK_MAX,
+    _BackrefTable,
+    _LgzCVal,
+    _LgzObj,
+    _NamePool,
+    _append_idx,
+    _sc_byte,
+    _unpack_u32_le_uint,
+    read_lgz_header,
 )
+from rpylean._rlib import rposix
 from rpylean.exceptions import LtarError
-
-
-_MAX_SIGNED = r_ulonglong(sys.maxint)
-_MAX_LGZ_DEPTH = 32768
-_MAX_MPZ_LIMBS = 4096
-_MAX_PROJ_IDX = (1 << 31) - 1
-_MAX_NAME_STR_LEN = (1 << 28) - 1
-_MAX_NAME_STR_TOTAL = (1 << 30) - 1
-_SPECULATIVE_FALLBACK_MAX = 16 * 1024 * 1024
-
-#: Backref value tags stored in `_BackrefTable.kinds`.
-_BK_NONE = 0
-_BK_EXPR = 1
-_BK_NAME = 2
-_BK_LEVEL = 3
-_BK_STR = 4
-_BK_SCALAR = 5
-_BK_MPZ = 6
-_BK_OBJ = 7
-_BK_DECL = 8
-_BK_CVAL = 9
-_BK_CONSTANTS_ARR = 10
-
-_SCALAR_NAT_MASK = (
-    r_uint(0x7FFFFFFFFFFFFFFF) if rraw.IS_64BIT else r_uint(0x7FFFFFFF)
-)
-
-
-@always_inline
-def _unbox_scalar_nat(val):
-    """Recover the unsigned 63-bit Lean scalar `Nat` from `leangz`'s
-    signed-shifted ``i64`` encoding (``lean_unbox(((val << 1) | 1))``)."""
-    return intmask(r_uint(val) & _SCALAR_NAT_MASK)
-
-
-@always_inline
-def _unpack_u32_le_uint(s, pos):
-    """Unpack a little-endian unsigned 32-bit word as `r_uint` (32-bit safe)."""
-    return (
-        r_uint(ord(s[pos]))
-        | (r_uint(ord(s[pos + 1])) << 8)
-        | (r_uint(ord(s[pos + 2])) << 16)
-        | (r_uint(ord(s[pos + 3])) << 24)
-    )
-
-
-@always_inline
-def _sc_byte(sc0, shift):
-    return intmask((sc0 >> shift) & r_ulonglong(0xFF))
-
-
-@always_inline
-@specialize.argtype(0, 1)
-def _append_idx(lst, item):
-    idx = len(lst)
-    lst.append(item)
-    return idx
-
-
-def read_lgz_header(zr):
-    """Read and validate the `LGZ!`..`LGZ3` header, returning ``uncomp_size``."""
-    magic = zr.read_bytes(4)
-    if magic != "LGZ!" and magic != "LGZ1" and magic != "LGZ2" and magic != "LGZ3":
-        raise LtarError("unexpected LGZ magic '%s'" % magic)
-    zr.read_u32_le()  # lean_base_off
-    uncomp_u64 = zr.read_u64_le()
-    if uncomp_u64 > _MAX_SIGNED:
-        raise LtarError("LGZ uncompressed size out of range")
-    uncomp_size = intmask(uncomp_u64)
-    if magic != "LGZ!":
-        zr.skip(40)  # git hash (LGZ1/LGZ2/LGZ3)
-    if magic == "LGZ2" or magic == "LGZ3":
-        zr.read_u8()  # flags
-        zr.skip(33 if zr.read_u8() == 0 else 3)
-    return uncomp_size
-
-
-# ---- Unmanaged 5 B/entry backref table (`0xff` objects) -------------------
-
-class _BackrefTable(object):
-    """Flat unmanaged table of `0xff`-shared LGZ objects (5 bytes/entry)."""
-
-    _attrs_ = ['kinds', 'vals', 'length', 'cap', '_k_mmap', '_v_mmap', '_freed']
-
-    def __init__(self, initial_cap, max_fallback_bytes=0):
-        self._freed = True
-        self.kinds = lltype.nullptr(_U8_ARRAY)
-        self.vals = lltype.nullptr(_U32_ARRAY)
-        self.length = 0
-        self.cap = 0
-        self._k_mmap = 0
-        self._v_mmap = 0
-        cap = initial_cap if initial_cap >= 1024 else 1024
-        try:
-            self.kinds, self._k_mmap = _alloc_u8_mmap(
-                cap, max_fallback_bytes=max_fallback_bytes,
-            )
-            self.vals, self._v_mmap = _alloc_u32_mmap(
-                cap, max_fallback_bytes=max_fallback_bytes,
-            )
-            self.cap = cap
-            self._freed = False
-        except BaseException:
-            self._freed = False
-            self.free()
-            raise
-
-    def free(self):
-        if self._freed:
-            return
-        self._freed = True
-        if self.kinds:
-            _free_u8_mmap(self.kinds, self._k_mmap)
-            self.kinds = lltype.nullptr(_U8_ARRAY)
-            self._k_mmap = 0
-        if self.vals:
-            _free_u32_mmap(self.vals, self._v_mmap)
-            self.vals = lltype.nullptr(_U32_ARRAY)
-            self._v_mmap = 0
-        self.cap = 0
-        self.length = 0
-
-    @dont_inline
-    def _grow(self):
-        old_cap = self.cap
-        if old_cap >= (1 << 30):
-            raise LtarError("LGZ backref table overflow")
-        new_cap = old_cap << 1
-        self.kinds, self._k_mmap = _grow_u8_mmap(
-            self.kinds, old_cap, self._k_mmap, new_cap,
-        )
-        self.vals, self._v_mmap = _grow_u32_mmap(
-            self.vals, old_cap, self._v_mmap, new_cap,
-        )
-        self.cap = new_cap
-
-    @always_inline
-    def push(self, kind, val):
-        idx = self.length
-        if idx >= self.cap:
-            self._grow()
-        self.kinds[idx] = rffi.cast(rffi.UCHAR, kind)
-        self.vals[idx] = _u32(val)
-        self.length = idx + 1
-
-    @always_inline
-    def get_kind(self, idx):
-        if r_uint(idx) >= r_uint(self.length):
-            raise LtarError(
-                "LGZ backref index %d out of range (%d)" % (idx, self.length)
-            )
-        return rffi.cast(lltype.Signed, self.kinds[idx])
-
-    @always_inline
-    def get_val(self, idx):
-        return _s32(self.vals[idx])
-
-
-# ---- Lazy LGZ name pool backed by FlatNames -------------------------------
-
-class _NamePool(object):
-    """Stores LGZ `Name` nodes in `FlatNames`, materializing into `dag.names`
-    only on demand so unshared binder names never allocate GC `Name` objects."""
-
-    _attrs_ = [
-        'dag', 'flat', 'next_id', 'to_dag', 'to_dag_cap', '_to_dag_mmap',
-        'big_names', '_freed',
-    ]
-
-    def __init__(self, dag, initial_cap=4096):
-        self._freed = True
-        self.dag = dag
-        self.flat = None
-        self.to_dag = lltype.nullptr(_U32_ARRAY)
-        self.to_dag_cap = 0
-        self._to_dag_mmap = 0
-        self.next_id = 1  # 0 = Name.ANONYMOUS
-        self.big_names = {}
-        try:
-            self.flat = FlatNames(initial_cap, initial_str_cap=65536)
-            cap = initial_cap if initial_cap >= 64 else 64
-            self.to_dag, self._to_dag_mmap = _alloc_u32_mmap(cap)
-            self.to_dag_cap = cap
-            self._freed = False
-        except BaseException:
-            self._freed = False
-            self.free()
-            raise
-
-    def free(self):
-        if self._freed:
-            return
-        self._freed = True
-        if self.flat is not None:
-            self.flat.free()
-            self.flat = None
-        if self.to_dag:
-            _free_u32_mmap(self.to_dag, self._to_dag_mmap)
-            self.to_dag = lltype.nullptr(_U32_ARRAY)
-            self._to_dag_mmap = 0
-        self.to_dag_cap = 0
-        self.big_names = None
-
-    @dont_inline
-    def _grow_to_dag(self, needed):
-        old_cap = self.to_dag_cap
-        new_cap = old_cap << 1
-        while new_cap <= needed:
-            if new_cap >= (1 << 30):
-                raise LtarError("name pool overflow")
-            new_cap <<= 1
-        self.to_dag, self._to_dag_mmap = _grow_u32_mmap(
-            self.to_dag, old_cap, self._to_dag_mmap, new_cap,
-        )
-        self.to_dag_cap = new_cap
-
-    def _alloc_tid(self):
-        tid = self.next_id
-        if tid >= (1 << 30):
-            raise LtarError("name pool overflow")
-        self.next_id = tid + 1
-        return tid
-
-    def add_str(self, parent_tid, s):
-        slen = len(s)
-        if slen > _MAX_NAME_STR_LEN or slen > _MAX_NAME_STR_TOTAL - self.flat.str_len:
-            raise LtarError("Name string length exceeds FlatNames limit")
-        tid = self._alloc_tid()
-        self.flat.set_str(tid, parent_tid, s, 0, slen)
-        return tid
-
-    def add_num_int(self, parent_tid, val):
-        tid = self._alloc_tid()
-        self.flat.set_num(tid, parent_tid, val)
-        return tid
-
-    def add_num_big(self, parent_tid, big):
-        if big.get_sign() < 0:
-            raise LtarError("negative MPZ Nat in Name.num")
-        try:
-            val = big.toint()
-        except OverflowError:
-            tid = self._alloc_tid()
-            parent = self.materialize_obj(parent_tid)
-            self.big_names[tid] = parent.num_child(big)
-            return tid
-        return self.add_num_int(parent_tid, val)
-
-    @always_inline
-    def to_dag_idx(self, tid):
-        if tid == 0:
-            return 0
-        if tid < self.to_dag_cap:
-            cached = _s32(self.to_dag[tid])
-            if cached != 0:
-                return cached - 1
-        return self._to_dag_idx_slow(tid)
-
-    @dont_inline
-    def _to_dag_idx_slow(self, tid):
-        nm = self.materialize_obj(tid)
-        dnidx = self.dag._intern_name(nm)
-        if tid >= self.to_dag_cap:
-            self._grow_to_dag(tid)
-        self.to_dag[tid] = _u32(dnidx + 1)
-        return dnidx
-
-    def materialize_obj(self, tid):
-        """Return the globally hash-consed `Name` for temp slot ``tid``."""
-        if tid == 0:
-            return Name.ANONYMOUS
-        if tid < self.to_dag_cap:
-            cached = _s32(self.to_dag[tid])
-            if cached != 0:
-                return self.dag.names[cached - 1]
-        big = self.big_names.get(tid, None)
-        if big is not None:
-            return big
-        flat = self.flat
-        dag = self.dag
-        chain = []
-        cur = tid
-        base_nm = Name.ANONYMOUS
-        while cur != 0:
-            if cur < self.to_dag_cap:
-                cached = _s32(self.to_dag[cur])
-                if cached != 0:
-                    base_nm = dag.names[cached - 1]
-                    break
-            big_cur = self.big_names.get(cur, None)
-            if big_cur is not None:
-                base_nm = big_cur
-                break
-            chain.append(cur)
-            parent_id = flat.parent_of(cur)
-            if parent_id < 0 or parent_id >= cur:
-                raise LtarError("uninitialized Name backref %d" % cur)
-            cur = parent_id
-        nm = base_nm
-        i = len(chain) - 1
-        while i >= 0:
-            cid = chain[i]
-            nm = flat.build_from_parent(cid, nm)
-            dnidx = dag._intern_name(nm)
-            if cid >= self.to_dag_cap:
-                self._grow_to_dag(cid)
-            self.to_dag[cid] = _u32(dnidx + 1)
-            i -= 1
-        return nm
-
-
-class _LgzObj(object):
-    """Generic representation for `0xff`-shared Ctors/Arrays and transient
-    plain-Ctor fallbacks. ``tag == -1`` denotes an Array; ``0..255`` a Ctor."""
-
-    _attrs_ = [
-        'tag', 'field_kinds', 'field_vals', 'scalars',
-        'cached_lidxs', 'cached_has_lp',
-        'cached_nid', 'cached_lidx', 'cached_tid',
-    ]
-
-    def __init__(self, tag, field_kinds, field_vals, scalars):
-        self.tag = tag
-        self.field_kinds = field_kinds
-        self.field_vals = field_vals
-        self.scalars = scalars
-        self.cached_lidxs = None
-        self.cached_has_lp = False
-        # -2 = uncached, -1 = non-kernel invalid, >= 0 = cached index/nid.
-        self.cached_nid = -2
-        self.cached_lidx = -2
-        self.cached_tid = -1
-
-
-class _LgzCVal(object):
-    """Cached `0xff`-shared `ConstantVal` (reused across LGZ3 parts)."""
-
-    _attrs_ = ['name', 'levels', 'type_id']
-
-    def __init__(self, name, levels, type_id):
-        self.name = name
-        self.levels = levels
-        self.type_id = type_id
 
 
 # ---- Streaming LGZ bytecode decoder ---------------------------------------
@@ -449,6 +71,9 @@ class _LgzDecoder(object):
         'decls', 'decl_by_name', 'decl_part', 'entry_decl_start', 'cur_part',
         'in_nonkernel', 'depth',
     ]
+
+    import_from_mixin(_LgzWireMixin)
+    import_from_mixin(_LgzExprMixin)
 
     def __init__(
         self, zr, dag, next_nid, keep_binder_names, decls, decl_by_name,
@@ -507,812 +132,7 @@ class _LgzDecoder(object):
             self.name_pool.free()
             self.name_pool = None
 
-    # ---- Hot leaf helpers -------------------------------------------------
-
-    @always_inline
-    def _enter_depth(self):
-        d = self.depth + 1
-        if d > _MAX_LGZ_DEPTH:
-            raise LtarError("LGZ nesting depth exceeded")
-        self.depth = d
-
-    @always_inline
-    def _leave_depth(self):
-        self.depth -= 1
-
-    @always_inline
-    def _alloc_nid(self):
-        nid = self.next_nid
-        self.next_nid = nid + 1
-        return nid
-
-    @always_inline
-    def _mark_dag_shared(self, nid):
-        nodes = self.dag.nodes
-        base = nid * 3
-        nodes[base] = _u32(_s32(nodes[base]) | DAG_SHARED_BIT)
-
-    @always_inline
-    def _push_bref(self, k, v):
-        if k == _BK_EXPR:
-            if v < 0:
-                self.brefs.push(_BK_NONE, 0)
-                return
-            self._mark_dag_shared(v)
-        elif k == _BK_LEVEL and v < 0:
-            self.brefs.push(_BK_NONE, 0)
-            return
-        self.brefs.push(k, v)
-
-    @always_inline
-    def _is_backref_op(self, op):
-        return (op & 0xF8) == 0xF0 or (0xFC <= op <= 0xFE)
-
-    @always_inline
-    def _is_scalar_op(self, op):
-        return (0xD0 <= op <= 0xEF) or (0xF8 <= op <= 0xFB)
-
-    @always_inline
-    def _read_i64(self, op):
-        if 0xD0 <= op <= 0xEF:
-            return op - 0xD0
-        zr = self.zr
-        if op == 0xF8:
-            return zr.read_i8()
-        if op == 0xF9:
-            return zr.read_i16_le()
-        if op == 0xFA:
-            return zr.read_i32_le()
-        if op == 0xFB:
-            return zr.read_i64_le()
-        raise LtarError("unexpected LGZ integer opcode 0x%x" % op)
-
-    def _read_nonneg_i64(self, op, what):
-        n = self._read_i64(op)
-        if n < 0:
-            raise LtarError("negative %s count %d" % (what, n))
-        return n
-
-    @always_inline
-    def _read_bref_idx(self, op):
-        if (op & 0xF8) == 0xF0:
-            return op & 7
-        zr = self.zr
-        if op == 0xFC:
-            return zr.read_u8()
-        if op == 0xFD:
-            return zr.read_u16_le()
-        if op == 0xFE:
-            return intmask(zr.read_u32_le())
-        raise LtarError("unexpected LGZ backref opcode 0x%x" % op)
-
-    def _read_bref_kv(self, op):
-        idx = self._read_bref_idx(op)
-        return self.brefs.get_kind(idx), self.brefs.get_val(idx)
-
-    def _dec_bref_or_shared_kv(self, op):
-        """Decode ``0xFF`` (storing its backref) or a backref opcode -> ``(k, v)``."""
-        if op == 0xFF:
-            k, v = self._dec_any_obj()
-            self._push_bref(k, v)
-            return k, v
-        return self._read_bref_kv(op)
-
-    def _expect_zero_scalar(self, op, what):
-        sc = self._read_i64(op)
-        if sc != 0:
-            raise LtarError("unexpected scalar %d for %s" % (sc, what))
-
-    def _parse_ctor_header(self, op):
-        """Parse an LGZ Ctor header byte into ``(tag, num_objs, sc_words)``."""
-        if op == 0x10:
-            zr = self.zr
-            tag = zr.read_u8()
-            num_objs = zr.read_u8()
-            sc_words = zr.read_u16_le()
-            return tag, num_objs, sc_words
-        if op <= 0xCF and (op & 0x0F) != 0:
-            return op >> 4, (op >> 1) & 7, op & 1
-        raise LtarError("expected LGZ Ctor opcode, got 0x%x" % op)
-
-    def _read_ctor_obj(self, op):
-        """Decode a plain Ctor header + fields + scalar bytes into a transient
-        `_LgzObj` (NOT stored in `self.shared_objs`)."""
-        tag, num_objs, sc_words = self._parse_ctor_header(op)
-        fks = newlist_hint(num_objs)
-        fvs = newlist_hint(num_objs)
-        i = 0
-        while i < num_objs:
-            fk, fv = self._dec_any_obj()
-            fks.append(fk)
-            fvs.append(fv)
-            i += 1
-        sc = self.zr.read_bytes(sc_words << 3) if sc_words > 0 else ""
-        return _LgzObj(tag, fks, fvs, sc)
-
-    def _read_scalar_u64(self, sc_words):
-        """Read the first scalar 64-bit word from a Ctor and skip the rest."""
-        if sc_words <= 0:
-            return r_ulonglong(0)
-        zr = self.zr
-        w = zr.read_u64_le()
-        if sc_words > 1:
-            zr.skip((sc_words - 1) << 3)
-        return w
-
-    def _expect_cons_header(self, op, what):
-        tag, num_objs, sc_words = self._parse_ctor_header(op)
-        if tag != LIST_TAG_CONS or num_objs != 2:
-            raise LtarError("unexpected %s List.cons header" % what)
-        return sc_words
-
-    def _unpack_list_obj(self, obj, what):
-        out_k = []
-        out_v = []
-        cur = obj
-        while True:
-            if cur.tag != LIST_TAG_CONS or len(cur.field_kinds) != 2:
-                raise LtarError("unexpected %s List.cons Ctor" % what)
-            out_k.append(cur.field_kinds[0])
-            out_v.append(cur.field_vals[0])
-            tk = cur.field_kinds[1]
-            tv = cur.field_vals[1]
-            if tk == _BK_SCALAR and self.scalars[tv] == 0:
-                return out_k, out_v
-            if tk != _BK_OBJ:
-                raise LtarError("unexpected %s list tail kind %d" % (what, tk))
-            cur = self.shared_objs[tv]
-
-    def _unpack_list_kv(self, k, v, what):
-        """Walk a `List` encoded in ``(k, v)`` into parallel ``(kinds, vals)``."""
-        if k == _BK_SCALAR and self.scalars[v] == 0:
-            return [], []
-        if k != _BK_OBJ:
-            raise LtarError("unexpected %s list kind %d" % (what, k))
-        return self._unpack_list_obj(self.shared_objs[v], what)
-
-    def _require_valid_nid(self, nid, what):
-        if nid <= 0 or nid >= self.next_nid:
-            raise LtarError("invalid %s expression node %d" % (what, nid))
-        return nid
-
-    def _read_mpz_body(self):
-        zr = self.zr
-        sz = self._read_i64(zr.read_u8())
-        n_limbs = sz & 0x7FFFFFFF
-        if n_limbs > _MAX_MPZ_LIMBS:
-            raise LtarError("MPZ limb count %d exceeds limit" % n_limbs)
-        if n_limbs == 0:
-            return rbigint.fromint(0)
-        # Append incrementally so truncated streams raise EOF without huge OOM.
-        limbs = []
-        i = 0
-        while i < n_limbs:
-            limbs.append(zr.read_u64_le())
-            i += 1
-        result = limbs_to_bigint(limbs, 0, n_limbs)
-        if (sz & 0x80000000) != 0:
-            result = result.neg()
-        return result
-
-    def _read_str_body(self, op):
-        zr = self.zr
-        if op == 0x30:
-            return zr.read_cstr()
-        if op == 0xB0:
-            slen = self._read_nonneg_i64(zr.read_u8(), "String")
-            return zr.read_bytes(slen)
-        raise LtarError("unexpected LGZ string opcode 0x%x" % op)
-
-    # ---- Generic / skip decoding (always preserves 0xff backrefs!) --------
-
-    def _skip_obj(self):
-        prev = self.in_nonkernel
-        self.in_nonkernel = True
-        try:
-            self._skip_obj_inner()
-        finally:
-            self.in_nonkernel = prev
-
-    def _skip_scalar_array(self):
-        zr = self.zr
-        esz = zr.read_u8()
-        n = self._read_nonneg_i64(zr.read_u8(), "ScalarArray")
-        try:
-            total = ovfcheck(n * esz)
-        except OverflowError:
-            raise LtarError("ScalarArray byte size overflow")
-        zr.skip(total)
-
-    def _skip_obj_inner(self):
-        zr = self.zr
-        while True:
-            op = zr.read_u8()
-            if op == 0xFF:
-                self._enter_depth()
-                k, v = self._dec_any_obj()
-                self._leave_depth()
-                self._push_bref(k, v)
-                return
-            if self._is_backref_op(op):
-                self._read_bref_idx(op)
-                return
-            if self._is_scalar_op(op):
-                self._read_i64(op)
-                return
-            if op == 0x30:  # NUL-terminated String
-                while zr.read_u8() != 0:
-                    pass
-                return
-            if op == 0x20 or op == 0xB0:  # ByteArray / Explicit-length String
-                zr.skip(self._read_nonneg_i64(zr.read_u8(), "ByteArray/String"))
-                return
-            if op == 0xA0:  # ScalarArray
-                self._skip_scalar_array()
-                return
-            if op == 0x40:  # MPZ
-                sz = self._read_i64(zr.read_u8())
-                n_limbs = sz & 0x7FFFFFFF
-                if n_limbs > _MAX_MPZ_LIMBS:
-                    raise LtarError("MPZ limb count %d exceeds limit" % n_limbs)
-                zr.skip(n_limbs << 3)
-                return
-            if op == 0x50 or op == 0x60 or op == 0x70 or op == 0x90:
-                continue
-            self._enter_depth()
-            if op == 0x80:
-                self._skip_exprish_inner()
-            elif op == 0x00:  # Array
-                n = self._read_nonneg_i64(zr.read_u8(), "Array")
-                i = 0
-                while i < n:
-                    self._skip_obj_inner()
-                    i += 1
-            else:
-                _tag, num_objs, sc_words = self._parse_ctor_header(op)
-                if num_objs > 0 and sc_words == 0:
-                    i = 0
-                    while i < num_objs - 1:
-                        self._skip_obj_inner()
-                        i += 1
-                    self._leave_depth()
-                    continue  # tail-iterate last field (O(1) stack for Lists)
-                i = 0
-                while i < num_objs:
-                    self._skip_obj_inner()
-                    i += 1
-                if sc_words > 0:
-                    zr.skip(sc_words << 3)
-            self._leave_depth()
-            return
-
-    def _skip_exprish_inner(self):
-        zr = self.zr
-        op = zr.read_u8()
-        if op == 0x00 or op == 0x01:  # Name.str / Name.num (hot for binder names)
-            self._enter_depth()
-            self._skip_exprish_inner()
-            self._skip_obj_inner()
-            self._leave_depth()
-            return
-        if op == 0xFF:
-            self._enter_depth()
-            k, v = self._dec_any_exprish()
-            self._leave_depth()
-            self._push_bref(k, v)
-            return
-        if self._is_backref_op(op):
-            self._read_bref_idx(op)
-            return
-        if self._is_scalar_op(op):
-            self._read_i64(op)
-            return
-        self._enter_depth()
-        if op == 0x0C:  # Expr.mdata
-            self._skip_obj_inner()
-            self._skip_exprish_inner()
-        elif (
-            op == 0x02 or op == 0x05 or op == 0x06
-            or op == 0x08 or op == 0x09 or op == 0x0A
-        ):
-            # Level.succ/param/mvar, Expr.fvar/mvar/sort
-            self._skip_exprish_inner()
-        elif op == 0x03 or op == 0x04:  # Level.max / Level.imax
-            self._skip_exprish_inner()
-            self._skip_exprish_inner()
-        elif op == 0x07 or op == 0x0B or op == 0x20:  # bvar / lit / obj escape
-            self._skip_obj_inner()
-        elif op == 0x0D:  # Expr.proj
-            self._skip_exprish_inner()
-            self._skip_obj_inner()
-            self._skip_exprish_inner()
-        elif op == 0x0E or op == 0x0F:  # Expr.letE
-            self._skip_exprish_inner()
-            self._skip_exprish_inner()
-            self._skip_exprish_inner()
-            self._skip_exprish_inner()
-        elif (op & 0xF8) == 0x18:  # lam / forallE
-            self._skip_exprish_inner()
-            self._skip_exprish_inner()
-            self._skip_exprish_inner()
-        elif 0x21 <= op <= 0x5F:  # N-ary app (0x21..0x3F) & fused const+app (0x40..0x5F)
-            self._skip_exprish_inner()
-            if op >= 0x40:
-                self._skip_obj_inner()
-            n = op & 0x1F
-            i = 0
-            while i < n:
-                self._skip_exprish_inner()
-                i += 1
-        else:
-            raise LtarError("unexpected LGZ exprish opcode 0x%x" % op)
-        self._leave_depth()
-
-    def _dec_any_obj(self):
-        """Decode an arbitrary LGZ object (used for `0xff` shared payloads) and
-        return ``(bk_kind, bk_val)``."""
-        zr = self.zr
-        op = zr.read_u8()
-        if op == 0xFF:
-            self._enter_depth()
-            k, v = self._dec_any_obj()
-            self._leave_depth()
-            self._push_bref(k, v)
-            return k, v
-        if self._is_backref_op(op):
-            return self._read_bref_kv(op)
-        if self._is_scalar_op(op):
-            return _BK_SCALAR, _append_idx(self.scalars, self._read_i64(op))
-        if op == 0x30 or op == 0xB0:
-            return _BK_STR, _append_idx(self.strings, self._read_str_body(op))
-        if op == 0x40:
-            return _BK_MPZ, _append_idx(self.bigints, self._read_mpz_body())
-        if op == 0x20:  # ByteArray
-            zr.skip(self._read_nonneg_i64(zr.read_u8(), "ByteArray"))
-            return _BK_NONE, 0
-        if op == 0xA0:  # ScalarArray
-            self._skip_scalar_array()
-            return _BK_NONE, 0
-        self._enter_depth()
-        if op == 0x80:
-            k, v = self._dec_any_exprish()
-        elif op == 0x00:  # Array
-            n = self._read_nonneg_i64(zr.read_u8(), "Array")
-            hint = n if n < 4096 else 4096
-            fks = newlist_hint(hint)
-            fvs = newlist_hint(hint)
-            i = 0
-            while i < n:
-                fk, fv = self._dec_any_obj()
-                fks.append(fk)
-                fvs.append(fv)
-                i += 1
-            k, v = _BK_OBJ, _append_idx(
-                self.shared_objs, _LgzObj(-1, fks, fvs, ""),
-            )
-        elif op == 0x50 or op == 0x60 or op == 0x70 or op == 0x90:
-            self._skip_obj()
-            k, v = _BK_NONE, 0
-        else:
-            obj = self._read_ctor_obj(op)
-            k, v = _BK_OBJ, _append_idx(self.shared_objs, obj)
-        self._leave_depth()
-        return k, v
-
-    def _dec_any_exprish(self):
-        """Decode an arbitrary exprish payload (Name, Level, or Expr) and
-        return ``(bk_kind, bk_val)``."""
-        op = self.zr.read_u8()
-        if op == 0xFF:
-            self._enter_depth()
-            k, v = self._dec_any_exprish()
-            self._leave_depth()
-            self._push_bref(k, v)
-            return k, v
-        if self._is_backref_op(op):
-            return self._read_bref_kv(op)
-        if self._is_scalar_op(op):
-            return _BK_SCALAR, _append_idx(self.scalars, self._read_i64(op))
-        if op == 0x20:
-            self._enter_depth()
-            k, v = self._dec_any_obj()
-            self._leave_depth()
-            return k, v
-        self._enter_depth()
-        if op == 0x00 or op == 0x01:
-            k, v = _BK_NAME, self._dec_temp_name_exprish_op(op)
-        elif 0x02 <= op <= 0x06:
-            lidx = self._dec_level_exprish_op(op)
-            k, v = (_BK_NONE, 0) if lidx < 0 else (_BK_LEVEL, lidx)
-        else:
-            nid = self._dec_exprish_op(op)
-            k, v = (_BK_NONE, 0) if nid < 0 else (_BK_EXPR, nid)
-        self._leave_depth()
-        return k, v
-
-    # ---- Typed decoders: String, Nat, Name --------------------------------
-
-    def _dec_str_obj(self):
-        op = self.zr.read_u8()
-        if op == 0xFF:
-            self._enter_depth()
-            s = self._dec_str_obj()
-            self._leave_depth()
-            self.brefs.push(_BK_STR, _append_idx(self.strings, s))
-            return s
-        if self._is_backref_op(op):
-            k, v = self._read_bref_kv(op)
-            if k != _BK_STR:
-                raise LtarError("expected String backref, got kind %d" % k)
-            return self.strings[v]
-        return self._read_str_body(op)
-
-    def _nat_bigint_from_kv(self, k, v):
-        if k == _BK_SCALAR:
-            return rbigint.fromint(_unbox_scalar_nat(self.scalars[v]))
-        if k == _BK_MPZ:
-            big = self.bigints[v]
-            if big.get_sign() < 0:
-                raise LtarError("negative MPZ Nat")
-            return big
-        raise LtarError("expected Nat backref, got kind %d" % k)
-
-    def _nat_int_from_kv(self, k, v):
-        if k == _BK_SCALAR:
-            return _unbox_scalar_nat(self.scalars[v])
-        if k == _BK_MPZ:
-            return self._bigint_to_nonneg_int(self.bigints[v])
-        raise LtarError("expected Nat backref, got kind %d" % k)
-
-    def _bigint_to_nonneg_int(self, big):
-        if big.get_sign() < 0:
-            raise LtarError("negative MPZ Nat")
-        try:
-            return big.toint()
-        except OverflowError:
-            raise LtarError("Nat overflows machine int")
-
-    def _dec_nat_bigint_op(self, op):
-        if self._is_scalar_op(op):
-            return rbigint.fromint(_unbox_scalar_nat(self._read_i64(op)))
-        if op == 0xFF or self._is_backref_op(op):
-            k, v = self._dec_bref_or_shared_kv(op)
-            return self._nat_bigint_from_kv(k, v)
-        if op == 0x40:
-            big = self._read_mpz_body()
-            if big.get_sign() < 0:
-                raise LtarError("negative MPZ Nat")
-            return big
-        raise LtarError("unexpected LGZ Nat opcode 0x%x" % op)
-
-    @always_inline
-    def _dec_nat_int_obj(self):
-        """Decode a small `Lean.Nat` into a machine int (inline fast path for `bvar`)."""
-        op = self.zr.read_u8()
-        if self._is_scalar_op(op):
-            return _unbox_scalar_nat(self._read_i64(op))
-        return self._dec_nat_int_slow(op)
-
-    @dont_inline
-    def _dec_nat_int_slow(self, op):
-        return self._bigint_to_nonneg_int(self._dec_nat_bigint_op(op))
-
-    def _temp_name_from_ctor(self, obj):
-        if obj.cached_tid >= 0:
-            return obj.cached_tid
-        self._enter_depth()
-        fks = obj.field_kinds
-        fvs = obj.field_vals
-        if obj.tag == NAME_TAG_STR and len(fks) == 2:
-            ptid = self._temp_name_from_kv(fks[0], fvs[0])
-            if fks[1] != _BK_STR:
-                raise LtarError("expected String in Name.str")
-            tid = self.name_pool.add_str(ptid, self.strings[fvs[1]])
-        elif obj.tag == NAME_TAG_NUM and len(fks) == 2:
-            ptid = self._temp_name_from_kv(fks[0], fvs[0])
-            nk = fks[1]
-            nv = fvs[1]
-            if nk == _BK_SCALAR:
-                tid = self.name_pool.add_num_int(
-                    ptid, _unbox_scalar_nat(self.scalars[nv]),
-                )
-            elif nk == _BK_MPZ:
-                tid = self.name_pool.add_num_big(ptid, self.bigints[nv])
-            else:
-                raise LtarError("expected Nat in Name.num")
-        else:
-            raise LtarError("unexpected Ctor tag %d for Name" % obj.tag)
-        obj.cached_tid = tid
-        self._leave_depth()
-        return tid
-
-    def _temp_name_from_kv(self, k, v):
-        if k == _BK_NAME:
-            return v
-        if k == _BK_SCALAR:
-            if self.scalars[v] == 0:
-                return 0
-            raise LtarError("unexpected scalar %d for Name" % self.scalars[v])
-        if k == _BK_OBJ:
-            return self._temp_name_from_ctor(self.shared_objs[v])
-        raise LtarError("expected Name backref, got kind %d" % k)
-
-    def _dec_temp_name_exprish(self):
-        op = self.zr.read_u8()
-        if op == 0xFF:
-            self._enter_depth()
-            tid = self._dec_temp_name_exprish()
-            self._leave_depth()
-            self.brefs.push(_BK_NAME, tid)
-            return tid
-        if self._is_backref_op(op):
-            k, v = self._read_bref_kv(op)
-            return self._temp_name_from_kv(k, v)
-        if self._is_scalar_op(op):
-            self._expect_zero_scalar(op, "Name")
-            return 0
-        if op == 0x20:
-            self._enter_depth()
-            tid = self._dec_temp_name_obj()
-            self._leave_depth()
-            return tid
-        return self._dec_temp_name_exprish_op(op)
-
-    def _dec_temp_name_exprish_op(self, op):
-        self._enter_depth()
-        if op == 0x00:  # Name.str
-            ptid = self._dec_temp_name_exprish()
-            res = self.name_pool.add_str(ptid, self._dec_str_obj())
-        elif op == 0x01:  # Name.num
-            ptid = self._dec_temp_name_exprish()
-            nop = self.zr.read_u8()
-            if self._is_scalar_op(nop):
-                res = self.name_pool.add_num_int(
-                    ptid, _unbox_scalar_nat(self._read_i64(nop)),
-                )
-            else:
-                res = self.name_pool.add_num_big(
-                    ptid, self._dec_nat_bigint_op(nop),
-                )
-        else:
-            raise LtarError("unexpected Name exprish opcode 0x%x" % op)
-        self._leave_depth()
-        return res
-
-    def _dec_temp_name_obj(self):
-        op = self.zr.read_u8()
-        if op == 0x80:
-            self._enter_depth()
-            tid = self._dec_temp_name_exprish()
-            self._leave_depth()
-            return tid
-        if op == 0xFF:
-            self._enter_depth()
-            tid = self._dec_temp_name_obj()
-            self._leave_depth()
-            self.brefs.push(_BK_NAME, tid)
-            return tid
-        if self._is_backref_op(op):
-            k, v = self._read_bref_kv(op)
-            return self._temp_name_from_kv(k, v)
-        if self._is_scalar_op(op):
-            self._expect_zero_scalar(op, "Name")
-            return 0
-        return self._temp_name_from_ctor(self._read_ctor_obj(op))
-
-    def _dec_dag_name_exprish(self):
-        return self.name_pool.to_dag_idx(self._dec_temp_name_exprish())
-
-    def _dec_name_obj(self):
-        return self.name_pool.materialize_obj(self._dec_temp_name_obj())
-
-    def _dec_binder_name_exprish(self):
-        if self.keep_binder_names:
-            return self._dec_dag_name_exprish()
-        self._skip_exprish_inner()
-        return 0
-
-    # ---- Typed decoders: Level & List Level -------------------------------
-
-    def _level_from_ctor(self, obj):
-        cached = obj.cached_lidx
-        if cached != -2:
-            if cached < 0 and not self.in_nonkernel:
-                raise LtarError("non-kernel Level.mvar in kernel context")
-            return cached
-        self._enter_depth()
-        fks = obj.field_kinds
-        fvs = obj.field_vals
-        t = obj.tag
-        if t == LEVEL_TAG_SUCC and len(fks) == 1:
-            c = self._level_from_kv(fks[0], fvs[0])
-            lidx = -1 if c < 0 else self.dag._intern_level(self.dag.levels[c].succ())
-        elif (t == LEVEL_TAG_MAX or t == LEVEL_TAG_IMAX) and len(fks) == 2:
-            c0 = self._level_from_kv(fks[0], fvs[0])
-            c1 = self._level_from_kv(fks[1], fvs[1])
-            if c0 < 0 or c1 < 0:
-                lidx = -1
-            else:
-                lvls = self.dag.levels
-                lvl = (
-                    level_max(lvls[c0], lvls[c1]) if t == LEVEL_TAG_MAX
-                    else level_imax(lvls[c0], lvls[c1])
-                )
-                lidx = self.dag._intern_level(lvl)
-        elif t == LEVEL_TAG_PARAM and len(fks) == 1:
-            tid = self._temp_name_from_kv(fks[0], fvs[0])
-            lidx = self.dag._intern_level(
-                self.name_pool.materialize_obj(tid).as_level_param()
-            )
-        elif t == LEVEL_TAG_MVAR and len(fks) == 1:
-            if not self.in_nonkernel:
-                raise LtarError("Level.mvar not allowed in kernel ConstantInfo")
-            lidx = -1
-        else:
-            raise LtarError("unexpected Ctor tag %d for Level" % t)
-        obj.cached_lidx = lidx
-        self._leave_depth()
-        return lidx
-
-    def _level_from_kv(self, k, v):
-        if k == _BK_LEVEL:
-            return v
-        if k == _BK_NONE and self.in_nonkernel:
-            return -1
-        if k == _BK_SCALAR:
-            if self.scalars[v] == 0:
-                return 0
-            raise LtarError("unexpected scalar %d for Level" % self.scalars[v])
-        if k == _BK_OBJ:
-            return self._level_from_ctor(self.shared_objs[v])
-        raise LtarError("expected Level backref, got kind %d" % k)
-
-    def _dec_level_exprish(self):
-        op = self.zr.read_u8()
-        if op == 0xFF:
-            self._enter_depth()
-            lidx = self._dec_level_exprish()
-            self._leave_depth()
-            self._push_bref(_BK_LEVEL, lidx)
-            return lidx
-        if self._is_backref_op(op):
-            k, v = self._read_bref_kv(op)
-            return self._level_from_kv(k, v)
-        if self._is_scalar_op(op):
-            self._expect_zero_scalar(op, "Level")
-            return 0
-        if op == 0x20:
-            self._enter_depth()
-            lidx = self._dec_level_obj()
-            self._leave_depth()
-            return lidx
-        return self._dec_level_exprish_op(op)
-
-    def _dec_level_exprish_op(self, op):
-        self._enter_depth()
-        if op == 0x02:  # succ
-            c = self._dec_level_exprish()
-            res = -1 if c < 0 else self.dag._intern_level(self.dag.levels[c].succ())
-        elif op == 0x03 or op == 0x04:  # max / imax
-            c0 = self._dec_level_exprish()
-            c1 = self._dec_level_exprish()
-            if c0 < 0 or c1 < 0:
-                res = -1
-            else:
-                lvls = self.dag.levels
-                lvl = (
-                    level_max(lvls[c0], lvls[c1]) if op == 0x03
-                    else level_imax(lvls[c0], lvls[c1])
-                )
-                res = self.dag._intern_level(lvl)
-        elif op == 0x05:  # param
-            tid = self._dec_temp_name_exprish()
-            res = self.dag._intern_level(
-                self.name_pool.materialize_obj(tid).as_level_param()
-            )
-        elif op == 0x06:  # mvar
-            if not self.in_nonkernel:
-                raise LtarError("Level.mvar not allowed in kernel ConstantInfo")
-            self._skip_exprish_inner()
-            res = -1
-        else:
-            raise LtarError("unexpected Level exprish opcode 0x%x" % op)
-        self._leave_depth()
-        return res
-
-    def _dec_level_obj(self):
-        op = self.zr.read_u8()
-        if op == 0x80:
-            self._enter_depth()
-            lidx = self._dec_level_exprish()
-            self._leave_depth()
-            return lidx
-        if op == 0xFF:
-            self._enter_depth()
-            lidx = self._dec_level_obj()
-            self._leave_depth()
-            self._push_bref(_BK_LEVEL, lidx)
-            return lidx
-        if self._is_backref_op(op):
-            k, v = self._read_bref_kv(op)
-            return self._level_from_kv(k, v)
-        if self._is_scalar_op(op):
-            self._expect_zero_scalar(op, "Level")
-            return 0
-        return self._level_from_ctor(self._read_ctor_obj(op))
-
-    def _level_list_from_obj(self, obj):
-        cached = obj.cached_lidxs
-        if cached is not None:
-            return cached, obj.cached_has_lp
-        fks, fvs = self._unpack_list_obj(obj, "Level")
-        lvls = self.dag.levels
-        lidxs = newlist_hint(len(fks))
-        has_lp = False
-        for i in range(len(fks)):
-            lidx = self._level_from_kv(fks[i], fvs[i])
-            if lidx < 0:
-                return None, False
-            if lvls[lidx].has_param:
-                has_lp = True
-            lidxs.append(lidx)
-        obj.cached_lidxs = lidxs
-        obj.cached_has_lp = has_lp
-        return lidxs, has_lp
-
-    def _level_list_from_kv(self, k, v):
-        if k == _BK_SCALAR and self.scalars[v] == 0:
-            return [], False
-        if k == _BK_OBJ:
-            return self._level_list_from_obj(self.shared_objs[v])
-        if k == _BK_NONE and self.in_nonkernel:
-            return None, False
-        raise LtarError("unexpected Level list kind %d" % k)
-
-    def _dec_level_list_obj(self):
-        """Decode `List Level` -> ``(level_idxs, has_level_param)``."""
-        zr = self.zr
-        op = zr.read_u8()
-        if op == 0xD0:  # List.nil (most common!)
-            return [], False
-        if op == 0xFF or self._is_backref_op(op):
-            k, v = self._dec_bref_or_shared_kv(op)
-            return self._level_list_from_kv(k, v)
-        if self._is_scalar_op(op):
-            self._expect_zero_scalar(op, "List Level")
-            return [], False
-
-        lvls = self.dag.levels
-        lidxs = []
-        has_lp = False
-        invalid = False
-        while True:
-            sc_words = self._expect_cons_header(op, "Level")
-            lidx = self._dec_level_obj()
-            if lidx < 0:
-                invalid = True
-            else:
-                if lvls[lidx].has_param:
-                    has_lp = True
-                lidxs.append(lidx)
-            if sc_words > 0:
-                zr.skip(sc_words << 3)
-            op = zr.read_u8()
-            if op == 0xD0:
-                return (None, False) if invalid else (lidxs, has_lp)
-            if op == 0xFF or self._is_backref_op(op):
-                k, v = self._dec_bref_or_shared_kv(op)
-                tail, t_lp = self._level_list_from_kv(k, v)
-                if invalid or tail is None:
-                    return None, False
-                for x in tail:
-                    lidxs.append(x)
-                return lidxs, has_lp or t_lp
-            if self._is_scalar_op(op):
-                self._expect_zero_scalar(op, "List Level")
-                return (None, False) if invalid else (lidxs, has_lp)
-
-    # ---- Typed decoders: List Name, Literal, ReducibilityHints ------------
+    # ---- Typed decoders: List Name, ReducibilityHints ---------------------
 
     def _name_list_from_kv(self, k, v, out):
         fks, fvs = self._unpack_list_kv(k, v, "Name")
@@ -1326,9 +146,9 @@ class _LgzDecoder(object):
         out = []
         while True:
             op = zr.read_u8()
-            if op == 0xD0:
+            if op == _OP_SCALAR_ZERO:
                 return out
-            if op == 0xFF or self._is_backref_op(op):
+            if op == _OP_SHARE or self._is_backref_op(op):
                 k, v = self._dec_bref_or_shared_kv(op)
                 self._name_list_from_kv(k, v, out)
                 return out
@@ -1339,26 +159,6 @@ class _LgzDecoder(object):
             out.append(self._dec_name_obj())
             if sc_words > 0:
                 zr.skip(sc_words << 3)
-
-    def _lit_from_ctor(self, obj):
-        if obj.tag == LIT_TAG_NAT and len(obj.field_kinds) == 1:
-            return _mk_litnat(
-                self._nat_bigint_from_kv(obj.field_kinds[0], obj.field_vals[0])
-            )
-        if obj.tag == LIT_TAG_STR and len(obj.field_kinds) == 1:
-            if obj.field_kinds[0] != _BK_STR:
-                raise LtarError("expected String in Literal.strVal")
-            return _mk_litstr(self.strings[obj.field_vals[0]])
-        raise LtarError("unexpected Literal Ctor tag %d" % obj.tag)
-
-    def _dec_lit_obj(self):
-        op = self.zr.read_u8()
-        if op == 0xFF or self._is_backref_op(op):
-            k, v = self._dec_bref_or_shared_kv(op)
-            if k != _BK_OBJ:
-                raise LtarError("expected Literal object backref, got kind %d" % k)
-            return self._lit_from_ctor(self.shared_objs[v])
-        return self._lit_from_ctor(self._read_ctor_obj(op))
 
     def _hints_from_u32(self, h):
         val = intmask(h)
@@ -1385,7 +185,7 @@ class _LgzDecoder(object):
 
     def _dec_hints_obj(self):
         op = self.zr.read_u8()
-        if op == 0xFF or self._is_backref_op(op):
+        if op == _OP_SHARE or self._is_backref_op(op):
             k, v = self._dec_bref_or_shared_kv(op)
             return self._hints_from_kv(k, v)
         if self._is_scalar_op(op):
@@ -1396,267 +196,10 @@ class _LgzDecoder(object):
         w = self._read_scalar_u64(sc_words)
         return self._hints_from_u32(r_uint(w & r_ulonglong(0xFFFFFFFF)))
 
-    # ---- Typed decoders: Expr -> FlatDAG ----------------------------------
-
-    def _check_bvar(self, bidx):
-        if bidx < 0 or bidx >= _LOOSE_MASK:
-            raise LtarError("bvar index out of range: %d" % bidx)
-        return bidx
-
-    def _check_proj_idx(self, fidx):
-        if fidx < 0 or fidx > _MAX_PROJ_IDX:
-            raise LtarError("projection field index out of range: %d" % fidx)
-        return fidx
-
-    def _emit_const(self, cnidx, lidxs, has_lp):
-        dag = self.dag
-        nid = self._alloc_nid()
-        nl = len(lidxs)
-        if nl == 0:
-            dag.set_const0(nid, cnidx, 0)
-        elif nl == 1:
-            dag.set_const1(nid, cnidx, lidxs[0], has_lp, 0)
-        else:
-            dag.set_const_many(nid, cnidx, lidxs, has_lp, 0)
-        return nid
-
-    def _expr_from_kv(self, k, v):
-        if k == _BK_EXPR:
-            return v
-        if k == _BK_NONE and self.in_nonkernel:
-            return -1
-        if k == _BK_OBJ:
-            return self._expr_from_ctor_obj(self.shared_objs[v])
-        raise LtarError("expected Expr backref, got kind %d" % k)
-
-    def _expr_from_ctor_obj(self, obj):
-        """Materialize a generic Ctor `_LgzObj` (tags 0..11) into `FlatDAG`."""
-        cached = obj.cached_nid
-        if cached != -2:
-            if cached < 0:
-                if not self.in_nonkernel:
-                    raise LtarError("non-kernel fvar/mvar in kernel Expr")
-            else:
-                self._mark_dag_shared(cached)
-            return cached
-        self._enter_depth()
-        dag = self.dag
-        t = obj.tag
-        fks = obj.field_kinds
-        fvs = obj.field_vals
-        nf = len(fks)
-        nid = -1
-        if t == EXPR_TAG_BVAR and nf == 1:
-            bidx = self._check_bvar(self._nat_int_from_kv(fks[0], fvs[0]))
-            nid = self._alloc_nid()
-            dag.set_bvar(nid, bidx, 0)
-        elif (t == EXPR_TAG_FVAR or t == EXPR_TAG_MVAR) and nf == 1:
-            if not self.in_nonkernel:
-                raise LtarError("Expr.fvar/mvar not allowed in kernel")
-            nid = -1
-        elif t == EXPR_TAG_SORT and nf == 1:
-            lidx = self._level_from_kv(fks[0], fvs[0])
-            if lidx >= 0:
-                nid = self._alloc_nid()
-                dag.set_sort(nid, lidx, dag.levels[lidx].has_param, 0)
-        elif t == EXPR_TAG_CONST and nf == 2:
-            tid = self._temp_name_from_kv(fks[0], fvs[0])
-            cnidx = self.name_pool.to_dag_idx(tid)
-            lidxs, has_lp = self._level_list_from_kv(fks[1], fvs[1])
-            if lidxs is not None:
-                nid = self._emit_const(cnidx, lidxs, has_lp)
-        elif t == EXPR_TAG_APP and nf == 2:
-            fn_id = self._expr_from_kv(fks[0], fvs[0])
-            arg_id = self._expr_from_kv(fks[1], fvs[1])
-            if fn_id >= 0 and arg_id >= 0:
-                nid = self._alloc_nid()
-                dag.set_app(nid, fn_id, arg_id, 0)
-        elif (t == EXPR_TAG_LAM or t == EXPR_TAG_FORALL) and nf == 3:
-            bnidx = (
-                self.name_pool.to_dag_idx(
-                    self._temp_name_from_kv(fks[0], fvs[0])
-                )
-                if self.keep_binder_names else 0
-            )
-            tid_e = self._expr_from_kv(fks[1], fvs[1])
-            bid_e = self._expr_from_kv(fks[2], fvs[2])
-            if tid_e >= 0 and bid_e >= 0:
-                binfo = ord(obj.scalars[8]) if len(obj.scalars) > 8 else 0
-                style = BINDER_STYLES[binfo & 3]
-                nid = self._alloc_nid()
-                dag.set_binder(
-                    nid, DAG_LAM if t == EXPR_TAG_LAM else DAG_FORALL, style,
-                    bnidx, tid_e, bid_e, 0,
-                )
-        elif t == EXPR_TAG_LET and nf == 4:
-            bnidx = (
-                self.name_pool.to_dag_idx(
-                    self._temp_name_from_kv(fks[0], fvs[0])
-                )
-                if self.keep_binder_names else 0
-            )
-            tid_e = self._expr_from_kv(fks[1], fvs[1])
-            vid_e = self._expr_from_kv(fks[2], fvs[2])
-            bid_e = self._expr_from_kv(fks[3], fvs[3])
-            if tid_e >= 0 and vid_e >= 0 and bid_e >= 0:
-                nid = self._alloc_nid()
-                dag.set_let(nid, bnidx, tid_e, vid_e, bid_e, 0)
-        elif t == EXPR_TAG_LIT and nf == 1:
-            if fks[0] != _BK_OBJ:
-                raise LtarError("expected Literal in Expr.lit")
-            lit = self._lit_from_ctor(self.shared_objs[fvs[0]])
-            nid = self._alloc_nid()
-            dag.set_lit(nid, lit, 0)
-        elif t == EXPR_TAG_MDATA and nf == 2:
-            nid = self._expr_from_kv(fks[1], fvs[1])
-        elif t == EXPR_TAG_PROJ and nf == 3:
-            snidx = self.name_pool.to_dag_idx(
-                self._temp_name_from_kv(fks[0], fvs[0])
-            )
-            fidx = self._check_proj_idx(self._nat_int_from_kv(fks[1], fvs[1]))
-            sid_e = self._expr_from_kv(fks[2], fvs[2])
-            if sid_e >= 0:
-                nid = self._alloc_nid()
-                dag.set_proj(nid, snidx, fidx, sid_e, 0)
-        else:
-            raise LtarError(
-                "unexpected Expr Ctor tag=%d nobjs=%d" % (t, nf)
-            )
-        obj.cached_nid = nid
-        self._leave_depth()
-        return nid
-
-    def _dec_exprish(self):
-        op = self.zr.read_u8()
-        if op == 0xFF:
-            self._enter_depth()
-            nid = self._dec_exprish()
-            self._leave_depth()
-            self._push_bref(_BK_EXPR, nid)
-            return nid
-        if self._is_backref_op(op):
-            k, v = self._read_bref_kv(op)
-            if k == _BK_EXPR:
-                return v
-            return self._expr_from_kv(k, v)
-        if op == 0x20:
-            self._enter_depth()
-            nid = self._dec_expr_obj()
-            self._leave_depth()
-            return nid
-        return self._dec_exprish_op(op)
-
-    def _dec_exprish_op(self, op):
-        self._enter_depth()
-        dag = self.dag
-        if 0x21 <= op <= 0x5F:  # N-ary app (0x21..0x3F) & fused const+app (0x40..0x5F)
-            if op <= 0x3F:
-                fn_id = self._dec_exprish()
-            else:
-                cnidx = self._dec_dag_name_exprish()
-                lidxs, has_lp = self._dec_level_list_obj()
-                fn_id = -1 if lidxs is None else self._emit_const(cnidx, lidxs, has_lp)
-            n = op & 0x1F
-            i = 0
-            while i < n:
-                arg_id = self._dec_exprish()
-                if fn_id < 0 or arg_id < 0:
-                    fn_id = -1
-                else:
-                    nid = self._alloc_nid()
-                    dag.set_app(nid, fn_id, arg_id, 0)
-                    fn_id = nid
-                i += 1
-            res = fn_id
-        elif (op & 0xF8) == 0x18:  # lam (0x18..0x1b) / forallE (0x1c..0x1f)
-            bnidx = self._dec_binder_name_exprish()
-            tid = self._dec_exprish()
-            bid = self._dec_exprish()
-            if tid < 0 or bid < 0:
-                res = -1
-            else:
-                tag = DAG_LAM if op < 0x1C else DAG_FORALL
-                style = BINDER_STYLES[op & 3]
-                res = self._alloc_nid()
-                dag.set_binder(res, tag, style, bnidx, tid, bid, 0)
-        elif op == 0x07:  # bvar
-            bidx = self._check_bvar(self._dec_nat_int_obj())
-            res = self._alloc_nid()
-            dag.set_bvar(res, bidx, 0)
-        elif op == 0x0A:  # sort
-            lidx = self._dec_level_exprish()
-            if lidx < 0:
-                res = -1
-            else:
-                res = self._alloc_nid()
-                dag.set_sort(res, lidx, dag.levels[lidx].has_param, 0)
-        elif op == 0x0E or op == 0x0F:  # letE
-            bnidx = self._dec_binder_name_exprish()
-            tid = self._dec_exprish()
-            vid = self._dec_exprish()
-            bid = self._dec_exprish()
-            if tid < 0 or vid < 0 or bid < 0:
-                res = -1
-            else:
-                res = self._alloc_nid()
-                dag.set_let(res, bnidx, tid, vid, bid, 0)
-        elif op == 0x0C:  # mdata (strip metadata, decode inner Expr)
-            self._skip_obj()
-            res = self._dec_exprish()
-        elif op == 0x0D:  # proj
-            snidx = self._dec_dag_name_exprish()
-            fidx = self._check_proj_idx(self._dec_nat_int_obj())
-            sid = self._dec_exprish()
-            if sid < 0:
-                res = -1
-            else:
-                res = self._alloc_nid()
-                dag.set_proj(res, snidx, fidx, sid, 0)
-        elif op == 0x0B:  # lit
-            lit = self._dec_lit_obj()
-            res = self._alloc_nid()
-            dag.set_lit(res, lit, 0)
-        elif op == 0x08 or op == 0x09:  # fvar / mvar
-            if not self.in_nonkernel:
-                raise LtarError(
-                    "Expr.fvar/mvar (0x%x) not allowed in kernel ConstantInfo" % op
-                )
-            self._skip_exprish_inner()
-            res = -1
-        else:
-            raise LtarError("unexpected Expr exprish opcode 0x%x" % op)
-        self._leave_depth()
-        return res
-
-    def _dec_expr_obj(self):
-        op = self.zr.read_u8()
-        if op == 0x80:
-            self._enter_depth()
-            nid = self._dec_exprish()
-            self._leave_depth()
-            return nid
-        if op == 0xFF:
-            self._enter_depth()
-            nid = self._dec_expr_obj()
-            self._leave_depth()
-            self._push_bref(_BK_EXPR, nid)
-            return nid
-        if self._is_backref_op(op):
-            k, v = self._read_bref_kv(op)
-            if k == _BK_EXPR:
-                return v
-            return self._expr_from_kv(k, v)
-        return self._expr_from_ctor_obj(self._read_ctor_obj(op))
-
     # ---- ConstantVal, RecursorRule, ConstantInfo, ModuleData --------------
 
     def _dec_constant_val(self):
-        zr = self.zr
-        op = zr.read_u8()
-        shared = False
-        if op == 0xFF:
-            shared = True
-            op = zr.read_u8()
+        op, shared = self._read_shared_op()
         if self._is_backref_op(op):
             k, v = self._read_bref_kv(op)
             if shared:
@@ -1690,7 +233,7 @@ class _LgzDecoder(object):
         levels = _freeze_level_names(self._dec_name_list_obj())
         type_id = self._require_valid_nid(self._dec_expr_obj(), "ConstantVal.type")
         if sc_words > 0:
-            zr.skip(sc_words << 3)
+            self.zr.skip(sc_words << 3)
         if shared:
             self.brefs.push(
                 _BK_CVAL,
@@ -1712,22 +255,16 @@ class _LgzDecoder(object):
         return RecRule(ctor_name, nfields, None, rhs_id)
 
     def _dec_rec_rule_obj(self):
-        op = self.zr.read_u8()
-        if op == 0xFF or self._is_backref_op(op):
-            k, v = self._dec_bref_or_shared_kv(op)
-            if k != _BK_OBJ:
-                raise LtarError("unexpected RecursorRule backref kind %d" % k)
-            return self._rec_rule_from_ctor(self.shared_objs[v])
-        return self._rec_rule_from_ctor(self._read_ctor_obj(op))
+        return self._rec_rule_from_ctor(self._dec_ctor_obj("RecursorRule"))
 
     def _dec_rec_rules_list_obj(self):
         zr = self.zr
         rules = []
         while True:
             op = zr.read_u8()
-            if op == 0xD0:
+            if op == _OP_SCALAR_ZERO:
                 return rules
-            if op == 0xFF or self._is_backref_op(op):
+            if op == _OP_SHARE or self._is_backref_op(op):
                 k, v = self._dec_bref_or_shared_kv(op)
                 fks, fvs = self._unpack_list_kv(k, v, "RecursorRule")
                 for i in range(len(fks)):
@@ -1746,12 +283,7 @@ class _LgzDecoder(object):
                 zr.skip(sc_words << 3)
 
     def _dec_constant_info(self):
-        zr = self.zr
-        op = zr.read_u8()
-        shared_ci = False
-        if op == 0xFF:
-            shared_ci = True
-            op = zr.read_u8()
+        op, shared_ci = self._read_shared_op()
         if self._is_backref_op(op):
             k, v = self._read_bref_kv(op)
             if shared_ci:
@@ -1768,11 +300,7 @@ class _LgzDecoder(object):
         if ci_tag < 0 or ci_tag >= len(CI_EXPECTED_NOBJS):
             raise LtarError("unexpected ConstantInfo tag %d" % ci_tag)
 
-        vop = zr.read_u8()
-        shared_val = False
-        if vop == 0xFF:
-            shared_val = True
-            vop = zr.read_u8()
+        vop, shared_val = self._read_shared_op()
         if self._is_backref_op(vop):
             raise LtarError("unexpected backref for *Val inside ConstantInfo")
         vtag, vnobjs, vsc = self._parse_ctor_header(vop)
@@ -1949,12 +477,7 @@ class _LgzDecoder(object):
         Returns ``(count, shared)``, with ``count == -1`` if a backref was
         consumed.
         """
-        zr = self.zr
-        shared = False
-        op = zr.read_u8()
-        if op == 0xFF:
-            shared = True
-            op = zr.read_u8()
+        op, shared = self._read_shared_op()
         if self._is_backref_op(op):
             k, v = self._read_bref_kv(op)
             if shared:
@@ -1968,19 +491,14 @@ class _LgzDecoder(object):
                     "unexpected non-empty backref for ModuleData.%s" % label
                 )
             return -1, False
-        if op != 0x00:
+        if op != _OP_ARRAY:
             raise LtarError("expected Array for ModuleData.%s" % label)
-        return self._read_nonneg_i64(zr.read_u8(), label), shared
+        return self._read_nonneg_i64(self.zr.read_u8(), label), shared
 
     def decode_module_data(self, part_idx, skip_tail=True):
         """Decode one top-level `ModuleData` object from the `LGZ` stream."""
         self.cur_part = part_idx
-        zr = self.zr
-        shared_md = False
-        op = zr.read_u8()
-        if op == 0xFF:
-            shared_md = True
-            op = zr.read_u8()
+        op, shared_md = self._read_shared_op()
         if self._is_backref_op(op):
             k, v = self._read_bref_kv(op)
             if shared_md:
@@ -2026,7 +544,7 @@ class _LgzDecoder(object):
                 self._skip_obj()
                 f += 1
             if sc_words > 0:
-                zr.skip(sc_words << 3)
+                self.zr.skip(sc_words << 3)
             if shared_md:
                 self.brefs.push(_BK_NONE, 0)
 

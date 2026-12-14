@@ -924,6 +924,106 @@ class TestLtarDecoder(object):
         assert _lean_abi.binder_style_from_lean(99) == _lean_abi.BINDER_STYLES[0]
         assert _lean_abi.SAFETY_FROM_LEAN == [SAFETY_UNSAFE, SAFETY_SAFE, SAFETY_PARTIAL]
 
+    def test_name_pool_single_intern_and_big_names_cache(self):
+        """`_NamePool` interns each Name chain component exactly once and
+        caches `to_dag[tid]` for both FlatNames entries and `big_names`."""
+        from rpython.rlib.rbigint import rbigint
+        from rpylean._parser._lgz_wire import _NamePool
+
+        dag = FlatDAG.new_interning(64)
+        pool = _NamePool(dag, initial_cap=64)
+        try:
+            intern_calls = [0]
+            orig_intern = dag._intern_name
+
+            def counting_intern(nm):
+                intern_calls[0] += 1
+                return orig_intern(nm)
+
+            dag._intern_name = counting_intern
+
+            # Anonymous fast paths
+            assert pool.to_dag_idx(0) == 0
+            assert pool.materialize_obj(0) is Name.ANONYMOUS
+            assert intern_calls[0] == 0
+
+            # Multi-component chain via to_dag_idx: each component interned once
+            tid_a = pool.add_str(0, "A")
+            tid_ab = pool.add_str(tid_a, "B")
+            tid_abc = pool.add_str(tid_ab, "C")
+            idx_abc = pool.to_dag_idx(tid_abc)
+            assert intern_calls[0] == 3
+            assert int(pool.to_dag[tid_a]) == pool.to_dag_idx(tid_a) + 1
+            assert int(pool.to_dag[tid_ab]) == pool.to_dag_idx(tid_ab) + 1
+            assert int(pool.to_dag[tid_abc]) == idx_abc + 1
+
+            # Subsequent materialize_obj / to_dag_idx hit cache with 0 intern calls
+            nm_abc = pool.materialize_obj(tid_abc)
+            assert nm_abc is dag.names[idx_abc]
+            assert nm_abc is Name.from_str("A.B.C")
+            assert pool.to_dag_idx(tid_abc) == idx_abc
+            assert intern_calls[0] == 3
+
+            # materialize_obj called first on a fresh chain interns once & caches
+            tid_x = pool.add_str(0, "X")
+            tid_xy = pool.add_str(tid_x, "Y")
+            nm_xy = pool.materialize_obj(tid_xy)
+            assert intern_calls[0] == 5
+            idx_xy = pool.to_dag_idx(tid_xy)
+            assert intern_calls[0] == 5
+            assert nm_xy is dag.names[idx_xy]
+            assert nm_xy is Name.from_str("X.Y")
+            assert int(pool.to_dag[tid_xy]) == idx_xy + 1
+
+            # big_names (>64-bit Nat): to_dag_idx interns once & caches to_dag[tid]
+            big1 = rbigint.fromstr("340282366920938463463374607431768211456")
+            tid_big1 = pool.add_num_big(tid_a, big1)
+            assert tid_big1 in pool.big_names
+            assert int(pool.to_dag[tid_big1]) == 0
+            idx_big1 = pool.to_dag_idx(tid_big1)
+            assert intern_calls[0] == 6
+            assert int(pool.to_dag[tid_big1]) == idx_big1 + 1
+            nm_big1 = pool.materialize_obj(tid_big1)
+            assert intern_calls[0] == 6
+            assert nm_big1 is dag.names[idx_big1]
+            assert nm_big1 is pool.big_names[tid_big1]
+
+            # big_names ancestor walk + materialize_obj-first caching
+            big2 = rbigint.fromstr("680564733841876926926749214863536422912")
+            tid_big2 = pool.add_num_big(tid_a, big2)
+            tid_big2_child = pool.add_str(tid_big2, "sub")
+            nm_child = pool.materialize_obj(tid_big2_child)
+            assert intern_calls[0] == 7
+            idx_child = pool.to_dag_idx(tid_big2_child)
+            assert intern_calls[0] == 7
+            assert nm_child is dag.names[idx_child]
+            assert nm_child is pool.big_names[tid_big2].child("sub")
+            assert int(pool.to_dag[tid_big2_child]) == idx_child + 1
+
+            nm_big2 = pool.materialize_obj(tid_big2)
+            assert intern_calls[0] == 8
+            idx_big2 = pool.to_dag_idx(tid_big2)
+            assert intern_calls[0] == 8
+            assert nm_big2 is dag.names[idx_big2]
+            assert nm_big2 is pool.big_names[tid_big2]
+            assert int(pool.to_dag[tid_big2]) == idx_big2 + 1
+
+            # Hoisted _grow_to_dag across a chain extending past initial_cap=64
+            cur = 0
+            for i in range(70):
+                cur = pool.add_str(cur, "n%d" % i)
+            idx_deep = pool.to_dag_idx(cur)
+            assert pool.to_dag_cap > cur
+            assert int(pool.to_dag[cur]) == idx_deep + 1
+            assert pool.materialize_obj(cur) is dag.names[idx_deep]
+
+            # Uninitialized tid guard
+            with pytest.raises(LtarError):
+                pool.to_dag_idx(9999)
+        finally:
+            pool.free()
+            dag.free()
+
 
 # ---- Tests for _topo ------------------------------------------------------
 
