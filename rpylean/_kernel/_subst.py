@@ -513,12 +513,7 @@ def _install_inst_family(arena_cls):
         @always_inline
         def _non_app_body(self, h, ri, kind, a, b, sub, buf, n, tag, depth, gen, all_closed):
             if kind == KIND_LAMBDA or kind == KIND_FORALL:
-                if is_leaf(a):
-                    na = _leaf_subst(self, a, sub, buf, n, depth, all_closed)
-                elif _is_closed_hdr(_s32(self.recs[rec_index(a) << 2]), depth):
-                    na = a
-                else:
-                    na = _rec(self, a, sub, buf, n, tag, depth, gen, all_closed)
+                na = _subst_child(self, a, sub, buf, n, tag, depth, gen, all_closed)
                 d1 = 1 if is_d0 else depth + 1
                 if is_single and is_d0:
                     if self.loose_bvar_range(b) <= 1:

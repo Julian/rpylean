@@ -322,6 +322,91 @@ def _install_infer_lambda_expected(checker_cls):
             exp_body = arena.import_const_dag(const_e, decl, dag, t_id)
             return 0 if (r == exp_body or self.def_eq(exp_body, r)) else r
 
+        @dont_inline
+        def _check_multi(self, h, exp_pat, const_e, decl, dag, dom_id,
+                         exp_n, k, smark, records, fvars):
+            arena = self.arena
+            params = decl.levels if is_dag else None
+            clevels = const_e.levels if is_dag else None
+            nodes = dag.nodes if is_dag else None
+            vcur = h
+            tcur = 0 if is_dag else exp_pat
+            tcur_id = dom_id if is_dag else 0
+            m = 0
+            while m < k:
+                domain = _inst_fvars_rev(arena, arena.field_a(vcur), fvars, m)
+                if m > 0:
+                    if is_dag:
+                        if not arena.dag_inst_eq_buf(
+                                dag, _s32(nodes[tcur_id * 3 + 1]), params, clevels,
+                                smark + k - m, m + exp_n, domain):
+                            break
+                    else:
+                        if not arena.inst_eq_buf(
+                                arena.field_a(tcur), smark + k - m, m + exp_n, domain):
+                            break
+                self._ensure_sort(domain, True)
+                if is_dag:
+                    nodes = dag.nodes
+                fvar = self._open_fvar(vcur, domain)
+                records.append(vcur)
+                fvars.append(fvar)
+                m += 1
+                arena._spine_buf[smark + k - m] = _u32(fvar)
+                vcur = arena.field_b(vcur)
+                if is_dag:
+                    tcur_id = _s32(nodes[tcur_id * 3 + 2])
+                else:
+                    tcur = arena.field_b(tcur)
+            vcur = _inst_fvars_rev(arena, vcur, fvars, m)
+            cur_start = smark + k - m
+            cur_n = m + exp_n
+            if is_dag:
+                tcur_hdr = _s32(nodes[tcur_id * 3])
+                tcur_closed = (tcur_hdr >> DAG_LBR_SHIFT) == 0
+                tcur_is_bvar = (tcur_hdr & DAG_TAG_MASK) == DAG_BVAR
+            else:
+                tcur_hdr = 0
+                tcur_closed = arena.loose_bvar_range(tcur) == 0
+                tcur_is_bvar = is_leaf(tcur)
+            if tcur_closed:
+                if is_dag:
+                    return _check_closed_dag(
+                        self, vcur, const_e, decl, dag, tcur_id, tcur_hdr,
+                    )
+                r = self._cheap_beta(self.infer_expected(vcur, tcur))
+                return 0 if (r == tcur or self.def_eq(tcur, r)) else r
+            if tcur_is_bvar:
+                if is_dag:
+                    bid = _s32(nodes[tcur_id * 3 + 1])
+                else:
+                    bid = (_s32(arena.leaf_meta[leaf_index(tcur)]) >> 1) - 1
+                exp_body = (
+                    arena.spine_arg(cur_start + bid)
+                    if bid < cur_n
+                    else arena.bvar(bid - cur_n)
+                )
+                r = self._cheap_beta(self.infer_expected(vcur, exp_body))
+                return 0 if (r == exp_body or self.def_eq(exp_body, r)) else r
+            if is_dag:
+                r = self._cheap_beta(self.infer(vcur, True))
+                if arena.dag_inst_eq_buf(
+                        dag, tcur_id, params, clevels, cur_start, cur_n, r):
+                    return 0
+                exp_body = arena.import_const_dag_subst_buf(
+                    const_e, decl, dag, tcur_id, cur_start, cur_n,
+                )
+                return 0 if (r == exp_body or self.def_eq(exp_body, r)) else r
+            r = self._infer_pat_dispatch(vcur, tcur, cur_start, cur_n, False)
+            if r == 0:
+                return 0
+            r = self._cheap_beta(r)
+            if arena.inst_eq_buf(tcur, cur_start, cur_n, r):
+                return 0
+            exp_body = arena.instantiate_multi_buf(tcur, cur_start, cur_n, 0)
+            return 0 if self.def_eq(exp_body, r) else r
+        _check_multi.__name__ = "_check_multi_dag" if is_dag else "_check_multi_pat"
+
         def _body(self, h, exp_pat, const_e, decl, dag, dom_id,
                   exp_start, exp_n):
             arena = self.arena
@@ -477,132 +562,16 @@ def _install_infer_lambda_expected(checker_cls):
                 smark = _push_spine_shifted(arena, exp_start, exp_n, k)
                 records = []
                 fvars = []
-                m = 0
-                r = 0
                 try:
-                    vcur = h
-                    tcur = 0 if is_dag else exp_pat
-                    tcur_id = dom_id if is_dag else 0
-                    while m < k:
-                        domain = arena.field_a(vcur)
-                        if m > 0 and arena.loose_bvar_range(domain) > 0:
-                            if is_leaf(domain):
-                                bid = (_s32(arena.leaf_meta[leaf_index(domain)]) >> 1) - 1
-                                domain = fvars[m - 1 - bid] if bid < m else arena.bvar(bid - m)
-                            else:
-                                domain = arena.instantiate_multi_rev(domain, fvars, m, 0)
-                        if m > 0:
-                            if is_dag:
-                                if not arena.dag_inst_eq_buf(
-                                        dag, _s32(nodes[tcur_id * 3 + 1]), params, clevels,
-                                        smark + k - m, m + exp_n, domain):
-                                    break
-                            else:
-                                if not arena.inst_eq_buf(
-                                        arena.field_a(tcur), smark + k - m, m + exp_n, domain):
-                                    break
-                        self._ensure_sort(domain, True)
-                        if is_dag:
-                            nodes = dag.nodes
-                        fvar = self._open_fvar(vcur, domain)
-                        records.append(vcur)
-                        fvars.append(fvar)
-                        m += 1
-                        arena._spine_buf[smark + k - m] = _u32(fvar)
-                        vcur = arena.field_b(vcur)
-                        if is_dag:
-                            tcur_id = _s32(nodes[tcur_id * 3 + 2])
-                        else:
-                            tcur = arena.field_b(tcur)
-                    if arena.loose_bvar_range(vcur) > 0:
-                        if is_leaf(vcur):
-                            bid = (_s32(arena.leaf_meta[leaf_index(vcur)]) >> 1) - 1
-                            vcur = fvars[m - 1 - bid] if bid < m else arena.bvar(bid - m)
-                        elif m == 1:
-                            vcur = arena.instantiate(vcur, fvars[0], 0)
-                        else:
-                            vcur = arena.instantiate_multi_rev(vcur, fvars, m, 0)
-                    cur_start = smark + k - m
-                    cur_n = m + exp_n
-                    if is_dag:
-                        tcur_hdr = _s32(nodes[tcur_id * 3])
-                        tcur_closed = (tcur_hdr >> DAG_LBR_SHIFT) == 0
-                        tcur_is_bvar = (tcur_hdr & DAG_TAG_MASK) == DAG_BVAR
-                    else:
-                        tcur_hdr = 0
-                        tcur_closed = arena.loose_bvar_range(tcur) == 0
-                        tcur_is_bvar = is_leaf(tcur)
-                    if tcur_closed:
-                        if is_dag:
-                            exp_h = 0
-                            if ((tcur_hdr & DAG_LP_BIT) == 0
-                                    and (tcur_hdr & DAG_SHARED_BIT) != 0
-                                    and arena._dag_p):
-                                exp_h = arena._dag_p_get(tcur_id, arena._arena_gen)
-                            if exp_h != 0:
-                                r = self._cheap_beta(self.infer_expected(vcur, exp_h))
-                                if r == exp_h or self.def_eq(exp_h, r):
-                                    r = 0
-                            else:
-                                r = self._cheap_beta(self.infer(vcur, True))
-                                if arena.dag_inst_eq_buf(dag, tcur_id, params, clevels, 0, 0, r):
-                                    r = 0
-                                else:
-                                    exp_body = arena.import_const_dag(const_e, decl, dag, tcur_id)
-                                    if r == exp_body or self.def_eq(exp_body, r):
-                                        r = 0
-                        else:
-                            r = self._cheap_beta(self.infer_expected(vcur, tcur))
-                            if r == tcur or self.def_eq(tcur, r):
-                                r = 0
-                    elif tcur_is_bvar:
-                        if is_dag:
-                            bid = _s32(nodes[tcur_id * 3 + 1])
-                        else:
-                            bid = (_s32(arena.leaf_meta[leaf_index(tcur)]) >> 1) - 1
-                        exp_body = (
-                            arena.spine_arg(cur_start + bid)
-                            if bid < cur_n
-                            else arena.bvar(bid - cur_n)
-                        )
-                        r = self._cheap_beta(self.infer_expected(vcur, exp_body))
-                        if r == exp_body or self.def_eq(exp_body, r):
-                            r = 0
-                    elif is_dag:
-                        r = self._cheap_beta(self.infer(vcur, True))
-                        if arena.dag_inst_eq_buf(
-                                dag, tcur_id, params, clevels, cur_start, cur_n, r):
-                            r = 0
-                        else:
-                            exp_body = arena.import_const_dag_subst_buf(
-                                const_e, decl, dag, tcur_id, cur_start, cur_n,
-                            )
-                            if r == exp_body or self.def_eq(exp_body, r):
-                                r = 0
-                    else:
-                        if not is_leaf(vcur):
-                            vk = _s32(arena.recs[rec_index(vcur) << 2]) & _KIND_MASK
-                            if vk <= KIND_APPS:
-                                r = self._infer_app_expected_pat(vcur, tcur, cur_start, cur_n)
-                            elif vk == KIND_LET:
-                                r = self._infer_let_expected_pat(vcur, tcur, cur_start, cur_n)
-                            else:
-                                r = self.infer(vcur, True)
-                        else:
-                            r = self.infer(vcur, True)
-                        if r != 0:
-                            r = self._cheap_beta(r)
-                            if arena.inst_eq_buf(tcur, cur_start, cur_n, r):
-                                r = 0
-                            else:
-                                exp_body = arena.instantiate_multi_buf(tcur, cur_start, cur_n, 0)
-                                if self.def_eq(exp_body, r):
-                                    r = 0
+                    r = _check_multi(
+                        self, h, exp_pat, const_e, decl, dag, dom_id,
+                        exp_n, k, smark, records, fvars,
+                    )
                 finally:
                     self._close_fvars(fvars)
                     arena.unapp_pop(smark)
                 if r != 0:
-                    r = _wrap_forall_telescope(arena, r, records, fvars, m)
+                    r = _wrap_forall_telescope(arena, r, records, fvars, len(fvars))
             child_np = self._saw_nonperm
             self._saw_nonperm = prev_np or child_np
             if r != 0:

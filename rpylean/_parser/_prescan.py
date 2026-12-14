@@ -121,6 +121,138 @@ def _prescan_inductive(counts, ind):
         _prescan_recursor_record(counts, rec_val.as_obj())
 
 
+def _read_key_match(cursor):
+    """Read an object key + ``:``. Returns ``(ks, ke, decoded)`` where
+    ``ks >= 0`` means unescaped span in ``cursor.line``, else ``decoded``."""
+    ks, ke = cursor.read_key_span()
+    if ks >= 0:
+        return ks, ke, ""
+    key = cursor.read_string()
+    cursor.expect(':')
+    return -1, -1, key
+
+
+def _key_is(cursor, ks, ke, decoded, literal):
+    if ks >= 0:
+        return cursor.span_eq(ks, ke, literal)
+    return decoded == literal
+
+
+def _prescan_type_array_stream(cursor, counts):
+    cursor.expect('[')
+    if cursor.maybe(']'):
+        return
+    while True:
+        cursor.expect('{')
+        if cursor.maybe('}'):
+            raise MalformedLine("empty inductive entry")
+        type_eidx = 0
+        seen_type = False
+        while True:
+            ks, ke, decoded = _read_key_match(cursor)
+            if _key_is(cursor, ks, ke, decoded, "type"):
+                if seen_type:
+                    raise MalformedLine("duplicate key type")
+                seen_type = True
+                type_eidx = cursor.read_int()
+            else:
+                cursor.skip_value(4)
+            if cursor.maybe('}'):
+                break
+            cursor.expect(',')
+        counts.bump(type_eidx)
+        if cursor.maybe(']'):
+            return
+        cursor.expect(',')
+
+
+def _prescan_rec_stream(cursor, counts):
+    cursor.expect('{')
+    if cursor.maybe('}'):
+        raise MalformedLine("empty rec")
+    type_eidx = 0
+    seen_type = False
+    seen_rules = False
+    while True:
+        ks, ke, decoded = _read_key_match(cursor)
+        if _key_is(cursor, ks, ke, decoded, "type"):
+            if seen_type:
+                raise MalformedLine("duplicate key type")
+            seen_type = True
+            type_eidx = cursor.read_int()
+        elif _key_is(cursor, ks, ke, decoded, "rules"):
+            if seen_rules:
+                raise MalformedLine("duplicate key rules")
+            seen_rules = True
+            cursor.expect('[')
+            if not cursor.maybe(']'):
+                while True:
+                    cursor.expect('{')
+                    if cursor.maybe('}'):
+                        raise MalformedLine("empty rec rule")
+                    rhs_eidx = 0
+                    seen_rhs = False
+                    while True:
+                        rks, rke, rdec = _read_key_match(cursor)
+                        if _key_is(cursor, rks, rke, rdec, "rhs"):
+                            if seen_rhs:
+                                raise MalformedLine("duplicate key rhs")
+                            seen_rhs = True
+                            rhs_eidx = cursor.read_int()
+                        else:
+                            cursor.skip_value(6)
+                        if cursor.maybe('}'):
+                            break
+                        cursor.expect(',')
+                    counts.bump(rhs_eidx)
+                    if cursor.maybe(']'):
+                        break
+                    cursor.expect(',')
+        else:
+            cursor.skip_value(4)
+        if cursor.maybe('}'):
+            break
+        cursor.expect(',')
+    counts.bump(type_eidx)
+
+
+def _prescan_inductive_stream(cursor, counts):
+    """Zero-allocation refcount prescan for ``{"inductive":{...}}`` lines."""
+    if cursor.maybe('}'):
+        raise MalformedLine("empty inductive")
+    seen = 0
+    while True:
+        ks, ke, decoded = _read_key_match(cursor)
+        if _key_is(cursor, ks, ke, decoded, "types"):
+            if seen & 1:
+                raise MalformedLine("duplicate key types")
+            seen |= 1
+            _prescan_type_array_stream(cursor, counts)
+        elif _key_is(cursor, ks, ke, decoded, "ctors"):
+            if seen & 2:
+                raise MalformedLine("duplicate key ctors")
+            seen |= 2
+            _prescan_type_array_stream(cursor, counts)
+        elif _key_is(cursor, ks, ke, decoded, "recs"):
+            if seen & 4:
+                raise MalformedLine("duplicate key recs")
+            seen |= 4
+            cursor.expect('[')
+            if not cursor.maybe(']'):
+                while True:
+                    _prescan_rec_stream(cursor, counts)
+                    if cursor.maybe(']'):
+                        break
+                    cursor.expect(',')
+        else:
+            cursor.skip_value(2)
+        if cursor.maybe('}'):
+            break
+        cursor.expect(',')
+    cursor.expect('}')
+    cursor.expect_eof()
+
+
 def _prescan_line_general(cursor, counts):
     try:
         _prescan_line_general_inner(cursor, counts)
@@ -129,6 +261,9 @@ def _prescan_line_general(cursor, counts):
 
 
 def _prescan_line_general_inner(cursor, counts):
+    if cursor.match_lit('{"inductive":{'):
+        _prescan_inductive_stream(cursor, counts)
+        return
     obj = cursor.read_object()
     cursor.expect_eof()
     fields = obj.fields

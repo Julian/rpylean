@@ -151,6 +151,84 @@ class TestRJsonCursor(object):
             c.expect("{")
         assert len(str(exc.value)) < 120
 
+    def test_streaming_read_int_key_span_and_skip_value(self):
+        # read_int: fast uint path, 0, -0, small-int boundary, safe-digits,
+        # slow positive/negative, maxint, minint
+        safe_max = 10 ** rjson._SAFE_DIGITS - 1
+        slow_pos = sys.maxint - 7
+        for raw, expected in (
+            ("0", 0),
+            ("-0", 0),
+            (" 63 ", 63),
+            ("64", 64),
+            (str(safe_max), safe_max),
+            (str(slow_pos), slow_pos),
+            ("-42", -42),
+            (str(sys.maxint), sys.maxint),
+            (str(-sys.maxint - 1), -sys.maxint - 1),
+        ):
+            c = Cursor(raw)
+            assert c.read_int() == expected
+            c.expect_eof()
+
+        for bad in (
+            "", "00", "01", "0.5", "0e1", "1.5", "1e2",
+            str(safe_max) + ".5", '"7"', str(sys.maxint + 1),
+        ):
+            c = Cursor(bad)
+            with pytest.raises(JSONError):
+                c.read_int()
+
+        # skip_ws must not skip non-whitespace control chars (< 0x20), and
+        # UTF-8 bytes >= 0x80 must pass through cleanly.
+        for ctrl in ("\x0b42", "\x0c42", "\x0042"):
+            c = Cursor(ctrl)
+            c.skip_ws()
+            assert c.pos == 0
+            with pytest.raises(JSONError):
+                c.read_int()
+        c = Cursor('"\xc3\xa9"')
+        assert c.read_string() == "\xc3\xa9"
+        c = Cursor('"\xc3\xa9"')
+        c.skip_value()
+        c.expect_eof()
+
+        # read_key_span + span_eq: plain keys vs escaped key fallback + control char
+        c = Cursor('{"type":42,"\\u0072hs":7}')
+        c.expect("{")
+        s, e = c.read_key_span()
+        assert s >= 0 and c.span_eq(s, e, "type") and not c.span_eq(s, e, "typ")
+        assert c.read_int() == 42
+        c.expect(",")
+        s, e = c.read_key_span()
+        assert s == -1 and e == -1
+        assert c.read_string() == "rhs"
+        c.expect(":")
+        assert c.read_int() == 7
+        c.expect("}")
+        c.expect_eof()
+
+        with pytest.raises(JSONError):
+            Cursor('"a\nb":1').read_key_span()
+
+        # skip_value: arbitrary nested valid JSON + malformed rejections + depth cap
+        sample = '{"a":[1,0,-3,1.5,1e2,true,false,null,"hi","a\\nb\\u0020",{"k":[]}]}'
+        c = Cursor(sample)
+        c.skip_value()
+        c.expect_eof()
+
+        for bad in (
+            '{"a":01}',
+            '["unterminated',
+            '["a\x01b"]',
+            '["\\x"]',
+            "[true,tru]",
+            "[" * (MAX_DEPTH + 1) + "]" * (MAX_DEPTH + 1),
+            '{"a":' * MAX_DEPTH + "{}" + "}" * MAX_DEPTH,
+        ):
+            with pytest.raises(JSONError):
+                Cursor(bad).skip_value()
+
 
 class TestRJsonDom(object):
     def test_null_and_bool_singletons_and_type_separation(self):

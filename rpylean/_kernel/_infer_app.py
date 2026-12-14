@@ -77,6 +77,22 @@ class _InferAppMixin(object):
             return arena.instantiate(fn_type, arena.spine_arg(mark), 0)
         return arena.instantiate_multi_buf(fn_type, mark, plen, 0)
 
+    @dont_inline
+    def _infer_app1_push(self, fn, j, arg, check, expected, exp_start, exp_n):
+        arena = self.arena
+        sm = arena._spine_top
+        arena.spine_push(arg)
+        try:
+            if not check:
+                return self._infer_app_only_leaf_buf(fn, j, sm, 1)
+            e = arena.leaves[j]
+            assert isinstance(e, Const)
+            return self._infer_app_const_ast_buf(
+                fn, e, sm, 1, expected, exp_start, exp_n,
+            )
+        finally:
+            arena.unapp_pop(sm)
+
     def _infer_app(self, h, check, expected=0, exp_start=0, exp_n=0):
         arena = self.arena
         if arena.kind(h) == KIND_APP:
@@ -87,26 +103,17 @@ class _InferAppMixin(object):
                 fn_type = _s32(arena.leaf_infer[j])
                 if fn_type == 0 or fn_type >= _LEAF_INFER_SEEN:
                     if not check:
-                        sm = arena._spine_top
-                        arena.spine_push(arg)
-                        try:
-                            return self._infer_app_only_leaf_buf(fn, j, sm, 1)
-                        finally:
-                            arena.unapp_pop(sm)
+                        return self._infer_app1_push(
+                            fn, j, arg, False, 0, 0, 0,
+                        )
                     if fn_type < _LEAF_INFER_PROMOTE and not self.def_eq_hooked:
-                        e = arena.leaves[j]
-                        if isinstance(e, Const):
+                        if isinstance(arena.leaves[j], Const):
                             arena.leaf_infer[j] = _u32(
                                 _LEAF_INFER_SEEN if fn_type == 0 else fn_type + 1,
                             )
-                            sm = arena._spine_top
-                            arena.spine_push(arg)
-                            try:
-                                return self._infer_app_const_ast_buf(
-                                    fn, e, sm, 1, expected, exp_start, exp_n,
-                                )
-                            finally:
-                                arena.unapp_pop(sm)
+                            return self._infer_app1_push(
+                                fn, j, arg, True, expected, exp_start, exp_n,
+                            )
                     fn_type = self._infer_leaf(fn, True)
                 elif check:
                     cg = _s32(arena.leaf_checked[j])

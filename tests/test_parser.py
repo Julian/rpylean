@@ -1127,3 +1127,44 @@ def test_deep_json_nesting_and_metadata_edge_cases():
             assert got_rc == exp_rc
     b = parse(escaped)
     assert len(b.exprs) == 2
+
+
+def test_prescan_inductive_stream_parity_and_edge_cases():
+    from rpylean.exceptions import MalformedLine
+
+    # Compact {"inductive":{...}} hits _prescan_inductive_stream; leading space
+    # hits the DOM _prescan_inductive path. Both must produce identical counts
+    # across escaped keys, skipped fields, and defaulted missing fields.
+    body_stream = (
+        '{"ie":0,"sort":0}\n'
+        '{"ie":1,"sort":0}\n'
+        '{"ie":2,"sort":0}\n'
+        '{"ie":3,"sort":0}\n'
+        '{"inductive":{"\\u0074ypes":[{"\\u0074ype":1,"extra":[1,true,null,"ok"]},'
+        '{"extra":0}],"ctors":[{"type":2}],"recs":[{"type":3,'
+        '"\\u0072ules":[{"\\u0072hs":1,"nfields":0},{"nfields":1}]}],"ignored":{"k":1}}}\n'
+    )
+    body_dom = body_stream.replace('{"inductive":', ' {"inductive":')
+    with parser.prescan_refcounts(StringIO(body_stream)) as rc_stream:
+        with parser.prescan_refcounts(StringIO(body_dom)) as rc_dom:
+            assert rc_stream == rc_dom
+            # eidx 0 bumped twice (missing type + missing rhs), 1 twice, 2 once, 3 once.
+            assert [rc_stream.get(i) for i in range(4)] == [2, 2, 1, 1]
+
+    deep = "[" * 130 + "]" * 130
+    for bad in (
+        '{"inductive":{}}',
+        '{"inductive":{"types":[{}]}}',
+        '{"inductive":{"ctors":[{}]}}',
+        '{"inductive":{"recs":[{}]}}',
+        '{"inductive":{"recs":[{"type":0,"rules":[{}]}]}}',
+        '{"inductive":{"types":[]},"extra":1}',
+        '{"inductive":{"types":[],"types":[]}}',
+        '{"inductive":{"types":[{"type":0,"type":1}]}}',
+        '{"inductive":{"recs":[{"type":0,"rules":[],"rules":[]}]}}',
+        '{"inductive":{"recs":[{"type":0,"rules":[{"rhs":0,"rhs":1}]}]}}',
+        '{"inductive":{"extra":%s}}' % deep,
+    ):
+        for prefix in ("", " "):
+            with pytest.raises(MalformedLine):
+                parser.prescan_refcounts(StringIO(prefix + bad + "\n"))
