@@ -1,0 +1,94 @@
+# This is an RPython (Python 2.7) codebase (developer scripts in `scripts/`
+# have their own `scripts/ruff.toml` targeting Python 3.14+). Ruff targets
+# Python 3.7+ at minimum, so pin `target-version` to the lowest version it
+# supports (which also keeps `ruff format` from emitting Python 3.10+
+# parenthesized `with` statements and disables Py3.8+ lint rules) and ignore
+# rules that suggest Python 3-only or non-RPython constructs.
+target-version = "py37"
+
+# Python 2 builtins that Ruff (targeting Python 3) otherwise flags as F821.
+builtins = [
+    "basestring",
+    "cmp",
+    "execfile",
+    "file",
+    "long",
+    "raw_input",
+    "reduce",
+    "reload",
+    "unichr",
+    "unicode",
+    "xrange",
+]
+
+[lint]
+ignore = [
+    # All pyupgrade rules target Python 3.7+ (e.g. UP031 `%` -> `.format()`,
+    # UP032 `.format()` -> f-strings, UP004 `class Foo(object):`, UP008
+    # `super(Cls, self)`, UP009 utf-8 coding cookies, UP010 `__future__`
+    # imports, UP012 `.encode("utf-8")`, UP024 `IOError`, UP025 `u"..."`).
+    "UP",
+
+    # f-strings do not exist in Python 2 / RPython.
+    "FLY002",
+
+    # Python 3-only exception chaining (`raise ... from ...`) is a SyntaxError in Py2.
+    "B904",
+
+    # RPython classes declare `_attrs_`, `_immutable_fields_`, etc. as lists,
+    # and Python 2 has no `typing.ClassVar` annotation syntax.
+    "RUF012",
+
+    # RPython does not support tuple arguments to `isinstance()` or
+    # `str.startswith()` / `str.endswith()`.
+    "SIM101",
+    "PIE810",
+
+    # `pathlib` is not in the Python 2.7 standard library (tests use `py.path`).
+    "PTH124",
+
+    # Python 2 has no `list.copy()` (and PERF402 false-positives on stack appends).
+    "PERF402",
+
+    # Generator expressions are not supported in RPython (and Py2 `map` is eager).
+    "C417",
+    "C419",
+    "RUF015",
+
+    # RPython's annotator rejects unifying primitive dict values (e.g. `int`)
+    # with `None` when rewriting `if k in d` to `d.get(k)` / `d.pop(k, None)`.
+    "RUF019",
+    "RUF051",
+
+    # In Python 2, `map(f, a, b)` is eager and pads with `None` unlike `zip`.
+    "RUF058",
+
+    # Python 2 / RPython incompatible refurb & pylint rules:
+    # - FURB105: `print()` without `print_function` prints `"()"` in Py2.
+    # - FURB122 / FURB129: RPython file/stream wrappers lack `writelines` / iteration.
+    # - FURB136 / PLR1730: explicit `if` clamps preserve `nonneg` narrowing in
+    #   RPython's annotator, whereas `min()`/`max()` widen to signed `int`.
+    # - FURB192: RPython only supports 2-arg `min(a, b)` / `max(a, b)`, not iterables.
+    "FURB105",
+    "FURB122",
+    "FURB129",
+    "FURB136",
+    "FURB192",
+    "PLR1730",
+]
+
+[lint.isort]
+from-first = true
+known-first-party = ["rpylean", "tests"]
+extra-standard-library = [
+    "ConfigParser",
+    "Queue",
+    "StringIO",
+    "__builtin__",
+    "cPickle",
+    "cStringIO",
+    "httplib",
+    "thread",
+    "urllib2",
+    "urlparse",
+]
