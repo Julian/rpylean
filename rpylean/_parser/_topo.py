@@ -237,6 +237,13 @@ def _push_local(nid, num_nodes, node_color, local_seen, work):
         work.append(nid)
 
 
+@always_inline
+def _leaf_dep_group(tag, arg, dag_name_to_group, lits, nat_group, string_group):
+    if tag == DAG_CONST:
+        return dag_name_to_group[arg]
+    return nat_group if isinstance(lits[arg], LitNat) else string_group
+
+
 def _walk_dag_local(
     start_nids, active_gid, dag, num_nodes, node_color,
     dag_name_to_group, nat_group, string_group,
@@ -279,11 +286,10 @@ def _walk_dag_local(
             _push_local(v, num_nodes, node_color, local_seen, work)
             _push_local(a, num_nodes, node_color, local_seen, work)
         elif tag == DAG_CONST or tag == DAG_LIT:
-            if tag == DAG_CONST:
-                dep_g = dag_name_to_group[_s32(nodes[base + 1])]
-            else:
-                lit = lits[_s32(nodes[base + 1])]
-                dep_g = nat_group if isinstance(lit, LitNat) else string_group
+            dep_g = _leaf_dep_group(
+                tag, _s32(nodes[base + 1]),
+                dag_name_to_group, lits, nat_group, string_group,
+            )
             if dep_g >= 0:
                 _check_or_push_group(
                     dep_g, active_gid, group_color, group_is_block,
@@ -373,9 +379,7 @@ def _partition_groups(decls):
 
     ind_key_to_group = name_dict()
     def_key_to_group = name_dict()
-    ind_kind_by_name = name_dict()
-    ind_safety_by_name = name_dict()
-    ind_group_by_name = name_dict()
+    ind_idx_by_name = name_dict()
     decl_to_group = [-1] * n_decls
     group_is_block = []
     group_rep_name = []
@@ -404,9 +408,7 @@ def _partition_groups(decls):
             g = _get_or_add_block(
                 first_nm, ind_key_to_group, group_is_block, group_rep_name,
             )
-            ind_kind_by_name[decl.name] = kind
-            ind_safety_by_name[decl.name] = decl.safety
-            ind_group_by_name[decl.name] = g
+            ind_idx_by_name[decl.name] = i
             decl_to_group[i] = g
         elif isinstance(kind, Definition):
             safety = decl.safety
@@ -435,24 +437,29 @@ def _partition_groups(decls):
         kind = decl.kind
         g = -1
         if isinstance(kind, Constructor):
-            ind_kind = ind_kind_by_name.get(kind.induct, None)
-            if (
-                ind_kind is not None
-                and decl.safety == ind_safety_by_name[kind.induct]
-                and _name_in_list(decl.name, ind_kind.ctor_names)
-            ):
-                g = ind_group_by_name[kind.induct]
+            ind_idx = ind_idx_by_name.get(kind.induct, -1)
+            if ind_idx >= 0:
+                ind_decl = decls[ind_idx]
+                ind_kind = ind_decl.kind
+                assert isinstance(ind_kind, Inductive)
+                if (
+                    decl.safety == ind_decl.safety
+                    and _name_in_list(decl.name, ind_kind.ctor_names)
+                ):
+                    g = decl_to_group[ind_idx]
         elif isinstance(kind, Recursor):
             if kind.all is not None and len(kind.all) > 0:
-                first_nm = kind.all[0]
-                first_ind = ind_kind_by_name.get(first_nm, None)
-                if (
-                    first_ind is not None
-                    and decl.safety == ind_safety_by_name[first_nm]
-                    and first_ind.all is not None
-                    and _names_list_eq(kind.all, first_ind.all)
-                ):
-                    g = ind_group_by_name[first_nm]
+                ind_idx = ind_idx_by_name.get(kind.all[0], -1)
+                if ind_idx >= 0:
+                    ind_decl = decls[ind_idx]
+                    ind_kind = ind_decl.kind
+                    assert isinstance(ind_kind, Inductive)
+                    if (
+                        decl.safety == ind_decl.safety
+                        and ind_kind.all is not None
+                        and _names_list_eq(kind.all, ind_kind.all)
+                    ):
+                        g = decl_to_group[ind_idx]
         if g < 0:
             g = len(group_is_block)
             group_is_block.append(False)
@@ -635,14 +642,10 @@ def order_declarations(decls, dag, num_nodes):
                             if a_live:
                                 stack.append(a << 2)
                     elif tag == DAG_CONST or tag == DAG_LIT:
-                        if tag == DAG_CONST:
-                            dep_g = dag_name_to_group[_s32(nodes[base + 1])]
-                        else:
-                            lit = lits[_s32(nodes[base + 1])]
-                            dep_g = (
-                                nat_group if isinstance(lit, LitNat)
-                                else string_group
-                            )
+                        dep_g = _leaf_dep_group(
+                            tag, _s32(nodes[base + 1]),
+                            dag_name_to_group, lits, nat_group, string_group,
+                        )
                         if dep_g < 0 or group_color[dep_g] == _BLACK:
                             _set_node_color(node_color, nid, _BLACK)
                         elif group_color[dep_g] == _GRAY:

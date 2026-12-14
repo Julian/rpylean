@@ -333,19 +333,20 @@ class Environment(object):
         if group == NO_GROUP:
             return
         key = decl.group_key()
-        if group < 0:
-            if key is None:
-                return
-            if self._groups is None:
-                self._groups = name_dict()
-            group = self._groups.get(key, -1)
-            if group < 0:
-                group = index
         if key is not None:
-            if self._groups is None:
-                self._groups = name_dict()
-            if key not in self._groups:
-                self._groups[key] = group
+            groups = self._groups
+            if groups is None:
+                groups = name_dict()
+                self._groups = groups
+            if group < 0:
+                group = groups.get(key, -1)
+                if group < 0:
+                    group = index
+                    groups[key] = group
+            elif key not in groups:
+                groups[key] = group
+        elif group < 0:
+            return
         decl.set_group(group)
 
     @staticmethod
@@ -435,12 +436,14 @@ class Environment(object):
             )
         return first
 
-    def recursors_for(self, ind_decl):
-        """Generate the kernel recursor `Declaration`s for ``ind_decl``."""
-        first = self._first_inductive(ind_decl)
+    def _build_recursors(self, first):
         with self.checker(first) as checker:
             specs = recursors_of(first, checker)
         return [spec.to_declaration(first) for spec in specs]
+
+    def recursors_for(self, ind_decl):
+        """Generate the kernel recursor `Declaration`s for ``ind_decl``."""
+        return self._build_recursors(self._first_inductive(ind_decl))
 
     def add_recursors(self, ind_decl):
         """Generate and register the kernel recursors for ``ind_decl``,
@@ -450,9 +453,7 @@ class Environment(object):
         that reference the generated recursors.
         """
         first = self._first_inductive(ind_decl)
-        with self.checker(first) as checker:
-            specs = recursors_of(first, checker)
-        recs = [spec.to_declaration(first) for spec in specs]
+        recs = self._build_recursors(first)
         ordered = first.index >= 0
         for rec in recs:
             self.register_declaration(rec, group=first.group, ordered=ordered)
