@@ -5,7 +5,12 @@ Type inference of Lean objects.
 import pytest
 
 from rpylean.environment import Environment
-from rpylean.exceptions import InvalidProjection, NotASort
+from rpylean.exceptions import (
+    InvalidProjection,
+    NotAFunction,
+    NotASort,
+    TypeMismatch,
+)
 from rpylean.objects import (
     LEVEL_ONE,
     LEVEL_ZERO,
@@ -526,3 +531,95 @@ class TestProj(object):
                 InvalidProjection.NON_PROP_FIELD, S, 0, NAT,
             ),
         ) == "invalid projection S.0: cannot project a non-propositional field from a propositional structure"
+
+
+class TestInferOpen(object):
+    def test_infer_mixin_exposes_open_methods(self):
+        from rpylean._kernel._checker import KernelChecker
+        from rpylean._kernel._infer import _InferMixin
+        from rpylean._kernel._infer_open import _InferOpenMixin
+
+        expected = (
+            "_push",
+            "_pop",
+            "_materialize",
+            "_infer_open",
+            "_infer_open_not_a_function",
+            "_infer_open_app",
+            "_infer_open_lambda",
+            "_infer_open_forall",
+            "_infer_open_let",
+        )
+        for name in expected:
+            assert name in _InferOpenMixin.__dict__, name
+            assert name in _InferMixin.__dict__, name
+            assert name in KernelChecker.__dict__, name
+        assert getattr(
+            _InferMixin.__dict__["_infer_open_not_a_function"],
+            "_dont_inline_",
+            False,
+        )
+        assert getattr(
+            KernelChecker.__dict__["_infer_open_not_a_function"],
+            "_dont_inline_",
+            False,
+        )
+
+    def test_open_lambda_forall_let_app_and_errors(self):
+        nat_decl = NAT.name.inductive(type=TYPE)
+        str_decl = STRING.name.inductive(type=TYPE)
+        f_decl = f.axiom(type=arrow(NAT, NAT))
+        env = Environment.having([nat_decl, str_decl, f_decl])
+
+        with env.checker() as m:
+            store = m.arena
+            X = x.binder(type=NAT)
+
+            # _infer_open_lambda
+            h_lam = store.import_expr(fun(X)(f_decl.const().app(b0)))
+            ty_lam = m._infer_open_lambda(h_lam, [], 0, True)
+            assert m.export_expr(ty_lam) == forall(X)(NAT)
+
+            # _infer_open_forall (valid + NotASort error)
+            h_pi = store.import_expr(forall(X)(NAT))
+            ty_pi = m._infer_open_forall(h_pi, [], 0, True)
+            assert m.export_expr(ty_pi) == TYPE
+
+            h_bad_pi = store.import_expr(forall(X)(b0))
+            with pytest.raises(NotASort):
+                m._infer_open_forall(h_bad_pi, [], 0, True)
+
+            # _infer_open_let (valid + TypeMismatch error)
+            h_let = store.import_expr(
+                x.let(type=NAT, value=LitNat.int(0), body=f_decl.const().app(b0)),
+            )
+            ty_let = m._infer_open_let(h_let, [], 0, True)
+            assert m.export_expr(ty_let) == NAT
+
+            h_bad_let = store.import_expr(
+                x.let(type=NAT, value=LitStr("bad"), body=b0),
+            )
+            with pytest.raises(TypeMismatch):
+                m._infer_open_let(h_bad_let, [], 0, True)
+
+            # _infer_open_app (valid, TypeMismatch, and NotAFunction + spine cleanup)
+            ctx = []
+            h_zero = store.import_expr(LitNat.int(0))
+            chain = m._push(ctx, 0, h_zero)
+            h_app = store.import_expr(f_decl.const().app(b0))
+            assert m.export_expr(m._infer_open_app(h_app, ctx, chain, True)) == NAT
+            m._pop(ctx, 1)
+
+            h_str = store.import_expr(LitStr("bad"))
+            chain = m._push(ctx, 0, h_str)
+            with pytest.raises(TypeMismatch):
+                m._infer_open_app(h_app, ctx, chain, True)
+            m._pop(ctx, 1)
+
+            fv_nat = store.import_expr(X.fvar())
+            chain = m._push(ctx, 0, fv_nat)
+            h_bad_app = store.import_expr(b0.app(LitNat.int(0)))
+            with pytest.raises(NotAFunction):
+                m._infer_open_app(h_bad_app, ctx, chain, True)
+            assert store._spine_top == 0
+            m._pop(ctx, 1)

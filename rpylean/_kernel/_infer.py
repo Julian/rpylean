@@ -1,8 +1,11 @@
 """
-Core closed/open/binder/projection type inference mixin for `KernelChecker`.
+Core closed-term, binder, and projection type inference mixin for
+`KernelChecker`. Heavy-term open-context inference is defined in
+`rpylean._kernel._infer_open` and mixed into `_InferMixin` via
+`import_from_mixin`.
 """
 
-from rpython.rlib.objectmodel import always_inline, dont_inline
+from rpython.rlib.objectmodel import always_inline, dont_inline, import_from_mixin
 
 from rpylean._env._analyses import init_proj_cache
 from rpylean._env._lookup import _decl_visible, find_decl, get_decl
@@ -30,12 +33,12 @@ from rpylean.objects import (
     Sort,
 )
 
+from rpylean._kernel._infer_open import _InferOpenMixin
 from rpylean._kernel._ll import (
     KIND_APPS,
     KIND_FORALL,
     KIND_LAMBDA,
     KIND_LET,
-    KIND_PAIR,
     KIND_PROJ,
     MEMO_SLOTS,
     M_CHECKED_GEN,
@@ -57,6 +60,8 @@ from rpylean._kernel._ll import (
 
 class _InferMixin(object):
     """Type inference and checking over handles and open contexts."""
+
+    import_from_mixin(_InferOpenMixin)
 
     # ---- inference -------------------------------------------------------
 
@@ -202,6 +207,14 @@ class _InferMixin(object):
                 return t
         return self._infer_miss(h, ri, mbase, check)
 
+    @always_inline
+    def _use_open_infer(self, h):
+        arena = self.arena
+        return (
+            arena.nrecs - self._decl_start_recs >= _OPEN_RECORDS
+            and arena.is_heavy(h)
+        )
+
     @dont_inline
     def _infer_miss(self, h, ri, mbase, check):
         arena = self.arena
@@ -212,24 +225,21 @@ class _InferMixin(object):
         if kind <= KIND_APPS:
             t = self._infer_app(h, check)
         elif kind == KIND_LAMBDA:
-            if (arena.nrecs - self._decl_start_recs >= _OPEN_RECORDS
-                    and arena.is_heavy(h)):
+            if self._use_open_infer(h):
                 if check:
                     self._saw_nonperm = True
                 t = self._infer_open_lambda(h, [], 0, check)
             else:
                 t = self._infer_lambda(h, check)
         elif kind == KIND_FORALL:
-            if (arena.nrecs - self._decl_start_recs >= _OPEN_RECORDS
-                    and arena.is_heavy(h)):
+            if self._use_open_infer(h):
                 if check:
                     self._saw_nonperm = True
                 t = self._infer_open_forall(h, [], 0, check)
             else:
                 t = self._infer_forall(h, check)
         elif kind == KIND_LET:
-            if (arena.nrecs - self._decl_start_recs >= _OPEN_RECORDS
-                    and arena.is_heavy(h)):
+            if self._use_open_infer(h):
                 if check:
                     self._saw_nonperm = True
                 t = self._infer_open_let(h, [], 0, check)
@@ -244,216 +254,6 @@ class _InferMixin(object):
             child_np = self._saw_nonperm
             self._saw_nonperm = prev_np or child_np
             self._mark_checked_rec(ri, mbase, child_np)
-        return t
-
-    # Under the binders of a heavy term nothing is substituted into it:
-    # its loose bound variables are read off a context instead,
-    # innermost first, of what each stands for (the free variable
-    # opening a binder, or a let's value). `chain` is the context as a
-    # record chain, for keying what has been inferred under it. A
-    # subterm is given its context's entries only where a type comes to
-    # depend on it, or once it is light: substituting into a light term
-    # is cheap, and what is inferred of the result is shared with its
-    # every other occurrence, at whatever depth.
-
-    def _push(self, ctx, chain, entry):
-        """Extend the context innermost; the extended context's chain."""
-        if ctx:
-            chain = self.arena.cons(KIND_PAIR, entry, chain)
-        else:
-            chain = entry
-        ctx.insert(0, entry)
-        return chain
-
-    def _pop(self, ctx, count):
-        while count > 0:
-            ctx.pop(0)
-            count -= 1
-
-    def _materialize(self, h, ctx, chain):
-        """``h`` with the context substituted for its loose variables."""
-        arena = self.arena
-        if arena.loose_bvar_range(h) == 0:
-            return h
-        if len(ctx) == 1:
-            return arena.instantiate(h, ctx[0], 0)
-        return arena.instantiate_multi_ctx(h, ctx, chain)
-
-    def _infer_open(self, h, ctx, chain, check):
-        """The type of ``h`` with the context standing for its loose
-        bound variables."""
-        arena = self.arena
-        if arena.loose_bvar_range(h) == 0:
-            return self.infer(h, check)
-        if is_leaf(h):
-            return self.infer(
-                ctx[(_s32(arena.leaf_meta[leaf_index(h)]) >> 1) - 1], check,
-            )
-        if not arena.is_heavy(h):
-            return self.infer(self._materialize(h, ctx, chain), check)
-        memo = self._open_memo
-        t = memo.get(h, (chain << 1) | 1, 0)
-        if t != 0:
-            return t
-        if not check:
-            t = memo.get(h, chain << 1, 0)
-            if t != 0:
-                return t
-        kind = arena.kind(h)
-        if kind <= KIND_APPS:
-            t = self._infer_open_app(h, ctx, chain, check)
-        elif kind == KIND_LAMBDA:
-            t = self._infer_open_lambda(h, ctx, chain, check)
-        elif kind == KIND_FORALL:
-            t = self._infer_open_forall(h, ctx, chain, check)
-        elif kind == KIND_LET:
-            t = self._infer_open_let(h, ctx, chain, check)
-        elif kind == KIND_PROJ:
-            t = self._infer_proj(h, ctx, chain, check)
-        else:
-            raise RuntimeError("infer: internal pair record")
-        if check:
-            memo.set(h, (chain << 1) | 1, t)
-        else:
-            memo.set(h, chain << 1, t)
-        return t
-
-    def _infer_open_app(self, h, ctx, chain, check):
-        arena = self.arena
-        tracer = self.tracer
-        mark = arena._spine_top
-        head = arena.unapp_push(h)
-        try:
-            n = arena._spine_top - mark
-            fn_type = self._infer_open(head, ctx, chain, check)
-            i = n - 1
-            while i >= 0:
-                arg = arena.spine_arg(mark + i)
-                if arena.kind(fn_type) != KIND_FORALL:
-                    fn_type_whnf = self.whnf(fn_type)
-                    if arena.kind(fn_type_whnf) != KIND_FORALL:
-                        cmark = arena._spine_top
-                        arena.ensure_spine_room(n)
-                        arena._spine_top = cmark + n
-                        try:
-                            j = 0
-                            while j < n:
-                                m = self._materialize(
-                                    arena.spine_arg(mark + j), ctx, chain,
-                                )
-                                arena._spine_buf[cmark + j] = _u32(m)
-                                j += 1
-                            mhead = self._materialize(head, ctx, chain)
-                            self._not_a_function_buf(
-                                mhead, cmark, n, i, fn_type_whnf,
-                            )
-                        finally:
-                            arena.unapp_pop(cmark)
-                    fn_type = fn_type_whnf
-                if check:
-                    arg_type = self._infer_open(arg, ctx, chain, True)
-                    domain = arena.field_a(fn_type)
-                    tracing = tracer.recording
-                    if tracing:
-                        tracer.begin_argcheck()
-                    ok = self.def_eq(domain, arg_type)
-                    if tracing:
-                        tracer.end_argcheck(self._head_label(head), n - 1 - i)
-                    if not ok:
-                        raise TypeMismatch(
-                            self.declarations,
-                            self.export_expr(self._materialize(arg, ctx, chain)),
-                            self.export_expr(domain),
-                            inferred_type=self.export_expr(arg_type),
-                        )
-                body = arena.field_b(fn_type)
-                if arena.loose_bvar_range(body) > 0:
-                    fn_type = arena.instantiate(
-                        body, self._materialize(arg, ctx, chain), 0,
-                    )
-                else:
-                    fn_type = body
-                i -= 1
-            return fn_type
-        finally:
-            arena.unapp_pop(mark)
-
-    def _infer_open_lambda(self, h, ctx, chain, check):
-        arena = self.arena
-        records = []
-        domains = []
-        fvars = []
-        e = h
-        while arena.kind(e) == KIND_LAMBDA:
-            domain = self._materialize(arena.field_a(e), ctx, chain)
-            if check:
-                self._ensure_sort(domain, True)
-            fvar = self._open_fvar(e, domain)
-            records.append(e)
-            domains.append(domain)
-            fvars.append(fvar)
-            chain = self._push(ctx, chain, fvar)
-            e = arena.field_b(e)
-        r = self._cheap_beta(self._infer_open(e, ctx, chain, check))
-        self._close_fvars(fvars)
-        n = len(fvars)
-        self._pop(ctx, n)
-        # Close the telescope back up as a Pi: the body type over all
-        # the variables, each domain over the variables before it.
-        r = arena.bind_fvars(r, fvars, 0, n)
-        i = n - 1
-        while i >= 0:
-            domain = arena.bind_fvars(domains[i], fvars, 0, i)
-            r = arena.cons(KIND_FORALL, domain, r, arena.info(records[i]))
-            i -= 1
-        return r
-
-    def _infer_open_forall(self, h, ctx, chain, check):
-        arena = self.arena
-        levels = []
-        fvars = []
-        e = h
-        while arena.kind(e) == KIND_FORALL:
-            domain = self._materialize(arena.field_a(e), ctx, chain)
-            levels.append(self._ensure_sort(domain, check))
-            fv = self._open_fvar(e, domain)
-            fvars.append(fv)
-            chain = self._push(ctx, chain, fv)
-            e = arena.field_b(e)
-        t = self._infer_open(e, ctx, chain, check)
-        self._close_fvars(fvars)
-        sort = arena.sort_leaf(self.whnf(t))
-        if sort is None:
-            raise NotASort(
-                self.declarations,
-                self.export_expr(self._materialize(e, ctx, chain)),
-                inferred_type=self.export_expr(t),
-            )
-        self._pop(ctx, len(levels))
-        level = sort.level
-        i = len(levels) - 1
-        while i >= 0:
-            level = levels[i].imax(level)
-            i -= 1
-        return arena.sort_for(level)
-
-    def _infer_open_let(self, h, ctx, chain, check):
-        arena = self.arena
-        pushed = 0
-        while arena.kind(h) == KIND_LET:
-            pair = arena.field_b(h)
-            value = self._materialize(arena.field_a(pair), ctx, chain)
-            if check:
-                type_h = self._materialize(arena.field_a(h), ctx, chain)
-                self._ensure_sort(type_h, True)
-                value_type = self.infer(value, True)
-                if not self.def_eq(value_type, type_h):
-                    self._raise_type_mismatch(value, type_h, value_type)
-            chain = self._push(ctx, chain, value)
-            pushed += 1
-            h = arena.field_b(pair)
-        t = self._infer_open(h, ctx, chain, check)
-        self._pop(ctx, pushed)
         return t
 
     @always_inline
@@ -495,23 +295,32 @@ class _InferMixin(object):
             decl = get_decl(self.declarations, const.name)
         self._check_const_leaf(j, const, decl)
 
+    @always_inline
+    def _resolve_const_decl(self, h, e):
+        decl = self._leaf_decl(h, e)
+        if decl is None:
+            decl = get_decl(self.declarations, e.name)
+        return decl
+
+    @always_inline
+    def _check_sort_leaf(self, j, e):
+        if e.level.has_param:
+            self.check_level(e.level)
+            self.arena.leaf_checked[j] = _u32(self.check_gen)
+            self._saw_nonperm = True
+        else:
+            self.arena.leaf_checked[j] = _u32(_CHECKED_PERM)
+
     @dont_inline
     def _check_leaf(self, h, t):
         arena = self.arena
         j = leaf_index(h)
         e = arena.leaf(h)
         if isinstance(e, Const):
-            decl = self._leaf_decl(h, e)
-            if decl is None:
-                decl = get_decl(self.declarations, e.name)
+            decl = self._resolve_const_decl(h, e)
             self._check_const_leaf(j, e, decl)
         elif isinstance(e, Sort):
-            if e.level.has_param:
-                self.check_level(e.level)
-                arena.leaf_checked[j] = _u32(self.check_gen)
-                self._saw_nonperm = True
-            else:
-                arena.leaf_checked[j] = _u32(_CHECKED_PERM)
+            self._check_sort_leaf(j, e)
         elif isinstance(e, LitNat):
             self._check_lit_leaf(j, self.h_nat, NAT)
         elif isinstance(e, LitStr):
@@ -527,9 +336,7 @@ class _InferMixin(object):
         j = leaf_index(h)
         e = arena.leaf(h)
         if isinstance(e, Const):
-            decl = self._leaf_decl(h, e)
-            if decl is None:
-                decl = get_decl(self.declarations, e.name)
+            decl = self._resolve_const_decl(h, e)
             if check:
                 self._check_const_leaf(j, e, decl)
             dag = self.env.dag
@@ -537,12 +344,7 @@ class _InferMixin(object):
             t = arena.import_const_dag(e, decl, dag, decl.type_id)
         elif isinstance(e, Sort):
             if check:
-                if e.level.has_param:
-                    self.check_level(e.level)
-                    arena.leaf_checked[j] = _u32(self.check_gen)
-                    self._saw_nonperm = True
-                else:
-                    arena.leaf_checked[j] = _u32(_CHECKED_PERM)
+                self._check_sort_leaf(j, e)
             t = arena.sort_for(e.level.succ())
         elif isinstance(e, LitNat):
             if check:
@@ -568,10 +370,10 @@ class _InferMixin(object):
         t_whnf = self.whnf(t)
         sort = self.arena.sort_leaf(t_whnf)
         if sort is None:
-            raise NotASort(
-                self.declarations, self.export_expr(h), inferred_type=self.export_expr(t),
-            )
+            self._raise_not_a_sort(h, t)
         return sort.level
+
+    # ---- error helpers ---------------------------------------------------
 
     @dont_inline
     def _raise_type_mismatch(self, term, expected, inferred):
@@ -580,6 +382,25 @@ class _InferMixin(object):
             inferred_type=self.export_expr(inferred),
         )
 
+    @dont_inline
+    def _raise_not_a_sort(self, expr_h, inferred_h):
+        raise NotASort(
+            self.declarations,
+            self.export_expr(expr_h),
+            inferred_type=self.export_expr(inferred_h),
+        )
+
+    @dont_inline
+    def _raise_invalid_proj(self, code, h, ctx, chain,
+                            extra1=0, extra2=0, other_name=None):
+        arena = self.arena
+        mat = self.export_expr(self._materialize(arena.field_a(h), ctx, chain))
+        raise InvalidProjection.from_code(
+            code, arena.name_of(h), arena.proj_index(h), mat,
+            extra1, extra2, other_name,
+        )
+
+    # ---- binder inference ------------------------------------------------
 
     def _infer_lambda(self, h, check):
         arena = self.arena
@@ -707,23 +528,176 @@ class _InferMixin(object):
                 self._raise_type_mismatch(value, type_h, value_type)
         return self.infer(arena.instantiate(body, value, 0), check)
 
-    @dont_inline
-    def _raise_not_a_sort(self, expr_h, inferred_h):
-        raise NotASort(
-            self.declarations,
-            self.export_expr(expr_h),
-            inferred_type=self.export_expr(inferred_h),
-        )
+    # ---- projection inference --------------------------------------------
+
+    @always_inline
+    def _infer_proj_resolve_ctor(
+        self, h, struct_decl, struct_kind, ctx, chain, check,
+    ):
+        ctor_decl = struct_kind._proj_ctor
+        if ctor_decl is None:
+            ctor_decl = find_decl(self.declarations, struct_kind.ctor_names[0])
+            if ctor_decl is None:
+                self._raise_invalid_proj(
+                    InvalidProjection.UNKNOWN_STRUCTURE, h, ctx, chain,
+                )
+        if (not _decl_visible(self.decl, ctor_decl)
+                or (self.decl is not None and self.decl.group >= 0
+                    and ctor_decl.group == self.decl.group
+                    and self.stage_block is not None)):
+            self._raise_invalid_proj(
+                InvalidProjection.UNKNOWN_STRUCTURE, h, ctx, chain,
+            )
+        if check and self.decl is not None and ctor_decl.safety > self.decl.safety:
+            self._raise_unsafe_reference(ctor_decl.name.const(), ctor_decl)
+        if struct_kind._proj_ctor is None:
+            init_proj_cache(struct_kind, struct_decl, ctor_decl, self.env.dag)
+        return ctor_decl
+
+    @always_inline
+    def _infer_proj_is_prop(
+        self, struct_kind, struct_decl, head_const, struct_type,
+    ):
+        rsort = struct_kind._proj_result_sort
+        if rsort is not None and len(head_const.levels) == len(struct_decl.levels):
+            rlvl = rsort.level
+            if rlvl.is_not_zero():
+                return False
+            if not rsort.has_level_param():
+                return rlvl.eq(LEVEL_ZERO)
+            return _subst_level_fast(
+                rlvl, struct_decl.levels, head_const.levels,
+            ).eq(LEVEL_ZERO)
+        st_sort_h = self.whnf(self.infer(struct_type, False))
+        ind_sort = self.arena.sort_leaf(st_sort_h)
+        if ind_sort is None:
+            self._raise_not_a_sort(struct_type, st_sort_h)
+        return ind_sort.level.eq(LEVEL_ZERO)
+
+    @always_inline
+    def _infer_proj_fast(
+        self, struct_kind, field_ids, ctor_decl, head_const, struct_name,
+        struct, field_index, tmark, nt, ctx, chain,
+    ):
+        arena = self.arena
+        dag = self.env.dag
+        assert dag is not None
+        raw_ft_id = field_ids[field_index]
+        meta = _s32(dag.nodes[raw_ft_id * 3])
+        if (meta & DAG_TAG_MASK) == DAG_BVAR:
+            bid = _s32(dag.nodes[raw_ft_id * 3 + 1])
+            if bid >= field_index and bid - field_index < nt:
+                return arena.spine_arg(tmark + (bid - field_index))
+        if (meta >> DAG_LBR_SHIFT) == 0:
+            return arena.import_const_dag(head_const, ctor_decl, dag, raw_ft_id)
+        ft_h = arena.import_const_dag(head_const, ctor_decl, dag, raw_ft_id)
+        if field_index == 0:
+            if nt == 0:
+                return ft_h
+            if nt == 1:
+                return arena.instantiate(ft_h, arena.spine_arg(tmark), 0)
+            return arena.instantiate_multi_buf(ft_h, tmark, nt, 0)
+        uses = struct_kind._proj_field_uses_earlier
+        assert uses is not None
+        mat_struct = 0
+        if uses[field_index]:
+            mat_struct = self._materialize(struct, ctx, chain)
+        base = arena._spine_top
+        j = field_index - 1
+        while j >= 0:
+            if mat_struct != 0:
+                arena.spine_push(arena.proj(struct_name, j, mat_struct))
+            else:
+                arena.spine_push(self.h_prop)
+            j -= 1
+        j = 0
+        while j < nt:
+            arena.spine_push(arena.spine_arg(tmark + j))
+            j += 1
+        return arena.instantiate_multi_buf(ft_h, base, field_index + nt, 0)
 
     @dont_inline
-    def _raise_invalid_proj(self, code, h, ctx, chain,
-                            extra1=0, extra2=0, other_name=None):
+    def _infer_proj_peel_params(
+        self, h, ctor_decl, head_const, tmark, nt, ctx, chain,
+    ):
         arena = self.arena
-        mat = self.export_expr(self._materialize(arena.field_a(h), ctx, chain))
-        raise InvalidProjection.from_code(
-            code, arena.name_of(h), arena.proj_index(h), mat,
-            extra1, extra2, other_name,
+        dag = self.env.dag
+        assert dag is not None and ctor_decl.type_id >= 0
+        ctor_type = arena.import_const_dag(
+            head_const, ctor_decl, dag, ctor_decl.type_id,
         )
+        # Batch-instantiate leading type arguments left to right using `_spine_buf`.
+        plen = 0
+        i = nt - 1
+        while i >= 0:
+            if arena.kind(ctor_type) != KIND_FORALL:
+                if plen > 0:
+                    if plen == 1:
+                        ctor_type = arena.instantiate(
+                            ctor_type, arena.spine_arg(tmark + i + 1), 0,
+                        )
+                    else:
+                        ctor_type = arena.instantiate_multi_buf(
+                            ctor_type, tmark + i + 1, plen, 0,
+                        )
+                    plen = 0
+                ctor_type = self.whnf(ctor_type)
+                if arena.kind(ctor_type) != KIND_FORALL:
+                    self._raise_invalid_proj(
+                        InvalidProjection.OUT_OF_BOUNDS, h, ctx, chain, 0,
+                    )
+            ctor_type = arena.field_b(ctor_type)
+            if arena.loose_bvar_range(ctor_type) == 0:
+                plen = 0
+            else:
+                plen += 1
+            i -= 1
+        if plen > 0:
+            if plen == 1:
+                ctor_type = arena.instantiate(ctor_type, arena.spine_arg(tmark), 0)
+            else:
+                ctor_type = arena.instantiate_multi_buf(ctor_type, tmark, plen, 0)
+        return ctor_type
+
+    @dont_inline
+    def _infer_proj_peel_fields(
+        self, h, struct, struct_name, field_index, ctor_type,
+        is_prop_type, ctx, chain, check,
+    ):
+        arena = self.arena
+        mat_struct = 0
+        for i in range(field_index):
+            if arena.kind(ctor_type) != KIND_FORALL:
+                ctor_type = self.whnf(ctor_type)
+                if arena.kind(ctor_type) != KIND_FORALL:
+                    self._raise_invalid_proj(
+                        InvalidProjection.OUT_OF_BOUNDS, h, ctx, chain, i,
+                    )
+            body = arena.field_b(ctor_type)
+            if arena.loose_bvar_range(body) > 0:
+                if is_prop_type and not self._is_prop(arena.field_a(ctor_type), check):
+                    self._raise_invalid_proj(
+                        InvalidProjection.NON_PROP_FIELD, h, ctx, chain,
+                    )
+                if mat_struct == 0:
+                    mat_struct = self._materialize(struct, ctx, chain)
+                ctor_type = arena.instantiate(
+                    body, arena.proj(struct_name, i, mat_struct), 0,
+                )
+            else:
+                ctor_type = body
+        if arena.kind(ctor_type) != KIND_FORALL:
+            ctor_type = self.whnf(ctor_type)
+            if arena.kind(ctor_type) != KIND_FORALL:
+                self._raise_invalid_proj(
+                    InvalidProjection.OUT_OF_BOUNDS, h, ctx, chain, field_index,
+                )
+        field_type = arena.field_a(ctor_type)
+        if is_prop_type and not self._is_prop(field_type, check):
+            self._raise_invalid_proj(
+                InvalidProjection.NON_PROP_FIELD, h, ctx, chain,
+            )
+        return field_type
 
     def _infer_proj(self, h, ctx, chain, check):
         arena = self.arena
@@ -781,157 +755,31 @@ class _InferMixin(object):
                 self._raise_invalid_proj(
                     InvalidProjection.OUT_OF_BOUNDS, h, ctx, chain, 0,
                 )
-
-            ctor_decl = struct_kind._proj_ctor
-            if ctor_decl is None:
-                ctor_decl = find_decl(self.declarations, struct_kind.ctor_names[0])
-                if ctor_decl is None:
-                    self._raise_invalid_proj(
-                        InvalidProjection.UNKNOWN_STRUCTURE, h, ctx, chain,
-                    )
-            if (not _decl_visible(self.decl, ctor_decl)
-                    or (self.decl is not None and self.decl.group >= 0
-                        and ctor_decl.group == self.decl.group
-                        and self.stage_block is not None)):
-                self._raise_invalid_proj(
-                    InvalidProjection.UNKNOWN_STRUCTURE, h, ctx, chain,
-                )
-            if check and self.decl is not None and ctor_decl.safety > self.decl.safety:
-                self._raise_unsafe_reference(ctor_decl.name.const(), ctor_decl)
-            if struct_kind._proj_ctor is None:
-                init_proj_cache(struct_kind, struct_decl, ctor_decl, self.env.dag)
-            rsort = struct_kind._proj_result_sort
-            if rsort is not None and len(head_const.levels) == len(struct_decl.levels):
-                rlvl = rsort.level
-                if rlvl.is_not_zero():
-                    is_prop_type = False
-                elif not rsort.has_level_param():
-                    is_prop_type = rlvl.eq(LEVEL_ZERO)
-                else:
-                    is_prop_type = _subst_level_fast(
-                        rlvl, struct_decl.levels, head_const.levels,
-                    ).eq(LEVEL_ZERO)
-            else:
-                st_sort_h = self.whnf(self.infer(struct_type, False))
-                ind_sort = arena.sort_leaf(st_sort_h)
-                if ind_sort is None:
-                    self._raise_not_a_sort(struct_type, st_sort_h)
-                is_prop_type = ind_sort.level.eq(LEVEL_ZERO)
+            ctor_decl = self._infer_proj_resolve_ctor(
+                h, struct_decl, struct_kind, ctx, chain, check,
+            )
+            is_prop_type = self._infer_proj_is_prop(
+                struct_kind, struct_decl, head_const, struct_type,
+            )
             field_ids = struct_kind._proj_field_ids
             if (not is_prop_type
                     and field_ids is not None
                     and nt == struct_kind.num_params
                     and 0 <= field_index < len(field_ids)
                     and len(head_const.levels) == len(ctor_decl.levels)):
-                dag = self.env.dag
-                assert dag is not None
-                raw_ft_id = field_ids[field_index]
-                meta = _s32(dag.nodes[raw_ft_id * 3])
-                if (meta & DAG_TAG_MASK) == DAG_BVAR:
-                    bid = _s32(dag.nodes[raw_ft_id * 3 + 1])
-                    if bid >= field_index and bid - field_index < nt:
-                        return arena.spine_arg(tmark + (bid - field_index))
-                if (meta >> DAG_LBR_SHIFT) == 0:
-                    return arena.import_const_dag(head_const, ctor_decl, dag, raw_ft_id)
-                ft_h = arena.import_const_dag(head_const, ctor_decl, dag, raw_ft_id)
-                if field_index == 0:
-                    if nt == 0:
-                        return ft_h
-                    if nt == 1:
-                        return arena.instantiate(ft_h, arena.spine_arg(tmark), 0)
-                    return arena.instantiate_multi_buf(ft_h, tmark, nt, 0)
-                uses = struct_kind._proj_field_uses_earlier
-                assert uses is not None
-                mat_struct = 0
-                if uses[field_index]:
-                    mat_struct = self._materialize(struct, ctx, chain)
-                base = arena._spine_top
-                j = field_index - 1
-                while j >= 0:
-                    if mat_struct != 0:
-                        arena.spine_push(arena.proj(struct_name, j, mat_struct))
-                    else:
-                        arena.spine_push(self.h_prop)
-                    j -= 1
-                j = 0
-                while j < nt:
-                    arena.spine_push(arena.spine_arg(tmark + j))
-                    j += 1
-                return arena.instantiate_multi_buf(ft_h, base, field_index + nt, 0)
-
-            dag = self.env.dag
-            assert dag is not None and ctor_decl.type_id >= 0
-            ctor_type = arena.import_const_dag(
-                head_const, ctor_decl, dag, ctor_decl.type_id,
+                return self._infer_proj_fast(
+                    struct_kind, field_ids, ctor_decl, head_const, struct_name,
+                    struct, field_index, tmark, nt, ctx, chain,
+                )
+            ctor_type = self._infer_proj_peel_params(
+                h, ctor_decl, head_const, tmark, nt, ctx, chain,
             )
-            # Batch-instantiate leading type arguments left to right using `_spine_buf`.
-            plen = 0
-            i = nt - 1
-            while i >= 0:
-                if arena.kind(ctor_type) != KIND_FORALL:
-                    if plen > 0:
-                        if plen == 1:
-                            ctor_type = arena.instantiate(
-                                ctor_type, arena.spine_arg(tmark + i + 1), 0,
-                            )
-                        else:
-                            ctor_type = arena.instantiate_multi_buf(
-                                ctor_type, tmark + i + 1, plen, 0,
-                            )
-                        plen = 0
-                    ctor_type = self.whnf(ctor_type)
-                    if arena.kind(ctor_type) != KIND_FORALL:
-                        self._raise_invalid_proj(
-                            InvalidProjection.OUT_OF_BOUNDS, h, ctx, chain, 0,
-                        )
-                ctor_type = arena.field_b(ctor_type)
-                if arena.loose_bvar_range(ctor_type) == 0:
-                    plen = 0
-                else:
-                    plen += 1
-                i -= 1
-            if plen > 0:
-                if plen == 1:
-                    ctor_type = arena.instantiate(ctor_type, arena.spine_arg(tmark), 0)
-                else:
-                    ctor_type = arena.instantiate_multi_buf(ctor_type, tmark, plen, 0)
         finally:
             arena.unapp_pop(tmark)
-        mat_struct = 0
-        for i in range(field_index):
-            if arena.kind(ctor_type) != KIND_FORALL:
-                ctor_type = self.whnf(ctor_type)
-                if arena.kind(ctor_type) != KIND_FORALL:
-                    self._raise_invalid_proj(
-                        InvalidProjection.OUT_OF_BOUNDS, h, ctx, chain, i,
-                    )
-            body = arena.field_b(ctor_type)
-            if arena.loose_bvar_range(body) > 0:
-                if is_prop_type:
-                    if not self._is_prop(arena.field_a(ctor_type), check):
-                        self._raise_invalid_proj(
-                            InvalidProjection.NON_PROP_FIELD, h, ctx, chain,
-                        )
-                if mat_struct == 0:
-                    mat_struct = self._materialize(struct, ctx, chain)
-                ctor_type = arena.instantiate(
-                    body, arena.proj(struct_name, i, mat_struct), 0,
-                )
-            else:
-                ctor_type = body
-        if arena.kind(ctor_type) != KIND_FORALL:
-            ctor_type = self.whnf(ctor_type)
-            if arena.kind(ctor_type) != KIND_FORALL:
-                self._raise_invalid_proj(
-                    InvalidProjection.OUT_OF_BOUNDS, h, ctx, chain, field_index,
-                )
-        field_type = arena.field_a(ctor_type)
-        if is_prop_type:
-            if not self._is_prop(field_type, check):
-                self._raise_invalid_proj(
-                    InvalidProjection.NON_PROP_FIELD, h, ctx, chain,
-                )
-        return field_type
+        return self._infer_proj_peel_fields(
+            h, struct, struct_name, field_index, ctor_type,
+            is_prop_type, ctx, chain, check,
+        )
 
     def _is_prop(self, h, check):
         """Whether the type ``h`` lives in `Prop`."""
