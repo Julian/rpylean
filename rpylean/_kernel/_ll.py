@@ -253,22 +253,35 @@ def _level_subst_eq(lvl, params, clevels, target_lvl):
     return sub is target_lvl or sub.eq(target_lvl)
 
 
+#: Bit flags packed into the low 16 bits of `ExprArena.leaf_head_kind[j]`;
+#: bits 16..31 store the encoded delta hint (`hint + 2`, capped at `_LF_HINT_OVF`).
+#:   bit  0 (1)    : _LF_CLASSIFIED      -- leaf has been classified
+#:   bit  1 (2)    : _LF_RECURSOR        -- Recursor constant
+#:   bit  2 (4)    : _LF_QUOT_LIFT       -- Quot.lift constant
+#:   bit  3 (8)    : _LF_DELTA           -- reducible Definition constant
+#:   bit  4 (16)   : _LF_CTOR            -- Constructor constant
+#:   bit  5 (32)   : _LF_NAT_BINOP       -- closed Nat binary op
+#:   bit  6 (64)   : _LF_NAT_SUCC        -- Nat.succ constant
+#:   bit  7 (128)  : _LF_NAT_ZERO        -- Nat.zero constant
+#:   bit  8 (256)  : _LF_CASES           -- casesOn/recOn wrapper definition
+#:   bit  9 (512)  : _LF_QUOT_MK         -- Quot.mk constant
+#:   bit 10 (1024) : _LF_FVAR_OPEN       -- FVar currently open in local context
+#:   bit 11 (2048) : _LF_CTOR_BODY_KNOWN -- `_CtorBody` status has been cached
+#:   bit 12 (4096) : _LF_CTOR_BODY       -- delta head has a `_CtorBody`
+#:   bits 13..15   : unused
 _LF_CLASSIFIED = 1
 _LF_RECURSOR = 2
 _LF_QUOT_LIFT = 4
 _LF_DELTA = 8
 _LF_CTOR = 16
 _LF_NAT_BINOP = 32
-_LF_ITE = 64
-_LF_SHORT_BOOL = 128
-_LF_BOOL_ARG0 = 256
-_LF_NAT_SUCC = 512
-_LF_NAT_ZERO = 1024
-_LF_CASES = 2048
-_LF_QUOT_MK = 4096
-_LF_FVAR_OPEN = 8192
-_LF_CTOR_BODY_KNOWN = 16384
-_LF_CTOR_BODY = 32768
+_LF_NAT_SUCC = 64
+_LF_NAT_ZERO = 128
+_LF_CASES = 256
+_LF_QUOT_MK = 512
+_LF_FVAR_OPEN = 1024
+_LF_CTOR_BODY_KNOWN = 2048
+_LF_CTOR_BODY = 4096
 _LF_HINT_SHIFT = 16
 _LF_HINT_OVF = 65535
 #: Tag bits (60..61) of `ExprArena.leaf_delta_body[j]` for fast unfolds that
@@ -329,15 +342,6 @@ def _pack_key(h, other, depth):
         return 0
     return (h << 38) | (other << 13) | depth
 
-
-_ITE_NAME = Name.simple("ite")
-_DITE_NAME = Name.simple("dite")
-_COND_NAME = Name.simple("cond")
-_BOOL_AND_NAME = Name.from_str("Bool.and")
-_BOOL_OR_NAME = Name.from_str("Bool.or")
-_BOOL_NOT_NAME = Name.from_str("Bool.not")
-_AND_NAME = Name.simple("and")
-_OR_NAME = Name.simple("or")
 
 #: How many records a declaration's arena holds before the types of
 #: heavy terms under binders are inferred without substituting into
