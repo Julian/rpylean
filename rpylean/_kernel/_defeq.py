@@ -22,6 +22,7 @@ from rpylean._kernel._ll import (
 from rpylean.objects import (
     Const,
     Constructor,
+    FlatDAG,
     Inductive,
     LitNat,
     LitStr,
@@ -82,6 +83,25 @@ class _DefEqMixin(object):
         if h1 == h2 and not self.def_eq_hooked:
             return True
         return self._def_eq_slow(h1, h2)
+
+    @dont_inline
+    def _trace_def_eq_enter(self, h1, h2):
+        tracer = self.tracer
+        if tracer.writes_dag:
+            dag = FlatDAG.new_interning(64)
+            try:
+                dag.enable_binder_names()
+                memo = {}
+                nid1 = self.arena.export_to_dag(h1, dag, memo, allow_fvar=True)
+                nid2 = self.arena.export_to_dag(h2, dag, memo, allow_fvar=True)
+                tracer.enter_dag(dag, nid1, nid2, self.declarations)
+            finally:
+                dag.free()
+        else:
+            tracer.enter(
+                self.export_expr(h1), self.export_expr(h2),
+                self.declarations,
+            )
 
     def _traced_result(self, result):
         tracer = self.tracer
@@ -507,10 +527,7 @@ def _install_def_eq_slow(checker_cls):
                 tracing = tracer.recording
                 if tracing:
                     if tracer.writes:
-                        tracer.enter(
-                            self.export_expr(h1), self.export_expr(h2),
-                            self.declarations,
-                        )
+                        self._trace_def_eq_enter(h1, h2)
                     else:
                         tracer.counted_enter()
                 if h1 == h2:

@@ -918,6 +918,58 @@ class TestTracer(object):
             """,
         )
 
+    def test_stream_tracer_whnf_uses_direct_dag_without_export_expr(self):
+        """StreamTracer formats WHNF steps directly from FlatDAG without calling
+        `ExprArena.export_expr`, matching the AST path byte-for-byte."""
+        from rpylean.kernel import ExprArena
+
+        b_decl = b.axiom(type=NAT)
+        a_decl = a.definition(type=NAT, value=b_decl.const())
+        f_decl = f.definition(
+            type=arrow(NAT, NAT),
+            value=fun(x.binder(type=NAT))(b0),
+        )
+        expr = f_decl.app(x.let(type=NAT, value=a_decl.const(), body=b0))
+        decls = [a_decl, b_decl, f_decl]
+
+        out_dag = BufferTokenWriter()
+        env_dag = Environment.having(decls, tracer=StreamTracer(out_dag))
+
+        out_ast = BufferTokenWriter()
+        tracer_ast = StreamTracer(out_ast)
+        tracer_ast.writes_dag = False
+        env_ast = Environment.having(decls, tracer=tracer_ast)
+
+        export_calls = [0]
+        orig_export = ExprArena.export_expr
+
+        def spy_export(self, h):
+            export_calls[0] += 1
+            return orig_export(self, h)
+
+        try:
+            ExprArena.export_expr = spy_export
+            try:
+                with env_dag.checker() as checker:
+                    h = checker.arena.import_expr(expr)
+                    res_h = checker.whnf(h)
+                    assert res_h == checker.arena.import_expr(b_decl.const())
+            finally:
+                ExprArena.export_expr = orig_export
+
+            assert export_calls[0] == 0
+
+            with env_ast.checker() as checker:
+                h = checker.arena.import_expr(expr)
+                res_h = checker.whnf(h)
+                assert res_h == checker.arena.import_expr(b_decl.const())
+
+            assert out_dag.getvalue() == out_ast.getvalue()
+            assert "whnf" in out_dag.getvalue()
+        finally:
+            env_dag.close()
+            env_ast.close()
+
 
 def test_quot_lift_inside_recursor_major():
     """

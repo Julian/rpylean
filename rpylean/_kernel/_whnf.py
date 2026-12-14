@@ -48,6 +48,7 @@ from rpylean._objects._dag import (
 from rpylean.objects import (
     Const,
     Definition,
+    FlatDAG,
     Recursor,
 )
 
@@ -58,9 +59,23 @@ class _WhnfMixin(object):
     # ---- whnf ------------------------------------------------------------
 
     @dont_inline
+    def _trace_whnf_step(self, h):
+        tracer = self.tracer
+        if tracer.writes_dag:
+            dag = FlatDAG.new_interning(64)
+            try:
+                dag.enable_binder_names()
+                nid = self.arena.export_to_dag(h, dag, {}, allow_fvar=True)
+                tracer.whnf_step_dag(dag, nid, self.declarations)
+            finally:
+                dag.free()
+        else:
+            tracer.whnf_step(self.export_expr(h), self.declarations)
+
+    @dont_inline
     def _trace_whnf_leaf(self, h):
         if self.tracer.writes:
-            self.tracer.whnf_step(self.export_expr(h), self.declarations)
+            self._trace_whnf_step(h)
         return h
 
     def whnf_core(self, h, cheap_proj=False, traced=True):
@@ -111,7 +126,7 @@ class _WhnfMixin(object):
                 self.tick_wall_time()
             if recording:
                 if writes:
-                    tracer.whnf_step(self.export_expr(h), self.declarations)
+                    self._trace_whnf_step(h)
                 else:
                     tracer.counted_whnf_step()
             next = self._whnf_core_step(h, cheap_proj)

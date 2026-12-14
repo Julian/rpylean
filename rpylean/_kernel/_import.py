@@ -162,60 +162,53 @@ class _ImportMixin(object):
 
     # ---- FlatDAG export --------------------------------------------------
 
-    def _export_leaf_to_dag(self, h, dag, memo):
+    def _export_leaf_to_dag(self, h, dag, memo, allow_fvar=False):
         bid = self.bvar_id(h)
         if bid >= 0:
-            nid = dag._intern_next
-            dag._intern_next = nid + 1
+            nid = dag.alloc_intern_slot()
             dag.set_bvar(nid, bid, 0)
             memo[h] = nid
             return nid
-        e = self.leaves[leaf_index(h)]
-        nid = dag._intern_next
-        dag._intern_next = nid + 1
+        j = leaf_index(h)
+        e = self.leaves[j]
         if isinstance(e, Const):
-            nidx = dag._intern_name(e.name)
-            lvls = e.levels
-            nl = len(lvls)
-            if nl == 0:
-                dag.set_const0(nid, nidx, 0)
-            elif nl == 1:
-                l0 = lvls[0]
-                dag.set_const1(
-                    nid, nidx, dag._intern_level(l0), l0.has_param, 0,
-                )
-            elif nl == 2:
-                l0 = lvls[0]
-                l1 = lvls[1]
-                dag.set_const2(
-                    nid, nidx,
-                    dag._intern_level(l0), dag._intern_level(l1),
-                    l0.has_param or l1.has_param, 0,
-                )
-            else:
-                lidxs = [dag._intern_level(lv) for lv in lvls]
-                dag.set_const_many(nid, nidx, lidxs, e.has_level_param(), 0)
+            nid = dag.intern_const(e.name, e.levels, 0)
         elif isinstance(e, Sort):
-            lvl = e.level
-            dag.set_sort(nid, dag._intern_level(lvl), lvl.has_param, 0)
+            nid = dag.intern_sort(e.level, 0)
         elif isinstance(e, LitNat) or isinstance(e, LitStr):
+            nid = dag.alloc_intern_slot()
             dag.set_lit(nid, e, 0)
+        elif allow_fvar and isinstance(e, FVar):
+            if e is _ANON_FVAR:
+                e = FVar(_ANON_BINDER)
+                self.leaves[j] = e
+                self._fvar_uid.set(e._uid, h)
+            b = e.binder
+            ftid = 0
+            if b is not None and b.type is not None:
+                ftid = dag.intern_expr(b.type, allow_fvar=True)
+                if ftid < 0:
+                    ftid = 0
+            nid = dag.alloc_intern_slot()
+            dag.set_fvar(nid, e, ftid, 0)
         else:
-            raise AssertionError("cannot export non-closed arena leaf to FlatDAG")  # noqa: TRY004
+            raise AssertionError("cannot export non-closed arena leaf to FlatDAG")
         memo[h] = nid
         return nid
 
-    def export_to_dag(self, root_h, dag, memo):
-        """Iteratively export closed arena handle ``root_h`` into ``dag`` in
+    def export_to_dag(self, root_h, dag, memo, allow_fvar=False):
+        """Iteratively export arena handle ``root_h`` into ``dag`` in
         post-order, preserving DAG sharing via ``memo`` and stamping
-        `DAG_SHARED_BIT` on shared hits."""
+        `DAG_SHARED_BIT` on shared hits.
+
+        Rejects `FVar` leaves unless ``allow_fvar`` is True."""
         existing = memo.get(root_h, -1)
         if existing >= 0:
             base = existing * 3
             dag.nodes[base] = _u32(_s32(dag.nodes[base]) | DAG_SHARED_BIT)
             return existing
         if is_leaf(root_h):
-            return self._export_leaf_to_dag(root_h, dag, memo)
+            return self._export_leaf_to_dag(root_h, dag, memo, allow_fvar)
         stack = [root_h]
         while stack:
             item = stack.pop()
@@ -227,7 +220,7 @@ class _ImportMixin(object):
                     dag.nodes[base] = _u32(_s32(dag.nodes[base]) | DAG_SHARED_BIT)
                     continue
                 if is_leaf(h):
-                    self._export_leaf_to_dag(h, dag, memo)
+                    self._export_leaf_to_dag(h, dag, memo, allow_fvar)
                     continue
                 stack.append(~h)
                 kind = self.kind(h)
@@ -259,8 +252,7 @@ class _ImportMixin(object):
                 if kind == KIND_APP:
                     fid = memo[self.field_a(h)]
                     aid = memo[self.field_b(h)]
-                    nid = dag._intern_next
-                    dag._intern_next = nid + 1
+                    nid = dag.alloc_intern_slot()
                     dag.set_app(nid, fid, aid, 0)
                     memo[h] = nid
                 elif kind == KIND_APPS:
@@ -270,8 +262,7 @@ class _ImportMixin(object):
                     i = n - 1
                     while i >= 0:
                         arg_id = memo[_s32(self.app_args[off + i])]
-                        nid = dag._intern_next
-                        dag._intern_next = nid + 1
+                        nid = dag.alloc_intern_slot()
                         dag.set_app(nid, cur_id, arg_id, 0)
                         cur_id = nid
                         i -= 1
@@ -280,16 +271,14 @@ class _ImportMixin(object):
                     tid = memo[self.field_a(h)]
                     bid = memo[self.field_b(h)]
                     b = self.binder_of(h)
-                    nid = dag._intern_next
-                    dag._intern_next = nid + 1
+                    nid = dag.alloc_intern_slot()
                     tag = DAG_LAM if kind == KIND_LAMBDA else DAG_FORALL
                     bnidx = dag._intern_name(b.name) if dag.binder_names else 0
                     dag.set_binder(nid, tag, b.style(), bnidx, tid, bid, 0)
                     memo[h] = nid
                 elif kind == KIND_PROJ:
                     sid = memo[self.field_a(h)]
-                    nid = dag._intern_next
-                    dag._intern_next = nid + 1
+                    nid = dag.alloc_intern_slot()
                     nidx = dag._intern_name(self.name_of(h))
                     dag.set_proj(nid, nidx, self.proj_index(h), sid, 0)
                     memo[h] = nid
@@ -298,8 +287,7 @@ class _ImportMixin(object):
                     tid = memo[self.field_a(h)]
                     vid = memo[self.field_a(pair)]
                     bid = memo[self.field_b(pair)]
-                    nid = dag._intern_next
-                    dag._intern_next = nid + 1
+                    nid = dag.alloc_intern_slot()
                     bnidx = (
                         dag._intern_name(self.name_of(h))
                         if dag.binder_names else 0

@@ -169,9 +169,48 @@ class _FlatDAGExprMixin(object):
         self.fvars = None
 
     @always_inline
-    def _alloc_intern_nid(self):
+    def alloc_intern_slot(self):
+        """Reserve and return the next node index for AST/arena interning."""
         nid = self._intern_next
         self._intern_next = nid + 1
+        return nid
+
+    def intern_sort(self, level, sbit=0):
+        """Intern a `DAG_SORT` node for ``level`` and return its node index."""
+        nid = self.alloc_intern_slot()
+        lidx = self._intern_level(level)
+        self.set_sort(nid, lidx, level.has_param, sbit)
+        return nid
+
+    def intern_const(self, name, levels, sbit=0):
+        """Intern a `DAG_CONST` node for ``(name, levels)`` and return its node index."""
+        nid = self.alloc_intern_slot()
+        nidx = self._intern_name(name)
+        nl = len(levels)
+        if nl == 0:
+            self.set_const0(nid, nidx, sbit)
+        elif nl == 1:
+            l0 = levels[0]
+            self.set_const1(
+                nid, nidx, self._intern_level(l0), l0.has_param, sbit,
+            )
+        elif nl == 2:
+            l0 = levels[0]
+            l1 = levels[1]
+            self.set_const2(
+                nid, nidx,
+                self._intern_level(l0), self._intern_level(l1),
+                l0.has_param or l1.has_param, sbit,
+            )
+        else:
+            lidxs = [0] * nl
+            has_lp = False
+            for i in range(nl):
+                lv = levels[i]
+                lidxs[i] = self._intern_level(lv)
+                if lv.has_param:
+                    has_lp = True
+            self.set_const_many(nid, nidx, lidxs, has_lp, sbit)
         return nid
 
     @dont_inline
@@ -284,30 +323,15 @@ class _FlatDAGExprMixin(object):
                     if bid < 0 or bid >= (1 << 31):
                         emap[e] = -1
                     else:
-                        nid = self._alloc_intern_nid()
+                        nid = self.alloc_intern_slot()
                         self.set_bvar(nid, bid, 0)
                         emap[e] = nid
                 elif isinstance(e, Sort):
-                    nid = self._alloc_intern_nid()
-                    lidx = self._intern_level(e.level)
-                    self.set_sort(nid, lidx, e.level.has_param, 0)
-                    emap[e] = nid
+                    emap[e] = self.intern_sort(e.level, 0)
                 elif isinstance(e, Const):
-                    nid = self._alloc_intern_nid()
-                    nidx = self._intern_name(e.name)
-                    lvls = e.levels
-                    nl = len(lvls)
-                    if nl == 0:
-                        self.set_const0(nid, nidx, 0)
-                    elif nl == 1:
-                        l0 = lvls[0]
-                        self.set_const1(nid, nidx, self._intern_level(l0), l0.has_param, 0)
-                    else:
-                        lidxs = [self._intern_level(lv) for lv in lvls]
-                        self.set_const_many(nid, nidx, lidxs, e.has_level_param(), 0)
-                    emap[e] = nid
+                    emap[e] = self.intern_const(e.name, e.levels, 0)
                 elif isinstance(e, LitNat) or isinstance(e, LitStr):
-                    nid = self._alloc_intern_nid()
+                    nid = self.alloc_intern_slot()
                     self.set_lit(nid, e, 0)
                     emap[e] = nid
                 elif allow_fvar and isinstance(e, FVar):
@@ -318,7 +342,7 @@ class _FlatDAGExprMixin(object):
                         stack_e.append(b.type)
                         stack_state.append(0)
                     else:
-                        nid = self._alloc_intern_nid()
+                        nid = self.alloc_intern_slot()
                         self.set_fvar(nid, e, 0, 0)
                         emap[e] = nid
                 else:
@@ -332,7 +356,7 @@ class _FlatDAGExprMixin(object):
                     if fid < 0 or aid < 0:
                         emap[e] = -1
                     else:
-                        nid = self._alloc_intern_nid()
+                        nid = self.alloc_intern_slot()
                         self.set_app(nid, fid, aid, 0)
                         emap[e] = nid
                 elif isinstance(e, FunBase):
@@ -341,7 +365,7 @@ class _FlatDAGExprMixin(object):
                     if tid < 0 or bid < 0:
                         emap[e] = -1
                     else:
-                        nid = self._alloc_intern_nid()
+                        nid = self.alloc_intern_slot()
                         tag = DAG_LAM if isinstance(e, Lambda) else DAG_FORALL
                         bnidx = self._intern_name(e.name) if self.binder_names else 0
                         self.set_binder(nid, tag, e.binder_style(), bnidx, tid, bid, 0)
@@ -365,7 +389,7 @@ class _FlatDAGExprMixin(object):
                     if tid < 0 or vid < 0 or bid < 0:
                         emap[e] = -1
                     else:
-                        nid = self._alloc_intern_nid()
+                        nid = self.alloc_intern_slot()
                         bnidx = self._intern_name(e.name) if self.binder_names else 0
                         self.set_let(nid, bnidx, tid, vid, bid, 0)
                         emap[e] = nid
@@ -375,14 +399,14 @@ class _FlatDAGExprMixin(object):
                     if sid < 0 or fidx < 0 or fidx >= (1 << 31):
                         emap[e] = -1
                     else:
-                        nid = self._alloc_intern_nid()
+                        nid = self.alloc_intern_slot()
                         nidx = self._intern_name(e.struct_name)
                         self.set_proj(nid, nidx, fidx, sid, 0)
                         emap[e] = nid
                 elif allow_fvar and isinstance(e, FVar):
                     b = e.binder
                     tid = emap[b.type] if (b is not None and b.type is not None) else 0
-                    nid = self._alloc_intern_nid()
+                    nid = self.alloc_intern_slot()
                     self.set_fvar(nid, e, tid if tid > 0 else 0, 0)
                     emap[e] = nid
         return emap[expr]

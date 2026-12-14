@@ -3512,19 +3512,31 @@ class TestDirectArenaQuotientSpecs(object):
             env4.close()
 
 
+def _expected_litstr_expr(raw):
+    from rpylean._rlib.rutf8 import decode_codepoints
+
+    char_const = Name.simple("Char").const()
+    cons = Name.from_str("List.cons").const([LEVEL_ZERO]).app(char_const)
+    expr = Name.from_str("List.nil").const([LEVEL_ZERO]).app(char_const)
+    char_of_nat = Name.from_str("Char.ofNat")
+    codepoints = decode_codepoints(raw)
+    for i in range(len(codepoints) - 1, -1, -1):
+        expr = cons.app(char_of_nat.app(LitNat.int(codepoints[i]))).app(expr)
+    return Name.from_str("String.ofList").app(expr)
+
+
 class TestDirectArenaLiteralExpansion(object):
     def test_expand_litnat_one_step_zero_small_and_bigint(self, store):
         from rpylean._kernel._reduce import _expand_litnat_one_step
 
         samples = [
-            LitNat.int(0),
-            LitNat.int(1),
-            LitNat.int(42),
-            LitNat.long((1 << 100) + 1),
+            (LitNat.int(0), NAT_ZERO),
+            (LitNat.int(1), NAT_SUCC.app(LitNat.int(0))),
+            (LitNat.int(42), NAT_SUCC.app(LitNat.int(41))),
+            (LitNat.long((1 << 100) + 1), NAT_SUCC.app(LitNat.long(1 << 100))),
         ]
-        for lit in samples:
+        for lit, expected_ast in samples:
             h = _expand_litnat_one_step(store, lit)
-            expected_ast = lit.one_step_constructor()
             assert h == store.import_expr(expected_ast)
             assert syntactic_eq(store.export_expr(h), expected_ast)
 
@@ -3544,7 +3556,7 @@ class TestDirectArenaLiteralExpansion(object):
         for raw in samples:
             lit = LitStr(raw)
             h = _expand_litstr(store, lit)
-            expected_ast = lit.build_str_expr()
+            expected_ast = _expected_litstr_expr(raw)
             assert h == store.import_expr(expected_ast)
             assert syntactic_eq(store.export_expr(h), expected_ast)
 
@@ -3610,7 +3622,7 @@ class TestDirectArenaLiteralExpansion(object):
 
             for raw in ("", "hi", "\xce\xb1", "\xff"):
                 lit = LitStr(raw)
-                expanded = lit.build_str_expr()
+                expanded = _expected_litstr_expr(raw)
                 assert env.def_eq(lit, expanded)
                 assert env.def_eq(expanded, lit)
 
@@ -4058,3 +4070,113 @@ class TestExportToDagAndIsolatedImport(object):
         finally:
             dag1.free()
             dag2.free()
+
+    def test_flatdag_intern_helpers_alloc_sort_const(self):
+        from rpylean._objects._dag import DAG_SHARED_BIT, FlatDAG
+
+        v_lvl = Name.simple("v").as_level_param()
+        w_lvl = Name.simple("w").as_level_param()
+        c0_nm = Name.simple("HelperC0")
+        c1_nm = Name.simple("HelperC1")
+        c2_nm = Name.simple("HelperC2")
+        c3_nm = Name.simple("HelperC3")
+
+        dag = FlatDAG.new_interning(16)
+        try:
+            s0 = dag.alloc_intern_slot()
+            assert s0 == 1
+            dag.set_bvar(s0, 0, 0)
+
+            nid_s_closed = dag.intern_sort(LEVEL_ONE)
+            nid_s_param = dag.intern_sort(u, DAG_SHARED_BIT)
+            assert not dag.has_level_param(nid_s_closed)
+            assert not dag.is_shared(nid_s_closed)
+            assert dag.has_level_param(nid_s_param)
+            assert dag.is_shared(nid_s_param)
+            assert syntactic_eq(dag.materialize(nid_s_closed), TYPE)
+            assert syntactic_eq(dag.materialize(nid_s_param), u.sort())
+
+            n0 = dag.intern_const(c0_nm, [])
+            n1_c = dag.intern_const(c1_nm, [LEVEL_ZERO])
+            n1_p = dag.intern_const(c1_nm, [u])
+            n2_c = dag.intern_const(c2_nm, [LEVEL_ZERO, LEVEL_ONE])
+            n2_p = dag.intern_const(c2_nm, [LEVEL_ZERO, v_lvl])
+            n3_c = dag.intern_const(
+                c3_nm, [LEVEL_ZERO, LEVEL_ONE, LEVEL_ONE.succ()],
+            )
+            n3_p = dag.intern_const(c3_nm, [LEVEL_ZERO, LEVEL_ONE, w_lvl])
+
+            assert not dag.has_level_param(n0)
+            assert not dag.has_level_param(n1_c)
+            assert dag.has_level_param(n1_p)
+            assert not dag.has_level_param(n2_c)
+            assert dag.has_level_param(n2_p)
+            assert not dag.has_level_param(n3_c)
+            assert dag.has_level_param(n3_p)
+
+            assert syntactic_eq(dag.materialize(n0), c0_nm.const())
+            assert syntactic_eq(dag.materialize(n1_c), c1_nm.const([LEVEL_ZERO]))
+            assert syntactic_eq(dag.materialize(n1_p), c1_nm.const([u]))
+            assert syntactic_eq(
+                dag.materialize(n2_c), c2_nm.const([LEVEL_ZERO, LEVEL_ONE]),
+            )
+            assert syntactic_eq(
+                dag.materialize(n2_p), c2_nm.const([LEVEL_ZERO, v_lvl]),
+            )
+            assert syntactic_eq(
+                dag.materialize(n3_c),
+                c3_nm.const([LEVEL_ZERO, LEVEL_ONE, LEVEL_ONE.succ()]),
+            )
+            assert syntactic_eq(
+                dag.materialize(n3_p),
+                c3_nm.const([LEVEL_ZERO, LEVEL_ONE, w_lvl]),
+            )
+        finally:
+            dag.free()
+
+    def test_export_to_dag_fvar_gate_and_anon_materialization(self):
+        from rpylean._kernel._ll import _ANON_BINDER, _ANON_FVAR
+        from rpylean._objects._dag import FlatDAG
+        from rpylean.objects import FVar
+
+        fv_prop = Name.simple("p").binder(PROP).fvar()
+        dag = FlatDAG.new_interning(32)
+        try:
+            dag.enable_binder_names()
+            with ExprArena(capacity=64) as arena:
+                h_fv = arena.import_expr(fv_prop)
+                h_app = arena.import_expr(f.const().app(fv_prop))
+                h_anon = arena._new_anon_fvar_leaf()
+
+                # Closed export (allow_fvar=False, default) must still reject FVars.
+                with pytest.raises(AssertionError):
+                    arena.export_to_dag(h_fv, dag, {})
+                with pytest.raises(AssertionError):
+                    arena.export_to_dag(h_app, dag, {})
+                with pytest.raises(AssertionError):
+                    arena.export_to_dag(h_anon, dag, {})
+
+                # allow_fvar=True exports FVar with binder type and materializes _ANON_FVAR.
+                memo = {}
+                nid_app = arena.export_to_dag(h_app, dag, memo, allow_fvar=True)
+                nid_fv = memo[h_fv]
+                assert dag.tag(nid_app) == FlatDAG.TAG_APP
+                assert dag.node_b(nid_app) == nid_fv
+                assert dag.tag(nid_fv) == FlatDAG.TAG_FVAR
+                assert dag.node_fvar(nid_fv) is fv_prop
+                ftid = dag.node_fvar_type_id(nid_fv)
+                assert ftid > 0
+                assert dag.tag(ftid) == FlatDAG.TAG_SORT
+                assert dag.node_sort_level(ftid).eq(LEVEL_ZERO)
+
+                nid_anon = arena.export_to_dag(h_anon, dag, memo, allow_fvar=True)
+                mat_fv = arena.leaf(h_anon)
+                assert mat_fv is not _ANON_FVAR
+                assert isinstance(mat_fv, FVar)
+                assert mat_fv.binder is _ANON_BINDER
+                assert arena._fvar_uid.get(mat_fv._uid, 0) == h_anon
+                assert dag.tag(nid_anon) == FlatDAG.TAG_FVAR
+                assert dag.node_fvar(nid_anon) is mat_fv
+                assert dag.node_fvar_type_id(nid_anon) > 0
+        finally:
+            dag.free()

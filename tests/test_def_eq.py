@@ -699,6 +699,154 @@ def test_trace_nested_result_on_own_line():
     assert lines[-1] == u"✓"
 
 
+def test_stream_tracer_direct_dag_matches_ast_without_export_expr():
+    """StreamTracer renders def_eq and whnf directly from FlatDAG with
+    identical output to the AST path and zero `ExprArena.export_expr` calls."""
+    from StringIO import StringIO
+
+    from rpylean.kernel import ExprArena
+    from rpylean.parser import EnvironmentBuilder, validate_export_metadata
+
+    p_nm, h_nm, n_nm, alpha_nm = names("p", "h", "n", "α")
+    P_nm, id_nm, Pair_nm, mkPair_nm = names("P", "idPoly", "Pair", "mkPair")
+    fst_nm, snd_nm = names("fst", "snd")
+
+    alpha_fv = alpha_nm.implicit_binder(type=TYPE).fvar()
+    x_alpha = x.binder(type=alpha_fv).fvar()
+    id_poly = id_nm.definition(
+        type=forall(alpha_fv)(arrow(alpha_fv, alpha_fv)),
+        value=fun(alpha_fv, x_alpha)(x_alpha),
+    )
+    P_decl = P_nm.axiom(type=arrow(NAT, PROP))
+    pair_mk = Pair_nm.child("mk").constructor(
+        type=forall(
+            fst_nm.binder(type=NAT), snd_nm.binder(type=NAT),
+        )(Pair_nm.const()),
+        cidx=0,
+    )
+    pair_decl = Pair_nm.structure(type=TYPE, constructor=pair_mk)
+    n_fv = n_nm.binder(type=NAT).fvar()
+    mk_pair = mkPair_nm.definition(
+        type=arrow(NAT, Pair_nm.const()),
+        value=fun(n_fv)(pair_mk.app(n_fv, n_fv)),
+    )
+    nat_zero = NAT_ZERO.name.constructor(type=NAT, cidx=0)
+    nat_succ = NAT_SUCC.name.constructor(type=arrow(NAT, NAT), cidx=1)
+    nat_ind = NAT.name.inductive(
+        type=TYPE, constructors=[nat_zero, nat_succ], is_recursive=True,
+    )
+    decls = [nat_ind, P_decl, id_poly, pair_decl, mk_pair]
+
+    p_fv = p_nm.binder(type=PROP).fvar()
+    # 1. Prop quantifier + opened FVar with Prop binder type + beta redex
+    lhs1 = forall(p_fv)(forall(h_nm.binder(type=p_fv))(p_fv))
+    rhs1 = forall(p_fv)(
+        forall(h_nm.binder(type=fun(x.binder(type=PROP))(b0).app(p_fv)))(p_fv),
+    )
+    # 2. Prop quantifier + implicit-arg hiding (`idPoly`) + delta/beta WHNF
+    lhs2 = forall(n_fv)(P_decl.app(id_poly.app(NAT, n_fv)))
+    rhs2 = forall(n_fv)(P_decl.app(n_fv))
+    # 3. Structure projection field name (`.fst`) + delta/proj WHNF
+    lhs3 = Pair_nm.proj(0, mk_pair.app(LitNat.int(3)))
+    rhs3 = LitNat.int(3)
+    # 4. Let expression + zeta WHNF
+    lhs4 = x.let(type=NAT, value=LitNat.int(7), body=b0)
+    rhs4 = LitNat.int(7)
+    pairs = [(lhs1, rhs1), (lhs2, rhs2), (lhs3, rhs3), (lhs4, rhs4)]
+
+    buf_dag = BufferTokenWriter()
+    tracer_dag = StreamTracer(buf_dag)
+    assert tracer_dag.writes is True
+    assert tracer_dag.writes_dag is True
+    env_dag = Environment.having(decls, tracer=tracer_dag)
+
+    buf_ast = BufferTokenWriter()
+    tracer_ast = StreamTracer(buf_ast)
+    tracer_ast.writes_dag = False
+    env_ast = Environment.having(decls, tracer=tracer_ast)
+
+    export_calls = [0]
+    orig_export = ExprArena.export_expr
+
+    def spy_export(self, h):
+        export_calls[0] += 1
+        return orig_export(self, h)
+
+    try:
+        ExprArena.export_expr = spy_export
+        try:
+            for lhs, rhs in pairs:
+                assert env_dag.def_eq(lhs, rhs)
+        finally:
+            ExprArena.export_expr = orig_export
+
+        assert export_calls[0] == 0
+
+        for lhs, rhs in pairs:
+            assert env_ast.def_eq(lhs, rhs)
+
+        out_dag = buf_dag.getvalue().decode("utf-8")
+        out_ast = buf_ast.getvalue().decode("utf-8")
+        assert out_dag == out_ast
+        assert u"def_eq" in out_dag
+        assert u"whnf" in out_dag
+        assert u"∀" in out_dag
+        assert u"→" in out_dag
+        assert u".fst" in out_dag
+        assert u"idPoly" in out_dag
+        assert u"let" in out_dag
+        assert u"✓" in out_dag
+    finally:
+        env_dag.close()
+        env_ast.close()
+
+    # FlatDAG-only environment (`decl.type is None`, `decl.type_id >= 0` in `env.dag`):
+    # temporary per-trace FlatDAG must never read `decl.type_id` out-of-bounds
+    # and must match the AST trace path with zero `export_expr` calls.
+    p_proof = Name.simple("pProof").axiom(type=rhs2)
+    t_thm = Name.simple("t").theorem(type=lhs2, value=p_proof.const())
+    src_env = Environment.having([
+        NAT.name.axiom(type=TYPE), P_decl, id_poly, p_proof, t_thm,
+    ])
+    try:
+        ndjson = src_env.to_export_str()
+    finally:
+        src_env.close()
+
+    stream = StringIO(ndjson)
+    validate_export_metadata(stream)
+    builder = EnvironmentBuilder(keep_binder_names=False, materialize_decls=False)
+    builder.consume(stream)
+    flat_env = builder.env
+    try:
+        for d in flat_env.declarations.itervalues():
+            assert d.type is None and d.type_id >= 0
+
+        fbuf_dag = BufferTokenWriter()
+        flat_env.tracer = StreamTracer(fbuf_dag)
+        export_calls[0] = 0
+        ExprArena.export_expr = spy_export
+        try:
+            res_dag = flat_env.type_check_one(flat_env[t_thm.name], measure=False)
+            assert res_dag.error is None, "unexpected error: %r" % (res_dag.error,)
+        finally:
+            ExprArena.export_expr = orig_export
+        assert export_calls[0] == 0
+
+        fbuf_ast = BufferTokenWriter()
+        ftracer_ast = StreamTracer(fbuf_ast)
+        ftracer_ast.writes_dag = False
+        flat_env.tracer = ftracer_ast
+        res_ast = flat_env.type_check_one(flat_env[t_thm.name], measure=False)
+        assert res_ast.error is None, "unexpected error: %r" % (res_ast.error,)
+
+        assert fbuf_dag.getvalue() == fbuf_ast.getvalue()
+        assert "def_eq" in fbuf_dag.getvalue()
+        assert "whnf" in fbuf_dag.getvalue()
+    finally:
+        flat_env.close()
+
+
 class TestProofArgSkipping(object):
     """Proof-argument skipping via `ExprArena.leaf_prop_mask` during
     declaration checking must skip proof arguments once earlier arguments

@@ -33,7 +33,6 @@ from rpylean._objects._names import (
     syntactic_eq,
 )
 from rpylean._rlib import count
-from rpylean._rlib.rutf8 import decode_codepoints
 
 _EMPTY_LEVELS = []         # shared empty list[Level] for monomorphic Const
 _LEVEL_PAIR_SIZE = 1 << 12
@@ -570,17 +569,6 @@ class LitStr(Expr):
         result.append('"')
         return "".join(result)
 
-    def build_str_expr(self):
-        cons = _LIST_CONS_CHAR
-        expr = _LIST_NIL_CHAR
-        char_of_nat = _CHAR_OF_NAT
-        codepoints = decode_codepoints(self.val)
-        for i in range(len(codepoints) - 1, -1, -1):
-            char_expr = char_of_nat.app(LitNat.int(codepoints[i]))
-            expr = cons.app(char_expr).app(expr)
-        return _STRING_OF_LIST.app(expr)
-
-
     def syntactic_eq(self, other):
         assert isinstance(other, LitStr)
         return self.val == other.val
@@ -849,18 +837,6 @@ class LitNat(Expr):
         assert isinstance(other, LitNat)
         return self.val.eq(other.val)
 
-    def one_step_constructor(self):
-        """
-        Expose one Nat constructor: ``Nat.zero`` if the value is zero,
-        otherwise ``Nat.succ (LitNat (val - 1))``.
-
-        Used by iota reduction so the inductive step sees a concrete
-        constructor without materialising the full Nat.succ chain.
-        """
-        if self.val.eq(_BIG_ZERO):
-            return NAT_ZERO
-        return NAT_SUCC.app(_mk_litnat(self.val.sub(_BIG_ONE)))
-
 
 class Proj(Expr):
     _attrs_ = ['struct_name', 'field_index', 'struct_expr']
@@ -1058,10 +1034,6 @@ class App(Expr):
 
 
 _CHAR_CONST = Name.simple("Char").const()
-_LIST_CONS_CHAR = Name.from_str("List.cons").const([LEVEL_ZERO]).app(_CHAR_CONST)
-_LIST_NIL_CHAR = Name.from_str("List.nil").const([LEVEL_ZERO]).app(_CHAR_CONST)
-_CHAR_OF_NAT = Name.from_str("Char.ofNat")
-_STRING_OF_LIST = Name.from_str("String.ofList")
 
 
 def _expr_is(a, b):

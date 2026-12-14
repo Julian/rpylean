@@ -2,7 +2,13 @@
 Reduction and def_eq tracing hooks for `Environment`.
 """
 
-from rpylean._display._pretty import expr_tokens
+from rpylean._display._pretty import (
+    _EMPTY_CONSTANTS,
+    _NO_MARK,
+    _ExprFormatter,
+    _tokens_from_format,
+    expr_tokens,
+)
 from rpylean._display._tokens import TRACE
 from rpylean.objects import name_dict
 
@@ -28,7 +34,7 @@ class Tracer(object):
     KLIKE_BAIL_CTORS = KLIKE_BAIL_CTORS
     KLIKE_BAIL_DEFEQ = KLIKE_BAIL_DEFEQ
 
-    _attrs_ = ['_writer', '_depth', 'recording', 'writes']
+    _attrs_ = ['_writer', '_depth', 'recording', 'writes', 'writes_dag']
 
     def __init__(self, writer=None):
         self._writer = writer
@@ -38,6 +44,9 @@ class Tracer(object):
         # kernel would have to export both sides of every comparison
         # just to be counted.
         self.writes = False
+        # Whether this tracer accepts direct `FlatDAG` nodes (`enter_dag` /
+        # `whnf_step_dag`) instead of materialized `Expr` ASTs.
+        self.writes_dag = False
         # Whether this tracer records anything. The hottest call sites
         # (arena probes, whnf steps, the def_eq prologue) fire billions
         # of times per heavy declaration; a virtual call into an empty
@@ -78,6 +87,9 @@ class Tracer(object):
     def enter(self, expr1, expr2, declarations):
         """Called when entering a def_eq comparison."""
 
+    def enter_dag(self, dag, nid1, nid2, declarations):
+        """Called when entering a def_eq comparison (direct `FlatDAG` form)."""
+
     def result(self, value):
         """Called when leaving a def_eq comparison. Returns the value."""
         return value
@@ -88,6 +100,10 @@ class Tracer(object):
         Invoked once per iteration of the reduction loop, including for the
         initial expression and the final form returned as the WHNF.
         """
+
+    def whnf_step_dag(self, dag, nid, declarations):
+        """Called for each form encountered during WHNF reduction
+        (direct `FlatDAG` form)."""
 
     def iota(self, recursor_name):
         """Called when a recursor's iota rule fires on a constructor.
@@ -151,6 +167,7 @@ class StreamTracer(Tracer):
         Tracer.__init__(self, writer)
         self.recording = True
         self.writes = writer is not None
+        self.writes_dag = writer is not None
         self._pending_newline = False
         # Largest per-declaration table sizes seen: records, leaves,
         # instantiate / shift / bind memos, eqv, neq, failed.
@@ -183,20 +200,44 @@ class StreamTracer(Tracer):
             self._writer.write_plain("\n")
             self._pending_newline = False
 
-    def enter(self, expr1, expr2, declarations):
-        self.def_eq_count += 1
-        if self._writer is None:
-            return
+    def _write_def_eq_tokens(self, tokens1, tokens2):
         self._flush_pending()
         indent = "  " * self._depth
         self._writer.write_plain(indent)
         self._writer.write([TRACE.emit("def_eq")])
         self._writer.write_plain(" ")
-        self._writer.write(expr_tokens(expr1, declarations))
+        self._writer.write(tokens1)
         self._writer.write_plain(" ≟ ")
-        self._writer.write(expr_tokens(expr2, declarations))
+        self._writer.write(tokens2)
         self._pending_newline = True
         self._depth += 1
+
+    def _write_whnf_tokens(self, tokens):
+        self._flush_pending()
+        indent = "  " * self._depth
+        self._writer.write_plain(indent)
+        self._writer.write([TRACE.emit("whnf")])
+        self._writer.write_plain(" ")
+        self._writer.write(tokens)
+        self._writer.write_plain("\n")
+
+    def enter(self, expr1, expr2, declarations):
+        self.def_eq_count += 1
+        if self._writer is None:
+            return
+        self._write_def_eq_tokens(
+            expr_tokens(expr1, declarations),
+            expr_tokens(expr2, declarations),
+        )
+
+    def enter_dag(self, dag, nid1, nid2, declarations):
+        self.def_eq_count += 1
+        if self._writer is None:
+            return
+        self._write_def_eq_tokens(
+            _dag_expr_tokens(dag, nid1, declarations),
+            _dag_expr_tokens(dag, nid2, declarations),
+        )
 
     def counted_enter(self):
         self.def_eq_count += 1
@@ -229,13 +270,13 @@ class StreamTracer(Tracer):
         self.whnf_step_count += 1
         if self._writer is None:
             return
-        self._flush_pending()
-        indent = "  " * self._depth
-        self._writer.write_plain(indent)
-        self._writer.write([TRACE.emit("whnf")])
-        self._writer.write_plain(" ")
-        self._writer.write(expr_tokens(expr, declarations))
-        self._writer.write_plain("\n")
+        self._write_whnf_tokens(expr_tokens(expr, declarations))
+
+    def whnf_step_dag(self, dag, nid, declarations):
+        self.whnf_step_count += 1
+        if self._writer is None:
+            return
+        self._write_whnf_tokens(_dag_expr_tokens(dag, nid, declarations))
 
     def _inc_name(self, counts, name):
         counts[name] = counts.get(name, 0) + 1
@@ -322,6 +363,18 @@ class StreamTracer(Tracer):
         _write_by_name(writer, "iota fires", self.iota_by_name)
         _write_by_name(writer, "delta unfolds", self.delta_by_name)
         _write_by_name(writer, "native nat reductions", self.nat_reduce_by_name)
+
+
+def _dag_expr_tokens(dag, nid, declarations):
+    """Render ``nid`` from ``dag`` to display tokens.
+
+    When ``dag._intern_mode`` is True (e.g., a temporary per-trace `FlatDAG`),
+    ``owns_dag=True`` ensures declaration types are interned into ``dag``
+    rather than indexing ``dag`` with another `FlatDAG`'s `decl.type_id`.
+    """
+    constants = _EMPTY_CONSTANTS if declarations is None else declarations
+    fmt = _ExprFormatter(dag, dag._intern_mode, constants, _NO_MARK, None)
+    return _tokens_from_format(fmt.sub_expr(nid), None)
 
 
 def _write_by_name(writer, label, counts):
