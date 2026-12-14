@@ -1,5 +1,5 @@
 """
-AST import/export mixin for `ExprArena`.
+AST import/export and `FlatDAG` export mixin for `ExprArena`.
 """
 
 from rpython.rlib.objectmodel import (
@@ -8,6 +8,11 @@ from rpython.rlib.objectmodel import (
 )
 from rpython.rlib.rstack import stack_almost_full
 
+from rpylean._objects._dag import (
+    DAG_FORALL,
+    DAG_LAM,
+    DAG_SHARED_BIT,
+)
 from rpylean.exceptions import DeepRecursion
 from rpylean.objects import (
     App,
@@ -19,6 +24,8 @@ from rpylean.objects import (
     FunBase,
     Lambda,
     Let,
+    LitNat,
+    LitStr,
     Name,
     Proj,
     Sort,
@@ -47,7 +54,7 @@ from rpylean._kernel._ll import (
 
 
 class _ImportMixin(object):
-    """AST import/export boundary for `ExprArena`."""
+    """AST import/export and `FlatDAG` export boundary for `ExprArena`."""
 
     def sort_leaf(self, h):
         """The `Sort` a leaf handle names, or ``None``."""
@@ -153,6 +160,156 @@ class _ImportMixin(object):
             )
         self.set_node(h, e)
         return e
+
+    # ---- FlatDAG export --------------------------------------------------
+
+    def _export_leaf_to_dag(self, h, dag, memo):
+        bid = self.bvar_id(h)
+        if bid >= 0:
+            nid = dag._intern_next
+            dag._intern_next = nid + 1
+            dag.set_bvar(nid, bid, 0)
+            memo[h] = nid
+            return nid
+        e = self.leaves[leaf_index(h)]
+        nid = dag._intern_next
+        dag._intern_next = nid + 1
+        if isinstance(e, Const):
+            nidx = dag._intern_name(e.name)
+            lvls = e.levels
+            nl = len(lvls)
+            if nl == 0:
+                dag.set_const0(nid, nidx, 0)
+            elif nl == 1:
+                l0 = lvls[0]
+                dag.set_const1(
+                    nid, nidx, dag._intern_level(l0), l0.has_param, 0,
+                )
+            elif nl == 2:
+                l0 = lvls[0]
+                l1 = lvls[1]
+                dag.set_const2(
+                    nid, nidx,
+                    dag._intern_level(l0), dag._intern_level(l1),
+                    l0.has_param or l1.has_param, 0,
+                )
+            else:
+                lidxs = [dag._intern_level(lv) for lv in lvls]
+                dag.set_const_many(nid, nidx, lidxs, e.has_level_param(), 0)
+        elif isinstance(e, Sort):
+            lvl = e.level
+            dag.set_sort(nid, dag._intern_level(lvl), lvl.has_param, 0)
+        elif isinstance(e, LitNat) or isinstance(e, LitStr):
+            dag.set_lit(nid, e, 0)
+        else:
+            raise AssertionError("cannot export non-closed arena leaf to FlatDAG")
+        memo[h] = nid
+        return nid
+
+    def export_to_dag(self, root_h, dag, memo):
+        """Iteratively export closed arena handle ``root_h`` into ``dag`` in
+        post-order, preserving DAG sharing via ``memo`` and stamping
+        `DAG_SHARED_BIT` on shared hits."""
+        existing = memo.get(root_h, -1)
+        if existing >= 0:
+            base = existing * 3
+            dag.nodes[base] = _u32(_s32(dag.nodes[base]) | DAG_SHARED_BIT)
+            return existing
+        if is_leaf(root_h):
+            return self._export_leaf_to_dag(root_h, dag, memo)
+        stack = [root_h]
+        while stack:
+            item = stack.pop()
+            if item >= 0:
+                h = item
+                got = memo.get(h, -1)
+                if got >= 0:
+                    base = got * 3
+                    dag.nodes[base] = _u32(_s32(dag.nodes[base]) | DAG_SHARED_BIT)
+                    continue
+                if is_leaf(h):
+                    self._export_leaf_to_dag(h, dag, memo)
+                    continue
+                stack.append(~h)
+                kind = self.kind(h)
+                if kind == KIND_APP or kind == KIND_LAMBDA or kind == KIND_FORALL:
+                    stack.append(self.field_b(h))
+                    stack.append(self.field_a(h))
+                elif kind == KIND_APPS:
+                    off = self.field_b(h)
+                    n = self.info(h)
+                    i = 0
+                    while i < n:
+                        stack.append(_s32(self.app_args[off + i]))
+                        i += 1
+                    stack.append(self.field_a(h))
+                elif kind == KIND_PROJ:
+                    stack.append(self.field_a(h))
+                elif kind == KIND_LET:
+                    pair = self.field_b(h)
+                    stack.append(self.field_b(pair))
+                    stack.append(self.field_a(pair))
+                    stack.append(self.field_a(h))
+                else:
+                    raise AssertionError("invalid arena record kind %d" % kind)
+            else:
+                h = ~item
+                if h in memo:
+                    continue
+                kind = self.kind(h)
+                if kind == KIND_APP:
+                    fid = memo[self.field_a(h)]
+                    aid = memo[self.field_b(h)]
+                    nid = dag._intern_next
+                    dag._intern_next = nid + 1
+                    dag.set_app(nid, fid, aid, 0)
+                    memo[h] = nid
+                elif kind == KIND_APPS:
+                    cur_id = memo[self.field_a(h)]
+                    off = self.field_b(h)
+                    n = self.info(h)
+                    i = n - 1
+                    while i >= 0:
+                        arg_id = memo[_s32(self.app_args[off + i])]
+                        nid = dag._intern_next
+                        dag._intern_next = nid + 1
+                        dag.set_app(nid, cur_id, arg_id, 0)
+                        cur_id = nid
+                        i -= 1
+                    memo[h] = cur_id
+                elif kind == KIND_LAMBDA or kind == KIND_FORALL:
+                    tid = memo[self.field_a(h)]
+                    bid = memo[self.field_b(h)]
+                    b = self.binder_of(h)
+                    nid = dag._intern_next
+                    dag._intern_next = nid + 1
+                    tag = DAG_LAM if kind == KIND_LAMBDA else DAG_FORALL
+                    bnidx = dag._intern_name(b.name) if dag.binder_names else 0
+                    dag.set_binder(nid, tag, b.style(), bnidx, tid, bid, 0)
+                    memo[h] = nid
+                elif kind == KIND_PROJ:
+                    sid = memo[self.field_a(h)]
+                    nid = dag._intern_next
+                    dag._intern_next = nid + 1
+                    nidx = dag._intern_name(self.name_of(h))
+                    dag.set_proj(nid, nidx, self.proj_index(h), sid, 0)
+                    memo[h] = nid
+                elif kind == KIND_LET:
+                    pair = self.field_b(h)
+                    tid = memo[self.field_a(h)]
+                    vid = memo[self.field_a(pair)]
+                    bid = memo[self.field_b(pair)]
+                    nid = dag._intern_next
+                    dag._intern_next = nid + 1
+                    bnidx = (
+                        dag._intern_name(self.name_of(h))
+                        if dag.binder_names else 0
+                    )
+                    dag.set_let(nid, bnidx, tid, vid, bid, 0)
+                    memo[h] = nid
+                else:
+                    raise AssertionError("invalid arena record kind %d" % kind)
+        return memo[root_h]
 
     # ---- AST import (cold path for programmatic Expr trees) ----------------
 
