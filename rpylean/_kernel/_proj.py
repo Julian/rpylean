@@ -328,26 +328,20 @@ class _ProjMixin(object):
         m = cb.m
         arg_ids = cb.arg_ids
         assert arg_ids is not None
-        raw_id = arg_ids[idx]
         nlets = cb.nlets
+        store = self.env.store
         if nlets == 0 and ptop == pbase + 1:
-            rule = cb.proj_field_rule(fidx, self.env.store)
-            if rule is not None and rule.req_extra == 0 and rule.target_bvar >= 0:
-                self._proj_popped = 1
-                return self._emit_proj_chain(
-                    self.arena.spine_arg(arg_base + rule.target_bvar),
-                    rule.struct_names, rule.field_indices,
+            raw_field_id = arg_ids[idx]
+            cur_nlets = 0
+            popped = 1
+        else:
+            ckey = pack_proj_chain_key(fidxs, pbase, ptop)
+            if ckey != 0:
+                peel = cb.get_peel_result(
+                    ckey, fidxs, ptop - (ckey & 7), ptop, store,
                 )
-            self._proj_popped = 1
-            self._proj_raw_id = raw_id
-            return self._eval_raw_field(
-                j, const, decl, cb, arg_base, (idx << 32) | (ptop << 8),
-            )
-        ckey = pack_proj_chain_key(fidxs, pbase, ptop)
-        if ckey != 0:
-            peel = cb.get_peel_result(
-                ckey, fidxs, ptop - (ckey & 7), ptop, self.env.store,
-            )
+            else:
+                peel = cb._compute_peel_result(fidxs, pbase, ptop, store)
             raw_field_id = peel.raw_field_id
             if raw_field_id < 0:
                 return 0
@@ -356,14 +350,8 @@ class _ProjMixin(object):
                 self._proj_popped = popped
                 return self.arena.spine_arg(arg_base + peel.bvar_id)
             cur_nlets = peel.cur_nlets
-            extra = popped - 1
-        else:
-            raw_field_id, cur_nlets, extra = cb._peel_dag_expr(
-                raw_id, nlets, fidxs, pbase, ptop - 1, self.env.store, 6,
-            )
-            popped = 1 + extra
-        if extra == 0 and nlets == 0:
-            rule = cb.proj_field_rule(fidx, self.env.store)
+        if popped == 1 and nlets == 0:
+            rule = cb.proj_field_rule(fidx, store)
             if rule is not None and rule.req_extra == 0 and rule.target_bvar >= 0:
                 self._proj_popped = 1
                 return self._emit_proj_chain(
@@ -401,46 +389,21 @@ class _ProjMixin(object):
             peel = cb.get_peel_result(
                 ckey, fidxs, pbase_eff, ptop, store,
             )
-            if peel.raw_field_id >= 0:
-                popped = peel.popped
-                self._proj_popped = popped
-                if peel.bvar_id >= 0 and peel.bvar_id < m:
-                    return arena.spine_arg(arg_base + peel.bvar_id)
-                self._proj_raw_id = peel.raw_field_id
-                return self._eval_raw_field(
-                    j, const, decl, cb, arg_base,
-                    (peel.arg_idx << 32) | (ptop << 8) | (peel.cur_nlets & 0xFF),
-                )
-            inner_mask = peel.inner_mask
-            if inner_mask < 0:
-                return 0
         else:
             pbase_eff = pbase
-            ibid, ipop = inner_cb.bvar_field_chain(
-                fidxs, pbase, ptop, store,
+            peel = cb._compute_peel_result(fidxs, pbase, ptop, store)
+        if peel.raw_field_id >= 0:
+            self._proj_popped = peel.popped
+            if peel.bvar_id >= 0 and peel.bvar_id < m:
+                return arena.spine_arg(arg_base + peel.bvar_id)
+            self._proj_raw_id = peel.raw_field_id
+            return self._eval_raw_field(
+                j, const, decl, cb, arg_base,
+                (peel.arg_idx << 32) | (ptop << 8) | (peel.cur_nlets & 0xFF),
             )
-            if ibid >= 0:
-                arg_idx = inner_m - 1 - ibid
-                arg_ids = cb.arg_ids
-                assert arg_ids is not None
-                raw_field_id, cur_nlets, extra = cb._peel_dag_expr(
-                    arg_ids[arg_idx], cb.nlets, fidxs, pbase, ptop - ipop,
-                    store, 6,
-                )
-                popped = ipop + extra
-                self._proj_popped = popped
-                self._proj_raw_id = raw_field_id
-                return self._eval_raw_field(
-                    j, const, decl, cb, arg_base,
-                    (arg_idx << 32) | (ptop << 8) | (cur_nlets & 0xFF),
-                )
-            inner_mask = inner_cb.field_mask_chain(
-                fidxs, pbase, ptop, store, 6,
-            )
-            if inner_mask < 0:
-                return 0
-            if inner_m <= 62 and inner_mask == ((1 << inner_m) - 1):
-                return 0
+        inner_mask = peel.inner_mask
+        if inner_mask < 0:
+            return 0
         dkey = ((j + 1) << 28) | 1023
         inner_head = self._proj_field_cache.get(dkey, 0)
         dag = self.env.dag
@@ -683,164 +646,160 @@ class _ProjMixin(object):
             return self.whnf(self._expand_litstr(e))
         return 0
 
+    @always_inline
+    def _push_proj_fidx(self, ptop, fidx):
+        fidxs = self._proj_fidxs
+        if ptop == len(fidxs):
+            fidxs = self._grow_proj_fidxs()
+        fidxs[ptop] = fidx
+        ptop += 1
+        self._proj_fidx_top = ptop
+        return ptop
+
     def _try_proj_fused(self, raw, fidx0):
         """Evaluate a projection (or chain of nested projections / projection
         wrappers) lazily, deferring intermediate `KIND_PROJ` materialization so
         `_try_lazy_ctor_proj` can peel nested constructor bodies on the AST."""
+        pbase = self._proj_fidx_top
+        ptop = self._push_proj_fidx(pbase, fidx0)
+        try:
+            return self._try_proj_fused_loop(raw, pbase, ptop)
+        finally:
+            self._proj_fidx_top = pbase
+
+    @dont_inline
+    def _try_proj_fused_loop(self, raw, pbase, ptop):
         arena = self.arena
         has_limits = self.has_limits
-        pbase = self._proj_fidx_top
-        ptop = pbase
-        fidxs = self._proj_fidxs
-        if ptop == len(fidxs):
-            fidxs = self._grow_proj_fidxs()
-        fidxs[ptop] = fidx0
-        ptop += 1
-        self._proj_fidx_top = ptop
         cur = raw
         expanded_str = False
-        try:
-            while True:
-                if has_limits:
-                    self.tick_wall_time()
-                # Peel uncached nested `KIND_PROJ` records onto `fidxs` instead
-                # of calling `whnf_core` on them and forcing intermediate ctors.
-                while arena.kind(cur) == KIND_PROJ:
-                    c_whnf = arena.memo(cur, M_WHNF)
-                    if c_whnf != 0:
-                        cur = c_whnf
-                        break
-                    c_core = arena.memo(cur, M_WHNF_CORE)
-                    if c_core != 0:
-                        if c_core == cur:
-                            return 0
-                        cur = c_core
-                        continue
-                    fidxs = self._proj_fidxs
-                    if ptop == len(fidxs):
-                        fidxs = self._grow_proj_fidxs()
-                    fidxs[ptop] = arena.proj_index(cur)
-                    ptop += 1
-                    self._proj_fidx_top = ptop
-                    cur = arena.field_a(cur)
-                cached = 0
-                if cur != raw:
-                    cached = (
-                        _s32(arena.leaf_whnf[leaf_index(cur)])
-                        if is_leaf(cur)
-                        else arena.memo(cur, M_WHNF)
-                    )
-                    if cached != 0:
-                        cur = cached
-                k = arena.kind(cur)
-                if k == KIND_LET:
-                    cur = self.whnf_core(cur)
+        while True:
+            if has_limits:
+                self.tick_wall_time()
+            # Peel uncached nested `KIND_PROJ` records onto `fidxs` instead
+            # of calling `whnf_core` on them and forcing intermediate ctors.
+            while arena.kind(cur) == KIND_PROJ:
+                c_whnf = arena.memo(cur, M_WHNF)
+                if c_whnf != 0:
+                    cur = c_whnf
+                    break
+                c_core = arena.memo(cur, M_WHNF_CORE)
+                if c_core != 0:
+                    if c_core == cur:
+                        return 0
+                    cur = c_core
                     continue
-                if k == KIND_APP or k == KIND_APPS:
-                    ch = arena.head(cur)
-                    if not is_leaf(ch):
-                        if cached == 0:
+                ptop = self._push_proj_fidx(ptop, arena.proj_index(cur))
+                cur = arena.field_a(cur)
+            cached = 0
+            if cur != raw:
+                cached = (
+                    _s32(arena.leaf_whnf[leaf_index(cur)])
+                    if is_leaf(cur)
+                    else arena.memo(cur, M_WHNF)
+                )
+                if cached != 0:
+                    cur = cached
+            k = arena.kind(cur)
+            if k == KIND_LET:
+                cur = self.whnf_core(cur)
+                continue
+            delta_head = 0
+            try_lazy = True
+            if k == KIND_APP or k == KIND_APPS:
+                ch = arena.head(cur)
+                if not is_leaf(ch):
+                    if cached == 0:
+                        next_cur = self.whnf_core(cur)
+                        if next_cur != cur:
+                            cur = next_cur
+                            continue
+                else:
+                    flags = self._leaf_flags(ch)
+                    if cached == 0:
+                        if (flags & (_LF_RECURSOR | _LF_QUOT_LIFT)) != 0:
                             next_cur = self.whnf_core(cur)
                             if next_cur != cur:
                                 cur = next_cur
                                 continue
-                    else:
-                        flags = self._leaf_flags(ch)
-                        if cached == 0:
-                            if (flags & (_LF_RECURSOR | _LF_QUOT_LIFT)) != 0:
-                                next_cur = self.whnf_core(cur)
-                                if next_cur != cur:
-                                    cur = next_cur
-                                    continue
-                            elif (flags & _LF_NAT_BINOP) != 0:
-                                reduced = self.try_reduce_nat(cur)
-                                if reduced != 0:
-                                    cur = reduced
-                                    continue
-                        if (flags & _LF_CTOR) != 0:
-                            if ptop == pbase + 1 and cur != raw and not expanded_str:
-                                if is_leaf(raw):
-                                    arena.leaf_whnf[leaf_index(raw)] = _u32(cur)
-                                else:
-                                    arena.set_memo(raw, M_WHNF, cur)
-                            fld = self._extract_ctor_field(
-                                cur, ch, self._proj_fidxs[ptop - 1],
-                            )
-                            if fld == 0:
-                                return 0
-                            ptop -= 1
-                            self._proj_fidx_top = ptop
-                            if ptop == pbase:
-                                return fld
-                            cur = fld
-                            continue
-                        if cached == 0 and (flags & _LF_DELTA) != 0:
-                            ch_j = leaf_index(ch)
-                            packed = arena.leaf_delta_body[ch_j]
-                            if packed == 0:
-                                packed = self._try_init_simple_proj_delta(ch, ch_j)
-                            tag = packed >> _DB_TAG_SHIFT if packed > 0 else 0
-                            if tag == 1 or tag == 2:
-                                if tag == 2:
-                                    pm = (packed >> 52) & 0xFF
-                                    pb = (packed >> 44) & 0xFF
-                                else:
-                                    pm = (packed >> 32) & 0xFFFFFFF
-                                    pb = packed & 0xFFFFFFFF
-                                parg = 0
-                                if pm == 2 and k == KIND_APPS and arena.info(cur) == 2:
-                                    parg = _s32(arena.app_args[arena.field_b(cur) + pb])
-                                elif pm == 1 and k == KIND_APP:
-                                    parg = arena.field_b(cur)
-                                else:
-                                    parg = self._proj_unapp_pick(cur, pm, pb)
-                                if parg != 0:
-                                    if tag == 2:
-                                        fidxs = self._proj_fidxs
-                                        if ptop == len(fidxs):
-                                            fidxs = self._grow_proj_fidxs()
-                                        fidxs[ptop] = arena.proj_index_from_packed(packed & 0xFFFFFF)
-                                        ptop += 1
-                                        self._proj_fidx_top = ptop
-                                    cur = parg
-                                    continue
-                            else:
-                                fld = self._try_lazy_ctor_proj(cur, ch, pbase, ptop)
-                                if fld != 0:
-                                    ptop -= self._proj_popped
-                                    self._proj_fidx_top = ptop
-                                    if ptop == pbase:
-                                        return fld
-                                    cur = fld
-                                    continue
-                            unfolded = self.try_unfold_head(cur)
-                            if unfolded != 0:
-                                cur = unfolded
+                        elif (flags & _LF_NAT_BINOP) != 0:
+                            reduced = self.try_reduce_nat(cur)
+                            if reduced != 0:
+                                cur = reduced
                                 continue
-                elif k == 0:
-                    if cached == 0 and (self._leaf_flags(cur) & _LF_DELTA) != 0:
-                        fld = self._try_lazy_ctor_proj(cur, cur, pbase, ptop)
-                        if fld != 0:
-                            ptop -= self._proj_popped
-                            self._proj_fidx_top = ptop
-                            if ptop == pbase:
-                                return fld
-                            cur = fld
-                            continue
-                        unfolded = self.try_unfold_head(cur)
-                        if unfolded != 0:
-                            cur = unfolded
-                            continue
+                    if (flags & _LF_CTOR) != 0:
+                        if ptop == pbase + 1 and cur != raw and not expanded_str:
+                            if is_leaf(raw):
+                                arena.leaf_whnf[leaf_index(raw)] = _u32(cur)
+                            else:
+                                arena.set_memo(raw, M_WHNF, cur)
+                        fld = self._extract_ctor_field(
+                            cur, ch, self._proj_fidxs[ptop - 1],
+                        )
+                        if fld == 0:
+                            return 0
+                        ptop -= 1
+                        self._proj_fidx_top = ptop
+                        if ptop == pbase:
+                            return fld
+                        cur = fld
+                        continue
+                    if cached == 0 and (flags & _LF_DELTA) != 0:
+                        ch_j = leaf_index(ch)
+                        packed = arena.leaf_delta_body[ch_j]
+                        if packed == 0:
+                            packed = self._try_init_simple_proj_delta(ch, ch_j)
+                        tag = packed >> _DB_TAG_SHIFT if packed > 0 else 0
+                        if tag == 1 or tag == 2:
+                            if tag == 2:
+                                pm = (packed >> 52) & 0xFF
+                                pb = (packed >> 44) & 0xFF
+                            else:
+                                pm = (packed >> 32) & 0xFFFFFFF
+                                pb = packed & 0xFFFFFFFF
+                            parg = 0
+                            if pm == 2 and k == KIND_APPS and arena.info(cur) == 2:
+                                parg = _s32(arena.app_args[arena.field_b(cur) + pb])
+                            elif pm == 1 and k == KIND_APP:
+                                parg = arena.field_b(cur)
+                            else:
+                                parg = self._proj_unapp_pick(cur, pm, pb)
+                            if parg != 0:
+                                if tag == 2:
+                                    ptop = self._push_proj_fidx(
+                                        ptop,
+                                        arena.proj_index_from_packed(packed & 0xFFFFFF),
+                                    )
+                                cur = parg
+                                continue
+                            try_lazy = False
+                        delta_head = ch
+            elif k == 0:
+                if cached == 0 and (self._leaf_flags(cur) & _LF_DELTA) != 0:
+                    delta_head = cur
+                else:
                     lit_whnf = self._expand_litstr_whnf(cur)
                     if lit_whnf != 0:
                         expanded_str = True
                         cur = lit_whnf
                         continue
-                if ptop == pbase + 1 and not expanded_str:
-                    if is_leaf(raw):
-                        arena.leaf_whnf[leaf_index(raw)] = _u32(cur)
-                    else:
-                        arena.set_memo(raw, M_WHNF, cur)
-                return 0
-        finally:
-            self._proj_fidx_top = pbase
+            if delta_head != 0:
+                if try_lazy:
+                    fld = self._try_lazy_ctor_proj(cur, delta_head, pbase, ptop)
+                    if fld != 0:
+                        ptop -= self._proj_popped
+                        self._proj_fidx_top = ptop
+                        if ptop == pbase:
+                            return fld
+                        cur = fld
+                        continue
+                unfolded = self.try_unfold_head(cur)
+                if unfolded != 0:
+                    cur = unfolded
+                    continue
+            if ptop == pbase + 1 and not expanded_str:
+                if is_leaf(raw):
+                    arena.leaf_whnf[leaf_index(raw)] = _u32(cur)
+                else:
+                    arena.set_memo(raw, M_WHNF, cur)
+            return 0

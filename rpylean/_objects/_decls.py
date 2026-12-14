@@ -8,7 +8,7 @@ from rpython.rlib.debug import make_sure_not_resized
 from rpython.rlib.jit import unroll_safe
 from rpython.rlib.objectmodel import always_inline, not_rpython
 
-from rpylean._objects._exprs import ForAll, _mk_const1, _mk_const2
+from rpylean._objects._exprs import ForAll
 from rpylean._objects._levels import LEVEL_ZERO
 from rpylean._objects._names import (
     Name,
@@ -238,31 +238,16 @@ class Declaration(_Item):
         leaves the value unchanged (the identity reference to this decl).
         """
         dlvls = self.levels
-        n = len(dlvls)
-        if n == 0:
+        if not dlvls:
             return self.name.const_empty()
-        if n == 1:
-            p0 = dlvls[0]
-            assert isinstance(p0, Name)
-            return _mk_const1(self.name, p0.as_level_param())
-        if n == 2:
-            p0 = dlvls[0]
-            p1 = dlvls[1]
-            assert isinstance(p0, Name)
-            assert isinstance(p1, Name)
-            return _mk_const2(
-                self.name, p0.as_level_param(), p1.as_level_param(),
-            )
+        n = len(dlvls)
         levels = [LEVEL_ZERO] * n
-        i = 0
-        while i < n:
+        for i in range(n):
             param = dlvls[i]
             # Narrow the type for RPython's annotator: other classes (e.g.
-            # Sort) also expose a ``.level`` member, and without this the
-            # loop variable would unify to a wider type than Name.
+            # Sort) also expose a ``.level`` member.
             assert isinstance(param, Name)
             levels[i] = param.as_level_param()
-            i += 1
         return self.name.const(levels=levels)
 
 
@@ -348,9 +333,6 @@ class DeclarationKind(_Item):
     def has_delta_reduce_target(self):
         return False
 
-    def get_delta_reduce_target_id(self):
-        return -1
-
     def get_value(self):
         """The value expression of this declaration kind (`Definition`,
         `Theorem`, or `Opaque`), or ``None`` if absent/dropped."""
@@ -410,15 +392,38 @@ class _DefCache(object):
         self.simple_proj_name = None
 
 
-class Definition(DeclarationKind):
-    _attrs_ = ['value', 'hint', '_cache', 'value_id']
-    _immutable_fields_ = ['value?', 'hint']
+class _ValueDeclKind(DeclarationKind):
+    """Shared base for declaration kinds carrying a checked `(value, value_id)`
+    (`Definition`, `Opaque`, `Theorem`)."""
+
+    _attrs_ = ['value', 'value_id']
+
+    def __init__(self, value, value_id=-1):
+        self.value = value
+        self.value_id = value_id
+
+    def get_value(self):
+        return self.value
+
+    def get_value_id(self):
+        return self.value_id
+
+    def intern_into(self, dag):
+        if self.value is not None:
+            self.value_id = dag.intern_expr(self.value)
+
+    def allows_warm_cache(self):
+        return True
+
+
+class Definition(_ValueDeclKind):
+    _attrs_ = ['hint', '_cache']
+    _immutable_fields_ = ['hint']
 
     def __init__(self, value, hint, value_id=-1):
-        self.value = value
+        _ValueDeclKind.__init__(self, value, value_id=value_id)
         self.hint = hint
         self._cache = None
-        self.value_id = value_id
 
     def _get_all(self):
         return None
@@ -472,18 +477,6 @@ class Definition(DeclarationKind):
     def has_delta_reduce_target(self):
         return self.value is not None or self.value_id >= 0
 
-    def get_delta_reduce_target_id(self):
-        return self.value_id
-
-    def get_value(self):
-        return self.value
-
-    def get_value_id(self):
-        return self.value_id
-
-    def allows_warm_cache(self):
-        return True
-
     def materialize(self, dag):
         if self.value_id >= 0:
             return Definition(
@@ -492,12 +485,11 @@ class Definition(DeclarationKind):
         return self
 
     def intern_into(self, dag):
-        if self.value is not None:
-            self.value_id = dag.intern_expr(self.value)
+        _ValueDeclKind.intern_into(self, dag)
+        if self.value is not None and self._cache is not None:
             # Clear stale `_DefCache` if a test reused the same `Definition`
             # object across multiple `Environment` instances.
-            if self._cache is not None:
-                self._cache = None
+            self._cache = None
 
 
 class _MutualDefinition(Definition):
@@ -522,7 +514,7 @@ class _MutualDefinition(Definition):
         return self
 
 
-class Opaque(DeclarationKind):
+class Opaque(_ValueDeclKind):
     """
     An Opaque definition.
 
@@ -531,21 +523,10 @@ class Opaque(DeclarationKind):
     is swapped for a shared empty singleton via `Declaration.drop_checked_value`.
     """
 
-    _attrs_ = ['value', 'value_id']
-    _immutable_fields_ = ['value']
-
-    def __init__(self, value, value_id=-1):
-        self.value = value
-        self.value_id = value_id
+    _attrs_ = []
 
     def accept(self, visitor):
         visitor.visit_opaque(self)
-
-    def get_value(self):
-        return self.value
-
-    def get_value_id(self):
-        return self.value_id
 
     def is_opaque_type_head(self):
         return True
@@ -558,33 +539,15 @@ class Opaque(DeclarationKind):
             return Opaque(dag.materialize(self.value_id), value_id=self.value_id)
         return self
 
-    def intern_into(self, dag):
-        if self.value is not None:
-            self.value_id = dag.intern_expr(self.value)
 
-    def allows_warm_cache(self):
-        return True
-
-
-class Theorem(DeclarationKind):
+class Theorem(_ValueDeclKind):
     # A theorem is never delta-unfolded, so once checked
     # `Declaration.drop_checked_value` swaps `kind` for `_CHECKED_THEOREM`
     # (whose `value` is `None`) so the proof term can be collected.
-    _attrs_ = ['value', 'value_id']
-    _immutable_fields_ = ['value']
-
-    def __init__(self, value, value_id=-1):
-        self.value = value
-        self.value_id = value_id
+    _attrs_ = []
 
     def accept(self, visitor):
         visitor.visit_theorem(self)
-
-    def get_value(self):
-        return self.value
-
-    def get_value_id(self):
-        return self.value_id
 
     def checked_replacement(self):
         return _CHECKED_THEOREM
@@ -593,13 +556,6 @@ class Theorem(DeclarationKind):
         if self.value_id >= 0:
             return Theorem(dag.materialize(self.value_id), value_id=self.value_id)
         return self
-
-    def intern_into(self, dag):
-        if self.value is not None:
-            self.value_id = dag.intern_expr(self.value)
-
-    def allows_warm_cache(self):
-        return True
 
 
 class Axiom(DeclarationKind):

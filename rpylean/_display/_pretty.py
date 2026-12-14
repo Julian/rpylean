@@ -8,6 +8,14 @@ from rpython.rlib.objectmodel import not_rpython
 
 from rpylean._display import _format
 from rpylean._display._format import _RENDER_BUDGET
+from rpylean._display._pretty_analysis import (
+    _dag_shifted_syntactic_eq,
+    _decl_type_id,
+    _decl_value_id,
+    _forall_is_quantifier,
+    _prop_env_from_binders,
+    _uses_bvar0,
+)
 from rpylean._display._tokens import (
     BINDER_NAME,
     DECL_NAME,
@@ -30,11 +38,9 @@ from rpylean.objects import (
     FVar,
     FlatDAG,
     Inductive,
-    LEVEL_ZERO,
     Name,
     Sort,
     name_dict,
-    syntactic_eq,
 )
 
 
@@ -76,33 +82,32 @@ class _Marker(object):
     Hash-consing means the same interned sub-expression can appear at
     many syntactic positions, so we wrap only the first one seen in
     source order -- the caret then lands where a reader would look for
-    it. The base class is the no-op marker (shared singleton `_NO_MARK`).
+    it. `_NO_MARK` is a shared pre-claimed marker (`found=True`) that
+    short-circuits immediately.
     """
 
-    _attrs_ = []
+    _attrs_ = ['mark_nid', 'mark_binder_nid', 'fvar_id', 'found']
 
-    def try_claim_node(self, dag, nid, bvar_env):
-        return False
-
-    def try_claim_binder(self, node_id):
-        return False
-
-
-class _NodeMarker(_Marker):
-    """Matches an interned `FlatDAG` node or binder by node index."""
-
-    _attrs_ = ['mark_nid', 'mark_binder_nid', 'found']
-
-    def __init__(self, mark_nid, mark_binder_nid):
+    def __init__(self, mark_nid, mark_binder_nid, fvar_id, found=False):
         self.mark_nid = mark_nid
         self.mark_binder_nid = mark_binder_nid
-        self.found = False
-
-    def matches_node(self, dag, nid, bvar_env):
-        return self.mark_nid >= 0 and nid == self.mark_nid
+        self.fvar_id = fvar_id
+        self.found = found
 
     def try_claim_node(self, dag, nid, bvar_env):
-        if not self.found and self.matches_node(dag, nid, bvar_env):
+        if self.found:
+            return False
+        matched = self.mark_nid >= 0 and nid == self.mark_nid
+        if not matched and self.fvar_id >= 0:
+            tag = dag.tag(nid)
+            if tag == _TAG_FVAR:
+                matched = dag.node_fvar(nid).id == self.fvar_id
+            elif tag == _TAG_BVAR and bvar_env is not None:
+                bid = dag.node_a(nid)
+                if 0 <= bid < len(bvar_env):
+                    slot = bvar_env[len(bvar_env) - 1 - bid]
+                    matched = slot.fvar_id == self.fvar_id
+        if matched:
             self.found = True
             return True
         return False
@@ -116,42 +121,19 @@ class _NodeMarker(_Marker):
         return False
 
 
-class _FVarMarker(_NodeMarker):
-    """Matches an `FVar` by node id, fvar id, or bound-variable scope slot."""
-
-    _attrs_ = ['fvar_id']
-
-    def __init__(self, mark_nid, fvar_id):
-        _NodeMarker.__init__(self, mark_nid, -1)
-        self.fvar_id = fvar_id
-
-    def matches_node(self, dag, nid, bvar_env):
-        if self.mark_nid >= 0 and nid == self.mark_nid:
-            return True
-        tag = dag.tag(nid)
-        if tag == _TAG_FVAR:
-            return dag.node_fvar(nid).id == self.fvar_id
-        if tag == _TAG_BVAR and bvar_env is not None:
-            bid = dag.node_a(nid)
-            if 0 <= bid < len(bvar_env):
-                slot = bvar_env[len(bvar_env) - 1 - bid]
-                return slot.fvar_id == self.fvar_id
-        return False
-
-
-#: Shared marker for the common no-mark case.
-_NO_MARK = _Marker()
+#: Shared pre-claimed marker for the common no-mark case.
+_NO_MARK = _Marker(-1, -1, -1, found=True)
 
 
 def _marker_from_dag(dag, mark):
     if mark is None:
         return _NO_MARK
     if isinstance(mark, FVar):
-        return _FVarMarker(dag.lookup_interned_expr(mark), mark.id)
+        return _Marker(dag.lookup_interned_expr(mark), -1, mark.id)
     if isinstance(mark, Expr):
-        return _NodeMarker(dag.lookup_interned_expr(mark), -1)
+        return _Marker(dag.lookup_interned_expr(mark), -1, -1)
     if isinstance(mark, Binder):
-        return _NodeMarker(-1, dag.get_intern_mark_binder_nid())
+        return _Marker(-1, dag.get_intern_mark_binder_nid(), -1)
     return _NO_MARK
 
 
@@ -208,17 +190,6 @@ def _prec_of(dag, nid):
     return 0
 
 
-def name_with_levels(name, levels):
-    pretty = name.str()
-    if not levels:
-        return pretty
-    strs = []
-    for level in levels:
-        each = level.str()
-        strs.append(each if each else "0")
-    return "%s.{%s}" % (pretty, ", ".join(strs))
-
-
 def name_with_levels_format(name, levels):
     """A ``Format`` for a declaration name with optional universe levels."""
     result = _format.text(DECL_NAME, name.user_name().str())
@@ -238,376 +209,6 @@ def name_with_levels_format(name, levels):
 def format_name(name):
     """A ``Format`` for ``name`` (displaying the user-facing prefix)."""
     return _format.text(DECL_NAME, name.user_name().str())
-
-
-def _dag_has_bvar_lt_iter(dag, nid, k, depth):
-    stack = [(nid, depth)]
-    seen = None
-    steps = 0
-    while stack:
-        cur, d = stack.pop()
-        if dag.loose_bvar_range(cur) <= d:
-            continue
-        if d > 256:
-            return True
-        tag = dag.tag(cur)
-        if tag == _TAG_BVAR:
-            bid = dag.node_a(cur)
-            if d <= bid < d + k:
-                return True
-            continue
-        steps += 1
-        if steps > 8:
-            if seen is None:
-                seen = {}
-            key = (cur, d)
-            if key in seen:
-                continue
-            if len(seen) >= 8192:
-                return True
-            seen[key] = True
-        if tag == _TAG_APP:
-            stack.append((dag.node_b(cur), d))
-            stack.append((dag.node_a(cur), d))
-        elif tag == _TAG_LAM or tag == _TAG_FORALL:
-            stack.append((dag.node_b(cur), d + 1))
-            stack.append((dag.node_a(cur), d))
-        elif tag == _TAG_LET:
-            stack.append((dag.node_let_body(cur), d + 1))
-            stack.append((dag.node_let_value(cur), d))
-            stack.append((dag.node_a(cur), d))
-        elif tag == _TAG_PROJ:
-            stack.append((dag.node_a(cur), d))
-    return False
-
-
-def dag_has_bvar_lt(dag, nid, k, depth):
-    """Whether `FlatDAG` node ``nid`` contains a bound variable referring to
-    indices ``[depth, depth + k)``."""
-    if k <= 0 or dag.loose_bvar_range(nid) <= depth:
-        return False
-    while dag.tag(nid) == _TAG_PROJ:
-        nid = dag.node_a(nid)
-        if dag.loose_bvar_range(nid) <= depth:
-            return False
-    tag = dag.tag(nid)
-    if tag == _TAG_BVAR:
-        bid = dag.node_a(nid)
-        return depth <= bid < depth + k
-    if tag == _TAG_APP:
-        fn = dag.node_a(nid)
-        arg = dag.node_b(nid)
-        if dag.loose_bvar_range(fn) <= depth:
-            if dag.tag(arg) == _TAG_BVAR:
-                bid = dag.node_a(arg)
-                return depth <= bid < depth + k
-        elif dag.loose_bvar_range(arg) <= depth:
-            if dag.tag(fn) == _TAG_BVAR:
-                bid = dag.node_a(fn)
-                return depth <= bid < depth + k
-    return _dag_has_bvar_lt_iter(dag, nid, k, depth)
-
-
-def _uses_bvar0(dag, nid, depth):
-    """Whether ``BVar(depth)`` occurs free in `FlatDAG` node ``nid``."""
-    return dag_has_bvar_lt(dag, nid, 1, depth)
-
-
-def _levels_syntactic_eq(lvls_a, lvls_b):
-    if len(lvls_a) != len(lvls_b):
-        return False
-    for i in range(len(lvls_a)):
-        if not syntactic_eq(lvls_a[i], lvls_b[i]):
-            return False
-    return True
-
-
-def _dag_shifted_syntactic_eq(dag, e1, shift, e2, depth):
-    """Whether ``e1`` (with free BVars >= ``depth`` shifted up by ``shift``)
-    is syntactically equal to ``e2`` in ``dag``."""
-    if shift == 0 and e1 == e2:
-        return True
-    stack = [(e1, e2, depth)]
-    seen = None
-    steps = 0
-    while stack:
-        a, b, d = stack.pop()
-        if a == b and (shift == 0 or dag.loose_bvar_range(a) <= d):
-            continue
-        ta = dag.tag(a)
-        tb = dag.tag(b)
-        if ta != tb:
-            return False
-        if ta == _TAG_BVAR:
-            ba = dag.node_a(a)
-            aid = ba + shift if (shift != 0 and ba >= d) else ba
-            if aid != dag.node_a(b):
-                return False
-            continue
-        if ta == _TAG_SORT:
-            if not syntactic_eq(dag.node_sort_level(a), dag.node_sort_level(b)):
-                return False
-            continue
-        if ta == _TAG_CONST:
-            if (not dag.node_const_name(a).syntactic_eq(dag.node_const_name(b))
-                    or not _levels_syntactic_eq(
-                        dag.node_const_levels(a), dag.node_const_levels(b),
-                    )):
-                return False
-            continue
-        if ta == _TAG_LIT:
-            if not syntactic_eq(dag.node_lit(a), dag.node_lit(b)):
-                return False
-            continue
-        if ta == _TAG_FVAR:
-            if not syntactic_eq(dag.node_fvar(a), dag.node_fvar(b)):
-                return False
-            continue
-        steps += 1
-        if steps > 16:
-            if seen is None:
-                seen = {}
-            key = (a, b, d)
-            if key in seen:
-                continue
-            if len(seen) >= 4096:
-                return False
-            seen[key] = True
-        if ta == _TAG_APP:
-            stack.append((dag.node_b(a), dag.node_b(b), d))
-            stack.append((dag.node_a(a), dag.node_a(b), d))
-        elif ta == _TAG_LAM or ta == _TAG_FORALL:
-            if (dag.node_sub(a) != dag.node_sub(b)
-                    or not dag.binder_name(a).syntactic_eq(
-                        dag.binder_name(b),
-                    )):
-                return False
-            stack.append((dag.node_b(a), dag.node_b(b), d + 1))
-            stack.append((dag.node_a(a), dag.node_a(b), d))
-        elif ta == _TAG_LET:
-            if not dag.binder_name(a).syntactic_eq(dag.binder_name(b)):
-                return False
-            stack.append((dag.node_let_body(a), dag.node_let_body(b), d + 1))
-            stack.append((dag.node_let_value(a), dag.node_let_value(b), d))
-            stack.append((dag.node_a(a), dag.node_a(b), d))
-        elif ta == _TAG_PROJ:
-            if (not dag.node_proj_struct_name(a).syntactic_eq(
-                        dag.node_proj_struct_name(b),
-                    )
-                    or dag.node_proj_field_index(a) != dag.node_proj_field_index(b)):
-                return False
-            stack.append((dag.node_a(a), dag.node_a(b), d))
-    return True
-
-
-@not_rpython
-def expr_has_bvar_lt(e, k, depth):
-    """Test helper: whether AST ``e`` contains a BVar in ``[depth, depth + k)``."""
-    tmp = FlatDAG.new_interning(64)
-    try:
-        nid = tmp.intern_expr(e, allow_fvar=True)
-        return dag_has_bvar_lt(tmp, nid, k, depth)
-    finally:
-        tmp.free()
-
-
-@not_rpython
-def _shifted_syntactic_eq(e1, shift, e2, depth):
-    """Test helper: shifted syntactic equality on AST `Expr`s."""
-    tmp = FlatDAG.new_interning(64)
-    tmp.enable_binder_names()
-    try:
-        n1 = tmp.intern_expr(e1, allow_fvar=True)
-        n2 = tmp.intern_expr(e2, allow_fvar=True)
-        return _dag_shifted_syntactic_eq(tmp, n1, shift, n2, depth)
-    finally:
-        tmp.free()
-
-
-def _decl_type_id(dag, owns_dag, decl):
-    if owns_dag:
-        if decl.type is not None:
-            return dag.intern_expr(decl.type, allow_fvar=True)
-        return -1
-    return decl.type_id
-
-
-def _decl_delta_target_id(dag, owns_dag, decl):
-    if owns_dag:
-        val = decl.kind.get_delta_reduce_target()
-        if val is not None:
-            return dag.intern_expr(val, allow_fvar=True)
-        return -1
-    return decl.kind.get_delta_reduce_target_id()
-
-
-def _decl_value_id(dag, owns_dag, decl):
-    if owns_dag:
-        val = decl.kind.get_value()
-        if val is not None:
-            return dag.intern_expr(val, allow_fvar=True)
-        return -1
-    return decl.kind.get_value_id()
-
-
-class _PropEnv(object):
-    """Linked environment frame mapping BVar 0 -> `(nid, expr_env, expr_lsubst, is_value)`
-    for allocation-free `_is_prop_type` checks without AST-copying
-    `instantiate`.
-
-    When ``is_value`` is False, ``nid`` is the *type* of the bound variable;
-    when True, ``nid`` is the *value* substituted for it.
-    """
-
-    _attrs_ = ['nid', 'expr_env', 'expr_lsubst', 'is_value', 'prev']
-    _immutable_fields_ = ['nid', 'expr_env', 'expr_lsubst', 'is_value', 'prev']
-
-    def __init__(self, nid, expr_env, expr_lsubst, is_value, prev):
-        self.nid = nid
-        self.expr_env = expr_env
-        self.expr_lsubst = expr_lsubst
-        self.is_value = is_value
-        self.prev = prev
-
-
-def _prop_env_from_binders(bvar_env):
-    env = None
-    if bvar_env is not None:
-        for slot in bvar_env:
-            env = _PropEnv(slot.type_nid, env, None, False, env)
-    return env
-
-
-def _const_level_subst(decl, const_levels, enclosing_lsubst):
-    if decl.levels and len(const_levels) == len(decl.levels):
-        substs = {}
-        for k in range(len(decl.levels)):
-            lv = const_levels[k]
-            if enclosing_lsubst is not None:
-                lv = lv.subst_levels(enclosing_lsubst)
-            substs[decl.levels[k]] = lv
-        return substs
-    return None
-
-
-def _peel_prop_binders(dag, nid, args, env, lsubst, expected_tag):
-    out_env = None
-    j = len(args) - 1
-    while j >= 0:
-        if dag.tag(nid) != expected_tag:
-            return -1, None
-        out_env = _PropEnv(args[j], env, lsubst, True, out_env)
-        nid = dag.node_b(nid)
-        j -= 1
-    return nid, out_env
-
-
-def _is_prop_type(dag, owns_dag, nid, constants, init_env):
-    """Whether `FlatDAG` node ``nid`` has type ``Prop`` (``Sort 0``)."""
-    # Stack items are `(current_nid, env, lsubst, checking_type)`:
-    #   checking_type=False -> test whether `current` has type `Prop`
-    #   checking_type=True  -> test whether `current` reduces to `Sort 0`
-    stack = [(nid, init_env, None, False)]
-    steps = 0
-    while stack and steps < 256:
-        steps += 1
-        current, env, lsubst, checking_type = stack.pop()
-        if current < 0:
-            continue
-        tag = dag.tag(current)
-        if tag == _TAG_SORT:
-            if checking_type:
-                lvl = dag.node_sort_level(current)
-                if lsubst is not None:
-                    lvl = lvl.subst_levels(lsubst)
-                if lvl.eq(LEVEL_ZERO):
-                    return True
-        elif tag == _TAG_FVAR:
-            if not checking_type:
-                ftid = dag.node_fvar_type_id(current)
-                if ftid > 0:
-                    stack.append((ftid, None, None, True))
-        elif tag == _TAG_BVAR:
-            bid = dag.node_a(current)
-            cur_env = env
-            while bid > 0 and cur_env is not None:
-                cur_env = cur_env.prev
-                bid -= 1
-            if cur_env is not None:
-                if cur_env.is_value:
-                    stack.append((
-                        cur_env.nid, cur_env.expr_env,
-                        cur_env.expr_lsubst, checking_type,
-                    ))
-                elif not checking_type:
-                    stack.append((
-                        cur_env.nid, cur_env.expr_env,
-                        cur_env.expr_lsubst, True,
-                    ))
-        elif tag == _TAG_FORALL:
-            if not checking_type:
-                # imax(sort_of(A), sort_of(B)) = 0 whenever sort_of(B) = 0,
-                # so ∀ (x : A), B is Prop iff B is Prop.
-                next_env = _PropEnv(dag.node_a(current), env, lsubst, False, env)
-                stack.append((dag.node_b(current), next_env, lsubst, False))
-        elif tag == _TAG_CONST:
-            decl = constants.get(dag.node_const_name(current), None)
-            if decl is not None:
-                if checking_type:
-                    val_id = _decl_delta_target_id(dag, owns_dag, decl)
-                    if val_id >= 0:
-                        new_ls = _const_level_subst(
-                            decl, dag.node_const_levels(current), lsubst,
-                        )
-                        stack.append((val_id, None, new_ls, True))
-                else:
-                    dt_id = _decl_type_id(dag, owns_dag, decl)
-                    if dt_id >= 0:
-                        new_ls = _const_level_subst(
-                            decl, dag.node_const_levels(current), lsubst,
-                        )
-                        stack.append((dt_id, None, new_ls, True))
-        elif tag == _TAG_APP:
-            head, args = dag.unapp_ids(current)
-            if dag.tag(head) != _TAG_CONST:
-                continue
-            decl = constants.get(dag.node_const_name(head), None)
-            if decl is None:
-                continue
-            head_lvls = dag.node_const_levels(head)
-            val_id = _decl_delta_target_id(dag, owns_dag, decl)
-            if val_id >= 0:
-                body_id, val_env = _peel_prop_binders(
-                    dag, val_id, args, env, lsubst, _TAG_LAM,
-                )
-                if body_id >= 0:
-                    new_ls = _const_level_subst(decl, head_lvls, lsubst)
-                    stack.append((body_id, val_env, new_ls, checking_type))
-                    continue
-            if not checking_type:
-                dt_id = _decl_type_id(dag, owns_dag, decl)
-                if dt_id >= 0:
-                    body_id, dt_env = _peel_prop_binders(
-                        dag, dt_id, args, env, lsubst, _TAG_FORALL,
-                    )
-                    if body_id >= 0:
-                        new_ls = _const_level_subst(decl, head_lvls, lsubst)
-                        stack.append((body_id, dt_env, new_ls, True))
-    return False
-
-
-def _forall_is_quantifier(dag, owns_dag, fa_nid, constants, prop_env):
-    """Whether ``fa_nid`` (a `DAG_FORALL`) renders as a ``∀`` quantifier rather
-    than an arrow, returning ``(is_forall, body_prop_env)``."""
-    ty_nid = dag.node_a(fa_nid)
-    body_nid = dag.node_b(fa_nid)
-    body_env = _PropEnv(ty_nid, prop_env, None, False, prop_env)
-    rhs_is_prop = _is_prop_type(dag, owns_dag, body_nid, constants, body_env)
-    if not rhs_is_prop:
-        return False, body_env
-    if _uses_bvar0(dag, body_nid, 0):
-        return True, body_env
-    return not _is_prop_type(dag, owns_dag, ty_nid, constants, prop_env), body_env
 
 
 def _binder_group_format(group):
@@ -802,7 +403,7 @@ class _ExprFormatter(object):
             i = j
         return docs
 
-    def _format_lambda_parts(self, lam_nid):
+    def _format_lambda(self, lam_nid, splice=False):
         dag = self.dag
         bvar_env = self._ensure_bvar_env()
         base_len = len(bvar_env)
@@ -850,17 +451,15 @@ class _ExprFormatter(object):
 
         body_fmt = self.sub_expr(current)
         del bvar_env[base_len:]
-        return binder_doc, body_fmt
-
-    def format_lambda_splice(self, lam_nid):
-        binder_doc, body_fmt = self._format_lambda_parts(lam_nid)
+        body_tail = _format.append(_format.LINE, body_fmt)
+        if not splice:
+            body_tail = _format.group(_format.nest(2, body_tail))
         return _format.concat([
             _format.text(KEYWORD, "fun"),
             _format.text(PLAIN, " "),
-            _format.fill(_format.nest(2, binder_doc)),
+            _format.fill(_format.nest(2 if splice else 4, binder_doc)),
             _format.text(OPERATOR, " ↦"),
-            _format.LINE,
-            body_fmt,
+            body_tail,
         ])
 
     def _format_app(self, nid):
@@ -895,7 +494,7 @@ class _ExprFormatter(object):
                     continue
             if idx == 0 and dag.tag(arg) == _TAG_LAM:
                 claimed = self.marker.try_claim_node(dag, arg, self.bvar_env)
-                lam_fmt = self.format_lambda_splice(arg)
+                lam_fmt = self._format_lambda(arg, splice=True)
                 if claimed:
                     lam_fmt = _format.tag(lam_fmt)
                 parts.append(_format.append(_format.LINE, lam_fmt))
@@ -965,16 +564,6 @@ class _ExprFormatter(object):
             head,
             _format.nest(2, _format.append(_format.LINE, body_fmt)),
         ]))
-
-    def _format_lambda(self, nid):
-        binder_doc, body_fmt = self._format_lambda_parts(nid)
-        return _format.concat([
-            _format.text(KEYWORD, "fun"),
-            _format.text(PLAIN, " "),
-            _format.fill(_format.nest(4, binder_doc)),
-            _format.text(OPERATOR, " ↦"),
-            _format.group(_format.nest(2, _format.append(_format.LINE, body_fmt))),
-        ])
 
     def _format_let(self, nid):
         dag = self.dag

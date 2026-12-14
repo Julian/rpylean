@@ -16,8 +16,6 @@ from rpylean._objects._dag import (
     DAG_FORALL,
     DAG_LAM,
     DAG_SORT,
-    DAG_SUB_MASK,
-    DAG_SUB_SHIFT,
     DAG_TAG_MASK,
 )
 from rpylean.objects import (
@@ -116,7 +114,7 @@ def _pm_level_sort_class(lvl):
     return _PM_SORT_LEVEL
 
 
-def _pm_decl_ret_sort(decl, dag=None):
+def _pm_decl_ret_sort(decl, dag):
     if decl.type_id >= 0 and dag is not None:
         nodes = dag.nodes
         cur_id = decl.type_id
@@ -161,7 +159,7 @@ def _pm_unwrap_id_wrapper_dag(eidx, declarations, dag):
 
 
 def _pm_const_tail_safe(const_name, nargs, declarations, depth,
-                        allow_set_alias=False, dag=None):
+                        allow_set_alias, dag):
     hd = find_decl(declarations, const_name)
     if hd is None:
         return False
@@ -299,8 +297,7 @@ def init_prop_mask(decl, store):
             while (_s32(nodes[head_id * 3]) & DAG_TAG_MASK) == DAG_APP:
                 head_id = _s32(nodes[head_id * 3 + 1])
                 nargs += 1
-            hhdr = _s32(nodes[head_id * 3])
-            htag = hhdr & DAG_TAG_MASK
+            htag = _s32(nodes[head_id * 3]) & DAG_TAG_MASK
             if htag == DAG_BVAR:
                 bid = _s32(nodes[head_id * 3 + 1])
                 if bid >= p:
@@ -328,19 +325,7 @@ def init_prop_mask(decl, store):
                 cls = _pm_level_sort_class(rlvl)
                 lvl = None
                 if cls == _PM_SORT_LEVEL:
-                    sub = (hhdr >> DAG_SUB_SHIFT) & DAG_SUB_MASK
-                    if sub == 0:
-                        hlvls = []
-                    elif sub == 1:
-                        hlvls = [dag.levels[_s32(nodes[head_id * 3 + 2])]]
-                    else:
-                        start = _s32(nodes[head_id * 3 + 2])
-                        lids = dag.level_ids
-                        cnt = _s32(lids[start])
-                        hlvls = [
-                            dag.levels[_s32(lids[start + 1 + li])]
-                            for li in range(cnt)
-                        ]
+                    hlvls = dag.node_const_levels(head_id)
                     if len(hlvls) != len(hd.levels):
                         ok = False
                         break

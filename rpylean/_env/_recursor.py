@@ -28,7 +28,7 @@ from rpylean.objects import (
 
 # ---- Recursor rule simple-minor analysis -----------------------------------
 
-def simple_minor(rule, rec_decl, num_params, num_motives, num_minors, num_indices, dag=None):
+def simple_minor(rule, rec_decl, num_params, num_motives, num_minors, num_indices, dag):
     """Cached 0-based minor index for standard recursor rules, or -1."""
     m = rule._simple_minor
     if m != -2:
@@ -164,10 +164,18 @@ _NO_CASES_BODY = _CasesBody(-1, 0, None, None)
 
 
 @dont_inline
-def _init_cases_body_dag(kind, cache, store, max_depth):
-    """FlatDAG-native `init_cases_body` with zero `Expr` materialization."""
-    declarations = store.declarations
+def init_cases_body(kind, store, max_depth=2):
+    """Inspect `kind.value_id` once on `FlatDAG` and cache a `_CasesBody` when
+    it peels via leading lambdas to a fully-applied `Recursor` (or another
+    `_CasesBody` definition) whose major premise is a lambda `BVar` and at
+    least one constructor minor premise maps cleanly to a lambda `BVar` without
+    using induction hypotheses."""
+    cache = kind._ensure_cache()
     dag = store.dag
+    if kind.value_id < 0 or dag is None:
+        cache.cases_body = _NO_CASES_BODY
+        return _NO_CASES_BODY
+    declarations = store.declarations
     nodes = dag.nodes
     cur_id = kind.value_id
     m = 0
@@ -313,23 +321,10 @@ def _init_cases_body_dag(kind, cache, store, max_depth):
     return _NO_CASES_BODY
 
 
-@dont_inline
-def init_cases_body(kind, store, max_depth=2):
-    """Inspect `kind.value_id` once on `FlatDAG` and cache a `_CasesBody` when
-    it peels via leading lambdas to a fully-applied `Recursor` (or another
-    `_CasesBody` definition) whose major premise is a lambda `BVar` and at
-    least one constructor minor premise maps cleanly to a lambda `BVar` without
-    using induction hypotheses."""
-    cache = kind._ensure_cache()
-    if kind.value_id >= 0 and store.dag is not None:
-        return _init_cases_body_dag(kind, cache, store, max_depth)
-    cache.cases_body = _NO_CASES_BODY
-    return _NO_CASES_BODY
-
-
-
 def major_induct_name_dag(rec, dag, rec_type_id):
-    """`FlatDAG` counterpart of `Recursor.major_induct_name`."""
+    """Return the head inductive `Name` of a recursor's major premise domain
+    by walking past its parameter, motive, minor, and index `ForAll` binders
+    in `dag`, or `None` if malformed."""
     nodes = dag.nodes
     n = (
         rec.num_params
@@ -357,7 +352,7 @@ def major_induct_name_dag(rec, dag, rec_type_id):
 # ---- Structure projection field-type cache ---------------------------------
 
 @dont_inline
-def init_proj_cache(ind, struct_decl, ctor_decl, dag=None):
+def init_proj_cache(ind, struct_decl, ctor_decl, dag):
     """Cache the sole constructor, pre-stripped field domain types, and
     result sort (after peeling ``num_params`` syntactic binders) on ``ind``
     for fast projection type inference."""

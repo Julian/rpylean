@@ -6,13 +6,18 @@ from textwrap import dedent
 
 import pytest
 
+from rpylean._display import _format
 from rpylean._display._pretty import (
     binder_tokens,
     decl_tokens,
     expr_tokens,
-    name_with_levels,
+    name_with_levels_format,
     pretty,
     tokens as render_tokens,
+)
+from rpylean._display._pretty_analysis import (
+    _dag_shifted_syntactic_eq,
+    dag_has_bvar_lt,
 )
 from rpylean._display._tokens import (
     DECL_NAME,
@@ -33,6 +38,7 @@ from rpylean.objects import (
     TYPE,
     Name,
     BVar,
+    FlatDAG,
     LevelSucc,
     LitNat,
     LitStr,
@@ -97,6 +103,33 @@ class TestName(object):
             ["inst", "_@", "Init", "Prelude", 3805852345, "_hygCtx", "_hyg", 9],
         )
         assert pretty(name) == "inst"
+
+
+def name_with_levels(name, levels):
+    tokens, _ = _format.render(name_with_levels_format(name, levels), 80)
+    return FORMAT_PLAIN(tokens)
+
+
+def expr_has_bvar_lt(e, k, depth):
+    """Test helper: whether AST ``e`` contains a BVar in ``[depth, depth + k)``."""
+    tmp = FlatDAG.new_interning(64)
+    try:
+        nid = tmp.intern_expr(e, allow_fvar=True)
+        return dag_has_bvar_lt(tmp, nid, k, depth)
+    finally:
+        tmp.free()
+
+
+def _shifted_syntactic_eq(e1, shift, e2, depth):
+    """Test helper: shifted syntactic equality on AST `Expr`s."""
+    tmp = FlatDAG.new_interning(64)
+    tmp.enable_binder_names()
+    try:
+        n1 = tmp.intern_expr(e1, allow_fvar=True)
+        n2 = tmp.intern_expr(e2, allow_fvar=True)
+        return _dag_shifted_syntactic_eq(tmp, n1, shift, n2, depth)
+    finally:
+        tmp.free()
 
 
 class TestNameWithLevels(object):
@@ -1141,8 +1174,6 @@ class TestWaveB2PrettyFixes(object):
         assert "fun x ↦ x" in FORMAT_PLAIN(toks_l[sh_lam[0][0]:sh_lam[0][1]])
 
     def test_dag_bvar_and_shifted_eq_terminate(self):
-        from rpylean._display._pretty import _shifted_syntactic_eq, expr_has_bvar_lt
-
         e = BVar(1)
         for _ in range(50):
             e = e.app(e)
@@ -1155,15 +1186,13 @@ class TestWaveB2PrettyFixes(object):
         assert _shifted_syntactic_eq(e, 1, e2, 0)
 
     def test_pretty_width_restores_on_exception(self):
-        from rpylean._display import _format
-
         original = _format.get_render_width()
         with pytest.raises(TypeError):
             pretty(object(), width=25)
         assert _format.get_render_width() == original
 
     def test_direct_flat_dag_formatting_without_ast(self):
-        from rpylean.objects import Declaration, Definition, FlatDAG
+        from rpylean.objects import Declaration, Definition
 
         p_name = Name.simple("P")
         x_name = Name.simple("x")
