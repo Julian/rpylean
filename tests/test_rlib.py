@@ -27,7 +27,23 @@ from rpylean._rlib import (
     rutf8,
     rzstd,
 )
-from rpylean._rlib.rjson import Cursor, JSONError
+from rpylean._rlib.rjson import (
+    Cursor,
+    JSON_FALSE,
+    JSON_NULL,
+    JSON_TRUE,
+    JSONError,
+    JsonArray,
+    JsonBigInt,
+    JsonBool,
+    JsonFloat,
+    JsonInt,
+    JsonNull,
+    JsonObject,
+    JsonStr,
+    MAX_DEPTH,
+    loads,
+)
 
 
 # ---- rjson ----------------------------------------------------------------
@@ -49,111 +65,84 @@ class TestRJsonEncoding(object):
 
 
 class TestRJsonCursor(object):
-    def test_read_int_simple(self):
-        c = Cursor("123")
-        assert c.read_int() == 123
-        assert c.pos == 3
-
-    def test_read_int_zero(self):
-        c = Cursor("0")
-        assert c.read_int() == 0
-        assert c.pos == 1
-
-    def test_read_int_negative(self):
-        c = Cursor("-42")
-        assert c.read_int() == -42
-        assert c.pos == 3
-
-    def test_read_int_then_more(self):
-        c = Cursor("123,456")
-        assert c.read_int() == 123
-        assert c.line[c.pos] == ","
-
-    def test_read_int_skips_whitespace(self):
-        c = Cursor("  42")
-        assert c.read_int() == 42
-
-    def test_read_int_no_digits(self):
-        c = Cursor("abc")
-        with pytest.raises(JSONError):
-            c.read_int()
-
-    def test_read_string_simple(self):
+    def test_read_string_simple_and_empty(self):
         c = Cursor('"hello"')
         assert c.read_string() == "hello"
         assert c.pos == 7
 
-    def test_read_string_empty(self):
-        c = Cursor('""')
+        c.reset('""')
         assert c.read_string() == ""
         assert c.pos == 2
 
-    def test_read_string_with_unescaped_unicode_bytes(self):
-        s = '"\xce\xb1"'  # alpha as raw UTF-8
-        c = Cursor(s)
+    def test_read_string_unicode_and_escapes(self):
+        c = Cursor('"\xce\xb1"')  # alpha as raw UTF-8
         assert c.read_string() == "\xce\xb1"
 
-    def test_read_string_with_escapes(self):
-        c = Cursor(r'"a\nb\tc\"d\\e"')
-        assert c.read_string() == "a\nb\tc\"d\\e"
+        c.reset(r'"a\nb\tc\"d\\e\/f\bg\fh\ri"')
+        assert c.read_string() == 'a\nb\tc"d\\e/f\bg\fh\ri'
 
-    def test_read_string_with_unicode_escape(self):
-        c = Cursor(r'"\u00e9"')
+        c.reset(r'"\u00e9"')
         assert c.read_string() == "\xc3\xa9"
 
-    def test_read_string_with_surrogate_pair(self):
-        c = Cursor(r'"\uD83D\uDE00"')  # U+1F600
+        c.reset(r'"\uD83D\uDE00"')  # U+1F600 surrogate pair
         assert c.read_string() == "\xf0\x9f\x98\x80"
 
-    def test_read_string_with_bad_unicode_escape(self):
-        c = Cursor(r'"\uZZZZ"')
-        with pytest.raises(JSONError):
-            c.read_string()
+    def test_read_string_malformed(self):
+        for raw in (
+            '"oops',
+            '"oops\\"',
+            r'"\uZZZZ"',
+            r'"\u-001"',
+            r'"\u+001"',
+            r'"\u00 1"',
+            r'"\u12"',
+            r'"\q"',
+            '"\x00"',
+            '"a\nb"',
+            '"a\tb"',
+            '"\x1f"',
+            '"a\\n\x01"',
+        ):
+            c = Cursor(raw)
+            with pytest.raises(JSONError):
+                c.read_string()
 
-    def test_read_string_unterminated(self):
-        c = Cursor('"oops')
-        with pytest.raises(JSONError):
-            c.read_string()
-
-    def test_read_key_and_key_span(self):
-        c = Cursor('"name":')
-        assert c.read_key() == "name"
-        assert c.pos == 7
-
-        c.reset('  "foo" : 1', 0, 11)
-        s, e = c.read_key_span()
-        assert c.span_eq(s, e, "foo")
-        assert not c.span_eq(s, e, "bar")
-        assert not c.span_eq(s, e, "fo")
-        assert c.read_int() == 1
-
-        c.reset(r'"a\nb":1', 0, 8)
-        with pytest.raises(JSONError):
-            c.read_key_span()
-
-    def test_match_lit(self):
+    def test_match_lit_expect_maybe_and_reset(self):
         c = Cursor("true,false")
         assert c.match_lit("true") is True
         assert c.match_lit("nope") is False
         assert c.match_lit(",false") is True
         assert c.match_lit("x") is False
 
-    def test_read_key_with_whitespace(self):
-        c = Cursor('  "name"  :  ')
-        assert c.read_key() == "name"
-
-    def test_expect_key_matches(self):
-        c = Cursor('"name":')
-        c.expect_key("name")
-
-    def test_expect_key_matches_with_whitespace(self):
-        c = Cursor('  "name"  :  ')
-        c.expect_key("name")
-
-    def test_expect_key_mismatch(self):
-        c = Cursor('"other":')
+        c.reset("{abc}")
+        c.expect("{")
+        assert c.pos == 1
         with pytest.raises(JSONError):
-            c.expect_key("name")
+            c.expect("[")
+
+        c.reset("[]")
+        c.expect("[")
+        assert c.maybe("]") is True
+        assert c.pos == 2
+
+        c.reset("[1]")
+        c.expect("[")
+        assert c.maybe("]") is False
+        assert c.pos == 1
+
+        c.reset("xxx[1]yyy", 3, 6)
+        assert c.read_array().as_int_list() == [1]
+        c.expect_eof()
+
+    def test_expect_eof_accepts_ws_and_rejects_trailing(self):
+        c = Cursor("  42  \t\r\n")
+        assert c.read_value().as_int() == 42
+        c.expect_eof()
+
+        c = Cursor("42 trailing")
+        assert c.read_value().as_int() == 42
+        with pytest.raises(JSONError):
+            c.expect_eof()
 
     def test_long_line_error_snippet_is_bounded(self):
         huge = "x" * 1000
@@ -162,136 +151,271 @@ class TestRJsonCursor(object):
             c.expect("{")
         assert len(str(exc.value)) < 120
 
-    def test_read_int_array_empty(self):
-        c = Cursor("[]")
-        assert c.read_int_array() == []
 
-    def test_read_int_array_single(self):
-        c = Cursor("[42]")
-        assert c.read_int_array() == [42]
-
-    def test_read_int_array_multiple(self):
-        c = Cursor("[1,2,3,4,5]")
-        assert c.read_int_array() == [1, 2, 3, 4, 5]
-
-    def test_read_int_array_with_whitespace(self):
-        c = Cursor("[ 1 , 2 , 3 ]")
-        assert c.read_int_array() == [1, 2, 3]
-
-    def test_expect_consumes(self):
-        c = Cursor("{abc}")
-        c.expect("{")
-        assert c.pos == 1
-
-    def test_expect_mismatch(self):
-        c = Cursor("{abc}")
-        with pytest.raises(JSONError):
-            c.expect("[")
-
-    def test_maybe_present(self):
-        c = Cursor("[]")
-        c.expect("[")
-        assert c.maybe("]") is True
-        assert c.pos == 2
-
-    def test_maybe_absent(self):
-        c = Cursor("[1]")
-        c.expect("[")
-        assert c.maybe("]") is False
-        assert c.pos == 1
-
-    def test_read_bool_true(self):
-        c = Cursor("true")
-        assert c.read_bool() is True
-        assert c.pos == 4
-
-    def test_read_bool_false(self):
-        c = Cursor("false")
-        assert c.read_bool() is False
-        assert c.pos == 5
-
-    def test_read_bool_with_whitespace(self):
-        c = Cursor("  true ")
-        assert c.read_bool() is True
-        assert c.pos == 6
-
-    def test_read_bool_neither(self):
-        c = Cursor("null")
-        with pytest.raises(JSONError):
-            c.read_bool()
-
-    def test_skip_number_variants(self):
-        for raw in ("0", "-42", "3.14", "-0.5e+10", "1E-3"):
-            c = Cursor(" " + raw + ",")
-            c.skip_number()
-            assert c.line[c.pos] == ","
-
-    def test_skip_number_malformed(self):
-        for raw in ("", "-", "1.", "1e", "1e+", "abc"):
-            c = Cursor(raw)
+class TestRJsonDom(object):
+    def test_null_and_bool_singletons_and_type_separation(self):
+        v_null = loads("null")
+        assert v_null is JSON_NULL
+        assert isinstance(v_null, JsonNull)
+        for method in (
+            "as_int", "as_uint", "as_uint_or_bigint", "as_str",
+            "as_bool", "as_list", "as_int_list", "as_uint_list", "as_obj",
+        ):
             with pytest.raises(JSONError):
-                c.skip_number()
+                getattr(v_null, method)()
 
-    def test_skip_value(self):
-        c = Cursor('{"a":[1,true,false,null,"x\\ny",{"b":-2.5e1}]},99')
-        c.skip_value()
-        c.expect(",")
-        assert c.read_int() == 99
+        v_true = loads("  true ")
+        v_false = loads("false")
+        assert v_true is JSON_TRUE
+        assert v_false is JSON_FALSE
+        assert isinstance(v_true, JsonBool)
+        assert not isinstance(v_true, JsonInt)
+        assert v_true.as_bool() is True
+        assert v_false.as_bool() is False
+        # Bool must NEVER silently coerce to int/uint/bigint.
+        for v in (v_true, v_false):
+            for method in ("as_int", "as_uint", "as_uint_or_bigint", "as_str", "as_list", "as_obj"):
+                with pytest.raises(JSONError):
+                    getattr(v, method)()
 
-    def test_skip_value_malformed(self):
-        for raw in ("", "tru", "fals", "nul", "undefined"):
-            c = Cursor(raw)
+    def test_int_and_boundaries(self):
+        for raw, expected in (
+            ("0", 0),
+            ("-0", 0),
+            ("123", 123),
+            ("-42", -42),
+            (str(sys.maxint), sys.maxint),
+            (str(-sys.maxint - 1), -sys.maxint - 1),
+        ):
+            v = loads(raw)
+            assert isinstance(v, JsonInt)
+            assert v.as_int() == expected
+            if expected >= 0:
+                assert v.as_uint() == expected
+                small, big = v.as_uint_or_bigint()
+                assert small == expected and big is None
+            else:
+                with pytest.raises(JSONError):
+                    v.as_uint()
+                with pytest.raises(JSONError):
+                    v.as_uint_or_bigint()
             with pytest.raises(JSONError):
-                c.skip_value()
+                v.as_bool()
 
-    def test_read_string_bad_unicode_escape_and_desync(self):
-        for raw in (r'"\u-001"', r'"\u+001"', r'"\u00 1"', r'"\u12"'):
-            c = Cursor(raw)
-            with pytest.raises(JSONError):
-                c.read_string()
-
-        c = Cursor(r'"\u12","after"')
-        c.skip_string()
-        assert c.line[c.pos] == ","
-        c.expect(",")
-        assert c.read_string() == "after"
-
-    def test_read_int_and_uint_overflow(self):
-        c = Cursor(str(sys.maxint))
-        assert c.read_int() == sys.maxint
-
-        c = Cursor(str(-sys.maxint - 1))
-        assert c.read_int() == -sys.maxint - 1
-
+    def test_bigint_overflow_and_sign(self):
         for raw in (
             str(sys.maxint + 1),
             "18446744073709551616",
-            str(-sys.maxint - 2),
+            "123456789012345678901234567890",
         ):
-            c = Cursor(raw)
+            v = loads(raw)
+            assert isinstance(v, JsonBigInt)
+            with pytest.raises(JSONError) as exc_i:
+                v.as_int()
+            assert "overflow" in str(exc_i.value)
+            with pytest.raises(JSONError) as exc_u:
+                v.as_uint()
+            assert "overflow" in str(exc_u.value)
+            small, big = v.as_uint_or_bigint()
+            assert small == -1 and big.str() == raw
+
+        for raw in (
+            str(-sys.maxint - 2),
+            str(-sys.maxint - 1) + "0",
+            "-18446744073709551616",
+            "-123456789012345678901234567890",
+        ):
+            v = loads(raw)
+            assert isinstance(v, JsonBigInt)
             with pytest.raises(JSONError):
-                c.read_int()
+                v.as_int()
+            with pytest.raises(JSONError):
+                v.as_uint()
+            with pytest.raises(JSONError):
+                v.as_uint_or_bigint()
 
-        c = Cursor("-1")
+    def test_float_variants_and_malformed_numbers(self):
+        for raw in (
+            "0.5",
+            "-0.5",
+            "0e1",
+            "1.5",
+            "3.14",
+            "-0.5e+10",
+            "1E-3",
+            "-2e+3",
+            "1e500",
+            str(-sys.maxint - 1) + ".5",
+            "123456789012345678901234567890.5",
+        ):
+            v = loads(" " + raw + " ")
+            assert isinstance(v, JsonFloat)
+            assert v.raw == raw
+            with pytest.raises(JSONError):
+                v.as_int()
+            with pytest.raises(JSONError):
+                v.as_uint()
+            with pytest.raises(JSONError):
+                v.as_uint_or_bigint()
+
+        for bad in (
+            "", "-", "1.", "1e", "1e+", "-.5", "abc", "123abc",
+            "00", "01", "-00", "-01", "00.5", "01e2",
+        ):
+            with pytest.raises(JSONError):
+                loads(bad)
+
+    def test_arrays_and_int_list(self):
+        assert loads("[]").as_list() == []
+        assert loads("[]").as_int_list() == []
+        assert loads("[]").as_uint_list() == []
+        assert loads("[42]").as_int_list() == [42]
+        assert loads("[42]").as_uint_list() == [42]
+        assert loads("[ 1 , -2 , 3 ]").as_int_list() == [1, -2, 3]
+        assert loads("[ 0 , 1 , 2 ]").as_uint_list() == [0, 1, 2]
         with pytest.raises(JSONError):
-            c.read_uint()
+            loads("[ 1 , -2 , 3 ]").as_uint_list()
 
-        c = Cursor("18446744073709551616")
+        mixed = loads('[1, true, false, null, "x\\ny", -2.5e1, {"k": 7}]')
+        assert isinstance(mixed, JsonArray)
+        items = mixed.as_list()
+        assert len(items) == 7
+        assert items[0].as_int() == 1
+        assert items[1] is JSON_TRUE
+        assert items[2] is JSON_FALSE
+        assert items[3] is JSON_NULL
+        assert items[4].as_str() == "x\ny"
+        assert isinstance(items[5], JsonFloat)
+        assert items[6].as_obj().get_int("k") == 7
+
+        for bad_int_arr in ("[true]", '["1"]', "[1.5]", "[null]", "[18446744073709551616]"):
+            with pytest.raises(JSONError):
+                loads(bad_int_arr).as_int_list()
+            with pytest.raises(JSONError):
+                loads(bad_int_arr).as_uint_list()
+
+    def test_object_typed_getters_and_escaped_keys(self):
+        raw = (
+            '{"i":-7,"u":9,"b":true,"s":"hi","a":[1,2],"na":[1,-2],"o":{"k":3},'
+            '"n":null,"esc\\"k":"v","\\u0061\\nb":42}'
+        )
+        obj = loads(raw).as_obj()
+        assert isinstance(obj, JsonObject)
+        assert obj.get("missing") is None
+        assert obj.get("n") is JSON_NULL
+
+        assert obj.get_int("i") == -7
+        assert obj.get_int("missing") == 0
+        assert obj.get_int("missing", 5) == 5
         with pytest.raises(JSONError):
-            c.read_uint()
-
-    def test_read_uint_or_bigint(self):
-        c = Cursor("42")
-        small, big = c.read_uint_or_bigint()
-        assert small == 42 and big is None
-
-        c = Cursor("123456789012345678901234567890")
-        small, big = c.read_uint_or_bigint()
-        assert small == -1 and big.str() == "123456789012345678901234567890"
-
-        c = Cursor("-5")
+            obj.get_int("b")
         with pytest.raises(JSONError):
-            c.read_uint_or_bigint()
+            obj.get_int("n")
+
+        assert obj.get_uint("u") == 9
+        assert obj.get_uint("missing") == 0
+        with pytest.raises(JSONError):
+            obj.get_uint("i")
+
+        assert obj.get_bool("b") is True
+        assert obj.get_bool("missing") is False
+        assert obj.get_bool("missing", True) is True
+        with pytest.raises(JSONError):
+            obj.get_bool("u")
+
+        assert obj.get_str("s") == "hi"
+        assert obj.get_str("missing") == ""
+        assert obj.get_str('esc"k') == "v"
+        assert obj.get_int("a\nb") == 42
+        with pytest.raises(JSONError):
+            obj.get_str("u")
+
+        assert len(obj.get_list("a")) == 2
+        assert obj.get_list("missing") == []
+        with pytest.raises(JSONError):
+            obj.get_list("s")
+
+        assert obj.get_int_list("a") == [1, 2]
+        assert obj.get_int_list("na") == [1, -2]
+        assert obj.get_int_list("missing") == []
+        assert obj.get_opt_int_list("a") == [1, 2]
+        assert obj.get_opt_int_list("missing") is None
+        with pytest.raises(JSONError):
+            obj.get_opt_int_list("n")
+
+        assert obj.get_uint_list("a") == [1, 2]
+        assert obj.get_uint_list("missing") == []
+        assert obj.get_opt_uint_list("a") == [1, 2]
+        assert obj.get_opt_uint_list("missing") is None
+        with pytest.raises(JSONError):
+            obj.get_uint_list("na")
+        with pytest.raises(JSONError):
+            obj.get_opt_uint_list("na")
+        with pytest.raises(JSONError):
+            obj.get_opt_uint_list("n")
+
+        assert obj.get_obj("o").get_int("k") == 3
+        with pytest.raises(JSONError):
+            obj.get_obj("missing")
+        with pytest.raises(JSONError):
+            obj.get_obj("n")
+        assert obj.get_opt_obj("o").get_int("k") == 3
+        assert obj.get_opt_obj("missing") is None
+        with pytest.raises(JSONError):
+            obj.get_opt_obj("n")
+
+    def test_loads_slice_and_invalid_json(self):
+        v = loads('xxx{"a":1}yyy', 3, 10)
+        assert v.as_obj().get_int("a") == 1
+
+        for bad in (
+            "",
+            "   ",
+            "tru",
+            "fals",
+            "nul",
+            "undefined",
+            "true1",
+            "true false",
+            "{} {}",
+            "[1,]",
+            '{"a":1,}',
+            '{"a" 1}',
+            "{1:2}",
+            "[1 2]",
+            "[1",
+            '{"a":1',
+            '{"a":1,"a":2}',
+            '{"a":1,"\\u0061":2}',
+            '{"outer":{"k":"bad","k":1}}',
+        ):
+            with pytest.raises(JSONError):
+                loads(bad)
+
+    def test_nesting_depth_limit(self):
+        # Exact MAX_DEPTH boundary succeeds for empty and non-empty containers.
+        assert isinstance(loads("[" * MAX_DEPTH + "]" * MAX_DEPTH), JsonArray)
+        assert isinstance(loads("[" * MAX_DEPTH + "1" + "]" * MAX_DEPTH), JsonArray)
+        assert isinstance(
+            loads('{"a":' * (MAX_DEPTH - 1) + "{}" + "}" * (MAX_DEPTH - 1)),
+            JsonObject,
+        )
+        assert isinstance(
+            loads('{"a":' * MAX_DEPTH + "1" + "}" * MAX_DEPTH),
+            JsonObject,
+        )
+
+        # MAX_DEPTH + 1 fails cleanly for both empty and non-empty containers.
+        for deep in (
+            "[" * (MAX_DEPTH + 1) + "]" * (MAX_DEPTH + 1),
+            "[" * (MAX_DEPTH + 1) + "1" + "]" * (MAX_DEPTH + 1),
+            '{"a":' * MAX_DEPTH + "{}" + "}" * MAX_DEPTH,
+            '{"a":' * (MAX_DEPTH + 1) + "1" + "}" * (MAX_DEPTH + 1),
+            '{"a":[' * (MAX_DEPTH // 2 + 1) + "0" + "]}" * (MAX_DEPTH // 2 + 1),
+        ):
+            with pytest.raises(JSONError) as exc:
+                loads(deep)
+            assert "depth" in str(exc.value)
 
 
 # ---- rposix ---------------------------------------------------------------

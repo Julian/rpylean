@@ -7,213 +7,118 @@ from rpylean._rlib.rjson import JSONError
 from rpylean.exceptions import MalformedLine
 
 
+_APP_KEYS = {"fn": None, "arg": None}
+_BINDER_KEYS = {"binderInfo": None, "body": None, "name": None, "type": None}
+_LET_KEYS = {
+    "body": None, "name": None, "nondep": None, "type": None, "value": None,
+}
+_PROJ_KEYS = {"idx": None, "struct": None, "typeName": None}
+_MDATA_KEYS = {"expr": None, "data": None}
+
+
+def _check_nonempty(obj, what):
+    if len(obj.fields) == 0:
+        raise MalformedLine("empty %s" % what)
+
+
+def _check_strict_keys(obj, allowed, what):
+    if len(obj.fields) == 0:
+        raise MalformedLine("empty %s" % what)
+    for key in obj.fields:
+        if key not in allowed:
+            raise MalformedLine("unexpected key in %s" % what)
+
+
 # ---- General expression refcount pre-scanner -----------------------------
 
-def _prescan_expr_value(cursor, counts, ks, ke):
-    if cursor.span_eq(ks, ke, "bvar") or cursor.span_eq(ks, ke, "sort"):
-        cursor.read_int()
+def _prescan_expr_value(counts, disc, val):
+    if disc == "bvar" or disc == "sort":
+        val.as_int()
         return
-    if cursor.span_eq(ks, ke, "natVal") or cursor.span_eq(ks, ke, "strVal"):
-        cursor.skip_string()
+    if disc == "natVal" or disc == "strVal":
+        val.as_str()
         return
-    if cursor.span_eq(ks, ke, "const"):
-        cursor.skip_value()
+    if disc == "const":
         return
-    if cursor.span_eq(ks, ke, "app"):
-        cursor.expect('{')
-        fn_eidx = 0
-        arg_eidx = 0
-        while True:
-            s, e = cursor.read_key_span()
-            if cursor.span_eq(s, e, "fn"):
-                fn_eidx = cursor.read_int()
-            elif cursor.span_eq(s, e, "arg"):
-                arg_eidx = cursor.read_int()
-            else:
-                raise MalformedLine("unexpected key in app")
-            if cursor.maybe('}'):
-                counts.bump(fn_eidx)
-                counts.bump(arg_eidx)
-                return
-            cursor.expect(',')
-    if cursor.span_eq(ks, ke, "lam") or cursor.span_eq(ks, ke, "forallE"):
-        cursor.expect('{')
-        type_eidx = 0
-        body_eidx = 0
-        while True:
-            s, e = cursor.read_key_span()
-            if cursor.span_eq(s, e, "type"):
-                type_eidx = cursor.read_int()
-            elif cursor.span_eq(s, e, "body"):
-                body_eidx = cursor.read_int()
-            elif cursor.span_eq(s, e, "binderInfo"):
-                cursor.skip_string()
-            elif cursor.span_eq(s, e, "name"):
-                cursor.read_int()
-            else:
-                raise MalformedLine("unexpected key in binder")
-            if cursor.maybe('}'):
-                counts.bump(type_eidx)
-                counts.bump(body_eidx)
-                return
-            cursor.expect(',')
-    if cursor.span_eq(ks, ke, "letE"):
-        cursor.expect('{')
-        type_eidx = 0
-        value_eidx = 0
-        body_eidx = 0
-        while True:
-            s, e = cursor.read_key_span()
-            if cursor.span_eq(s, e, "type"):
-                type_eidx = cursor.read_int()
-            elif cursor.span_eq(s, e, "value"):
-                value_eidx = cursor.read_int()
-            elif cursor.span_eq(s, e, "body"):
-                body_eidx = cursor.read_int()
-            elif cursor.span_eq(s, e, "name"):
-                cursor.read_int()
-            elif cursor.span_eq(s, e, "nondep"):
-                cursor.skip_value()
-            else:
-                raise MalformedLine("unexpected key in letE")
-            if cursor.maybe('}'):
-                counts.bump(type_eidx)
-                counts.bump(value_eidx)
-                counts.bump(body_eidx)
-                return
-            cursor.expect(',')
-    if cursor.span_eq(ks, ke, "proj"):
-        cursor.expect('{')
-        struct_eidx = 0
-        while True:
-            s, e = cursor.read_key_span()
-            if cursor.span_eq(s, e, "struct"):
-                struct_eidx = cursor.read_int()
-            elif cursor.span_eq(s, e, "idx") or cursor.span_eq(s, e, "typeName"):
-                cursor.read_int()
-            else:
-                raise MalformedLine("unexpected key in proj")
-            if cursor.maybe('}'):
-                counts.bump(struct_eidx)
-                return
-            cursor.expect(',')
-    if cursor.span_eq(ks, ke, "mdata"):
-        cursor.expect('{')
-        expr_eidx = -1
-        while True:
-            s, e = cursor.read_key_span()
-            if cursor.span_eq(s, e, "expr"):
-                expr_eidx = cursor.read_int()
-            elif cursor.span_eq(s, e, "data"):
-                cursor.skip_value()
-            else:
-                raise MalformedLine("unexpected key in mdata")
-            if cursor.maybe('}'):
-                if expr_eidx < 0:
-                    raise MalformedLine("mdata missing `expr`")
-                counts.bump(expr_eidx)
-                return
-            cursor.expect(',')
+    if disc == "app":
+        app = val.as_obj()
+        _check_strict_keys(app, _APP_KEYS, "app")
+        fn_eidx = app.get_int("fn")
+        arg_eidx = app.get_int("arg")
+        counts.bump(fn_eidx)
+        counts.bump(arg_eidx)
+        return
+    if disc == "lam" or disc == "forallE":
+        b = val.as_obj()
+        _check_strict_keys(b, _BINDER_KEYS, "binder")
+        b.get_str("binderInfo")
+        b.get_int("name")
+        type_eidx = b.get_int("type")
+        body_eidx = b.get_int("body")
+        counts.bump(type_eidx)
+        counts.bump(body_eidx)
+        return
+    if disc == "letE":
+        lt = val.as_obj()
+        _check_strict_keys(lt, _LET_KEYS, "letE")
+        lt.get_int("name")
+        type_eidx = lt.get_int("type")
+        value_eidx = lt.get_int("value")
+        body_eidx = lt.get_int("body")
+        counts.bump(type_eidx)
+        counts.bump(value_eidx)
+        counts.bump(body_eidx)
+        return
+    if disc == "proj":
+        p = val.as_obj()
+        _check_strict_keys(p, _PROJ_KEYS, "proj")
+        p.get_int("idx")
+        p.get_int("typeName")
+        counts.bump(p.get_int("struct"))
+        return
+    if disc == "mdata":
+        m = val.as_obj()
+        _check_strict_keys(m, _MDATA_KEYS, "mdata")
+        expr_val = m.get("expr")
+        if expr_val is None:
+            raise MalformedLine("mdata missing `expr`")
+        counts.bump(expr_val.as_uint())
+        return
     raise MalformedLine("unknown expr discriminator")
 
 
-def _prescan_decl(cursor, counts, has_value):
-    cursor.expect('{')
-    type_eidx = 0
-    value_eidx = 0
-    while True:
-        s, e = cursor.read_key_span()
-        if cursor.span_eq(s, e, "type"):
-            type_eidx = cursor.read_int()
-        elif has_value and cursor.span_eq(s, e, "value"):
-            value_eidx = cursor.read_int()
-        else:
-            cursor.skip_value()
-        if cursor.maybe('}'):
-            cursor.expect('}')
-            counts.bump(type_eidx)
-            if has_value:
-                counts.bump(value_eidx)
-            return
-        cursor.expect(',')
+def _prescan_decl(counts, rec, has_value):
+    _check_nonempty(rec, "decl")
+    type_eidx = rec.get_int("type")
+    value_eidx = rec.get_int("value") if has_value else 0
+    counts.bump(type_eidx)
+    if has_value:
+        counts.bump(value_eidx)
 
 
-def _prescan_recursor_record(cursor, counts):
-    cursor.expect('{')
-    type_eidx = 0
-    while True:
-        s, e = cursor.read_key_span()
-        if cursor.span_eq(s, e, "type"):
-            type_eidx = cursor.read_int()
-        elif cursor.span_eq(s, e, "rules"):
-            cursor.expect('[')
-            if not cursor.maybe(']'):
-                while True:
-                    cursor.expect('{')
-                    rhs_eidx = 0
-                    while True:
-                        rs, re_ = cursor.read_key_span()
-                        if cursor.span_eq(rs, re_, "rhs"):
-                            rhs_eidx = cursor.read_int()
-                        else:
-                            cursor.skip_value()
-                        if cursor.maybe('}'):
-                            counts.bump(rhs_eidx)
-                            break
-                        cursor.expect(',')
-                    if cursor.maybe(']'):
-                        break
-                    cursor.expect(',')
-        else:
-            cursor.skip_value()
-        if cursor.maybe('}'):
-            counts.bump(type_eidx)
-            return
-        cursor.expect(',')
+def _prescan_recursor_record(counts, rec):
+    _check_nonempty(rec, "rec")
+    type_eidx = rec.get_int("type")
+    for rule_val in rec.get_list("rules"):
+        rule = rule_val.as_obj()
+        _check_nonempty(rule, "rec rule")
+        counts.bump(rule.get_int("rhs"))
+    counts.bump(type_eidx)
 
 
-def _prescan_type_array(cursor, counts):
-    cursor.expect('[')
-    if cursor.maybe(']'):
-        return
-    while True:
-        cursor.expect('{')
-        type_eidx = 0
-        while True:
-            s, e = cursor.read_key_span()
-            if cursor.span_eq(s, e, "type"):
-                type_eidx = cursor.read_int()
-            else:
-                cursor.skip_value()
-            if cursor.maybe('}'):
-                counts.bump(type_eidx)
-                break
-            cursor.expect(',')
-        if cursor.maybe(']'):
-            return
-        cursor.expect(',')
+def _prescan_type_array(counts, items):
+    for item_val in items:
+        item = item_val.as_obj()
+        _check_nonempty(item, "inductive entry")
+        counts.bump(item.get_int("type"))
 
 
-def _prescan_inductive(cursor, counts):
-    cursor.expect('{')
-    while True:
-        s, e = cursor.read_key_span()
-        if cursor.span_eq(s, e, "types") or cursor.span_eq(s, e, "ctors"):
-            _prescan_type_array(cursor, counts)
-        elif cursor.span_eq(s, e, "recs"):
-            cursor.expect('[')
-            if not cursor.maybe(']'):
-                while True:
-                    _prescan_recursor_record(cursor, counts)
-                    if cursor.maybe(']'):
-                        break
-                    cursor.expect(',')
-        else:
-            cursor.skip_value()
-        if cursor.maybe('}'):
-            cursor.expect('}')
-            return
-        cursor.expect(',')
+def _prescan_inductive(counts, ind):
+    _check_nonempty(ind, "inductive")
+    _prescan_type_array(counts, ind.get_list("types"))
+    _prescan_type_array(counts, ind.get_list("ctors"))
+    for rec_val in ind.get_list("recs"):
+        _prescan_recursor_record(counts, rec_val.as_obj())
 
 
 def _prescan_line_general(cursor, counts):
@@ -224,34 +129,50 @@ def _prescan_line_general(cursor, counts):
 
 
 def _prescan_line_general_inner(cursor, counts):
-    cursor.expect('{')
-    ks, ke = cursor.read_key_span()
-    if cursor.span_eq(ks, ke, "in") or cursor.span_eq(ks, ke, "il"):
+    obj = cursor.read_object()
+    cursor.expect_eof()
+    fields = obj.fields
+    nfields = len(fields)
+    if nfields == 0:
+        raise MalformedLine("empty record")
+    if "in" in fields or "il" in fields:
         return
-    if cursor.span_eq(ks, ke, "ie"):
-        eidx = cursor.read_int()
-        cursor.expect(',')
-        ds, de = cursor.read_key_span()
-        _prescan_expr_value(cursor, counts, ds, de)
-        cursor.expect('}')
+    if "ie" in fields:
+        if nfields != 2:
+            raise MalformedLine("expected 2 keys in expr record")
+        eidx = obj.get_int("ie")
+        disc = ""
+        val = None
+        for k, v in fields.iteritems():
+            if k != "ie":
+                disc = k
+                val = v
+                break
+        assert val is not None
+        _prescan_expr_value(counts, disc, val)
         counts.ensure(eidx)
         return
-    if cursor.span_eq(ks, ke, "thm") or cursor.span_eq(ks, ke, "def") or cursor.span_eq(ks, ke, "opaque"):
-        _prescan_decl(cursor, counts, True)
+    if nfields != 1:
+        raise MalformedLine("unexpected keys in record")
+    if "thm" in fields:
+        _prescan_decl(counts, obj.get_obj("thm"), True)
         return
-    if cursor.span_eq(ks, ke, "axiom") or cursor.span_eq(ks, ke, "quot"):
-        _prescan_decl(cursor, counts, False)
+    if "def" in fields:
+        _prescan_decl(counts, obj.get_obj("def"), True)
         return
-    if cursor.span_eq(ks, ke, "inductive"):
-        _prescan_inductive(cursor, counts)
+    if "opaque" in fields:
+        _prescan_decl(counts, obj.get_obj("opaque"), True)
         return
-    if cursor.span_eq(ks, ke, "rec"):
-        _prescan_recursor_record(cursor, counts)
-        cursor.expect('}')
+    if "axiom" in fields:
+        _prescan_decl(counts, obj.get_obj("axiom"), False)
         return
-    _prescan_expr_value(cursor, counts, ks, ke)
-    cursor.expect(',')
-    cursor.expect_key("ie")
-    eidx = cursor.read_int()
-    cursor.expect('}')
-    counts.ensure(eidx)
+    if "quot" in fields:
+        _prescan_decl(counts, obj.get_obj("quot"), False)
+        return
+    if "inductive" in fields:
+        _prescan_inductive(counts, obj.get_obj("inductive"))
+        return
+    if "rec" in fields:
+        _prescan_recursor_record(counts, obj.get_obj("rec"))
+        return
+    raise MalformedLine("unknown record kind")

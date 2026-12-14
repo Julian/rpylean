@@ -1,10 +1,10 @@
 """
-JSON encoding helpers and a zero-AST streaming byte cursor for RPython.
+JSON encoding helpers, an RPython ``JsonValue`` DOM, and a byte-level cursor.
 
 Provides string/boolean JSON encoding primitives (:func:`escape`,
-:func:`encode_str`, :func:`encode_bool`) and :class:`Cursor`, a stateful
-byte-level cursor for walking JSON text directly without allocating an
-intermediate JSON DOM.
+:func:`encode_str`, :func:`encode_bool`), the :class:`JsonValue` DOM
+hierarchy, :class:`Cursor` for decoding JSON text into :class:`JsonValue`
+nodes, and the convenience entry point :func:`loads`.
 """
 
 from __future__ import absolute_import
@@ -21,10 +21,11 @@ _HEX = "0123456789abcdef"
 _MAX_DIV10 = sys.maxint // 10
 _MAX_MOD10 = sys.maxint % 10
 _MIN_LAST_DIGIT = _MAX_MOD10 + 1  # |sys.minint| == sys.maxint + 1 (two's complement)
+MAX_DEPTH = 128
 
 
 class JSONError(Exception):
-    """Raised by :class:`Cursor` on malformed JSON input."""
+    """Raised on malformed JSON input or DOM type mismatches."""
 
     _attrs_ = ['message']
 
@@ -86,8 +87,217 @@ def encode_bool(value):
     return "true" if value else "false"
 
 
+# ---- JsonValue DOM -------------------------------------------------------
+
+class JsonValue(object):
+    """Base class for RPython JSON DOM nodes."""
+
+    _attrs_ = []
+
+    def as_int(self):
+        raise JSONError("expected int")
+
+    def as_uint(self):
+        raise JSONError("expected non-negative int")
+
+    def as_uint_or_bigint(self):
+        raise JSONError("expected non-negative int")
+
+    def as_str(self):
+        raise JSONError("expected string")
+
+    def as_bool(self):
+        raise JSONError("expected bool")
+
+    def as_list(self):
+        raise JSONError("expected array")
+
+    def as_int_list(self):
+        raise JSONError("expected array of ints")
+
+    def as_uint_list(self):
+        raise JSONError("expected array of non-negative ints")
+
+    def as_obj(self):
+        raise JSONError("expected object")
+
+
+class JsonNull(JsonValue):
+    """JSON ``null`` singleton."""
+
+    _attrs_ = []
+
+
+class JsonBool(JsonValue):
+    """JSON boolean (sibling of :class:`JsonInt`, not a subclass)."""
+
+    _attrs_ = ['value']
+    _immutable_fields_ = ['value']
+
+    def __init__(self, value):
+        self.value = value
+
+    def as_bool(self):
+        return self.value
+
+
+class JsonInt(JsonValue):
+    """JSON integer fitting in a signed machine word."""
+
+    _attrs_ = ['value']
+    _immutable_fields_ = ['value']
+
+    def __init__(self, value):
+        self.value = value
+
+    def as_int(self):
+        return self.value
+
+    def as_uint(self):
+        if self.value < 0:
+            raise JSONError("expected non-negative int")
+        return self.value
+
+    def as_uint_or_bigint(self):
+        if self.value < 0:
+            raise JSONError("expected non-negative int")
+        return self.value, None
+
+
+class JsonBigInt(JsonValue):
+    """JSON integer overflowing a signed machine word."""
+
+    _attrs_ = ['value']
+    _immutable_fields_ = ['value']
+
+    def __init__(self, value):
+        self.value = value
+
+    def as_int(self):
+        raise JSONError("integer overflow")
+
+    def as_uint(self):
+        raise JSONError("integer overflow")
+
+    def as_uint_or_bigint(self):
+        if self.value.get_sign() < 0:
+            raise JSONError("expected non-negative int")
+        return -1, self.value
+
+
+class JsonFloat(JsonValue):
+    """JSON floating-point or exponent number (stored as raw source text)."""
+
+    _attrs_ = ['raw']
+    _immutable_fields_ = ['raw']
+
+    def __init__(self, raw):
+        self.raw = raw
+
+
+class JsonStr(JsonValue):
+    """JSON string value."""
+
+    _attrs_ = ['value']
+    _immutable_fields_ = ['value']
+
+    def __init__(self, value):
+        self.value = value
+
+    def as_str(self):
+        return self.value
+
+
+class JsonArray(JsonValue):
+    """JSON array value."""
+
+    _attrs_ = ['items']
+    _immutable_fields_ = ['items']
+
+    def __init__(self, items):
+        self.items = items
+
+    def as_list(self):
+        return self.items
+
+    def as_int_list(self):
+        return [item.as_int() for item in self.items]
+
+    def as_uint_list(self):
+        return [item.as_uint() for item in self.items]
+
+
+class JsonObject(JsonValue):
+    """JSON object value with typed field accessors."""
+
+    _attrs_ = ['fields']
+    _immutable_fields_ = ['fields']
+
+    def __init__(self, fields):
+        self.fields = fields
+
+    def as_obj(self):
+        return self
+
+    def get(self, key):
+        return self.fields.get(key, None)
+
+    def get_int(self, key, default=0):
+        val = self.fields.get(key, None)
+        return default if val is None else val.as_int()
+
+    def get_uint(self, key, default=0):
+        val = self.fields.get(key, None)
+        return default if val is None else val.as_uint()
+
+    def get_bool(self, key, default=False):
+        val = self.fields.get(key, None)
+        return default if val is None else val.as_bool()
+
+    def get_str(self, key, default=""):
+        val = self.fields.get(key, None)
+        return default if val is None else val.as_str()
+
+    def get_list(self, key):
+        val = self.fields.get(key, None)
+        return [] if val is None else val.as_list()
+
+    def get_int_list(self, key):
+        val = self.fields.get(key, None)
+        return [] if val is None else val.as_int_list()
+
+    def get_opt_int_list(self, key):
+        val = self.fields.get(key, None)
+        return None if val is None else val.as_int_list()
+
+    def get_uint_list(self, key):
+        val = self.fields.get(key, None)
+        return [] if val is None else val.as_uint_list()
+
+    def get_opt_uint_list(self, key):
+        val = self.fields.get(key, None)
+        return None if val is None else val.as_uint_list()
+
+    def get_obj(self, key):
+        val = self.fields.get(key, None)
+        if val is None:
+            raise JSONError("missing key %s" % key)
+        return val.as_obj()
+
+    def get_opt_obj(self, key):
+        val = self.fields.get(key, None)
+        return None if val is None else val.as_obj()
+
+
+JSON_NULL = JsonNull()
+JSON_TRUE = JsonBool(True)
+JSON_FALSE = JsonBool(False)
+
+
+# ---- Byte-level cursor & DOM decoder -------------------------------------
+
 class Cursor(object):
-    """A stateful byte-level streaming JSON cursor."""
+    """A stateful byte-level JSON cursor decoding into :class:`JsonValue`."""
 
     _attrs_ = ['line', 'pos', 'length']
 
@@ -98,12 +308,11 @@ class Cursor(object):
         self.length = len(line) if end < 0 else end
 
     @always_inline
-    def reset(self, line, start, end):
+    def reset(self, line, start=0, end=-1):
         assert start >= 0
-        assert end >= 0
         self.line = line
         self.pos = start
-        self.length = end
+        self.length = len(line) if end < 0 else end
 
     @always_inline
     def match_lit(self, lit):
@@ -120,69 +329,6 @@ class Cursor(object):
                 return False
             i += 1
         self.pos = p + n
-        return True
-
-    def skip_string(self):
-        """Advance past a JSON string literal without allocating it."""
-        self.skip_ws()
-        line = self.line
-        n = self.length
-        if self.pos >= n or line[self.pos] != '"':
-            raise JSONError("expected string at pos %d" % self.pos)
-        i = self.pos + 1
-        while i < n:
-            c = line[i]
-            if c == '"':
-                self.pos = i + 1
-                return
-            if c == '\\':
-                i += 2
-            else:
-                i += 1
-        raise JSONError("unterminated string at pos %d" % self.pos)
-
-    def read_key_span(self):
-        """Read ``"key":`` and return ``(start, end)`` indices in ``self.line``
-        without allocating a substring. Raises :class:`JSONError` if the key
-        contains backslash escapes (use :meth:`read_key` for escaped keys)."""
-        self.skip_ws()
-        line = self.line
-        n = self.length
-        if self.pos >= n or line[self.pos] != '"':
-            raise JSONError("expected string at pos %d" % self.pos)
-        i = self.pos + 1
-        start = i
-        while i < n:
-            c = line[i]
-            if c == '"':
-                end = i
-                i += 1
-                while i < n:
-                    wc = line[i]
-                    if wc == ' ' or wc == '\t' or wc == '\r' or wc == '\n':
-                        i += 1
-                    else:
-                        break
-                if i >= n or line[i] != ':':
-                    raise JSONError("expected ':' after key at pos %d" % i)
-                self.pos = i + 1
-                return start, end
-            if c == '\\':
-                raise JSONError("escaped key at pos %d" % start)
-            i += 1
-        raise JSONError("unterminated string at pos %d" % start)
-
-    @always_inline
-    def span_eq(self, start, end, lit):
-        n = len(lit)
-        if end - start != n:
-            return False
-        line = self.line
-        i = 0
-        while i < n:
-            if line[start + i] != lit[i]:
-                return False
-            i += 1
         return True
 
     def skip_ws(self):
@@ -213,101 +359,14 @@ class Cursor(object):
             return True
         return False
 
-    def read_int(self):
+    def expect_eof(self):
+        """Assert that only optional whitespace remains until ``self.length``."""
         self.skip_ws()
-        line = self.line
-        n = self.length
-        i = self.pos
-        neg = False
-        if i < n and line[i] == '-':
-            neg = True
-            i += 1
-        if i >= n or line[i] < '0' or line[i] > '9':
+        if self.pos < self.length:
             raise JSONError(
-                "expected int at pos %d in %s"
-                % (self.pos, _snippet(line, self.pos, n))
+                "unexpected trailing data at pos %d in %s"
+                % (self.pos, _snippet(self.line, self.pos, self.length))
             )
-        val = 0
-        zero = ord('0')
-        while i < n:
-            c = line[i]
-            if c < '0' or c > '9':
-                break
-            d = ord(c) - zero
-            if val > _MAX_DIV10 or (val == _MAX_DIV10 and d > _MAX_MOD10):
-                if neg and val == _MAX_DIV10 and d == _MIN_LAST_DIGIT:
-                    if i + 1 >= n or line[i + 1] < '0' or line[i + 1] > '9':
-                        self.pos = i + 1
-                        return -sys.maxint - 1
-                raise JSONError("integer overflow at pos %d" % self.pos)
-            val = val * 10 + d
-            i += 1
-        self.pos = i
-        return -val if neg else val
-
-    def read_uint(self):
-        val = self.read_int()
-        if val < 0:
-            raise JSONError("expected non-negative int at pos %d" % self.pos)
-        return val
-
-    def read_uint_or_bigint(self):
-        """Parse an arbitrarily large non-negative integer as ``(small, big)``.
-        When it fits in a non-negative machine int, returns ``(val, None)``;
-        otherwise returns ``(-1, rbigint)``."""
-        self.skip_ws()
-        line = self.line
-        n = self.length
-        i = self.pos
-        if i >= n or line[i] < '0' or line[i] > '9':
-            raise JSONError("expected non-negative int at pos %d" % self.pos)
-        start = i
-        val = 0
-        overflow = False
-        zero = ord('0')
-        while i < n:
-            c = line[i]
-            if c < '0' or c > '9':
-                break
-            if not overflow:
-                d = ord(c) - zero
-                if val > _MAX_DIV10 or (val == _MAX_DIV10 and d > _MAX_MOD10):
-                    overflow = True
-                else:
-                    val = val * 10 + d
-            i += 1
-        self.pos = i
-        if not overflow:
-            return val, None
-        return -1, rbigint.fromstr(line[start:i])
-
-    def skip_number(self):
-        """Advance past a JSON number (integer or floating-point)."""
-        self.skip_ws()
-        line = self.line
-        n = self.length
-        i = self.pos
-        if i < n and line[i] == '-':
-            i += 1
-        if i >= n or line[i] < '0' or line[i] > '9':
-            raise JSONError("expected number at pos %d" % self.pos)
-        while i < n and '0' <= line[i] <= '9':
-            i += 1
-        if i < n and line[i] == '.':
-            i += 1
-            if i >= n or line[i] < '0' or line[i] > '9':
-                raise JSONError("expected digit after '.' at pos %d" % i)
-            while i < n and '0' <= line[i] <= '9':
-                i += 1
-        if i < n and (line[i] == 'e' or line[i] == 'E'):
-            i += 1
-            if i < n and (line[i] == '+' or line[i] == '-'):
-                i += 1
-            if i >= n or line[i] < '0' or line[i] > '9':
-                raise JSONError("expected exponent digit at pos %d" % i)
-            while i < n and '0' <= line[i] <= '9':
-                i += 1
-        self.pos = i
 
     def read_string(self):
         self.skip_ws()
@@ -322,116 +381,156 @@ class Cursor(object):
             c = line[i]
             if c == '"':
                 self.pos = i + 1
+                assert start >= 0
                 if not has_escape:
                     return line[start:i]
                 return decode_escapes(line, start, i)
             if c == '\\':
                 has_escape = True
                 i += 2
+            elif ord(c) < 0x20:
+                raise JSONError("unescaped control character at pos %d" % i)
             else:
                 i += 1
         raise JSONError("unterminated string at pos %d" % start)
 
-    def read_key(self):
-        """Read ``"key":`` and return the key."""
-        s = self.read_string()
-        self.skip_ws()
-        if self.pos >= self.length or self.line[self.pos] != ':':
-            raise JSONError("expected ':' after key at pos %d" % self.pos)
-        self.pos += 1
-        return s
-
-    def expect_key(self, expected):
-        """Match ``"<expected>":`` without allocating the key on the compact
-        no-whitespace path, falling back to ``read_key()`` if whitespace or
-        escapes are present."""
+    def read_number_value(self):
+        """Parse a JSON number in a single pass into :class:`JsonInt`,
+        :class:`JsonBigInt`, or :class:`JsonFloat`."""
         self.skip_ws()
         line = self.line
-        elen = len(expected)
-        end = self.pos + elen + 3
-        if (
-            end <= self.length
-            and line[self.pos] == '"'
-            and line[self.pos + elen + 1] == '"'
-            and line[self.pos + elen + 2] == ':'
-        ):
-            j = self.pos + 1
-            matched = True
-            for k in range(elen):
-                if line[j + k] != expected[k]:
-                    matched = False
-                    break
-            if matched:
-                self.pos = end
-                return
-        pos = self.pos
-        key = self.read_key()
-        if key != expected:
+        n = self.length
+        i = self.pos
+        start = i
+        neg = False
+        if i < n and line[i] == '-':
+            neg = True
+            i += 1
+        if i >= n or line[i] < '0' or line[i] > '9':
             raise JSONError(
-                "expected key %s at pos %d in %s"
-                % (expected, pos, _snippet(self.line, pos, self.length))
+                "expected number at pos %d in %s"
+                % (self.pos, _snippet(line, self.pos, n))
             )
+        if line[i] == '0' and i + 1 < n and '0' <= line[i + 1] <= '9':
+            raise JSONError("leading zero in number at pos %d" % i)
+        val = 0
+        overflow = False
+        is_minint = False
+        zero = ord('0')
+        while i < n:
+            c = line[i]
+            if c < '0' or c > '9':
+                break
+            if not overflow:
+                d = ord(c) - zero
+                if is_minint:
+                    overflow = True
+                elif val > _MAX_DIV10 or (val == _MAX_DIV10 and d > _MAX_MOD10):
+                    if neg and val == _MAX_DIV10 and d == _MIN_LAST_DIGIT:
+                        is_minint = True
+                    else:
+                        overflow = True
+                else:
+                    val = val * 10 + d
+            i += 1
+        is_float = False
+        if i < n and line[i] == '.':
+            is_float = True
+            i += 1
+            if i >= n or line[i] < '0' or line[i] > '9':
+                raise JSONError("expected digit after '.' at pos %d" % i)
+            while i < n and '0' <= line[i] <= '9':
+                i += 1
+        if i < n and (line[i] == 'e' or line[i] == 'E'):
+            is_float = True
+            i += 1
+            if i < n and (line[i] == '+' or line[i] == '-'):
+                i += 1
+            if i >= n or line[i] < '0' or line[i] > '9':
+                raise JSONError("expected exponent digit at pos %d" % i)
+            while i < n and '0' <= line[i] <= '9':
+                i += 1
+        self.pos = i
+        assert start >= 0
+        if is_float:
+            return JsonFloat(line[start:i])
+        if overflow:
+            return JsonBigInt(rbigint.fromstr(line[start:i]))
+        if is_minint:
+            return JsonInt(-sys.maxint - 1)
+        return JsonInt(-val if neg else val)
 
-    def read_int_array(self):
+    def read_array(self, depth=0):
+        if depth >= MAX_DEPTH:
+            raise JSONError("JSON nesting depth exceeded")
         self.expect('[')
-        result = []
+        items = []
         if self.maybe(']'):
-            return result
+            return JsonArray(items)
+        next_depth = depth + 1
         while True:
-            result.append(self.read_int())
+            items.append(self.read_value(next_depth))
             if self.maybe(']'):
-                return result
+                return JsonArray(items)
             self.expect(',')
 
-    def read_bool(self):
-        self.skip_ws()
-        if self.match_lit("true"):
-            return True
-        if self.match_lit("false"):
-            return False
-        raise JSONError("expected bool at pos %d" % self.pos)
+    def read_object(self, depth=0):
+        if depth >= MAX_DEPTH:
+            raise JSONError("JSON nesting depth exceeded")
+        self.expect('{')
+        fields = {}
+        if self.maybe('}'):
+            return JsonObject(fields)
+        next_depth = depth + 1
+        while True:
+            key = self.read_string()
+            self.expect(':')
+            if key in fields:
+                raise JSONError("duplicate key %s" % key)
+            fields[key] = self.read_value(next_depth)
+            if self.maybe('}'):
+                return JsonObject(fields)
+            self.expect(',')
 
-    def skip_value(self):
-        """Skip any JSON value without allocating strings or lists."""
+    def read_value(self, depth=0):
+        if depth > MAX_DEPTH:
+            raise JSONError("JSON nesting depth exceeded")
         self.skip_ws()
         if self.pos >= self.length:
             raise JSONError("unexpected end of input")
         c = self.line[self.pos]
+        if c == '{':
+            return self.read_object(depth)
+        if c == '[':
+            return self.read_array(depth)
         if c == '"':
-            self.skip_string()
-        elif c == '-' or ('0' <= c <= '9'):
-            self.skip_number()
-        elif c == 't':
-            if not self.match_lit("true"):
-                raise JSONError("expected true at pos %d" % self.pos)
-        elif c == 'f':
-            if not self.match_lit("false"):
-                raise JSONError("expected false at pos %d" % self.pos)
-        elif c == 'n':
-            if not self.match_lit("null"):
-                raise JSONError("expected null at pos %d" % self.pos)
-        elif c == '[':
-            self.pos += 1
-            if self.maybe(']'):
-                return
-            while True:
-                self.skip_value()
-                if self.maybe(']'):
-                    return
-                self.expect(',')
-        elif c == '{':
-            self.pos += 1
-            if self.maybe('}'):
-                return
-            while True:
-                self.skip_string()
-                self.expect(':')
-                self.skip_value()
-                if self.maybe('}'):
-                    return
-                self.expect(',')
-        else:
-            raise JSONError("unsupported value at pos %d" % self.pos)
+            return JsonStr(self.read_string())
+        if c == '-' or ('0' <= c <= '9'):
+            return self.read_number_value()
+        if c == 't':
+            if self.match_lit("true"):
+                return JSON_TRUE
+            raise JSONError("expected true at pos %d" % self.pos)
+        if c == 'f':
+            if self.match_lit("false"):
+                return JSON_FALSE
+            raise JSONError("expected false at pos %d" % self.pos)
+        if c == 'n':
+            if self.match_lit("null"):
+                return JSON_NULL
+            raise JSONError("expected null at pos %d" % self.pos)
+        raise JSONError(
+            "unexpected value at pos %d in %s"
+            % (self.pos, _snippet(self.line, self.pos, self.length))
+        )
+
+
+def loads(line, start=0, end=-1):
+    """Parse a complete JSON value from ``line[start:end]``."""
+    cursor = Cursor(line, start, end)
+    val = cursor.read_value()
+    cursor.expect_eof()
+    return val
 
 
 def _parse_hex4(line, start):

@@ -714,8 +714,78 @@ def test_streaming_prescan_with_saturated_and_dead_exprs():
         '{"in":1,"str":{"pre":0,"str":"A"}}\n{"in":2,"str":{"pre":0,"str":"B"}}\n{"ie":0,"sort":0}\n{"inductive":{"ctors":[],"recs":[],"types":[{"all":[2],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
         # Mutual inductive record with permuted `all` across types
         '{"in":1,"str":{"pre":0,"str":"A"}}\n{"in":2,"str":{"pre":0,"str":"B"}}\n{"ie":0,"sort":0}\n{"inductive":{"ctors":[],"recs":[],"types":[{"all":[1,2],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0},{"all":[2,1],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":2,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
-        # Negative Name.num index
+        # Negative Name.num index (small and huge bigint)
         '{"in":1,"num":{"i":-1,"pre":0}}',
+        '{"in":1,"num":{"i":-18446744073709551616,"pre":0}}',
+        # Empty non-metadata objects
+        '{}',
+        '{"ie":0,"app":{}}',
+        '{"ie":0,"const":{}}',
+        '{"in":1,"str":{}}',
+        '{"in":1,"num":{}}',
+        '{"axiom":{}}',
+        '{"def":{}}',
+        # Extra key or empty object in def.hints
+        '{"in":1,"str":{"pre":0,"str":"d"}}\n{"ie":0,"sort":0}\n{"def":{"all":[1],"hints":{"regular":1,"extra":2},"levelParams":[],"name":1,"safety":"safe","type":0,"value":0}}',
+        '{"in":1,"str":{"pre":0,"str":"d"}}\n{"ie":0,"sort":0}\n{"def":{"all":[1],"hints":{},"levelParams":[],"name":1,"safety":"safe","type":0,"value":0}}',
+        # Wrong array lengths on il max/imax
+        '{"il":1,"max":[0]}',
+        '{"il":1,"imax":[0,0,0]}',
+        # Trailing garbage after a valid JSON object
+        '{"ie":0,"sort":0} garbage',
+        # Duplicate top-level and nested object keys (including masking invalid values)
+        '{"ie":0,"ie":1,"sort":0}',
+        '{"ie":0,"sort":0,"sort":1}',
+        '{"in":1,"str":{"pre":-1,"pre":0,"str":"A"}}',
+        '{"ie":0,"sort":0}\n{"ie":1,"mdata":{"expr":-1,"expr":0}}',
+        '{"in":1,"str":{"pre":0,"str":"d"}}\n{"ie":0,"sort":0}\n{"def":{"all":[1],"hints":{"regular":-1,"regular":1},"levelParams":[],"name":1,"safety":"safe","type":0,"value":0}}',
+        # Leading zero in JSON number (general path) and unescaped control character in string
+        ' { "ie" : 00 , "sort" : 0 } ',
+        '{"ie":0,"sort":0}\n{"ie":1,"mdata":{"data":00,"expr":0}}',
+        '{"ie":0,"strVal":"a\x01b"}',
+        # Malformed inductive atomicity: valid ctor 0 followed by malformed ctor 1 / rec / rule
+        (
+            '{"in":1,"str":{"pre":0,"str":"I"}}\n'
+            '{"in":2,"str":{"pre":1,"str":"c0"}}\n'
+            '{"in":3,"str":{"pre":1,"str":"c1"}}\n'
+            '{"ie":0,"sort":0}\n'
+            '{"const":{"name":1,"us":[]},"ie":1}\n'
+            '{"inductive":{"ctors":['
+            '{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":2,"numFields":0,"numParams":0,"type":1},'
+            '{"cidx":1,"induct":1,"isUnsafe":false,"levelParams":[],"name":3,"numFields":-1,"numParams":0,"type":1}'
+            '],"recs":[],"types":[{"all":[1],"ctors":[2,3],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}'
+        ),
+        (
+            '{"in":1,"str":{"pre":0,"str":"I"}}\n'
+            '{"in":2,"str":{"pre":1,"str":"c0"}}\n'
+            '{"in":3,"str":{"pre":1,"str":"c1"}}\n'
+            '{"ie":0,"sort":0}\n'
+            '{"const":{"name":1,"us":[]},"ie":1}\n'
+            '{"inductive":{"ctors":['
+            '{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":2,"numFields":0,"numParams":0,"type":1},'
+            '{"cidx":1,"induct":1,"isUnsafe":false,"levelParams":[-1],"name":3,"numFields":0,"numParams":0,"type":1}'
+            '],"recs":[],"types":[{"all":[1],"ctors":[2,3],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}'
+        ),
+        (
+            '{"in":1,"str":{"pre":0,"str":"I"}}\n'
+            '{"in":2,"str":{"pre":1,"str":"c0"}}\n'
+            '{"in":3,"str":{"pre":1,"str":"rec"}}\n'
+            '{"ie":0,"sort":0}\n'
+            '{"const":{"name":1,"us":[]},"ie":1}\n'
+            '{"inductive":{"ctors":['
+            '{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":2,"numFields":0,"numParams":0,"type":1}'
+            '],"recs":[{"all":[1],"isUnsafe":false,"k":false,"levelParams":[],"name":3,"numIndices":0,"numMinors":0,"numMotives":1,"numParams":0,"rules":[{"ctor":-1,"nfields":0,"rhs":0}],"type":0}],'
+            '"types":[{"all":[1],"ctors":[2],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}'
+        ),
+        (
+            '{"in":1,"str":{"pre":0,"str":"I"}}\n'
+            '{"in":2,"str":{"pre":1,"str":"c0"}}\n'
+            '{"ie":0,"sort":0}\n'
+            '{"const":{"name":1,"us":[]},"ie":1}\n'
+            '{"inductive":{"ctors":['
+            '{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":2,"numFields":0,"numParams":0,"type":1}'
+            '],"recs":[],"types":[{"all":[1],"ctors":[2],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[-1],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}'
+        ),
     ],
 )
 def test_malformed_export_lines_raise_malformed_line(line):
@@ -1027,3 +1097,33 @@ def test_stream_raw_buf_overflow_guard(monkeypatch):
     with parser.RefCountTable(16) as rc:
         with pytest.raises(MalformedLine):
             _stream._prescan_stream(_TinyChunkStream(long_no_nl, 32), rc)
+
+
+def test_deep_json_nesting_and_metadata_edge_cases():
+    from rpylean.exceptions import MalformedLine
+
+    deep = "[" * 150 + "]" * 150
+    deep_mdata = '{"ie":0,"sort":0}\n{"ie":1,"mdata":{"data":%s,"expr":0}}\n' % deep
+    with pytest.raises(MalformedLine):
+        parse(deep_mdata)
+    with pytest.raises(MalformedLine):
+        parser.prescan_refcounts(StringIO(deep_mdata))
+    with pytest.raises(MalformedLine):
+        parser.validate_export_metadata(StringIO('{"meta":{"extra":%s}}\n' % deep))
+
+    # Non-object `format` and trailing garbage on metadata line are rejected.
+    with pytest.raises(MalformedLine):
+        parser.validate_export_metadata(StringIO('{"meta":{"format":"3.1.0"}}\n'))
+    with pytest.raises(MalformedLine):
+        parser.validate_export_metadata(StringIO('{"meta":{}} trailing\n'))
+
+    # Escaped JSON keys decode identically in general parse and prescan.
+    escaped = (
+        '{"\\u0069e":0,"sort":0}\n'
+        '{"ie":1,"app":{"\\u0066n":0,"arg":0}}\n'
+    )
+    with _reference_prescan(escaped) as exp_rc:
+        with parser.prescan_refcounts(StringIO(escaped)) as got_rc:
+            assert got_rc == exp_rc
+    b = parse(escaped)
+    assert len(b.exprs) == 2
