@@ -2,8 +2,6 @@
 Streaming per-declaration pretty-printers for `rpylean check`.
 """
 
-from __future__ import print_function
-
 from rpylean._display._pretty import decl_tokens, name_tokens
 from rpylean._display._tokens import (
     ERROR, FORMAT_PLAIN, HEAT_0, HEAT_1, HEAT_2, HEAT_3, HEAT_4, PLAIN,
@@ -58,15 +56,15 @@ class Printer(object):
         """Run just after ``decl`` is type-checked, with its ``CheckResult``."""
 
     @staticmethod
-    def needs_expr_ast(pp_str):
-        """Return True if ``pp_str`` pretty-prints declaration `Expr` ASTs
-        (requiring binder-name-preserving `Expr` parsing instead of `FlatDAG`)."""
+    def needs_binder_names(pp_str):
+        """Return True if ``pp_str`` pretty-prints declaration expressions
+        (requiring the `FlatDAG` binder-name side table to be populated)."""
         return pp_str == "all" or pp_str == "decls" or pp_str == "declarations"
 
     @staticmethod
     def from_str(pp_str, writer):
         """Construct a Printer from a CLI string, or return None for 'none'."""
-        if pp_str == "all" or pp_str == "decls" or pp_str == "declarations":
+        if Printer.needs_binder_names(pp_str):
             return _DeclPrinter(writer)
         if pp_str == "name" or pp_str == "names":
             return _NamePrinter(writer)

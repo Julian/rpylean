@@ -736,3 +736,25 @@ class TestFlatDAG(object):
                 b_par.env.close()
                 f.close()
         b_serial.env.close()
+
+    def test_deduplicated_accessors_and_shared_mmap_constant(self):
+        from rpylean._objects import _dag, _flat_names
+
+        assert not hasattr(FlatDAG, "node_tag")
+        assert not hasattr(FlatDAG, "node_lbr")
+        assert not hasattr(FlatDAG, "node_binder_name")
+        assert _dag._MMAP_MIN_BYTES == _flat_names._MMAP_MIN_BYTES
+
+        x = Name.simple("x")
+        dag = FlatDAG(8, [Name.ANONYMOUS, x], [LEVEL_ZERO])
+        try:
+            dag.enable_binder_names()
+            dag.set_sort(0, 0, False)
+            dag.set_bvar(1, 0)
+            dag.set_binder(2, DAG_LAM, _BINDER_DEFAULT, 1, 0, 1)
+            assert dag.tag(2) == FlatDAG.TAG_LAM
+            assert dag.loose_bvar_range(1) == 1
+            assert dag.loose_bvar_range(2) == 0
+            assert dag.binder_name(2) is x
+        finally:
+            dag.free()

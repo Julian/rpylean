@@ -128,7 +128,7 @@ class _FVarMarker(_NodeMarker):
     def matches_node(self, dag, nid, bvar_env):
         if self.mark_nid >= 0 and nid == self.mark_nid:
             return True
-        tag = dag.node_tag(nid)
+        tag = dag.tag(nid)
         if tag == _TAG_FVAR:
             return dag.node_fvar(nid).id == self.fvar_id
         if tag == _TAG_BVAR and bvar_env is not None:
@@ -198,7 +198,7 @@ _P_APP_MID = 16
 
 def _prec_of(dag, nid):
     """Parenthesization bitmask for `FlatDAG` node ``nid``."""
-    tag = dag.node_tag(nid)
+    tag = dag.tag(nid)
     if tag == _TAG_APP:
         return _P_PROJ | _P_APP_LAST | _P_APP_MID
     if tag == _TAG_FORALL:
@@ -246,11 +246,11 @@ def _dag_has_bvar_lt_iter(dag, nid, k, depth):
     steps = 0
     while stack:
         cur, d = stack.pop()
-        if dag.node_lbr(cur) <= d:
+        if dag.loose_bvar_range(cur) <= d:
             continue
         if d > 256:
             return True
-        tag = dag.node_tag(cur)
+        tag = dag.tag(cur)
         if tag == _TAG_BVAR:
             bid = dag.node_a(cur)
             if d <= bid < d + k:
@@ -284,25 +284,25 @@ def _dag_has_bvar_lt_iter(dag, nid, k, depth):
 def dag_has_bvar_lt(dag, nid, k, depth):
     """Whether `FlatDAG` node ``nid`` contains a bound variable referring to
     indices ``[depth, depth + k)``."""
-    if k <= 0 or dag.node_lbr(nid) <= depth:
+    if k <= 0 or dag.loose_bvar_range(nid) <= depth:
         return False
-    while dag.node_tag(nid) == _TAG_PROJ:
+    while dag.tag(nid) == _TAG_PROJ:
         nid = dag.node_a(nid)
-        if dag.node_lbr(nid) <= depth:
+        if dag.loose_bvar_range(nid) <= depth:
             return False
-    tag = dag.node_tag(nid)
+    tag = dag.tag(nid)
     if tag == _TAG_BVAR:
         bid = dag.node_a(nid)
         return depth <= bid < depth + k
     if tag == _TAG_APP:
         fn = dag.node_a(nid)
         arg = dag.node_b(nid)
-        if dag.node_lbr(fn) <= depth:
-            if dag.node_tag(arg) == _TAG_BVAR:
+        if dag.loose_bvar_range(fn) <= depth:
+            if dag.tag(arg) == _TAG_BVAR:
                 bid = dag.node_a(arg)
                 return depth <= bid < depth + k
-        elif dag.node_lbr(arg) <= depth:
-            if dag.node_tag(fn) == _TAG_BVAR:
+        elif dag.loose_bvar_range(arg) <= depth:
+            if dag.tag(fn) == _TAG_BVAR:
                 bid = dag.node_a(fn)
                 return depth <= bid < depth + k
     return _dag_has_bvar_lt_iter(dag, nid, k, depth)
@@ -332,10 +332,10 @@ def _dag_shifted_syntactic_eq(dag, e1, shift, e2, depth):
     steps = 0
     while stack:
         a, b, d = stack.pop()
-        if a == b and (shift == 0 or dag.node_lbr(a) <= d):
+        if a == b and (shift == 0 or dag.loose_bvar_range(a) <= d):
             continue
-        ta = dag.node_tag(a)
-        tb = dag.node_tag(b)
+        ta = dag.tag(a)
+        tb = dag.tag(b)
         if ta != tb:
             return False
         if ta == _TAG_BVAR:
@@ -378,14 +378,14 @@ def _dag_shifted_syntactic_eq(dag, e1, shift, e2, depth):
             stack.append((dag.node_a(a), dag.node_a(b), d))
         elif ta == _TAG_LAM or ta == _TAG_FORALL:
             if (dag.node_sub(a) != dag.node_sub(b)
-                    or not dag.node_binder_name(a).syntactic_eq(
-                        dag.node_binder_name(b),
+                    or not dag.binder_name(a).syntactic_eq(
+                        dag.binder_name(b),
                     )):
                 return False
             stack.append((dag.node_b(a), dag.node_b(b), d + 1))
             stack.append((dag.node_a(a), dag.node_a(b), d))
         elif ta == _TAG_LET:
-            if not dag.node_binder_name(a).syntactic_eq(dag.node_binder_name(b)):
+            if not dag.binder_name(a).syntactic_eq(dag.binder_name(b)):
                 return False
             stack.append((dag.node_let_body(a), dag.node_let_body(b), d + 1))
             stack.append((dag.node_let_value(a), dag.node_let_value(b), d))
@@ -494,7 +494,7 @@ def _peel_prop_binders(dag, nid, args, env, lsubst, expected_tag):
     out_env = None
     j = len(args) - 1
     while j >= 0:
-        if dag.node_tag(nid) != expected_tag:
+        if dag.tag(nid) != expected_tag:
             return -1, None
         out_env = _PropEnv(args[j], env, lsubst, True, out_env)
         nid = dag.node_b(nid)
@@ -514,7 +514,7 @@ def _is_prop_type(dag, owns_dag, nid, constants, init_env):
         current, env, lsubst, checking_type = stack.pop()
         if current < 0:
             continue
-        tag = dag.node_tag(current)
+        tag = dag.tag(current)
         if tag == _TAG_SORT:
             if checking_type:
                 lvl = dag.node_sort_level(current)
@@ -569,7 +569,7 @@ def _is_prop_type(dag, owns_dag, nid, constants, init_env):
                         stack.append((dt_id, None, new_ls, True))
         elif tag == _TAG_APP:
             head, args = dag.unapp_ids(current)
-            if dag.node_tag(head) != _TAG_CONST:
+            if dag.tag(head) != _TAG_CONST:
                 continue
             decl = constants.get(dag.node_const_name(head), None)
             if decl is None:
@@ -640,12 +640,12 @@ def _app_explicit_mask(dag, decl_type_nid, args):
     bound = []
     cur = decl_type_nid
     for j in range(n - 1, -1, -1):
-        if dag.node_tag(cur) == _TAG_BVAR:
+        if dag.tag(cur) == _TAG_BVAR:
             bid = dag.node_a(cur)
             if 0 <= bid < len(bound):
                 cur = bound[len(bound) - 1 - bid]
                 bound = []
-        if dag.node_tag(cur) == _TAG_FORALL:
+        if dag.tag(cur) == _TAG_FORALL:
             mask.append(dag.node_sub(cur) == _BINDER_DEFAULT)
             bound.append(args[j])
             cur = dag.node_b(cur)
@@ -667,9 +667,9 @@ def _proj_field_name(dag, owns_dag, decl, field_index):
     target = kind.num_params + field_index
     cur = ctor_tid
     i = 0
-    while dag.node_tag(cur) == _TAG_FORALL:
+    while dag.tag(cur) == _TAG_FORALL:
         if i == target:
-            return dag.node_binder_name(cur).user_name().str()
+            return dag.binder_name(cur).user_name().str()
         i += 1
         cur = dag.node_b(cur)
     return None
@@ -690,7 +690,7 @@ class _ExprFormatter(object):
     def _slot_for(self, nid):
         dag = self.dag
         return _BinderSlot(
-            dag.node_binder_name(nid),
+            dag.binder_name(nid),
             dag.node_sub(nid),
             dag.node_a(nid),
             nid,
@@ -699,11 +699,11 @@ class _ExprFormatter(object):
 
     def format_one(self, nid):
         dag = self.dag
-        tag = dag.node_tag(nid)
+        tag = dag.tag(nid)
         if tag == _TAG_APP:
             return self._format_app(nid)
         if tag == _TAG_CONST:
-            return name_with_levels_format(dag.node_const_name(nid), [])
+            return format_name(dag.node_const_name(nid))
         if tag == _TAG_BVAR:
             bid = dag.node_a(nid)
             bvar_env = self.bvar_env
@@ -809,7 +809,7 @@ class _ExprFormatter(object):
         binders = []
         binder_used = []
         current = lam_nid
-        while dag.node_tag(current) == _TAG_LAM:
+        while dag.tag(current) == _TAG_LAM:
             binders.append(self._slot_for(current))
             body_nid = dag.node_b(current)
             binder_used.append(_uses_bvar0(dag, body_nid, 0))
@@ -868,7 +868,7 @@ class _ExprFormatter(object):
         current, args = dag.unapp_ids(nid)
         explicit_mask = None
         head_fmt = None
-        if dag.node_tag(current) == _TAG_CONST:
+        if dag.tag(current) == _TAG_CONST:
             cname = dag.node_const_name(current)
             decl = self.constants.get(cname, None)
             if decl is not None:
@@ -893,7 +893,7 @@ class _ExprFormatter(object):
                 mask_idx = n - 1 - idx
                 if not explicit_mask[mask_idx]:
                     continue
-            if idx == 0 and dag.node_tag(arg) == _TAG_LAM:
+            if idx == 0 and dag.tag(arg) == _TAG_LAM:
                 claimed = self.marker.try_claim_node(dag, arg, self.bvar_env)
                 lam_fmt = self.format_lambda_splice(arg)
                 if claimed:
@@ -921,7 +921,7 @@ class _ExprFormatter(object):
             binders = [self._slot_for(nid)]
             cur = dag.node_b(nid)
             cur_prop_env = next_prop_env
-            while dag.node_tag(cur) == _TAG_FORALL:
+            while dag.tag(cur) == _TAG_FORALL:
                 next_is_forall, cur_prop_env = _forall_is_quantifier(
                     dag, self.owns_dag, cur, self.constants, cur_prop_env,
                 )
@@ -939,11 +939,11 @@ class _ExprFormatter(object):
             del bvar_env[base_len:]
             return _format.fill(_format.nest(2, _format.concat(parts)))
 
-        ty_nid = dag.node_a(nid)
-        body_nid = dag.node_b(nid)
-        style = dag.node_sub(nid)
-        bname = dag.node_binder_name(nid)
         slot = self._slot_for(nid)
+        ty_nid = slot.type_nid
+        body_nid = dag.node_b(nid)
+        style = slot.style
+        bname = slot.name
         used = _uses_bvar0(dag, body_nid, 0)
         if style == _BINDER_DEFAULT and not used:
             wrap = (_prec_of(dag, ty_nid) & _P_ARROW_LHS) != 0
@@ -980,7 +980,7 @@ class _ExprFormatter(object):
         dag = self.dag
         bvar_env = self._ensure_bvar_env()
         val_fmt = self.sub_expr(dag.node_let_value(nid))
-        bname = dag.node_binder_name(nid)
+        bname = dag.binder_name(nid)
         bvar_env.append(_BinderSlot(bname, _BINDER_DEFAULT, dag.node_a(nid), -1))
         body_fmt = self.sub_expr(dag.node_let_body(nid))
         bvar_env.pop()
@@ -1070,7 +1070,7 @@ class _DeclFormatter(DeclKindVisitor):
         ctor_tid = self._type_id(ctor_decl)
         is_plain_ind = False
         if (ctor_tid >= 0
-                and dag.node_tag(ctor_tid) == _TAG_CONST
+                and dag.tag(ctor_tid) == _TAG_CONST
                 and dag.node_sub(ctor_tid) == 0):
             cname = dag.node_const_name(ctor_tid)
             for each in inductive.all:
@@ -1128,6 +1128,8 @@ def _intern_decl_for_pretty(tmp, decl, mark_binder):
 
 def _can_format_decl_directly(decl, dag, mark):
     if dag is None or mark is not None or decl.type_id < 0:
+        return False
+    if decl.kind.get_value_id() < 0 and decl.kind.get_value() is not None:
         return False
     ctors = decl.kind.get_constructors()
     if ctors is not None:

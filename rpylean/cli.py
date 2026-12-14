@@ -354,7 +354,7 @@ def _check_one_file(path, stdin, stderr, run, abort_at):
         # For seekable NDJSON files, a reference-counting pre-pass lets the
         # real pass reclaim proof terms; non-seekable streams (stdin, pipes,
         # FIFOs) keep the single-pass path without reopening `path`.
-        keep_binder_names = Printer.needs_expr_ast(run.print_mode)
+        keep_binder_names = Printer.needs_binder_names(run.print_mode)
         if not is_ltar and path != "-":
             try:
                 prescan_jobs = 1 if (run.trace or run.stats) else run.jobs

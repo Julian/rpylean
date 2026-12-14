@@ -1161,3 +1161,49 @@ class TestWaveB2PrettyFixes(object):
         with pytest.raises(TypeError):
             pretty(object(), width=25)
         assert _format.get_render_width() == original
+
+    def test_direct_flat_dag_formatting_without_ast(self):
+        from rpylean.objects import Declaration, Definition, FlatDAG
+
+        p_name = Name.simple("P")
+        x_name = Name.simple("x")
+        id_name = Name.simple("idProp")
+        dag = FlatDAG(8, [Name.ANONYMOUS, p_name, x_name], [LEVEL_ZERO])
+        try:
+            dag.enable_binder_names()
+            dag.set_sort(0, 0, False)
+            dag.set_bvar(1, 0)
+            dag.set_bvar(2, 1)
+            dag.set_binder(3, FlatDAG.TAG_FORALL, 0, 2, 1, 2)
+            dag.set_binder(4, FlatDAG.TAG_FORALL, 0, 1, 0, 3)
+            dag.set_binder(5, FlatDAG.TAG_LAM, 0, 2, 1, 1)
+            dag.set_binder(6, FlatDAG.TAG_LAM, 0, 1, 0, 5)
+            # Declaration with AST fields unset (type=None, value=None): must
+            # format directly from `dag` using its preserved binder names.
+            decl = Declaration(
+                name=id_name,
+                type=None,
+                kind=Definition(None, -1, value_id=6),
+                levels=[],
+                type_id=4,
+            )
+            assert FORMAT_PLAIN(decl_tokens(decl, dag=dag)) == (
+                "def idProp : ∀ (P : Prop), P → P :=\n  fun P x ↦ x"
+            )
+            assert FORMAT_PLAIN(expr_tokens(None, dag=dag, nid=4)) == (
+                "∀ (P : Prop), P → P"
+            )
+            # Partially-interned Definition (type_id >= 0, value_id == -1,
+            # AST value present) falls back safely instead of indexing -1.
+            partial_decl = Declaration(
+                name=id_name,
+                type=NAT,
+                kind=Definition(NAT_ZERO, -1, value_id=-1),
+                levels=[],
+                type_id=0,
+            )
+            assert FORMAT_PLAIN(decl_tokens(partial_decl, dag=dag)) == (
+                "def idProp : Nat :=\n  Nat.zero"
+            )
+        finally:
+            dag.free()

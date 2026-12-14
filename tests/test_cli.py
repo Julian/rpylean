@@ -1490,13 +1490,13 @@ class TestShortOptionsAndJobs(object):
         assert out_f == ""
         assert "3/8 decls checked" in err_f
 
-    def test_printer_needs_expr_ast(self):
+    def test_printer_needs_binder_names(self):
         from rpylean.display import Printer
 
         for mode in ("all", "decls", "declarations"):
-            assert Printer.needs_expr_ast(mode) is True
+            assert Printer.needs_binder_names(mode) is True
         for mode in (None, "none", "name", "names", "dots", "timing", "jsonl"):
-            assert Printer.needs_expr_ast(mode) is False
+            assert Printer.needs_binder_names(mode) is False
 
     def test_parallel_rejects_forward_reference_within_batch(self, tmpdir):
         # D1 references D2 which is declared AFTER D1 in the same batch.

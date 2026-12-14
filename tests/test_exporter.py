@@ -259,3 +259,33 @@ class TestDumpAll(object):
         assert unordered_stream.getvalue() == unordered.to_export_str()
         roundtripped = from_export_str(unordered_stream.getvalue())
         assert [d.name for d in roundtripped.all()] == [a_decl.name, z_decl.name]
+
+    def test_uninterned_levels_deduplicate_and_json_keys_are_sorted(self):
+        from collections import OrderedDict
+        import json
+        from rpylean.objects import LevelParam, LevelSucc
+
+        u = Name.simple("u")
+        interned_u1 = u.level().succ()
+        uninterned_u1 = LevelSucc(LevelParam(u))
+        assert interned_u1 is not uninterned_u1
+
+        d1 = Name.simple("D1").axiom(type=interned_u1.sort(), levels=[u])
+        d2 = Name.simple("D2").axiom(type=uninterned_u1.sort(), levels=[u])
+        out = exporter.to_str([d1, d2])
+
+        succ_lines = [l for l in out.splitlines() if '"succ":' in l]
+        assert len(succ_lines) == 1
+
+        def check_sorted_keys(obj):
+            if isinstance(obj, OrderedDict):
+                keys = list(obj.keys())
+                assert keys == sorted(keys), "unsorted JSON keys: %r" % (keys,)
+                for v in obj.values():
+                    check_sorted_keys(v)
+            elif isinstance(obj, list):
+                for item in obj:
+                    check_sorted_keys(item)
+
+        for line in out.splitlines():
+            check_sorted_keys(json.loads(line, object_pairs_hook=OrderedDict))

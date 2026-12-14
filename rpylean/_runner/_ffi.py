@@ -42,7 +42,7 @@ def _check_ffi_env(
         or run.filter_match is not None
     )
     dep_queue = [] if need_dep_queue else None
-    keep_binder_names = Printer.needs_expr_ast(run.print_mode)
+    keep_binder_names = Printer.needs_binder_names(run.print_mode)
     dag = env.ensure_dag()
     if keep_binder_names:
         dag.enable_binder_names()

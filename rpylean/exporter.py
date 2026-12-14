@@ -28,7 +28,6 @@ If both halves of rpylean (the FFI walker + the NDJSON parser) agree
 on a declaration's shape, the second command type-checks the same
 env and produces the same diagnostics as `rpylean ffi check Init`.
 """
-from __future__ import print_function
 
 from rpython.rlib.objectmodel import not_rpython, r_dict, specialize
 
@@ -83,15 +82,17 @@ from rpylean import __version__ as _RPYLEAN_VERSION
 EXPORT_VERSION = "3.1.0"
 
 
+def _level_eq(a, b):
+    return syntactic_eq(a, b)
+
+
+def _level_hash(level):
+    return level.hash()
+
+
 def _level_dict():
     """A content-keyed `r_dict` mapping `Level` -> int (level id)."""
-    def _eq(a, b):
-        return syntactic_eq(a, b)
-
-    def _hash(level):
-        return level.hash()
-
-    return r_dict(_eq, _hash)
+    return r_dict(_level_eq, _level_hash)
 
 
 _NAT_NAME = Name.simple("Nat")
@@ -190,25 +191,19 @@ class _DeclDumper(DeclKindVisitor):
     def visit_definition(self, kind):
         decl = self.decl
         exp = self.exporter
-        exp._begin_decl(decl)
-        vid = exp._resolve_id(kind.value_id, kind.value)
-        exp.dump_deps(vid)
+        vid = exp._begin_valued_decl(decl, kind.value_id, kind.value)
         exp._emit_def(decl, vid, kind.hint)
 
     def visit_theorem(self, kind):
         decl = self.decl
         exp = self.exporter
-        exp._begin_decl(decl)
-        vid = exp._resolve_id(kind.value_id, kind.value)
-        exp.dump_deps(vid)
+        vid = exp._begin_valued_decl(decl, kind.value_id, kind.value)
         exp._emit_thm(decl, vid)
 
     def visit_opaque(self, kind):
         decl = self.decl
         exp = self.exporter
-        exp._begin_decl(decl)
-        vid = exp._resolve_id(kind.value_id, kind.value)
-        exp.dump_deps(vid)
+        vid = exp._begin_valued_decl(decl, kind.value_id, kind.value)
         exp._emit_opaque(decl, vid)
 
     def visit_quotient(self, kind):
@@ -349,15 +344,11 @@ class Exporter(object):
         self._visited[decl.name] = True
         self.dump_deps(self._resolve_id(decl.type_id, decl.type))
 
-    def _next_expr_id(self):
-        eid = self._next_expr
-        self._next_expr += 1
-        return eid
-
-    def _next_level_id(self):
-        lid = self._next_level
-        self._next_level += 1
-        return lid
+    def _begin_valued_decl(self, decl, value_id, value):
+        self._begin_decl(decl)
+        vid = self._resolve_id(value_id, value)
+        self.dump_deps(vid)
+        return vid
 
     def dump_all(self):
         """Emit every registered declaration in dependency order.
@@ -464,21 +455,24 @@ class Exporter(object):
 
     def name_id(self, name):
         assert isinstance(name, Name)
-        if name in self._names:
-            return self._names[name]
+        cached = self._names.get(name, -1)
+        if cached != -1:
+            return cached
         parent_id = self.name_id(name.parent)
         nid = self._next_name
-        self._next_name += 1
+        self._next_name = nid + 1
         self._names[name] = nid
         if isinstance(name, NumName):
-            payload = '{"i":%s,"pre":%d}' % (name.idx_str(), parent_id)
-            self.stream.write('{"in":%d,"num":%s}\n' % (nid, payload))
+            self.stream.write(
+                '{"in":%d,"num":{"i":%s,"pre":%d}}\n'
+                % (nid, name.idx_str(), parent_id),
+            )
         else:
             assert isinstance(name, StrName)
-            payload = '{"pre":%d,"str":%s}' % (
-                parent_id, json_string(name.suffix),
+            self.stream.write(
+                '{"in":%d,"str":{"pre":%d,"str":%s}}\n'
+                % (nid, parent_id, json_string(name.suffix)),
             )
-            self.stream.write('{"in":%d,"str":%s}\n' % (nid, payload))
         return nid
 
     def level_id(self, level):
@@ -488,25 +482,22 @@ class Exporter(object):
         if cached != -1:
             return cached
         if isinstance(level, LevelSucc):
-            parent = self.level_id(level.parent)
-            lid = self._next_level_id()
-            self.stream.write('{"il":%d,"succ":%d}\n' % (lid, parent))
+            body = '"succ":%d' % self.level_id(level.parent)
         elif isinstance(level, LevelMax):
             l = self.level_id(level.lhs)
             r = self.level_id(level.rhs)
-            lid = self._next_level_id()
-            self.stream.write('{"il":%d,"max":[%d,%d]}\n' % (lid, l, r))
+            body = '"max":[%d,%d]' % (l, r)
         elif isinstance(level, LevelIMax):
             l = self.level_id(level.lhs)
             r = self.level_id(level.rhs)
-            lid = self._next_level_id()
-            self.stream.write('{"il":%d,"imax":[%d,%d]}\n' % (lid, l, r))
+            body = '"imax":[%d,%d]' % (l, r)
         elif isinstance(level, LevelParam):
-            nid = self.name_id(level.name)
-            lid = self._next_level_id()
-            self.stream.write('{"il":%d,"param":%d}\n' % (lid, nid))
+            body = '"param":%d' % self.name_id(level.name)
         else:
             raise RuntimeError("emit_level: unsupported level")
+        lid = self._next_level
+        self._next_level = lid + 1
+        self.stream.write('{"il":%d,%s}\n' % (lid, body))
         self._level_ids[level] = lid
         return lid
 
@@ -515,16 +506,17 @@ class Exporter(object):
             stack_id.append(child_nid)
             stack_state.append(0)
 
-    def _emit_or_reuse(self, key, ie_first, body):
-        existing = self._expr_by_key.get(key, -1)
+    def _emit_or_reuse(self, body, ie_first):
+        existing = self._expr_by_key.get(body, -1)
         if existing != -1:
             return existing
-        eid = self._next_expr_id()
+        eid = self._next_expr
+        self._next_expr = eid + 1
         if ie_first:
             self.stream.write('{"ie":%d,%s}\n' % (eid, body))
         else:
             self.stream.write('{%s,"ie":%d}\n' % (body, eid))
-        self._expr_by_key[key] = eid
+        self._expr_by_key[body] = eid
         return eid
 
     def expr_id(self, root_nid):
@@ -569,10 +561,10 @@ class Exporter(object):
                     body = '"const":{"name":%d,"us":%s}' % (
                         cnid, self._ids_list(level_ids),
                     )
-                    self._dag_expr_ids[nid] = self._emit_or_reuse(body, False, body)
+                    self._dag_expr_ids[nid] = self._emit_or_reuse(body, False)
                 elif tag == DAG_BVAR:
                     body = '"bvar":%d' % _s32(nodes[base + 1])
-                    self._dag_expr_ids[nid] = self._emit_or_reuse(body, False, body)
+                    self._dag_expr_ids[nid] = self._emit_or_reuse(body, False)
                 elif tag == DAG_LAM or tag == DAG_FORALL:
                     self.name_id(dag.binder_name(nid))
                     stack_id.append(nid)
@@ -582,7 +574,7 @@ class Exporter(object):
                 elif tag == DAG_SORT:
                     lid = self.level_id(dag.levels[_s32(nodes[base + 1])])
                     body = '"sort":%d' % lid
-                    self._dag_expr_ids[nid] = self._emit_or_reuse(body, True, body)
+                    self._dag_expr_ids[nid] = self._emit_or_reuse(body, True)
                 elif tag == DAG_LET:
                     self.name_id(dag.binder_name(nid))
                     pidx = _s32(nodes[base + 2])
@@ -603,7 +595,7 @@ class Exporter(object):
                         body = '"strVal":%s' % json_string(lit.val)
                     else:
                         raise RuntimeError("emit_expr: unsupported literal")
-                    self._dag_expr_ids[nid] = self._emit_or_reuse(body, True, body)
+                    self._dag_expr_ids[nid] = self._emit_or_reuse(body, True)
                 else:
                     raise RuntimeError("emit_expr: unsupported expression")
             else:
@@ -611,7 +603,7 @@ class Exporter(object):
                     fn = self._dag_expr_ids[_s32(nodes[base + 1])]
                     arg = self._dag_expr_ids[_s32(nodes[base + 2])]
                     body = '"app":{"arg":%d,"fn":%d}' % (arg, fn)
-                    eid = self._emit_or_reuse(body, False, body)
+                    eid = self._emit_or_reuse(body, False)
                 elif tag == DAG_LAM or tag == DAG_FORALL:
                     bnid = self.name_id(dag.binder_name(nid))
                     tid = self._dag_expr_ids[_s32(nodes[base + 1])]
@@ -622,13 +614,13 @@ class Exporter(object):
                             '"lam":{"binderInfo":"%s","body":%d,'
                             '"name":%d,"type":%d}' % (bi, bid, bnid, tid)
                         )
-                        eid = self._emit_or_reuse(body, True, body)
+                        eid = self._emit_or_reuse(body, True)
                     else:
                         body = (
                             '"forallE":{"binderInfo":"%s","body":%d,'
                             '"name":%d,"type":%d}' % (bi, bid, bnid, tid)
                         )
-                        eid = self._emit_or_reuse(body, False, body)
+                        eid = self._emit_or_reuse(body, False)
                 elif tag == DAG_LET:
                     lnid = self.name_id(dag.binder_name(nid))
                     pidx = _s32(nodes[base + 2])
@@ -639,7 +631,7 @@ class Exporter(object):
                         '"letE":{"body":%d,"name":%d,"nondep":false,'
                         '"type":%d,"value":%d}' % (bid, lnid, tid, vid)
                     )
-                    eid = self._emit_or_reuse(body, True, body)
+                    eid = self._emit_or_reuse(body, True)
                 elif tag == DAG_PROJ:
                     pidx = _s32(nodes[base + 2])
                     sid = self._dag_expr_ids[_s32(nodes[base + 1])]
@@ -649,7 +641,7 @@ class Exporter(object):
                         '"proj":{"idx":%d,"struct":%d,"typeName":%d}'
                         % (fidx, sid, tnid)
                     )
-                    eid = self._emit_or_reuse(body, True, body)
+                    eid = self._emit_or_reuse(body, True)
                 else:
                     raise RuntimeError("emit_expr: unsupported expression")
                 self._dag_expr_ids[nid] = eid
@@ -665,6 +657,10 @@ class Exporter(object):
 
     def _ids_list(self, ids):
         return "[" + ",".join([str(i) for i in ids]) + "]"
+
+    @specialize.argtype(1)
+    def _name_ids_json(self, names):
+        return self._ids_list([self.name_id(n) for n in names])
 
     def _decl_header(self, decl):
         nid = self.name_id(decl.name)
@@ -692,14 +688,15 @@ class Exporter(object):
         vid = self.expr_id(value)
         kind = decl.kind
         assert isinstance(kind, Definition)
-        if kind.all is None:
-            all_ids = [nid]
-        else:
-            all_ids = [self.name_id(each) for each in kind.all]
+        all_json = (
+            "[%d]" % nid
+            if kind.all is None
+            else self._name_ids_json(kind.all)
+        )
         self.stream.write(
             '{"def":{"all":%s,"hints":%s,"levelParams":%s,'
             '"name":%d,"safety":"%s","type":%d,"value":%d}}\n'
-            % (self._ids_list(all_ids), self._hint_json(hint),
+            % (all_json, self._hint_json(hint),
                levels_json, nid, _SAFETY_JSON[decl.safety], tid, vid),
         )
 
@@ -733,39 +730,28 @@ class Exporter(object):
     def _emit_inductive_block(self, ind_decl, ctor_pairs, rec_decls):
         kind = ind_decl.kind
         assert isinstance(kind, Inductive)
-
-        type_records = []
-        for n in kind.all:
-            d = self.decls.get(n, None)
-            if d is not None:
-                type_records.append(self._inductive_val_json(d))
-
-        ctor_records = []
-        for (induct_name, cd) in ctor_pairs:
-            ctor_records.append(self._constructor_val_json(cd, induct_name))
-
-        rec_records = []
-        for rd in rec_decls:
-            rec_records.append(self._recursor_val_json(rd))
-
+        type_records = [
+            self._inductive_val_json(self.decls[n])
+            for n in kind.all
+            if n in self.decls
+        ]
+        ctor_records = [
+            self._constructor_val_json(cd, induct_name)
+            for (induct_name, cd) in ctor_pairs
+        ]
+        rec_records = [self._recursor_val_json(rd) for rd in rec_decls]
         self.stream.write(
             '{"inductive":{"ctors":[%s],"recs":[%s],"types":[%s]}}\n'
             % (",".join(ctor_records), ",".join(rec_records),
                ",".join(type_records)),
         )
 
-    def _ctor_names_for(self, ind_name):
-        out = []
-        for cn in self._ctors_of.get(ind_name, []):
-            out.append(self.name_id(cn))
-        return out
-
     def _inductive_val_json(self, decl):
         kind = decl.kind
         assert isinstance(kind, Inductive)
         nid, levels_json, tid = self._decl_header(decl)
-        all_ids = self._ids_list([self.name_id(n) for n in kind.all])
-        ctor_ids = self._ids_list(self._ctor_names_for(decl.name))
+        all_ids = self._name_ids_json(kind.all)
+        ctor_ids = self._name_ids_json(self._ctors_of.get(decl.name, []))
         return (
             '{"all":%s,"ctors":%s,"isRec":%s,"isReflexive":%s,'
             '"isUnsafe":%s,"levelParams":%s,"name":%d,'
@@ -794,7 +780,7 @@ class Exporter(object):
         kind = decl.kind
         assert isinstance(kind, Recursor)
         nid, levels_json, tid = self._decl_header(decl)
-        all_ids = self._ids_list([self.name_id(n) for n in kind.all])
+        all_ids = self._name_ids_json(kind.all)
         rule_parts = []
         for rule in kind.rules:
             ctor_id = self.name_id(rule.ctor_name)
