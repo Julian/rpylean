@@ -38,6 +38,37 @@ from rpylean._kernel._ll import (
 class _InferPatMixin(object):
     """Expected-type / pattern-guided inference for `KernelChecker`."""
 
+    @always_inline
+    def _checked_rec_type(self, h, ri, mbase):
+        """If record ``h`` is already checked for the current `check_gen`,
+        return its inferred type handle (computing `M_INFER` without
+        re-checking if needed); otherwise return 0."""
+        memos = self.arena.memos
+        cg = _s32(memos[mbase + M_CHECKED_GEN])
+        if cg >= self.check_gen:
+            if cg != _CHECKED_PERM:
+                self._saw_nonperm = True
+            t = _s32(memos[mbase + M_INFER])
+            if t != 0:
+                return t
+            return self._infer_miss(h, ri, mbase, False)
+        return 0
+
+    @always_inline
+    def _infer_pat_dispatch(self, h, exp_pat, exp_start, exp_n, try_lambda):
+        """Pattern-guided inference dispatch for ``h`` expecting
+        ``instantiate_multi_buf(exp_pat, exp_start, exp_n, 0)``."""
+        arena = self.arena
+        if not is_leaf(h):
+            hk = _s32(arena.recs[rec_index(h) << 2]) & _KIND_MASK
+            if hk <= KIND_APPS:
+                return self._infer_app_expected_pat(h, exp_pat, exp_start, exp_n)
+            if try_lambda and hk == KIND_LAMBDA and arena.kind(exp_pat) == KIND_FORALL:
+                return self._infer_lambda_expected_pat(h, exp_pat, exp_start, exp_n)
+            if hk == KIND_LET:
+                return self._infer_let_expected_pat(h, exp_pat, exp_start, exp_n)
+        return self.infer(h, True)
+
     def infer_expected(self, h, expected):
         """Like `infer(h, True)`, hinting that the result is expected to equal
         the closed handle ``expected`` so `_infer_app` can verify the return
@@ -56,15 +87,9 @@ class _InferPatMixin(object):
             return self._infer_leaf(h, True)
         ri = rec_index(h)
         mbase = ri * MEMO_SLOTS
-        memos = arena.memos
-        cg = _s32(memos[mbase + M_CHECKED_GEN])
-        if cg >= self.check_gen:
-            if cg != _CHECKED_PERM:
-                self._saw_nonperm = True
-            t = _s32(memos[mbase + M_INFER])
-            if t != 0:
-                return t
-            return self._infer_miss(h, ri, mbase, False)
+        t = self._checked_rec_type(h, ri, mbase)
+        if t != 0:
+            return t
         if expected != 0 and not is_leaf(expected) and not self.def_eq_hooked:
             hk = _s32(arena.recs[ri << 2]) & _KIND_MASK
             if hk <= KIND_APPS:
@@ -91,11 +116,9 @@ class _InferPatMixin(object):
         allowed = self.allowed_levels
         return allowed is not None and len(allowed) == 0
 
-    @dont_inline
-    def _infer_let_miss_expected(self, h, ri, mbase, expected):
+    @always_inline
+    def _check_let_body(self, h):
         arena = self.arena
-        prev_np = self._saw_nonperm
-        self._saw_nonperm = False
         type_h = arena.field_a(h)
         pair = arena.field_b(h)
         value = arena.field_a(pair)
@@ -106,6 +129,14 @@ class _InferPatMixin(object):
             self._raise_type_mismatch(value, type_h, value_type)
         if arena.loose_bvar_range(body) > 0:
             body = arena.instantiate(body, value, 0)
+        return body
+
+    @dont_inline
+    def _infer_let_miss_expected(self, h, ri, mbase, expected):
+        arena = self.arena
+        prev_np = self._saw_nonperm
+        self._saw_nonperm = False
+        body = self._check_let_body(h)
         t = self.infer_expected(body, expected)
         child_np = self._saw_nonperm
         self._saw_nonperm = prev_np or child_np
@@ -173,13 +204,7 @@ class _InferPatMixin(object):
                     and self.def_eq(tcur, r)):
                 t = expected
             else:
-                r = arena.bind_fvars(r, fvars, 0, n)
-                i = n - 1
-                while i >= 0:
-                    rec = records[i]
-                    r = arena.cons(KIND_FORALL, arena.field_a(rec), r, arena.info(rec))
-                    i -= 1
-                t = r
+                t = _wrap_forall_telescope(arena, r, records, fvars, n)
             self._close_fvars(fvars)
         child_np = self._saw_nonperm
         self._saw_nonperm = prev_np or child_np
@@ -211,15 +236,9 @@ class _InferPatMixin(object):
         arena = self.arena
         ri = rec_index(h)
         mbase = ri * MEMO_SLOTS
-        memos = arena.memos
-        cg = _s32(memos[mbase + M_CHECKED_GEN])
-        if cg >= self.check_gen:
-            if cg != _CHECKED_PERM:
-                self._saw_nonperm = True
-            t = _s32(memos[mbase + M_INFER])
-            if t != 0:
-                return t
-            return self._infer_miss(h, ri, mbase, False)
+        t = self._checked_rec_type(h, ri, mbase)
+        if t != 0:
+            return t
         prev_np = self._saw_nonperm
         self._saw_nonperm = False
         t = self._infer_app(h, True, exp_pat, exp_start, exp_n)
@@ -239,42 +258,16 @@ class _InferPatMixin(object):
         arena = self.arena
         ri = rec_index(h)
         mbase = ri * MEMO_SLOTS
-        memos = arena.memos
-        cg = _s32(memos[mbase + M_CHECKED_GEN])
-        if cg >= self.check_gen:
-            if cg != _CHECKED_PERM:
-                self._saw_nonperm = True
-            t = _s32(memos[mbase + M_INFER])
-            if t != 0:
-                return t
-            return self._infer_miss(h, ri, mbase, False)
+        t = self._checked_rec_type(h, ri, mbase)
+        if t != 0:
+            return t
         if (arena.nrecs - self._decl_start_recs >= _OPEN_RECORDS
                 and arena.is_heavy(h)):
             return self._infer_miss(h, ri, mbase, True)
         prev_np = self._saw_nonperm
         self._saw_nonperm = False
-        type_h = arena.field_a(h)
-        pair = arena.field_b(h)
-        value = arena.field_a(pair)
-        body = arena.field_b(pair)
-        self._ensure_sort(type_h, True)
-        value_type = self.infer_expected(value, type_h)
-        if not self.def_eq(value_type, type_h):
-            self._raise_type_mismatch(value, type_h, value_type)
-        if arena.loose_bvar_range(body) > 0:
-            body = arena.instantiate(body, value, 0)
-        if not is_leaf(body):
-            bk = _s32(arena.recs[rec_index(body) << 2]) & _KIND_MASK
-            if bk <= KIND_APPS:
-                t = self._infer_app_expected_pat(body, exp_pat, exp_start, exp_n)
-            elif bk == KIND_LAMBDA and arena.kind(exp_pat) == KIND_FORALL:
-                t = self._infer_lambda_expected_pat(body, exp_pat, exp_start, exp_n)
-            elif bk == KIND_LET:
-                t = self._infer_let_expected_pat(body, exp_pat, exp_start, exp_n)
-            else:
-                t = self.infer(body, True)
-        else:
-            t = self.infer(body, True)
+        body = self._check_let_body(h)
+        t = self._infer_pat_dispatch(body, exp_pat, exp_start, exp_n, True)
         child_np = self._saw_nonperm
         self._saw_nonperm = prev_np or child_np
         if t != 0:
@@ -283,10 +276,145 @@ class _InferPatMixin(object):
         return t
 
 
+@always_inline
+def _wrap_forall_telescope(arena, r, records, fvars, n):
+    r = arena.bind_fvars(r, fvars, 0, n)
+    i = n - 1
+    while i >= 0:
+        rec = records[i]
+        r = arena.cons(KIND_FORALL, arena.field_a(rec), r, arena.info(rec))
+        i -= 1
+    return r
+
+
+@always_inline
+def _push_spine_shifted(arena, exp_start, exp_n, k):
+    smark = arena._spine_top
+    total = k + exp_n
+    arena.ensure_spine_room(total)
+    buf = arena._spine_buf
+    j = 0
+    while j < exp_n:
+        buf[smark + k + j] = buf[exp_start + j]
+        j += 1
+    arena._spine_top = smark + total
+    return smark
+
+
 def _install_infer_lambda_expected(checker_cls):
     """Import-time factory installing `_infer_lambda_expected_pat` (`is_dag=False`)
     and `_infer_lambda_expected_dag` (`is_dag=True`) onto `KernelChecker`."""
     def _make(is_dag):
+        @always_inline
+        def _check_closed_dag(self, v, const_e, decl, dag, t_id, t_hdr):
+            arena = self.arena
+            exp_h = 0
+            if ((t_hdr & DAG_LP_BIT) == 0
+                    and (t_hdr & DAG_SHARED_BIT) != 0
+                    and arena._dag_p):
+                exp_h = arena._dag_p_get(t_id, arena._arena_gen)
+            if exp_h != 0:
+                r = self._cheap_beta(self.infer_expected(v, exp_h))
+                return 0 if (r == exp_h or self.def_eq(exp_h, r)) else r
+            r = self._cheap_beta(self.infer(v, True))
+            if arena.dag_inst_eq_buf(dag, t_id, decl.levels, const_e.levels, 0, 0, r):
+                return 0
+            exp_body = arena.import_const_dag(const_e, decl, dag, t_id)
+            return 0 if (r == exp_body or self.def_eq(exp_body, r)) else r
+
+        @dont_inline
+        def _check_open(self, v, t, const_e, decl, dag, t_id, start, count):
+            arena = self.arena
+            if is_dag:
+                r = self._cheap_beta(self.infer(v, True))
+                if arena.dag_inst_eq_buf(
+                        dag, t_id, decl.levels, const_e.levels, start, count, r):
+                    return 0
+                exp_body = arena.import_const_dag_subst_buf(
+                    const_e, decl, dag, t_id, start, count,
+                )
+                return 0 if (r == exp_body or self.def_eq(exp_body, r)) else r
+            r = self._infer_pat_dispatch(v, t, start, count, False)
+            if r == 0:
+                return 0
+            r = self._cheap_beta(r)
+            if arena.inst_eq_buf(t, start, count, r):
+                return 0
+            exp_body = arena.instantiate_multi_buf(t, start, count, 0)
+            return 0 if self.def_eq(exp_body, r) else r
+        _check_open.__name__ = "_check_open_dag" if is_dag else "_check_open_pat"
+
+        @dont_inline
+        def _check_multi(self, h, exp_pat, const_e, decl, dag, dom_id,
+                         exp_n, k, smark, records, fvars):
+            arena = self.arena
+            params = decl.levels if is_dag else None
+            clevels = const_e.levels if is_dag else None
+            nodes = dag.nodes if is_dag else None
+            vcur = h
+            tcur = 0 if is_dag else exp_pat
+            tcur_id = dom_id if is_dag else 0
+            m = 0
+            while m < k:
+                domain = _inst_fvars_rev(arena, arena.field_a(vcur), fvars, m)
+                if m > 0:
+                    if is_dag:
+                        if not arena.dag_inst_eq_buf(
+                                dag, _s32(nodes[tcur_id * 3 + 1]), params, clevels,
+                                smark + k - m, m + exp_n, domain):
+                            break
+                    else:
+                        if not arena.inst_eq_buf(
+                                arena.field_a(tcur), smark + k - m, m + exp_n, domain):
+                            break
+                self._ensure_sort(domain, True)
+                if is_dag:
+                    nodes = dag.nodes
+                fvar = self._open_fvar(vcur, domain)
+                records.append(vcur)
+                fvars.append(fvar)
+                m += 1
+                arena._spine_buf[smark + k - m] = _u32(fvar)
+                vcur = arena.field_b(vcur)
+                if is_dag:
+                    tcur_id = _s32(nodes[tcur_id * 3 + 2])
+                else:
+                    tcur = arena.field_b(tcur)
+            vcur = _inst_fvars_rev(arena, vcur, fvars, m)
+            cur_start = smark + k - m
+            cur_n = m + exp_n
+            if is_dag:
+                tcur_hdr = _s32(nodes[tcur_id * 3])
+                tcur_closed = (tcur_hdr >> DAG_LBR_SHIFT) == 0
+                tcur_is_bvar = (tcur_hdr & DAG_TAG_MASK) == DAG_BVAR
+            else:
+                tcur_hdr = 0
+                tcur_closed = arena.loose_bvar_range(tcur) == 0
+                tcur_is_bvar = is_leaf(tcur)
+            if tcur_closed:
+                if is_dag:
+                    return _check_closed_dag(
+                        self, vcur, const_e, decl, dag, tcur_id, tcur_hdr,
+                    )
+                r = self._cheap_beta(self.infer_expected(vcur, tcur))
+                return 0 if (r == tcur or self.def_eq(tcur, r)) else r
+            if tcur_is_bvar:
+                if is_dag:
+                    bid = _s32(nodes[tcur_id * 3 + 1])
+                else:
+                    bid = (_s32(arena.leaf_meta[leaf_index(tcur)]) >> 1) - 1
+                exp_body = (
+                    arena.spine_arg(cur_start + bid)
+                    if bid < cur_n
+                    else arena.bvar(bid - cur_n)
+                )
+                r = self._cheap_beta(self.infer_expected(vcur, exp_body))
+                return 0 if (r == exp_body or self.def_eq(exp_body, r)) else r
+            return _check_open(
+                self, vcur, tcur, const_e, decl, dag, tcur_id, cur_start, cur_n,
+            )
+        _check_multi.__name__ = "_check_multi_dag" if is_dag else "_check_multi_pat"
+
         def _body(self, h, exp_pat, const_e, decl, dag, dom_id,
                   exp_start, exp_n):
             arena = self.arena
@@ -295,15 +423,9 @@ def _install_infer_lambda_expected(checker_cls):
             nodes = dag.nodes if is_dag else None
             ri = rec_index(h)
             mbase = ri * MEMO_SLOTS
-            memos = arena.memos
-            cg = _s32(memos[mbase + M_CHECKED_GEN])
-            if cg >= self.check_gen:
-                if cg != _CHECKED_PERM:
-                    self._saw_nonperm = True
-                t = _s32(memos[mbase + M_INFER])
-                if t != 0:
-                    return t
-                return self._infer_miss(h, ri, mbase, False)
+            t = self._checked_rec_type(h, ri, mbase)
+            if t != 0:
+                return t
             if (arena.nrecs - self._decl_start_recs >= _OPEN_RECORDS
                     and arena.is_heavy(h)):
                 return self._infer_miss(h, ri, mbase, True)
@@ -348,21 +470,9 @@ def _install_infer_lambda_expected(checker_cls):
                     if arena.loose_bvar_range(vc) > 0:
                         fvar = self._open_fvar(h, domain)
                         vc = arena.instantiate(vc, fvar, 0)
-                    exp_h = 0
-                    if ((tc_hdr & DAG_LP_BIT) == 0
-                            and (tc_hdr & DAG_SHARED_BIT) != 0
-                            and arena._dag_p):
-                        exp_h = arena._dag_p_get(tc_id, arena._arena_gen)
-                    if exp_h != 0:
-                        r = self._cheap_beta(self.infer_expected(vc, exp_h))
-                        matched = (r == exp_h or self.def_eq(exp_h, r))
-                    else:
-                        r = self._cheap_beta(self.infer(vc, True))
-                        if arena.dag_inst_eq_buf(dag, tc_id, params, clevels, 0, 0, r):
-                            matched = True
-                        else:
-                            exp_body = arena.import_const_dag(const_e, decl, dag, tc_id)
-                            matched = (r == exp_body or self.def_eq(exp_body, r))
+                    r = _check_closed_dag(
+                        self, vc, const_e, decl, dag, tc_id, tc_hdr,
+                    )
                 elif ((not is_dag) and tc_closed) or tc_is_bvar:
                     vb_open = arena.loose_bvar_range(vc) > 0
                     if (not is_dag) and tc_closed:
@@ -391,230 +501,60 @@ def _install_infer_lambda_expected(checker_cls):
                         if tb_needs_fv:
                             exp_body = fvar
                     r = self._cheap_beta(self.infer_expected(vc, exp_body))
-                    matched = (r == exp_body or self.def_eq(exp_body, r))
+                    if r == exp_body or self.def_eq(exp_body, r):
+                        r = 0
                 else:
-                    smark = arena._spine_top
-                    total = 1 + exp_n
-                    arena.ensure_spine_room(total)
-                    buf = arena._spine_buf
-                    j = 0
-                    while j < exp_n:
-                        buf[smark + 1 + j] = buf[exp_start + j]
-                        j += 1
                     fvar = self._open_fvar(h, domain)
-                    buf[smark] = _u32(fvar)
-                    arena._spine_top = smark + total
-                    matched = False
-                    r = 0
+                    if arena.loose_bvar_range(vc) > 0:
+                        vc = arena.instantiate(vc, fvar, 0)
+                    smark = _push_spine_shifted(arena, exp_start, exp_n, 1)
+                    arena._spine_buf[smark] = _u32(fvar)
                     try:
-                        if arena.loose_bvar_range(vc) > 0:
-                            vc = arena.instantiate(vc, fvar, 0)
-                        if is_dag:
-                            r = self._cheap_beta(self.infer(vc, True))
-                            if arena.dag_inst_eq_buf(
-                                    dag, tc_id, params, clevels, smark, total, r):
-                                matched = True
-                            else:
-                                exp_body = arena.import_const_dag_subst_buf(
-                                    const_e, decl, dag, tc_id, smark, total,
-                                )
-                                matched = (r == exp_body or self.def_eq(exp_body, r))
-                        else:
-                            if not is_leaf(vc):
-                                vk = _s32(arena.recs[rec_index(vc) << 2]) & _KIND_MASK
-                                if vk <= KIND_APPS:
-                                    r = self._infer_app_expected_pat(vc, tc, smark, total)
-                                elif vk == KIND_LET:
-                                    r = self._infer_let_expected_pat(vc, tc, smark, total)
-                                else:
-                                    r = self.infer(vc, True)
-                            else:
-                                r = self.infer(vc, True)
-                            if r == 0:
-                                matched = True
-                            else:
-                                r = self._cheap_beta(r)
-                                if arena.inst_eq_buf(tc, smark, total, r):
-                                    matched = True
-                                else:
-                                    exp_body = arena.instantiate_multi_buf(tc, smark, total, 0)
-                                    matched = self.def_eq(exp_body, r)
+                        r = _check_open(
+                            self, vc, tc, const_e, decl, dag, tc_id,
+                            smark, 1 + exp_n,
+                        )
                     finally:
                         arena.unapp_pop(smark)
                 if fvar != 0:
                     self._close_fvar(fvar)
-                child_np = self._saw_nonperm
-                self._saw_nonperm = prev_np or child_np
-                if matched:
-                    self._mark_checked_rec(ri, mbase, child_np)
-                    return 0
-                if fvar != 0:
-                    r = arena.bind_fvar(r, fvar, 0)
-                r = arena.cons(KIND_FORALL, domain, r, arena.info(h))
-                arena.memos[mbase + M_INFER] = _u32(r)
-                self._mark_checked_rec(ri, mbase, child_np)
-                return r
-            # Multi-binder telescope
-            k = 2
-            vc = arena.field_b(vc)
-            if is_dag:
-                tc_id = _s32(nodes[tc_id * 3 + 2])
-                while (arena.kind(vc) == KIND_LAMBDA
-                       and (_s32(nodes[tc_id * 3]) & DAG_TAG_MASK) == DAG_FORALL):
-                    k += 1
-                    vc = arena.field_b(vc)
-                    tc_id = _s32(nodes[tc_id * 3 + 2])
+                if r != 0:
+                    if fvar != 0:
+                        r = arena.bind_fvar(r, fvar, 0)
+                    r = arena.cons(KIND_FORALL, domain, r, arena.info(h))
             else:
-                tc = arena.field_b(tc)
-                while arena.kind(vc) == KIND_LAMBDA and arena.kind(tc) == KIND_FORALL:
-                    k += 1
-                    vc = arena.field_b(vc)
-                    tc = arena.field_b(tc)
-            smark = arena._spine_top
-            total = k + exp_n
-            arena.ensure_spine_room(total)
-            buf = arena._spine_buf
-            j = 0
-            while j < exp_n:
-                buf[smark + k + j] = buf[exp_start + j]
-                j += 1
-            arena._spine_top = smark + total
-            records = []
-            fvars = []
-            m = 0
-            matched = False
-            r = 0
-            try:
-                vcur = h
-                tcur = 0 if is_dag else exp_pat
-                tcur_id = dom_id if is_dag else 0
-                while m < k:
-                    # Kept inline rather than calling `@always_inline
-                    # _inst_fvars_rev`: RPython cannot inline an `@always_inline`
-                    # callee that may raise inside a `try: ... finally:` block.
-                    domain = arena.field_a(vcur)
-                    if m > 0 and arena.loose_bvar_range(domain) > 0:
-                        if is_leaf(domain):
-                            bid = (_s32(arena.leaf_meta[leaf_index(domain)]) >> 1) - 1
-                            domain = fvars[m - 1 - bid] if bid < m else arena.bvar(bid - m)
-                        else:
-                            domain = arena.instantiate_multi_rev(domain, fvars, m, 0)
-                    if m > 0:
-                        if is_dag:
-                            if not arena.dag_inst_eq_buf(
-                                    dag, _s32(nodes[tcur_id * 3 + 1]), params, clevels,
-                                    smark + k - m, m + exp_n, domain):
-                                break
-                        else:
-                            if not arena.inst_eq_buf(
-                                    arena.field_a(tcur), smark + k - m, m + exp_n, domain):
-                                break
-                    self._ensure_sort(domain, True)
-                    if is_dag:
-                        nodes = dag.nodes
-                    fvar = self._open_fvar(vcur, domain)
-                    records.append(vcur)
-                    fvars.append(fvar)
-                    m += 1
-                    arena._spine_buf[smark + k - m] = _u32(fvar)
-                    vcur = arena.field_b(vcur)
-                    if is_dag:
-                        tcur_id = _s32(nodes[tcur_id * 3 + 2])
-                    else:
-                        tcur = arena.field_b(tcur)
-                if arena.loose_bvar_range(vcur) > 0:
-                    if m == 1:
-                        vcur = arena.instantiate(vcur, fvars[0], 0)
-                    else:
-                        vcur = arena.instantiate_multi_rev(vcur, fvars, m, 0)
-                cur_start = smark + k - m
-                cur_n = m + exp_n
+                k = 2
+                vc = arena.field_b(vc)
                 if is_dag:
-                    tcur_hdr = _s32(nodes[tcur_id * 3])
-                    tcur_closed = (tcur_hdr >> DAG_LBR_SHIFT) == 0
-                    tcur_is_bvar = (tcur_hdr & DAG_TAG_MASK) == DAG_BVAR
+                    tc_id = _s32(nodes[tc_id * 3 + 2])
+                    while (arena.kind(vc) == KIND_LAMBDA
+                           and (_s32(nodes[tc_id * 3]) & DAG_TAG_MASK) == DAG_FORALL):
+                        k += 1
+                        vc = arena.field_b(vc)
+                        tc_id = _s32(nodes[tc_id * 3 + 2])
                 else:
-                    tcur_hdr = 0
-                    tcur_closed = arena.loose_bvar_range(tcur) == 0
-                    tcur_is_bvar = is_leaf(tcur)
-                if tcur_closed:
-                    if is_dag:
-                        exp_h = 0
-                        if ((tcur_hdr & DAG_LP_BIT) == 0
-                                and (tcur_hdr & DAG_SHARED_BIT) != 0
-                                and arena._dag_p):
-                            exp_h = arena._dag_p_get(tcur_id, arena._arena_gen)
-                        if exp_h != 0:
-                            r = self._cheap_beta(self.infer_expected(vcur, exp_h))
-                            matched = (r == exp_h or self.def_eq(exp_h, r))
-                        else:
-                            r = self._cheap_beta(self.infer(vcur, True))
-                            if arena.dag_inst_eq_buf(dag, tcur_id, params, clevels, 0, 0, r):
-                                matched = True
-                            else:
-                                exp_body = arena.import_const_dag(const_e, decl, dag, tcur_id)
-                                matched = (r == exp_body or self.def_eq(exp_body, r))
-                    else:
-                        r = self._cheap_beta(self.infer_expected(vcur, tcur))
-                        matched = (r == tcur or self.def_eq(tcur, r))
-                elif tcur_is_bvar:
-                    if is_dag:
-                        bid = _s32(nodes[tcur_id * 3 + 1])
-                    else:
-                        bid = (_s32(arena.leaf_meta[leaf_index(tcur)]) >> 1) - 1
-                    exp_body = (
-                        arena.spine_arg(cur_start + bid)
-                        if bid < cur_n
-                        else arena.bvar(bid - cur_n)
+                    tc = arena.field_b(tc)
+                    while arena.kind(vc) == KIND_LAMBDA and arena.kind(tc) == KIND_FORALL:
+                        k += 1
+                        vc = arena.field_b(vc)
+                        tc = arena.field_b(tc)
+                smark = _push_spine_shifted(arena, exp_start, exp_n, k)
+                records = []
+                fvars = []
+                try:
+                    r = _check_multi(
+                        self, h, exp_pat, const_e, decl, dag, dom_id,
+                        exp_n, k, smark, records, fvars,
                     )
-                    r = self._cheap_beta(self.infer_expected(vcur, exp_body))
-                    matched = (r == exp_body or self.def_eq(exp_body, r))
-                else:
-                    if is_dag:
-                        r = self._cheap_beta(self.infer(vcur, True))
-                        if arena.dag_inst_eq_buf(
-                                dag, tcur_id, params, clevels, cur_start, cur_n, r):
-                            matched = True
-                        else:
-                            exp_body = arena.import_const_dag_subst_buf(
-                                const_e, decl, dag, tcur_id, cur_start, cur_n,
-                            )
-                            matched = (r == exp_body or self.def_eq(exp_body, r))
-                    else:
-                        if not is_leaf(vcur):
-                            vk = _s32(arena.recs[rec_index(vcur) << 2]) & _KIND_MASK
-                            if vk <= KIND_APPS:
-                                r = self._infer_app_expected_pat(vcur, tcur, cur_start, cur_n)
-                            elif vk == KIND_LET:
-                                r = self._infer_let_expected_pat(vcur, tcur, cur_start, cur_n)
-                            else:
-                                r = self.infer(vcur, True)
-                        else:
-                            r = self.infer(vcur, True)
-                        if r == 0:
-                            matched = True
-                        else:
-                            r = self._cheap_beta(r)
-                            if arena.inst_eq_buf(tcur, cur_start, cur_n, r):
-                                matched = True
-                            else:
-                                exp_body = arena.instantiate_multi_buf(tcur, cur_start, cur_n, 0)
-                                matched = self.def_eq(exp_body, r)
-            finally:
-                self._close_fvars(fvars)
-                arena.unapp_pop(smark)
+                finally:
+                    self._close_fvars(fvars)
+                    arena.unapp_pop(smark)
+                if r != 0:
+                    r = _wrap_forall_telescope(arena, r, records, fvars, len(fvars))
             child_np = self._saw_nonperm
             self._saw_nonperm = prev_np or child_np
-            if matched:
-                self._mark_checked_rec(ri, mbase, child_np)
-                return 0
-            r = arena.bind_fvars(r, fvars, 0, m)
-            i = m - 1
-            while i >= 0:
-                rec = records[i]
-                r = arena.cons(KIND_FORALL, arena.field_a(rec), r, arena.info(rec))
-                i -= 1
-            arena.memos[mbase + M_INFER] = _u32(r)
+            if r != 0:
+                arena.memos[mbase + M_INFER] = _u32(r)
             self._mark_checked_rec(ri, mbase, child_np)
             return r
 

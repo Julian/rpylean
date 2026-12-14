@@ -332,14 +332,23 @@ class _InferMixin(object):
                 if arena.kind(fn_type) != KIND_FORALL:
                     fn_type_whnf = self.whnf(fn_type)
                     if arena.kind(fn_type_whnf) != KIND_FORALL:
-                        closed = [
-                            self._materialize(arena.spine_arg(mark + j), ctx, chain)
-                            for j in range(n)
-                        ]
-                        self._not_a_function(
-                            self._materialize(head, ctx, chain), closed, i,
-                            fn_type_whnf,
-                        )
+                        cmark = arena._spine_top
+                        arena.ensure_spine_room(n)
+                        arena._spine_top = cmark + n
+                        try:
+                            j = 0
+                            while j < n:
+                                m = self._materialize(
+                                    arena.spine_arg(mark + j), ctx, chain,
+                                )
+                                arena._spine_buf[cmark + j] = _u32(m)
+                                j += 1
+                            mhead = self._materialize(head, ctx, chain)
+                            self._not_a_function_buf(
+                                mhead, cmark, n, i, fn_type_whnf,
+                            )
+                        finally:
+                            arena.unapp_pop(cmark)
                     fn_type = fn_type_whnf
                 if check:
                     arg_type = self._infer_open(arg, ctx, chain, True)

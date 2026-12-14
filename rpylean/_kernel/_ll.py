@@ -371,6 +371,21 @@ class SubstMemo(IntMap):
         self.limit = _MEMO_LIMIT
         self.wide = None
 
+    @always_inline
+    def get3(self, h, other, depth):
+        key = _pack_key(h, other, depth)
+        if key != 0:
+            return self.get(key, 0)
+        return self.get_wide(h, other, depth)
+
+    @always_inline
+    def set3(self, h, other, depth, val):
+        key = _pack_key(h, other, depth)
+        if key != 0:
+            self.set(key, val)
+        else:
+            self.set_wide(h, other, depth, val)
+
     def get_wide(self, h, other, depth):
         wide = self.wide
         if wide is None or depth >= _WIDE_DEPTH:
