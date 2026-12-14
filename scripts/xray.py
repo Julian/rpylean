@@ -96,15 +96,14 @@ def find_pypy_repo(explicit: Path | None) -> Path | None:
 CALLGRAPH_TARGETS = [
     "pypy_g_ExprArena_cons_app",
     "pypy_g_ExprArena__cons_app_miss",
-    "pypy_g_ExprArena__cons_app_wide",
+    "pypy_g_ExprArena__cons_apps_miss",
+    "pypy_g_ExprArena__cons_general_wide",
     "pypy_g_ExprArena__import_dag_with_levels",
     "pypy_g_ExprArena__import_dag_rec",
     "pypy_g__import_dag_fvars_d0_rec",
     "pypy_g__import_dag_const_subst_d0_rec",
     "pypy_g_ExprArena__inst_multi_buf_d0",
     "pypy_g_ExprArena__inst_multi_buf_closed",
-    "pypy_g_ExprArena__inst_multi_rev_d0",
-    "pypy_g_ExprArena__inst_multi_rev_closed",
     "pypy_g_ExprArena__inst_d0",
     "pypy_g_KernelChecker__infer_app",
     "pypy_g_KernelChecker_try_unfold_head",
@@ -123,7 +122,7 @@ def _classify_sym(sym: str) -> str:
         k in s
         for k in (
             "_import",
-            "import_term",
+            "import_dag",
             "import_expr",
             "import_const",
             "leaf_for",
@@ -140,7 +139,9 @@ def _classify_sym(sym: str) -> str:
         for k in (
             "cons_app",
             "cons_general",
-            "_new_rec",
+            "_grow_records",
+            "_append_general_rec",
+            "_rehash",
             "unapp_push",
             "ExprArena_head",
             "IntMap",
@@ -186,13 +187,12 @@ def _classify_sym(sym: str) -> str:
             "scalar_vm",
             "CodeCache",
             "compile_expr_id",
-            "dispatch_loop",
         )
     ):
         return "JIT / ScalarVM"
     if any(
         k in s
-        for k in ("whnf", "unfold", "proj", "iota", "beta", "ctor_body", "_peel_nested")
+        for k in ("whnf", "unfold", "proj", "iota", "beta", "ctor_body", "_peel_")
     ):
         return "WHNF / Unfold / Proj"
     if any(
@@ -544,6 +544,8 @@ def shape_of_def(d, store):
     if cb.m >= 0:
         return "DelegateCB" if getattr(cb, "delegate_const_id", -1) >= 0 else "DirectCB"
     cur = d.kind.value
+    if cur is None and d.kind.value_id >= 0 and store.dag is not None:
+        cur = store.dag.materialize(d.kind.value_id)
     while isinstance(cur, Lambda):
         cur = cur.body
     while isinstance(cur, Let):

@@ -87,16 +87,26 @@ class _InferAppMixin(object):
                 fn_type = _s32(arena.leaf_infer[j])
                 if fn_type == 0 or fn_type >= _LEAF_INFER_SEEN:
                     if not check:
-                        return self._infer_app1_only_leaf(fn, j, arg)
+                        sm = arena._spine_top
+                        arena.spine_push(arg)
+                        try:
+                            return self._infer_app_only_leaf_buf(fn, j, sm, 1)
+                        finally:
+                            arena.unapp_pop(sm)
                     if fn_type < _LEAF_INFER_PROMOTE and not self.def_eq_hooked:
                         e = arena.leaves[j]
                         if isinstance(e, Const):
                             arena.leaf_infer[j] = _u32(
                                 _LEAF_INFER_SEEN if fn_type == 0 else fn_type + 1,
                             )
-                            return self._infer_app1_const_ast(
-                                fn, e, arg, expected, exp_n,
-                            )
+                            sm = arena._spine_top
+                            arena.spine_push(arg)
+                            try:
+                                return self._infer_app_const_ast_buf(
+                                    fn, e, sm, 1, expected, exp_start, exp_n,
+                                )
+                            finally:
+                                arena.unapp_pop(sm)
                     fn_type = self._infer_leaf(fn, True)
                 elif check:
                     cg = _s32(arena.leaf_checked[j])
@@ -285,81 +295,9 @@ class _InferAppMixin(object):
         return fn_type
 
     @dont_inline
-    def _infer_app1_const_ast(self, fn, e, arg, expected, exp_n):
-        """Check 1-arg application ``fn arg`` directly on `FlatDAG` ``decl.type_id``
-        when ``fn`` is an unimported `Const` leaf (``leaf_infer[j] == 0``),
-        avoiding importing unused binder domains and `KIND_FORALL` records."""
-        arena = self.arena
-        j = leaf_index(fn)
-        decl = self._check_const_head_decl(fn, j, e)
-        dag = self.env.dag
-        tid = decl.type_id
-        assert dag is not None and tid >= 0
-        if dag.tag(tid) == DAG_FORALL:
-            return self._infer_app1_const_dag(
-                fn, e, decl, dag, tid, arg, expected, exp_n,
-            )
-        fn_type = arena.import_const_dag(e, decl, dag, tid)
-        arena.leaf_infer[j] = _u32(fn_type)
-        sm = arena._spine_top
-        arena.spine_push(arg)
-        try:
-            fn_type = self._infer_app_rem_buf(fn, sm, 1, 0, 0, fn_type)
-            rem_plen = self._rem_plen
-            if rem_plen == 0:
-                return fn_type
-            return self._finish_app_rem(
-                fn_type, sm, rem_plen, expected if exp_n == 0 else 0, 0, 0,
-            )
-        finally:
-            arena.unapp_pop(sm)
-
-    @dont_inline
-    def _infer_app1_const_dag(self, fn, e, decl, dag, tid, arg, expected, exp_n):
-        """Check 1-arg application ``fn arg`` directly on `FlatDAG` ``decl.type_id``."""
-        arena = self.arena
-        nodes = dag.nodes
-        params = decl.levels
-        clevels = e.levels
-        tbase = tid * 3
-        dom_id = _s32(nodes[tbase + 1])
-        body_id = _s32(nodes[tbase + 2])
-        if (not is_leaf(arg)
-                and (_s32(arena.recs[rec_index(arg) << 2]) & _KIND_MASK) == KIND_LAMBDA
-                and (_s32(nodes[dom_id * 3]) & DAG_TAG_MASK) == DAG_FORALL):
-            arg_type = self._infer_lambda_expected_dag(
-                arg, e, decl, dag, dom_id, 0, 0,
-            )
-        else:
-            arg_type = self.infer(arg, True)
-        if arg_type != 0 and not arena.dag_inst_eq_buf(
-                dag, dom_id, params, clevels, 0, 0, arg_type):
-            domain = arena.import_const_dag(e, decl, dag, dom_id)
-            self._check_arg_eq(arg, domain, arg_type, fn, 0)
-        nodes = dag.nodes
-        bhdr = _s32(nodes[body_id * 3])
-        if (bhdr >> DAG_LBR_SHIFT) == 0:
-            if expected != 0 and exp_n == 0:
-                if arena.dag_inst_eq_buf(dag, body_id, params, clevels, 0, 0, expected):
-                    return expected
-            return arena.import_const_dag(e, decl, dag, body_id)
-        if (bhdr & DAG_TAG_MASK) == DAG_BVAR:
-            bid = _s32(nodes[body_id * 3 + 1])
-            return arg if bid == 0 else arena.bvar(bid - 1)
-        sm = arena._spine_top
-        arena.spine_push(arg)
-        try:
-            if expected != 0 and exp_n == 0:
-                if arena.dag_inst_eq_buf(dag, body_id, params, clevels, sm, 1, expected):
-                    return expected
-            return arena.import_const_dag_subst_buf(e, decl, dag, body_id, sm, 1)
-        finally:
-            arena.unapp_pop(sm)
-
-    @dont_inline
     def _infer_app_const_dag_buf(self, head, e, decl, dag, cur_id, mark, n,
                                  expected, exp_start, exp_n):
-        """Check multi-arg application ``head args`` directly on `FlatDAG`
+        """Check application ``head args`` directly on `FlatDAG`
         ``decl.type_id``, verifying binder domains structurally via
         `dag_inst_eq_buf` without importing `KIND_FORALL` records."""
         arena = self.arena
@@ -429,7 +367,7 @@ class _InferAppMixin(object):
     @dont_inline
     def _infer_app_const_ast_buf(self, head, e, mark, n,
                                  expected, exp_start, exp_n):
-        """Check multi-arg application ``head args`` (at `_spine_buf[mark:mark+n]`)
+        """Check application ``head args`` (at `_spine_buf[mark:mark+n]`)
         when ``head`` is an unimported `Const` leaf (``leaf_infer[j] == 0``),
         dispatching `FlatDAG` `ForAll` types to `_infer_app_const_dag_buf`."""
         arena = self.arena
@@ -448,50 +386,6 @@ class _InferAppMixin(object):
         return self._infer_app_rem_finish(
             head, mark, n, n - 1, 0, fn_type, expected, exp_start, exp_n,
         )
-
-    @dont_inline
-    def _infer_app1_only_leaf(self, fn, j, arg):
-        """Infer the type of ``fn arg`` in ``check=False`` mode when ``fn`` is
-        a leaf with ``leaf_infer[j] == 0``. Peels a leading ``ForAll`` on
-        ``decl.type`` before importing so its unused domain is never imported."""
-        arena = self.arena
-        e = arena.leaves[j]
-        if isinstance(e, Const):
-            decl = self._leaf_decl(fn, e)
-            if decl is None:
-                decl = get_decl(self.declarations, e.name)
-            dag = self.env.dag
-            assert dag is not None
-            tid = decl.type_id
-            if tid >= 0 and dag.tag(tid) == DAG_FORALL:
-                nodes = dag.nodes
-                cur_id = _s32(nodes[tid * 3 + 2])
-                chdr = _s32(nodes[cur_id * 3])
-                if (chdr & DAG_TAG_MASK) == DAG_BVAR:
-                    bid = _s32(nodes[cur_id * 3 + 1])
-                    return arg if bid == 0 else arena.bvar(bid - 1)
-                if (chdr >> DAG_LBR_SHIFT) == 0:
-                    return arena.import_const_dag(e, decl, dag, cur_id)
-                sm = arena._spine_top
-                arena.spine_push(arg)
-                try:
-                    return arena.import_const_dag_subst_buf(
-                        e, decl, dag, cur_id, sm, 1,
-                    )
-                finally:
-                    arena.unapp_pop(sm)
-        fn_type = self._infer_leaf(fn, False)
-        if arena.kind(fn_type) != KIND_FORALL:
-            fn_type = self.whnf(fn_type)
-            if arena.kind(fn_type) != KIND_FORALL:
-                self._raise_not_a_function(fn, fn_type)
-        body = arena.field_b(fn_type)
-        if arena.loose_bvar_range(body) == 0:
-            return body
-        if is_leaf(body):
-            bid = (_s32(arena.leaf_meta[leaf_index(body)]) >> 1) - 1
-            return arg if bid == 0 else arena.bvar(bid - 1)
-        return arena.instantiate(body, arg, 0)
 
     @dont_inline
     def _infer_app_only_leaf_buf(self, head, j, mark, n):
