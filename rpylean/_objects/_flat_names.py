@@ -21,7 +21,6 @@ from rpylean._rlib.rraw import (
     u32 as _u32,
 )
 
-
 _MMAP_MIN_BYTES = 65536 * 3 * rffi.sizeof(rffi.UINT)
 _MAX_FLAT_NAME_CAP = 1 << 30
 _MAX_FLAT_STR_CAP = 1 << 30

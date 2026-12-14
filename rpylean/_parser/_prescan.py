@@ -6,7 +6,6 @@ pre-scanner (fallback when SWAR compact matching misses).
 from rpylean._rlib.rjson import JSONError
 from rpylean.exceptions import MalformedLine
 
-
 _APP_KEYS = {"fn": None, "arg": None}
 _BINDER_KEYS = {"binderInfo": None, "body": None, "name": None, "type": None}
 _LET_KEYS = {

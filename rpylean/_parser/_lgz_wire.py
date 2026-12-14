@@ -18,19 +18,18 @@ from rpylean._objects._flat_names import FlatNames
 from rpylean._objects._names import Name
 from rpylean._rlib import rraw
 from rpylean._rlib.rraw import (
-    U32_ARRAY as _U32_ARRAY,
     U8_ARRAY as _U8_ARRAY,
-    alloc_u32_mmap as _alloc_u32_mmap,
+    U32_ARRAY as _U32_ARRAY,
     alloc_u8_mmap as _alloc_u8_mmap,
-    free_u32_mmap as _free_u32_mmap,
+    alloc_u32_mmap as _alloc_u32_mmap,
     free_u8_mmap as _free_u8_mmap,
-    grow_u32_mmap as _grow_u32_mmap,
+    free_u32_mmap as _free_u32_mmap,
     grow_u8_mmap as _grow_u8_mmap,
+    grow_u32_mmap as _grow_u32_mmap,
     s32 as _s32,
     u32 as _u32,
 )
 from rpylean.exceptions import LtarError
-
 
 _MAX_SIGNED = r_ulonglong(sys.maxint)
 _MAX_LGZ_DEPTH = 32768

@@ -28,7 +28,6 @@ from rpylean.exceptions import ExportError
 from rpylean.objects import Name, name_dict
 from rpylean.parser import EnvironmentBuilder, from_export
 
-
 cli = CLI(
     tagline="A type checker for the Lean theorem prover.",
     default="check",

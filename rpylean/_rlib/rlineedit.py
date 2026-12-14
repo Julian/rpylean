@@ -12,8 +12,8 @@ from __future__ import absolute_import
 from rpython.rlib import rlocale
 from rpython.rlib.rarithmetic import intmask
 from rpython.rlib.rdynload import (
-    DLOpenError,
     RTLD_NOW,
+    DLOpenError,
     dlclose,
     dlopen,
     dlsym,
@@ -24,7 +24,6 @@ from rpython.rtyper.lltypesystem.lltype import FuncType, Ptr, Void
 from rpython.translator.tool.cbuild import ExternalCompilationInfo
 
 from rpylean._rlib.rposix import user_cache_dir
-
 
 #: ``char *readline(const char *prompt)``
 RL_READLINE = Ptr(FuncType([rffi.CCHARP], rffi.CCHARP))

@@ -25,11 +25,11 @@ from rpylean._objects._dag import (
     DAG_TAG_MASK,
 )
 from rpylean._objects._decls import (
+    NO_GROUP,
     Constructor,
     DeclKindWalker,
     Definition,
     Inductive,
-    NO_GROUP,
     Quotient,
     Recursor,
 )
@@ -46,7 +46,6 @@ from rpylean._rlib.rraw import (
     s32 as _s32,
 )
 from rpylean.exceptions import CyclicDeclarations
-
 
 _WHITE = 0
 _GRAY = 1

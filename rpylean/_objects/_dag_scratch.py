@@ -21,7 +21,6 @@ from rpylean._rlib.rraw import (
 )
 from rpylean._rlib.rrawmap import U32Map as _U32Map
 
-
 _U32_PTR = lltype.Ptr(_U32_ARRAY)
 # 16384 * 12 = 196608 bytes: page-aligned on 4 KiB, 16 KiB, and 64 KiB kernels.
 _DAG_PAGE_ALIGN_NODES = 16384

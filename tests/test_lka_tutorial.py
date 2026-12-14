@@ -10,7 +10,6 @@ from rpylean.exceptions import ExportError
 from rpylean.parser import from_export
 from tests.cache_lka_tutorial import ensure_downloaded
 
-
 _cache_dir = ensure_downloaded()
 
 GOOD = sorted(_cache_dir.join("good").listdir("*.ndjson"))

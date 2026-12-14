@@ -8,7 +8,6 @@ from rpython.rlib.objectmodel import dont_inline
 
 from rpylean._env._lookup import find_decl
 from rpylean._env._proj_rule import _dag_const_nlevels
-from rpylean._rlib.rraw import s32 as _s32
 from rpylean._objects._dag import (
     DAG_APP,
     DAG_BVAR,
@@ -20,8 +19,8 @@ from rpylean._objects._dag import (
     DAG_SUB_SHIFT,
     DAG_TAG_MASK,
 )
+from rpylean._rlib.rraw import s32 as _s32
 from rpylean.objects import Recursor
-
 
 # ---- Recursor rule simple-minor analysis -----------------------------------
 

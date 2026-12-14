@@ -6,7 +6,6 @@ and `KernelChecker` lifecycle, inference, reduction, and definitional equality.
 import pytest
 
 from rpylean._kernel._ll import (
-    KIND_APP,
     KIND_APPS,
     KIND_FORALL,
     KIND_LAMBDA,
@@ -24,17 +23,16 @@ from rpylean.objects import (
     NAT_ZERO,
     PROP,
     TYPE,
-    Name,
     BVar,
     LitNat,
     LitStr,
+    Name,
     arrow,
     forall,
     fun,
     names,
     syntactic_eq,
 )
-
 
 f, g, x, y, S = names("f", "g", "x", "y", "S")
 b0, b1, b2, b3_ = BVar(0), BVar(1), BVar(2), BVar(3)
@@ -78,15 +76,13 @@ class TestIntMap(object):
         from rpylean._rlib.rrawmap import IntSet, U32Map
 
         for cls in (IntMap, IntSet, PairMap, U32Map, SubstMemo):
-            with pytest.raises(RuntimeError):
-                with cls(capacity=4) as table:
-                    raise RuntimeError("boom")
+            with pytest.raises(RuntimeError), cls(capacity=4) as table:
+                raise RuntimeError("boom")
             assert table.mask == -1
 
-        with pytest.raises(RuntimeError):
-            with ExprArena(capacity=8) as s:
-                s.import_expr(f.app(x.const()))
-                raise RuntimeError("boom")
+        with pytest.raises(RuntimeError), ExprArena(capacity=8) as s:
+            s.import_expr(f.app(x.const()))
+            raise RuntimeError("boom")
         assert s._freed is True
 
     def test_limit_starts_over_rather_than_growing(self):
@@ -709,10 +705,10 @@ class TestU32Map(object):
         from rpylean._env._analyses import simple_minor
         from rpylean._objects._dag import FlatDAG
         from rpylean.objects import (
-            RecRule,
+            LEVEL_ZERO,
             BVar,
             Lambda,
-            LEVEL_ZERO,
+            RecRule,
         )
         u = Name.simple("u")
         v = Name.simple("v")
@@ -958,14 +954,20 @@ class TestJointCheckAndInferExpected(object):
                 m.infer(s.import_expr(bad), True)
 
     def test_warm_check_gen_reuse_and_soundness_boundaries(self):
+        from rpylean._kernel._ll import (
+            _CHECKED_PERM,
+            M_CHECKED_GEN,
+            MEMO_SLOTS,
+            _s32,
+            rec_index,
+        )
         from rpylean.environment import Environment
         from rpylean.exceptions import (
-            UndeclaredLevelParam,
             InvalidDeclaration,
             NotYetDeclared,
+            UndeclaredLevelParam,
             UnsafeReference,
         )
-        from rpylean._kernel._ll import M_CHECKED_GEN, MEMO_SLOTS, _CHECKED_PERM, rec_index, _s32
         from rpylean.objects import (
             SAFETY_SAFE,
             SAFETY_UNSAFE,
@@ -1061,7 +1063,6 @@ class TestJointCheckAndInferExpected(object):
 
     def test_const_leaf1_and_2_direct_dedup_and_normalization(self, store):
         u_l = Name.simple("u").as_level_param()
-        v_l = Name.simple("v").as_level_param()
         l1 = LEVEL_ONE
         # Non-normalized max(0, u) must canonicalize to the exact same leaf as u.
         h_u = store.leaf_for(f.const([u_l]))
@@ -1599,8 +1600,8 @@ class TestJointCheckAndInferExpected(object):
             assert m.try_proj(p_stuck, False) == 0
 
     def test_infer_app_unchecked_strips_forall_domains(self):
-        from rpylean.environment import Environment
         from rpylean._kernel._ll import _s32, leaf_index
+        from rpylean.environment import Environment
         from rpylean.exceptions import NotAFunction, TypeMismatch
         from rpylean.objects import Const
 
@@ -1731,12 +1732,10 @@ class TestJointCheckAndInferExpected(object):
 
     def test_check_value_joint_ast_skips_bvar_records_and_reuses_top_fvars(self):
         from rpylean.environment import Environment
-        from rpylean._kernel._ll import KIND_FORALL, KIND_LAMBDA
         from rpylean.exceptions import TypeMismatch, UnsafeReference
         from rpylean.objects import (
             SAFETY_SAFE,
             SAFETY_UNSAFE,
-            BVar,
         )
 
         nat_decl = NAT.name.inductive(type=TYPE)
@@ -2038,18 +2037,14 @@ class TestJointCheckAndInferExpected(object):
     def test_infer_app_const_ast_skips_domain_imports_and_checks_soundly(self):
         from rpylean.environment import Environment
         from rpylean.exceptions import (
-            UndeclaredLevelParam,
             InvalidDeclaration,
             NotYetDeclared,
             TypeMismatch,
+            UndeclaredLevelParam,
             UnsafeReference,
-        )
-        from rpylean._kernel._ll import (
-            KIND_FORALL, _LEAF_INFER_PROMOTE, _LEAF_INFER_SEEN, _s32, leaf_index,
         )
         from rpylean.objects import (
             SAFETY_SAFE,
-            SAFETY_UNSAFE,
         )
 
         u_n = Name.simple("u")
@@ -2165,8 +2160,8 @@ class TestJointCheckAndInferExpected(object):
         assert isinstance(env.type_check_one(d_early, measure=False).error, NotYetDeclared)
 
     def test_import_const_subst_buf_and_adaptive_one_shot_unfold(self):
-        from rpylean.environment import Environment
         from rpylean._kernel._ll import _DB_SEEN_TAG, _LEAF_INFER_SEEN, leaf_index
+        from rpylean.environment import Environment
 
         u_n = Name.simple("u")
         u_l = u_n.as_level_param()
@@ -2210,7 +2205,6 @@ class TestJointCheckAndInferExpected(object):
             A = a_decl.const()
             B = b_decl.const()
             h_a = store.import_expr(A)
-            h_b = store.import_expr(B)
 
             # 1. Open-substitute shift at depth > 0: substitute BVar(0) (open!) for `n`
             #    into `fun (k : Nat) => BoxU.{u} α (fn2 n k)` -> must shift open BVar(0) to BVar(1)!
@@ -2235,6 +2229,7 @@ class TestJointCheckAndInferExpected(object):
             #    uses fused 1-shot & marks `_DB_SEEN_TAG`; second unfold promotes
             #    `leaf_delta_body` to a real packed body!
             from StringIO import StringIO
+
             from rpylean import parser
             exported = "\n".join(env.to_export_str().splitlines()[1:]) + "\n"
             with parser.prescan_refcounts(StringIO(exported)) as rc:
@@ -2305,8 +2300,9 @@ class TestJointCheckAndInferExpected(object):
 
     def test_cases_on_direct_iota_fusion(self):
         from rpython.rlib.rbigint import rbigint
-        from rpylean.environment import Environment
+
         from rpylean._kernel._ll import _LF_CASES, leaf_index
+        from rpylean.environment import Environment
 
         b3 = BVar(3)
         nat_n = NAT.name
@@ -2361,6 +2357,7 @@ class TestJointCheckAndInferExpected(object):
         g_decl = Name.simple("g").axiom(type=arrow(NAT, NAT, NAT))
 
         from StringIO import StringIO
+
         from rpylean import parser
         src_env = Environment.having([
             nat_decl, rec_decl,
@@ -2436,8 +2433,8 @@ class TestJointCheckAndInferExpected(object):
             )
 
     def test_anon_fvar_leaf_avoids_alloc_and_exports_distinct(self):
-        from rpylean.environment import Environment
         from rpylean._kernel._ll import _ANON_FVAR, leaf_index
+        from rpylean.environment import Environment
         from rpylean.objects import FVar
 
         env = Environment.having([NAT.name.axiom(type=TYPE)])
@@ -2467,7 +2464,7 @@ class TestJointCheckAndInferExpected(object):
         from rpylean.environment import Environment
         from rpylean.exceptions import TypeMismatch
 
-        a, b, c, d, e, z = names("a", "b", "c", "d", "e", "z")
+        _a, b, c, _d, e, z = names("a", "b", "c", "d", "e", "z")
         u = Name.simple("u")
         u_l = u.as_level_param()
         u_s = u_l.sort()
@@ -2624,6 +2621,7 @@ class TestJointCheckAndInferExpected(object):
 
     def test_shared_bit_in_const_subst(self):
         from StringIO import StringIO
+
         from rpylean import parser
         from rpylean._kernel._ll import _u32
 
@@ -2733,8 +2731,8 @@ class TestKernelCheckerLifecycle(object):
     freeing, idempotent release/free, standalone `ExprArena`, and `ScalarVM`."""
 
     def test_pooled_session_rebind_and_unbind(self):
-        from rpylean.environment import Environment
         from rpylean._kernel._checker import _SPARE
+        from rpylean.environment import Environment
         from rpylean.kernel import KernelChecker, reset_spare
 
         d1 = Name.simple("d1").definition(type=TYPE, value=PROP)
@@ -2786,8 +2784,8 @@ class TestKernelCheckerLifecycle(object):
         assert c2.allowed_levels is None
 
     def test_nested_checker_overflow_frees_raw_memory(self):
-        from rpylean.environment import Environment
         from rpylean._kernel._checker import _SPARE
+        from rpylean.environment import Environment
         from rpylean.kernel import reset_spare
 
         env = Environment.having([])
@@ -2810,7 +2808,8 @@ class TestKernelCheckerLifecycle(object):
 
     def test_standalone_arena_leaf_caches(self):
         from rpython.rlib.rbigint import rbigint
-        from rpylean.objects import App, LEVEL_ONE, LitNat, LitStr
+
+        from rpylean.objects import LEVEL_ONE, App, LitNat, LitStr
 
         with ExprArena(capacity=64) as arena:
             h1 = arena.import_expr(App(PROP, PROP))
@@ -2901,7 +2900,6 @@ class TestKernelCheckerLifecycle(object):
         from rpylean._kernel._ll import _u32
         from rpylean.objects import (
             LEVEL_ONE,
-            LEVEL_ZERO,
             LevelParam,
         )
 
@@ -3229,10 +3227,10 @@ class TestKernelCheckerLifecycle(object):
     def test_checked_perm_expected_level_param_isolation(self):
         from rpylean._kernel._checker import _SPARE
         from rpylean._kernel._ll import (
-            MEMO_SLOTS,
+            _CHECKED_PERM,
             M_CHECKED_GEN,
             M_INFER,
-            _CHECKED_PERM,
+            MEMO_SLOTS,
             _s32,
             rec_index,
         )
@@ -3811,7 +3809,7 @@ class TestExportToDagAndIsolatedImport(object):
     def test_export_to_dag_and_import_dag_isolated_all_kinds_and_level_renaming(self):
         from rpylean._kernel._ll import _next_cache_gen
         from rpylean._objects._dag import FlatDAG
-        from rpylean.objects import Binder, ForAll, Lambda, Let, Proj
+        from rpylean.objects import Binder, ForAll, Lambda, Let
 
         u_name = Name.simple("u")
         v_name = Name.simple("v")

@@ -3,21 +3,25 @@ import os
 import threading
 
 from rpylean import exporter
-from rpylean._display._printers import Printer, _HEAT_LEVELS, _heat_level
-from rpylean._display._tokens import BufferTokenWriter, FORMAT_COLOR, FORMAT_PLAIN
+from rpylean._display._printers import _HEAT_LEVELS, Printer, _heat_level
+from rpylean._display._tokens import FORMAT_COLOR, FORMAT_PLAIN, BufferTokenWriter
 from rpylean._rlib.rcli import CLI, Args, UsageError
 from rpylean._runner._batch import (
-    MIN_FORK_DECLS, DeclChunkRunner, ParallelRunner, StreamingRunner,
+    MIN_FORK_DECLS,
+    DeclChunkRunner,
+    ParallelRunner,
+    StreamingRunner,
     _write_progress_heap_dump,
 )
 from rpylean.cli import (
-    _module_name_from_path, _parse_bytes, _parse_seconds, cli as rpylean_cli,
+    _module_name_from_path,
+    _parse_bytes,
+    _parse_seconds,
+    cli as rpylean_cli,
 )
 from rpylean.environment import CheckResult, Environment
 from rpylean.objects import (
-    HINT_ABBREV,
     HINT_OPAQUE,
-    LEVEL_ONE,
     PROP,
     TYPE,
     Name,
@@ -42,7 +46,7 @@ def test_usage_error_on_no_args():
     def test(self, args, stdin, stdout, stderr):
         return 0
 
-    out, err = run(cli, ["prog"])
+    _out, err = run(cli, ["prog"])
     assert "USAGE" in err
 
 
@@ -54,7 +58,7 @@ def test_known_command_runs():
         stdout.write("ran test with %s\n" % args.args[0])
         return 0
 
-    out, err = run(cli, ["prog", "test", "foo"])
+    out, _err = run(cli, ["prog", "test", "foo"])
     assert "ran test with foo" in out
 
 
@@ -158,13 +162,13 @@ def test_unknown_command_falls_back_to_default():
         stdout.write("ran foo\n")
         return 0
 
-    out, err = run(cli, ["prog", "unknown"])
+    out, _err = run(cli, ["prog", "unknown"])
     assert "ran foo" in out
 
 
 def test_help_no_command():
     cli = CLI()
-    out, err = run(cli, ["prog", "--help"])
+    _out, err = run(cli, ["prog", "--help"])
     assert "USAGE" in err
 
 
@@ -176,7 +180,7 @@ def test_varargs_command():
         stdout.write("args=%r varargs=%r\n" % (args.args, args.varargs))
         return 0
 
-    out, err = run(cli, ["prog", "vargs", "foo", "bar", "baz"])
+    out, _err = run(cli, ["prog", "vargs", "foo", "bar", "baz"])
     assert "args=['foo'] varargs=['bar', 'baz']" in out
 
 
@@ -214,7 +218,7 @@ def test_help_for_command():
         stdout.write("should not get here\n")
         return 0
 
-    out, err = run(cli, ["prog", "foo", "--help"])
+    _out, err = run(cli, ["prog", "foo", "--help"])
     assert "Help for foo command." in err
     assert "USAGE" in err
 
@@ -226,7 +230,7 @@ def test_short_help():
     def bar(self, args, stdin, stdout, stderr):
         return 0
 
-    out, err = run(cli, ["prog", "--help"])
+    _out, err = run(cli, ["prog", "--help"])
     assert "bar: Help for bar command.\n" in err
 
 
@@ -266,7 +270,7 @@ class TestOption(object):
         assert out == ""
 
     def test_help(self):
-        out, err = run(self.cli, ["prog", "foo", "--help"])
+        _out, err = run(self.cli, ["prog", "foo", "--help"])
         assert "--opt" in err
         assert "Option with argument." in err
 
@@ -309,7 +313,7 @@ class TestFlag(object):
         assert out == ""
 
     def test_flag_help(self):
-        out, err = run(self.cli, ["prog", "bar", "--help"])
+        _out, err = run(self.cli, ["prog", "bar", "--help"])
         assert "--flag" in err
         assert "A test flag." in err
 
@@ -762,7 +766,7 @@ class TestCheckCLI(object):
             assert "Ok2" not in out and "Ok3" not in out
 
             # --max-fail 2 consumes 1 failure from file 1 + 1 from file 2, then skips file 3.
-            out2, err2 = run(
+            out2, _err2 = run(
                 rpylean_cli,
                 [
                     "rpylean", "check", "--color=no", "-j", jobs,
@@ -789,15 +793,15 @@ class TestCheckCLI(object):
         assert "Ok3 ... OK" in out_all
 
     def test_ffi_repl_closes_env_in_module_and_file_modes(self, monkeypatch):
-        import rpylean._cli_ffi as cli_ffi_mod
         from rpylean._runner import _ffi as runner_ffi
+        import rpylean._cli_ffi as cli_ffi_mod
 
         # 1. Module mode: `ffi_repl` must close the env returned by `_ffi_repl_modules`.
         mod_env = Environment()
         mod_env.ensure_dag()
         assert mod_env.dag is not None
         monkeypatch.setattr(cli_ffi_mod, "_ffi_repl_modules", lambda prefix, targets: mod_env)
-        out, err = run(
+        out, _err = run(
             rpylean_cli,
             ["rpylean", "ffi", "--prefix", "/fake", "repl", "-m", "--command", "help", "Init"],
             exit=0,
@@ -990,6 +994,7 @@ class TestCheckCLI(object):
     def test_ffi_mpz_divide_and_conquer_and_ctor_get_uint32(self):
         from rpython.rlib.rarithmetic import r_uint
         from rpython.rtyper.lltypesystem import lltype, rffi
+
         from rpylean._rlib import rraw
         from rpylean.ffi._lltypes import OBJ_HDR_SIZE, Object, ctor_get_uint32
         from rpylean.ffi._runtime import _mpz_limbs_to_bigint
@@ -1056,7 +1061,7 @@ class TestPrinter(object):
     def test_dots_plain_distinct_glyphs(self):
         # All 5 heat levels must use distinct ASCII glyphs so --color=no
         # still conveys magnitude.
-        glyphs = set(glyph for _token, glyph in _HEAT_LEVELS)
+        glyphs = {glyph for _token, glyph in _HEAT_LEVELS}
         assert len(glyphs) == len(_HEAT_LEVELS)
 
     def test_dots_all_heat_levels_distinguishable(self):
@@ -1347,7 +1352,9 @@ class TestShortOptionsAndJobs(object):
 
     def test_parallel_child_base_exception_exits_nonzero(self):
         from rpylean._runner._parallel import (
-            ChunkRunner, finish_parallel_batch, start_parallel_batch,
+            ChunkRunner,
+            finish_parallel_batch,
+            start_parallel_batch,
         )
 
         class _RaiseKeyboardInterrupt(ChunkRunner):
@@ -1388,7 +1395,10 @@ class TestShortOptionsAndJobs(object):
         assert "--break-at cannot be combined with --jobs > 1" in err
 
     def test_auto_default_skips_fork_for_tiny_batches(self, tmpdir):
-        from rpylean._runner._parallel import start_parallel_batch, finish_parallel_batch
+        from rpylean._runner._parallel import (
+            finish_parallel_batch,
+            start_parallel_batch,
+        )
 
         path = self._write_multi_export(tmpdir)
         # Default (no -j) runs cleanly on tiny exports (< MIN_FORK_DECLS) without forking.
@@ -1530,9 +1540,10 @@ class TestShortOptionsAndJobs(object):
     def test_parallel_inductive_block_and_multi_batch_drop(self, tmpdir):
         # Valid inductive `Unit` + 4 theorems checked with tiny batch_size=2
         # to exercise multiple fork waves and proof dropping.
-        from rpylean.parser import EnvironmentBuilder, validate_export_metadata
-        from rpylean.objects import Theorem
         from rpython.rlib.streamio import open_file_as_stream
+
+        from rpylean.objects import Theorem
+        from rpylean.parser import EnvironmentBuilder, validate_export_metadata
 
         U = Name.simple("U")
         u_mk = U.child("mk").constructor(type=U.const())

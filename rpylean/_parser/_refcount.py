@@ -6,7 +6,10 @@ index validation helpers shared by the SWAR and general lean4export parsers.
 import sys
 
 from rpython.rlib.objectmodel import (
-    always_inline, dont_inline, instantiate, specialize,
+    always_inline,
+    dont_inline,
+    instantiate,
+    specialize,
 )
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
@@ -18,7 +21,6 @@ from rpylean._rlib.rraw import (
     u32 as _u32,
 )
 from rpylean.exceptions import MalformedLine
-
 
 _RC_SAT = 255
 _MAX_DIV10 = sys.maxint // 10

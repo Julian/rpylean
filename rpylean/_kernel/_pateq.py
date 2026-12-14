@@ -5,6 +5,27 @@ Zero-allocation structural pattern-equality mixin and factory for `ExprArena`.
 from rpython.rlib.objectmodel import always_inline, dont_inline
 from rpython.rtyper.lltypesystem import lltype, rffi
 
+from rpylean._kernel._ll import (
+    _INFO_MASK,
+    _KIND_MASK,
+    _LVL_TAG_PARAM,
+    _TABLE_SLOT_MASK,
+    F_A,
+    F_B,
+    F_INFO,
+    KIND_APP,
+    KIND_APPS,
+    KIND_FORALL,
+    KIND_LAMBDA,
+    KIND_LET,
+    KIND_PROJ,
+    _level_subst_eq,
+    _s32,
+    _subst_lvl_inline,
+    is_leaf,
+    leaf_index,
+    rec_index,
+)
 from rpylean._objects._dag import (
     DAG_APP,
     DAG_BVAR,
@@ -26,29 +47,6 @@ from rpylean.objects import (
     Const,
     Sort,
 )
-
-from rpylean._kernel._ll import (
-    F_A,
-    F_B,
-    F_INFO,
-    KIND_APP,
-    KIND_APPS,
-    KIND_FORALL,
-    KIND_LAMBDA,
-    KIND_LET,
-    KIND_PROJ,
-    _INFO_MASK,
-    _KIND_MASK,
-    _LVL_TAG_PARAM,
-    _TABLE_SLOT_MASK,
-    _level_subst_eq,
-    _s32,
-    _subst_lvl_inline,
-    is_leaf,
-    leaf_index,
-    rec_index,
-)
-
 
 #: Mask keeping `DAG_LP_BIT` (bit 4), `DAG_SHARED_BIT` (bit 5), and
 #: `loose_bvar_range` (bits 8..31) while ignoring `tag` (bits 0..3) and `sub`
@@ -515,9 +513,9 @@ def _install_inst_eq_family(arena_cls):
                         v2 = _resolve_leaf(self, leaf_meta, p2, buf, s2, n2, depth)
                         if v2 < 0:
                             return budget if v1 == v2 else -1
-                        if d0 and v2 > 0:
-                            if is_leaf(v2) and _s32(leaf_meta[leaf_index(v2)]) == ((-v1) << 1):
-                                return budget
+                        if (d0 and v2 > 0 and is_leaf(v2)
+                                and _s32(leaf_meta[leaf_index(v2)]) == ((-v1) << 1)):
+                            return budget
                         return -1
                 else:
                     b1 = rec_index(p1) << 2

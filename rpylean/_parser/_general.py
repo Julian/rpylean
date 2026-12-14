@@ -18,7 +18,6 @@ from rpylean._parser._refcount import _get_level
 from rpylean._rlib.rjson import Cursor, JSONError, JsonObject, JsonStr
 from rpylean.exceptions import ExportVersionError, MalformedLine
 
-
 EXPORT_VERSION = "3.1.0"
 
 _NAME_STR_KEYS = {"pre": None, "str": None}

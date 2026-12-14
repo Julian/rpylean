@@ -26,10 +26,9 @@ from rpylean.objects import (
     NAT_ZERO,
     PROP,
     TYPE,
-    Binder,
-    Name,
     App,
     Axiom,
+    Binder,
     BVar,
     Const,
     Constructor,
@@ -46,6 +45,7 @@ from rpylean.objects import (
     LevelZero,
     LitNat,
     LitStr,
+    Name,
     Opaque,
     Proj,
     Recursor,
@@ -58,7 +58,6 @@ from rpylean.objects import (
     fun_fvars,
     names,
 )
-
 
 Empty, x, y = names("Empty", "x", "y")
 u, v = Name.simple("u").level(), Name.simple("v").level()
@@ -107,7 +106,7 @@ class TestName(object):
         n1 = Name.simple("Nat")
         n2 = Name.simple("Nat")
         assert n1 is n2
-        assert not (n1 != n2)
+        assert not (n1 != n2)  # noqa: SIM202
 
     def test_app(self):
         bar = Name.of(["foo", "bar"])
@@ -642,6 +641,7 @@ class TestLevel(object):
 
     def test_subst_tag_and_fast_subst(self):
         from rpython.rtyper.lltypesystem import lltype, rffi
+
         from rpylean._kernel._ll import _subst_level_fast, _subst_lvl_inline
 
         def tag(lvl):
@@ -938,7 +938,7 @@ class TestLevelOrderSoundness(object):
         return True
 
     def _random_level(self, rng, depth):
-        from rpylean.objects import level_max, level_imax
+        from rpylean.objects import level_imax, level_max
         kind = rng.randint(0, 4 if depth > 0 else 1)
         if kind == 0:
             return LEVEL_ZERO

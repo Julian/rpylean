@@ -11,29 +11,24 @@ from rpython.rlib.objectmodel import (
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype
 
-from rpylean.objects import (
-    Name,
-    PROP,
-    name_dict,
-)
-
 from rpylean._kernel._cons import _ConsMixin
 from rpylean._kernel._import import _ImportMixin
 from rpylean._kernel._import_dag import (
     _ImportDagMixin,
     _install_import_dag_subst,
 )
+from rpylean._kernel._leaves import (
+    _C0_CACHE_SIZE,
+    _C1_CACHE_SIZE,
+    _C2_CACHE_SIZE,
+    _LIT_CACHE_SIZE,
+    _SORT_CACHE_SIZE,
+    _grow_fixed_list,
+    _install_const_leaf_probes,
+    _LeavesMixin,
+    _new_fixed_list,
+)
 from rpylean._kernel._ll import (
-    F_A,
-    F_B,
-    F_INFO,
-    IntMap,
-    KIND_APP,
-    KIND_APPS,
-    MEMO_SLOTS,
-    M_EQV,
-    SubstMemo,
-    U32Map,
     _ANON_BINDER,
     _APP_PACK_LIMIT,
     _ARENA_KEEP_CAP,
@@ -49,6 +44,16 @@ from rpylean._kernel._ll import (
     _SIGNED_ARRAY,
     _SIZE_SHIFT,
     _U32_ARRAY,
+    F_A,
+    F_B,
+    F_INFO,
+    KIND_APP,
+    KIND_APPS,
+    M_EQV,
+    MEMO_SLOTS,
+    IntMap,
+    SubstMemo,
+    U32Map,
     _alloc_u32,
     _alloc_u32_uninit,
     _alloc_words,
@@ -66,25 +71,19 @@ from rpylean._kernel._ll import (
     leaf_index,
     rec_index,
 )
-from rpylean._kernel._leaves import (
-    _C0_CACHE_SIZE,
-    _C1_CACHE_SIZE,
-    _C2_CACHE_SIZE,
-    _LIT_CACHE_SIZE,
-    _SORT_CACHE_SIZE,
-    _LeavesMixin,
-    _grow_fixed_list,
-    _install_const_leaf_probes,
-    _new_fixed_list,
-)
 from rpylean._kernel._pateq import (
-    _PatEqMixin,
     _install_inst_eq_family,
+    _PatEqMixin,
 )
 from rpylean._kernel._subst import (
-    _SubstMixin,
     _install_bind_fvar_family,
     _install_inst_family,
+    _SubstMixin,
+)
+from rpylean.objects import (
+    PROP,
+    Name,
+    name_dict,
 )
 
 

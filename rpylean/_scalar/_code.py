@@ -22,6 +22,14 @@ from rpylean._objects._dag import (
     DAG_PROJ,
     FlatDAG,
 )
+from rpylean._objects._exprs import (
+    _CHAR_CONST,
+    _NAT_REC_NAME,
+    _NAT_SUCC_NAME,
+    _QUOT_LIFT_NAME,
+    _QUOT_MK_NAME,
+    _canonical_const,
+)
 from rpylean._objects._ir import (
     KIND_APP,
     KIND_APPS,
@@ -30,7 +38,13 @@ from rpylean._objects._ir import (
     KIND_PROJ,
     is_leaf,
 )
+from rpylean._rlib.rutf8 import decode_codepoints
 from rpylean._scalar._nodes import (  # noqa: F401
+    _BVAR_OVERFLOW_BIT,
+    _C_ATOM,
+    _C_OPAQUE,
+    _C_QUOT_LIFT,
+    _V_ATOM,
     CTOR_BOOL_FALSE,
     CTOR_BOOL_TRUE,
     CTOR_NAT_SUCC,
@@ -63,26 +77,12 @@ from rpylean._scalar._nodes import (  # noqa: F401
     VCtorN,
     VLitStr,
     VSmallNat,
-    _BVAR_OVERFLOW_BIT,
-    _C_ATOM,
-    _C_OPAQUE,
-    _C_QUOT_LIFT,
     _EvalBail,
-    _V_ATOM,
     _mk_bvar,
     lookup_env,
     mk_const_nat_from_bigint,
     mk_const_small_nat,
 )
-from rpylean._objects._exprs import (
-    _CHAR_CONST,
-    _NAT_REC_NAME,
-    _NAT_SUCC_NAME,
-    _QUOT_LIFT_NAME,
-    _QUOT_MK_NAME,
-    _canonical_const,
-)
-from rpylean._rlib.rutf8 import decode_codepoints
 from rpylean.objects import (
     BOOL_FALSE,
     BOOL_TRUE,

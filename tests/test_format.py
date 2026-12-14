@@ -6,7 +6,7 @@ import pytest
 
 from rpylean._display import _format
 from rpylean._display._format import pretty
-from rpylean._display._tokens import FORMAT_PLAIN, NO_SPAN, PLAIN, KEYWORD, PUNCT
+from rpylean._display._tokens import FORMAT_PLAIN, KEYWORD, NO_SPAN, PLAIN, PUNCT
 
 
 def t(s, token=PLAIN):
@@ -155,8 +155,7 @@ class TestUsingWidth(object):
 
     def test_restores_width_on_exception(self):
         original = _format.get_render_width()
-        with pytest.raises(RuntimeError):
-            with _format.using_width(25):
-                assert _format.get_render_width() == 25
-                raise RuntimeError("boom")
+        with pytest.raises(RuntimeError), _format.using_width(25):
+            assert _format.get_render_width() == 25
+            raise RuntimeError("boom")
         assert _format.get_render_width() == original

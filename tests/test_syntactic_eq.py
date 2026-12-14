@@ -4,14 +4,13 @@ Tests for syntactic equality of Lean objects.
 
 from rpylean.objects import (
     NAT,
-    Name,
     BVar,
+    Name,
     forall,
     fun,
     names,
     syntactic_eq,
 )
-
 
 x, y = names("x", "y")
 b0, b1 = BVar(0), BVar(1)

@@ -2,24 +2,24 @@
 Tests from https://github.com/leanprover/lean4export/blob/master/Test.lean
 """
 
+
 import pytest
-from textwrap import dedent
 
 from rpylean.environment import Environment
 from rpylean.exceptions import ReflexiveKError, UnknownQuotient
-from rpylean.parser import EnvironmentBuilder, from_str
 from rpylean.objects import (
     LEVEL_ONE,
     LEVEL_ZERO,
     TYPE,
-    Name,
     BVar,
     LitNat,
     LitStr,
+    Name,
     forall,
     fun,
     names,
 )
+from rpylean.parser import EnvironmentBuilder, from_str
 
 
 def test_dump_name():
@@ -308,7 +308,7 @@ def test_dump_constant_list():
     alpha = Name.simple("α").binder(type=u.succ().sort())
     b0, b1, b2 = [BVar(i) for i in range(3)]
 
-    head, tail, motive = names("head", "tail", "motive")
+    head, tail, _motive = names("head", "tail", "motive")
 
     ListFn = Name.simple("List").const(levels=[u])
     nil = Name.of(["List", "nil"]).constructor(

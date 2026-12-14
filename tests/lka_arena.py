@@ -13,7 +13,6 @@ import os
 
 import py
 
-
 _DEFAULT_PATH = py.path.local(__file__).dirpath().dirpath().dirpath().join(
     "lean-kernel-arena", "tests",
 )

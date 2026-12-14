@@ -4,22 +4,22 @@ Declaration-level kernel checking (`check_declaration` and quotient rules).
 
 from rpython.rlib.rstackovf import StackOverflow, check_stack_overflow
 
+from rpylean._env._lookup import find_decl
 from rpylean._kernel._inductive import (
     check_constructor,
     check_inductive,
     check_recursor,
 )
 from rpylean._kernel._ll import KIND_FORALL
-from rpylean._env._lookup import find_decl
+from rpylean._objects._exprs import (
+    _QUOT_LIFT_NAME,
+    _QUOT_MK_NAME,
+)
 from rpylean.exceptions import (
     CheckError,
     DeepRecursion,
     InvalidQuotient,
     LooseBoundVariable,
-)
-from rpylean._objects._exprs import (
-    _QUOT_LIFT_NAME,
-    _QUOT_MK_NAME,
 )
 from rpylean.objects import (
     PROP,
@@ -32,7 +32,6 @@ from rpylean.objects import (
     Quotient,
     name_eq,
 )
-
 
 _QUOT_NAME = Name.simple("Quot")
 _QUOT_IND_NAME = _QUOT_NAME.child("ind")

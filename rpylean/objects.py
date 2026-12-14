@@ -7,30 +7,31 @@ everything from `rpylean.objects`:
   `_objects._names` -> `_objects._levels` -> `_objects._exprs` -> `_objects._decls` -> `objects`
 """
 
-from rpylean._objects._dag import FlatDAG
-from rpylean._objects._names import (
-    Name,
-    NumName,
-    SAFETY_PARTIAL,
-    SAFETY_SAFE,
-    SAFETY_UNSAFE,
-    StrName,
-    name_dict,
-    name_eq,
-    names,
-    syntactic_eq,
+from rpylean._objects._builders import (
+    Telescope,
+    arrow,
+    forall,
+    forall_fvars,
+    fun,
+    fun_fvars,
 )
-from rpylean._objects._levels import (
-    LEVEL_ONE,
-    LEVEL_ZERO,
-    Level,
-    LevelIMax,
-    LevelMax,
-    LevelParam,
-    LevelSucc,
-    LevelZero,
-    level_imax,
-    level_max,
+from rpylean._objects._dag import FlatDAG
+from rpylean._objects._decls import (
+    HINT_ABBREV,
+    HINT_OPAQUE,
+    Axiom,
+    Constructor,
+    Declaration,
+    DeclarationKind,
+    DeclKindVisitor,
+    DeclKindWalker,
+    Definition,
+    Inductive,
+    Opaque,
+    Quotient,
+    RecRule,
+    Recursor,
+    Theorem,
 )
 from rpylean._objects._exprs import (
     BOOL,
@@ -57,13 +58,13 @@ from rpylean._objects._exprs import (
     STRING,
     TYPE,
     App,
-    BVar,
     Binder,
+    BVar,
     Const,
     Expr,
-    FVar,
     ForAll,
     FunBase,
+    FVar,
     Lambda,
     Let,
     LitNat,
@@ -71,6 +72,30 @@ from rpylean._objects._exprs import (
     Proj,
     Sort,
     expr_id_dict,
+)
+from rpylean._objects._levels import (
+    LEVEL_ONE,
+    LEVEL_ZERO,
+    Level,
+    LevelIMax,
+    LevelMax,
+    LevelParam,
+    LevelSucc,
+    LevelZero,
+    level_imax,
+    level_max,
+)
+from rpylean._objects._names import (
+    SAFETY_PARTIAL,
+    SAFETY_SAFE,
+    SAFETY_UNSAFE,
+    Name,
+    NumName,
+    StrName,
+    name_dict,
+    name_eq,
+    names,
+    syntactic_eq,
 )
 from rpylean._objects._nat import (
     NAT_OP_ADD,
@@ -92,31 +117,6 @@ from rpylean._objects._nat import (
     nat_binop_value,
     nat_op_bigint,
     nat_op_id,
-)
-from rpylean._objects._builders import (
-    Telescope,
-    arrow,
-    forall,
-    forall_fvars,
-    fun,
-    fun_fvars,
-)
-from rpylean._objects._decls import (
-    Axiom,
-    Constructor,
-    DeclKindVisitor,
-    DeclKindWalker,
-    Declaration,
-    DeclarationKind,
-    Definition,
-    HINT_ABBREV,
-    HINT_OPAQUE,
-    Inductive,
-    Opaque,
-    Quotient,
-    RecRule,
-    Recursor,
-    Theorem,
 )
 
 __all__ = [

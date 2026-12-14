@@ -18,10 +18,8 @@ from rpylean._kernel._ll import (
     is_leaf,
 )
 from rpylean._kernel._recursor_gen import (
-    _Ctor,
-    _Member,
-    _RecursorGenMixin,
     _args_of_id,
+    _Ctor,
     _decl_type,
     _decl_type_id,
     _drop,
@@ -29,7 +27,9 @@ from rpylean._kernel._recursor_gen import (
     _levels_eq,
     _local_id,
     _local_type_id,
+    _Member,
     _names_eq,
+    _RecursorGenMixin,
     _take,
 )
 from rpylean._objects._dag import (
@@ -45,11 +45,11 @@ from rpylean.exceptions import (
     UniverseTooHigh,
 )
 from rpylean.objects import (
+    LEVEL_ZERO,
     Constructor,
     Definition,
     ForAll,
     Inductive,
-    LEVEL_ZERO,
     Name,
     name_dict,
 )
@@ -518,12 +518,12 @@ class _Block(object):
         arena = self.checker.arena
         if is_leaf(h):
             e = arena.const_leaf(h)
-            if e is not None and self.is_declared_name(e.name):
-                if self.num_params > 0 or not _levels_eq(e.levels, self.levels):
-                    raise InvalidConstructorResult(
-                        self.env.declarations,
-                        _decl_type(ctor_decl, self.env.dag),
-                    )
+            if (e is not None and self.is_declared_name(e.name)
+                    and (self.num_params > 0 or not _levels_eq(e.levels, self.levels))):
+                raise InvalidConstructorResult(
+                    self.env.declarations,
+                    _decl_type(ctor_decl, self.env.dag),
+                )
             return
         k = arena.kind(h)
         if k == KIND_APP or k == KIND_APPS:

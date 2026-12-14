@@ -29,10 +29,10 @@ from rpylean.objects import (
     NAT_XOR,
     NAT_ZERO,
     TYPE,
-    Name,
     BVar,
     LitNat,
     LitStr,
+    Name,
     arrow,
     forall,
     fun,
@@ -394,11 +394,11 @@ def test_unused_binders_bvar_closure_and_canon_bit():
 
 
 def test_eval_shl_overflow_proj_validation_and_succ_peeling():
-    from rpylean._env._lookup import DeclStore
-    from rpylean._scalar._code import CodeCache, _EvalBail, lookup_env
-    from rpylean._scalar._vm import eval_whnf
     from rpython.rlib.rarithmetic import LONG_BIT
     from rpython.rlib.rbigint import rbigint
+
+    from rpylean._scalar._code import CodeCache, _EvalBail, lookup_env
+    from rpylean._scalar._vm import eval_whnf
 
     env = _bool_nat_env()
     # Boundary shifts near signed word limit must match exact bigint arithmetic.
@@ -451,12 +451,12 @@ def test_prop_field_erasure():
     """Prop fields on non-Prop constructors are erased to `_V_ATOM` while
     Prop-inductive constructors keep their fields intact."""
     from rpylean._scalar._code import (
+        _V_ATOM,
         CLam,
         CodeCache,
         VCtor1,
         VCtor2,
         _EvalBail,
-        _V_ATOM,
     )
     from rpylean._scalar._vm import eval_whnf
     from rpylean.objects import PROP
@@ -530,7 +530,7 @@ def test_prop_field_erasure():
 def test_let_floating_full_laziness():
     """Non-trivial `let` bindings independent of inner lambda parameters float
     outside `CLam` so partial applications share their evaluated thunk."""
-    from rpylean._scalar._code import CLam, CLet, CodeCache, CThunk, VClosure
+    from rpylean._scalar._code import CLam, CLet, CodeCache, VClosure
     from rpylean._scalar._vm import eval_whnf
     from rpylean.objects import Let
 
@@ -594,7 +594,7 @@ def test_let_floating_full_laziness():
         a_th = clos.env.prev.slot
         assert b_th.val is None and a_th.val is None
         # Force once via applying (1, 2)
-        from rpylean._scalar._code import CVal, CApp
+        from rpylean._scalar._code import CApp, CVal
         app1 = CApp(CVal(clos), [cache.compile_expr(LitNat.int(1), None), cache.compile_expr(LitNat.int(2), None)])
         assert eval_whnf(app1, cache, tc).n == 35
         # Both floated thunks are now memoized on the shared closure!
@@ -682,7 +682,7 @@ def test_scalar_vm_check_limits_invoked_directly():
 def test_scalar_vm_partial_definitions_bail_cleanly():
     """`SAFETY_PARTIAL` (including cyclic mutual definitions) compile to
     `_C_OPAQUE` and bail cleanly instead of looping inside `ScalarVM`."""
-    from rpylean._scalar._code import CodeCache, _C_OPAQUE
+    from rpylean._scalar._code import _C_OPAQUE, CodeCache
     from rpylean.objects import SAFETY_PARTIAL
 
     ping_n, pong_n, pval_n, x = names("ping", "pong", "pval", "x")
@@ -721,27 +721,27 @@ def test_compile_dag_and_compile_expr_id_parity():
     literals, and error bails."""
     from rpylean._objects._dag import FlatDAG
     from rpylean._scalar._code import (
+        _C_ATOM,
+        _V_ATOM,
         CApp,
         CBVar,
         CFullCtor,
         CLam,
         CLet,
+        CodeCache,
         CProj,
         CThunk,
         CVal,
-        CodeCache,
         Thunk,
         VCtor1,
         VCtor2,
         VLitStr,
         VSmallNat,
-        _C_ATOM,
         _EvalBail,
-        _V_ATOM,
     )
     from rpylean._scalar._nodes import VBigNat, VCtor0
     from rpylean._scalar._vm import eval_whnf
-    from rpylean.objects import Let, PROP
+    from rpylean.objects import PROP, Let
 
     p, n, h, x, y, a = names("p", "n", "h", "x", "y", "a")
     p_fv = p.binder(type=PROP).fvar()

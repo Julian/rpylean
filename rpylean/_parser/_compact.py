@@ -6,13 +6,14 @@ and `_swar_dag.py`.
 """
 
 from rpython.rlib.objectmodel import (
-    always_inline, dont_inline,
+    always_inline,
+    dont_inline,
 )
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rlib.rbigint import rbigint
 
-from rpylean._objects import _exprs
 from rpylean import objects
+from rpylean._objects import _exprs
 from rpylean._parser._refcount import (
     _get_level,
 )
@@ -31,8 +32,8 @@ from rpylean._parser._swar_ops import (
     _W4_OPQ_1,
     _W4_PRE_0,
     _W4_PRE_1,
-    _W4_SAFE,
     _W4_SAF_1,
+    _W4_SAFE,
     _W4_STRUCT_1,
     _W4_TNAME_1,
     _W4_TRUE,
@@ -49,10 +50,10 @@ from rpylean._parser._swar_ops import (
     _W8_CONST_0,
     _W8_CONST_1,
     _W8_DEF_0,
-    _W8_HINTS_0,
     _W8_H_ABBREV,
     _W8_H_OPAQUE,
     _W8_H_REG_0,
+    _W8_HINTS_0,
     _W8_IMAX_0,
     _W8_IN_NUM_0,
     _W8_IN_STR_0,
@@ -101,6 +102,7 @@ from rpylean._rlib.rraw import (
     load_u64 as _load_u64,
     slice_buf as _slice_buf,
 )
+
 
 @always_inline
 def _match_def_hint(line, q, end):
@@ -291,31 +293,31 @@ def _parse_compact_ie_leaf(line, q, end, dw, eidx, builder):
                     )
                 return np << 1
         return -1
-    if dw == _W8_NATV_0:
+    if (dw == _W8_NATV_0 and q + 11 <= end
+            and _load_u32(line, q + 7) == _W4_VAL_Q):
         # ,"natVal":"..."}
-        if q + 11 <= end and _load_u32(line, q + 7) == _W4_VAL_Q:
-            q2 = q + 11
-            val = 0
-            digits = 0
-            while q2 < end and digits < 18:
-                dd = _load_u8(line, q2) - 48
-                if r_uint(dd) > r_uint(9):
-                    break
-                val = val * 10 + dd
-                q2 += 1
-                digits += 1
-            if (digits > 0 and q2 + 2 <= end
-                    and _load_u8(line, q2) == 34
-                    and _load_u8(line, q2 + 1) == 125):
-                np = _at_eol_pos(line, q2 + 2, end)
-                if np >= 0:
-                    lit = _exprs._mk_litnat(rbigint.fromint(val))
-                    sbit = builder._dag_sbit(eidx)
-                    if sbit >= 0:
-                        dag = builder.dag
-                        assert dag is not None
-                        dag.set_lit(dag.slot_for_ie(eidx), lit, sbit)
-                    return np << 1
+        q2 = q + 11
+        val = 0
+        digits = 0
+        while q2 < end and digits < 18:
+            dd = _load_u8(line, q2) - 48
+            if r_uint(dd) > r_uint(9):
+                break
+            val = val * 10 + dd
+            q2 += 1
+            digits += 1
+        if (digits > 0 and q2 + 2 <= end
+                and _load_u8(line, q2) == 34
+                and _load_u8(line, q2 + 1) == 125):
+            np = _at_eol_pos(line, q2 + 2, end)
+            if np >= 0:
+                lit = _exprs._mk_litnat(rbigint.fromint(val))
+                sbit = builder._dag_sbit(eidx)
+                if sbit >= 0:
+                    dag = builder.dag
+                    assert dag is not None
+                    dag.set_lit(dag.slot_for_ie(eidx), lit, sbit)
+                return np << 1
     return -1
 
 

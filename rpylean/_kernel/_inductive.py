@@ -8,19 +8,19 @@ Entry points (`generate`, `recursors_of`, `check_inductive`,
 - `_inductive_block`: `_Block` validation and nested inductive discovery
 """
 
+from rpylean._env._lookup import _decl_visible, find_decl
 from rpylean._kernel._inductive_block import (  # noqa: F401
-    STAGE_IND_ONLY,
-    STAGE_PRE_BLOCK,
     _BLK_GROUP,
     _BLK_MISMATCH,
     _BLK_MISSING,
     _BLK_NOT_IND,
     _BLK_OK,
     _BLK_SAFETY,
+    STAGE_IND_ONLY,
+    STAGE_PRE_BLOCK,
     _Block,
     _validate_block_decl,
 )
-from rpylean._env._lookup import _decl_visible, find_decl
 from rpylean._kernel._ll import _next_cache_gen
 from rpylean._kernel._recursor_gen import (
     _decl_type,
@@ -131,7 +131,7 @@ def check_constructor(kind, checker):
         )
     if not ind_kind.all:
         return InvalidInductive(decls, "inductive block is empty")
-    first, err_code = _validate_block_decl(
+    _first, err_code = _validate_block_decl(
         decls, ind_kind.all[0], checker.decl, ind_kind.all, False, True,
     )
     if err_code != _BLK_OK:
@@ -263,14 +263,14 @@ def check_recursor(kind, checker):
     expected_h = arena.import_dag_isolated(
         spec.dag, spec.type_id, sgen, elim_params, elim_levels, lgen,
     )
-    if type_h != expected_h:
-        if checker.infer_sort(type_h) is None or not checker.def_eq(
-            type_h, expected_h,
-        ):
-            return InvalidRecursorRule(
-                decls,
-                "recursor type is not the one its inductive gives rise to",
-            )
+    if type_h != expected_h and (
+        checker.infer_sort(type_h) is None
+        or not checker.def_eq(type_h, expected_h)
+    ):
+        return InvalidRecursorRule(
+            decls,
+            "recursor type is not the one its inductive gives rise to",
+        )
     if len(kind.rules) != len(spec.rules):
         return InvalidRecursorRule(
             decls,

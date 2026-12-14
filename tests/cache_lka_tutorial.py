@@ -18,7 +18,6 @@ import urllib2
 
 import py
 
-
 _ARENA_URL = "https://arena.lean-lang.org/lean-arena-tests.tar.gz"
 _CACHE_DIR = py.path.local(__file__).dirpath().dirpath().join(".cache", "tutorial")
 _ETAG_FILE = _CACHE_DIR.join("etag")
@@ -47,7 +46,7 @@ def ensure_downloaded():
         raise RuntimeError(
             "Failed to download lean-kernel-arena test archive: HTTP %d" % e.code
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         raise RuntimeError("Failed to download lean-kernel-arena test archive: %s" % e)
 
     # 200 OK -- extract tutorial files from the streaming response

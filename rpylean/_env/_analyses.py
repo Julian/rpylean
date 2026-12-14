@@ -16,8 +16,8 @@ from rpylean._env._ctor_body import (  # noqa: F401
 from rpylean._env._lookup import find_decl
 from rpylean._env._proj_rule import simple_proj  # noqa: F401
 from rpylean._env._prop_mask import (  # noqa: F401
-    PropMaskStore,
     _PROP_MASK_DONE,
+    PropMaskStore,
     _pm_decl_ret_sort,
     init_prop_mask,
 )

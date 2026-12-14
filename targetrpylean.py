@@ -1,4 +1,3 @@
-#!/usr/bin/env python
 """RPython translation target for rpylean."""
 
 from __future__ import print_function
@@ -40,11 +39,6 @@ print(
     file=sys.stderr,
 )
 
-from rpylean._rlib import rstack
-from rpylean._scalar._vm import configure_jit_defaults
-from rpylean.cli import cli
-
-
 # Floor the GC nursery to 32 MB.
 #
 # Type-checking allocates aggressively (intermediate App / Lambda from
@@ -66,6 +60,10 @@ from rpylean.cli import cli
 # the module attribute here (before translation) takes effect in the
 # translated binary.
 from rpython.memory.gc import env as _gc_env
+
+from rpylean._rlib import rstack
+from rpylean._scalar._vm import configure_jit_defaults
+from rpylean.cli import cli
 
 _RPYLEAN_NURSERY_FLOOR = 32 * 1024 * 1024
 _unfloored_estimate = _gc_env.estimate_best_nursery_size

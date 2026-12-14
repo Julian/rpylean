@@ -4,11 +4,17 @@ Streaming per-declaration pretty-printers for `rpylean check`.
 
 from rpylean._display._pretty import decl_tokens, name_tokens
 from rpylean._display._tokens import (
-    ERROR, FORMAT_PLAIN, HEAT_0, HEAT_1, HEAT_2, HEAT_3, HEAT_4, PLAIN,
+    ERROR,
+    FORMAT_PLAIN,
+    HEAT_0,
+    HEAT_1,
+    HEAT_2,
+    HEAT_3,
+    HEAT_4,
+    PLAIN,
 )
 from rpylean._rlib.rcli import UsageError
 from rpylean._rlib.rjson import escape as _json_escape
-
 
 #: Heat levels for streaming printers, ordered cool -> hot. Each entry is
 #: ``(token, glyph)``. Glyphs are 5 visually distinct ASCII chars so the

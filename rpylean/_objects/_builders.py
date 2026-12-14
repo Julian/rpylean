@@ -8,9 +8,9 @@ from rpython.rlib.objectmodel import not_rpython, r_dict
 from rpylean._objects._exprs import (
     App,
     Binder,
-    FVar,
     ForAll,
     FunBase,
+    FVar,
     Lambda,
     Let,
     Proj,

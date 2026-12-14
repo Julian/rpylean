@@ -3,6 +3,7 @@ Interactive REPL for rpylean.
 """
 
 from __future__ import print_function
+
 from rpython.rlib.rfile import create_stdio
 
 from rpylean._rlib import rlineedit
@@ -19,7 +20,6 @@ from rpylean.display import (
 )
 from rpylean.exceptions import KernelError
 from rpylean.objects import Name
-
 
 COMMANDS, HELP = {}, {}
 
@@ -126,7 +126,7 @@ def first(env, _, __, stdoutw, stderrw):
     for each in env.declarations.values():
         try:
             error = env.type_check_one(each, measure=False).error
-        except Exception as error:
+        except Exception as error:  # noqa: BLE001
             stderrw.write_plain(
                 "Unexpected error when checking %s: %s\n"
                 % (

@@ -69,13 +69,15 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from _common import (  # noqa: E402
+from _common import (
     binary_supports_jobs,
     find_tests_dir,
     grow_stack_preexec,
     parse_darwin_time_l,
     parse_jit_summary_text,
     repo_root,
+)
+from _common import (
     resolve_corpus as _resolve_corpus,
 )
 

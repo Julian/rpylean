@@ -15,7 +15,6 @@ from rpylean.display import BufferTokenWriter, Printer, StreamTracer, name_token
 from rpylean.environment import DeclarationHook, Environment
 from rpylean.kernel import reset_spare
 
-
 #: Ramp-up batch sizes: start small so workers launch immediately during
 #: pipelined parsing, then grow to amortize fork and COW overhead.
 INITIAL_BATCH_SIZE = 8192
@@ -207,10 +206,10 @@ class StreamingRunner(BaseRunner):
 
     def _break_for(self, decl):
         if not we_are_translated():
-            import pdb
+            import pdb  # noqa: T100
             print("[break-at] entering pdb before checking: %s"
                   % (decl.name.str(),))
-            pdb.set_trace()
+            pdb.set_trace()  # noqa: T100
 
 
 class DeclChunkRunner(_parallel.ChunkRunner):
@@ -368,10 +367,9 @@ class ParallelRunner(BaseRunner):
 
     def _dispatch_batch(self):
         # Harvest any previously launched batch before starting the next wave.
-        if self._inflight is not None:
-            if self._finish_inflight():
-                self._batch = []
-                return True
+        if self._inflight is not None and self._finish_inflight():
+            self._batch = []
+            return True
         if not self._batch:
             return False
         self._start_batch()

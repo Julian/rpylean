@@ -13,9 +13,9 @@ from rpylean._objects import _dag
 from rpylean._parser._general import validate_export_metadata
 from rpylean._parser._prescan import _prescan_line_general
 from rpylean._parser._refcount import (
+    _MAX_CAP,
     ParallelDagTarget,
     RefCountTable,
-    _MAX_CAP,
     _PrescanOverflow,
 )
 from rpylean._parser._stream import _prescan_stream
@@ -42,7 +42,6 @@ from rpylean._rlib.rraw import (
     unpack_u64_le as _unpack_u64,
 )
 from rpylean.exceptions import ExportError, MalformedLine
-
 
 _HAVE_FORK = hasattr(os, "fork")
 _MIN_PARALLEL_PRESCAN_BYTES = 16 * 1024 * 1024
@@ -415,7 +414,7 @@ def _make_prescan_parallel(is_dag):
                         status = _PRESCAN_STATUS_EXPORT_ERR
                     except _PrescanOverflow:
                         status = _PRESCAN_STATUS_FALLBACK
-                    except Exception:
+                    except Exception:  # noqa: BLE001
                         status = _PRESCAN_STATUS_FALLBACK
                     finally:
                         try:

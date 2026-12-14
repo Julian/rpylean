@@ -16,8 +16,8 @@ from rpylean._kernel._ll import (
 from rpylean._objects._dag import FlatDAG
 from rpylean.exceptions import IncorrectLevelCount
 from rpylean.objects import (
-    Inductive,
     LEVEL_ZERO,
+    Inductive,
     Name,
     RecRule,
     Recursor,
@@ -155,9 +155,7 @@ def _matches_block_recursor(decl, first, all_names, check_safety):
         return False
     if not _names_eq(dk.all, all_names):
         return False
-    if first.group >= 0 and decl.group != first.group:
-        return False
-    return True
+    return not (first.group >= 0 and decl.group != first.group)
 
 
 class _Member(object):

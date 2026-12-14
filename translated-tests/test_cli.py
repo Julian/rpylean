@@ -4,9 +4,9 @@ Tests of the translated binary.
 
 from __future__ import print_function
 
+from textwrap import dedent
 import os
 import subprocess
-from textwrap import dedent
 
 import pytest
 

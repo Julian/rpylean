@@ -1,7 +1,7 @@
 """Unit tests for `rpylean._objects._dag.FlatDAG`."""
 
-import pytest
 from rpython.rlib.rbigint import rbigint
+import pytest
 
 from rpylean._objects._dag import (
     DAG_FORALL,
@@ -9,7 +9,6 @@ from rpylean._objects._dag import (
     DAG_SHARED_BIT,
     FlatDAG,
 )
-from rpylean._objects._flat_names import FlatNames, OutOfOrderDAG
 from rpylean._objects._exprs import (
     _BINDER_DEFAULT,
     _BINDER_IMPLICIT,
@@ -18,17 +17,16 @@ from rpylean._objects._exprs import (
     _mk_litnat,
     _mk_litstr,
 )
+from rpylean._objects._flat_names import FlatNames, OutOfOrderDAG
 from rpylean.objects import (
+    LEVEL_ONE,
+    LEVEL_ZERO,
     App,
     Binder,
     Const,
     ForAll,
-    LEVEL_ONE,
-    LEVEL_ZERO,
     Lambda,
     Let,
-    LitNat,
-    LitStr,
     Name,
     Proj,
     syntactic_eq,
@@ -171,6 +169,7 @@ class TestFlatDAG(object):
 
     def test_end_to_end_parse_and_check_via_flat_dag(self):
         from StringIO import StringIO
+
         from rpylean._parser._refcount import RefCountTable
         from rpylean.exceptions import TypeMismatch
         from rpylean.parser import EnvironmentBuilder, prescan_refcounts
@@ -240,6 +239,7 @@ class TestFlatDAG(object):
 
     def test_parallel_dag_preparse_and_consume(self, tmpdir):
         from rpython.rlib import streamio
+
         from rpylean.exceptions import TypeMismatch
         from rpylean.parser import EnvironmentBuilder, try_prescan_dag
 
@@ -301,6 +301,7 @@ class TestFlatDAG(object):
 
     def test_flat_names_str_and_num_lazy(self):
         from StringIO import StringIO
+
         from rpylean.parser import EnvironmentBuilder, prescan_refcounts
 
         ndjson = "\n".join([
@@ -344,7 +345,12 @@ class TestFlatDAG(object):
 
     def test_compacting_flat_dag_reclaims_proofs_across_windows(self):
         from StringIO import StringIO
-        from rpylean.parser import DeclarationHook, EnvironmentBuilder, prescan_refcounts
+
+        from rpylean.parser import (
+            DeclarationHook,
+            EnvironmentBuilder,
+            prescan_refcounts,
+        )
 
         # Window 0: Prop (ie=0), P->P type (ie=5), proof lam (ie=6), thm id_prop1.
         # Window 1: reuses ie=5 from window 0 (cross-window live ref!), new proof
@@ -430,8 +436,9 @@ class TestFlatDAG(object):
         """ParallelRunner with compacting FlatDAG flushes waves synchronously
         at chunk boundaries and reclaims checked proof-only scratch nodes."""
         from rpython.rlib import streamio
-        from rpylean.display import BufferTokenWriter
+
         from rpylean._runner._batch import ParallelRunner
+        from rpylean.display import BufferTokenWriter
         from rpylean.parser import (
             EnvironmentBuilder,
             prescan_refcounts,
@@ -542,6 +549,7 @@ class TestFlatDAG(object):
 
     def test_check_definition_after_lazy_value_materialization(self):
         from StringIO import StringIO
+
         from rpylean.parser import EnvironmentBuilder, prescan_refcounts
 
         # A Definition checked AFTER another declaration lazily materialized
@@ -633,7 +641,9 @@ class TestFlatDAG(object):
         names, whitespace/reordered `app`/`lam`/`forallE`, `mdata`, `axiom`,
         `inductive`), both with and without a `DeclarationHook`."""
         from StringIO import StringIO
+
         from rpython.rlib import streamio
+
         from rpylean.parser import (
             DeclarationHook,
             EnvironmentBuilder,

@@ -3,12 +3,12 @@ Tests for `rpylean.exporter` (lean4export 3.1.0 NDJSON emission).
 """
 
 from StringIO import StringIO
+
 import pytest
 
 from rpylean import exporter
 from rpylean.environment import Environment
 from rpylean.exporter import Exporter
-from rpylean.parser import from_export_str
 from rpylean.objects import (
     HINT_ABBREV,
     HINT_OPAQUE,
@@ -17,12 +17,13 @@ from rpylean.objects import (
     SAFETY_SAFE,
     TYPE,
     Binder,
-    Name,
     BVar,
     Lambda,
+    Name,
     RecRule,
     arrow,
 )
+from rpylean.parser import from_export_str
 
 
 class TestDumpAll(object):
@@ -70,13 +71,13 @@ class TestDumpAll(object):
         out = exporter.to_str([ax, dfn, reg_def, op, thm])
         env = from_export_str(out)
 
-        assert set(env.declarations.keys()) == set([
+        assert set(env.declarations.keys()) == {
             Name.simple("A"),
             Name.simple("D"),
             Name.simple("R"),
             Name.simple("O"),
             Name.simple("T"),
-        ])
+        }
         assert env.declarations[Name.simple("D")].kind.hint == HINT_ABBREV
         assert env.declarations[Name.simple("R")].kind.hint == 7
         assert env.declarations[Name.simple("R")].safety == SAFETY_PARTIAL
@@ -193,8 +194,9 @@ class TestDumpAll(object):
         assert proj_user.name in env.declarations
 
     def test_meta_line_escapes_special_characters(self):
-        from rpylean.exporter import _meta_line
         import json
+
+        from rpylean.exporter import _meta_line
 
         line = _meta_line('4.0"bad', 'abc\\def')
         parsed = json.loads(line)
@@ -264,6 +266,7 @@ class TestDumpAll(object):
     def test_uninterned_levels_deduplicate_and_json_keys_are_sorted(self):
         from collections import OrderedDict
         import json
+
         from rpylean.objects import LevelParam, LevelSucc
 
         u = Name.simple("u")

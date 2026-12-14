@@ -29,7 +29,6 @@ from rpylean._rlib.rraw import (
     unpack_u32_le as _unpack_u32,
 )
 
-
 HAVE_FORK = hasattr(os, "fork")
 
 #: Cap chunk count so the entire work queue (4 bytes/chunk <= 4096 B) fits
@@ -350,7 +349,7 @@ def _start_fork_pool(
                         )
                     child_sink.write_payload(res_w)
                     exit_code = 0
-                except Exception as err:
+                except Exception as err:  # noqa: BLE001
                     exit_code = 2
                     try:
                         os.write(

@@ -8,6 +8,24 @@ from rpython.rlib.objectmodel import (
 )
 from rpython.rlib.rstack import stack_almost_full
 
+from rpylean._kernel._ll import (
+    _ANON_BINDER,
+    _ANON_FVAR,
+    KIND_APP,
+    KIND_APPS,
+    KIND_FORALL,
+    KIND_LAMBDA,
+    KIND_LET,
+    KIND_PROJ,
+    _alloc_u32,
+    _canonical_const,
+    _canonical_sort,
+    _s32,
+    _u32,
+    is_leaf,
+    leaf_index,
+    rec_index,
+)
 from rpylean._objects._dag import (
     DAG_FORALL,
     DAG_LAM,
@@ -16,12 +34,12 @@ from rpylean._objects._dag import (
 from rpylean.exceptions import DeepRecursion
 from rpylean.objects import (
     App,
-    BVar,
     Binder,
+    BVar,
     Const,
-    FVar,
     ForAll,
     FunBase,
+    FVar,
     Lambda,
     Let,
     LitNat,
@@ -31,25 +49,6 @@ from rpylean.objects import (
     Sort,
     expr_id_dict,
     syntactic_eq,
-)
-
-from rpylean._kernel._ll import (
-    KIND_APP,
-    KIND_APPS,
-    KIND_FORALL,
-    KIND_LAMBDA,
-    KIND_LET,
-    KIND_PROJ,
-    _ANON_BINDER,
-    _ANON_FVAR,
-    _alloc_u32,
-    _canonical_const,
-    _canonical_sort,
-    _s32,
-    _u32,
-    is_leaf,
-    leaf_index,
-    rec_index,
 )
 
 
@@ -202,7 +201,7 @@ class _ImportMixin(object):
         elif isinstance(e, LitNat) or isinstance(e, LitStr):
             dag.set_lit(nid, e, 0)
         else:
-            raise AssertionError("cannot export non-closed arena leaf to FlatDAG")
+            raise AssertionError("cannot export non-closed arena leaf to FlatDAG")  # noqa: TRY004
         memo[h] = nid
         return nid
 

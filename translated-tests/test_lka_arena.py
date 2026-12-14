@@ -10,7 +10,6 @@ import pytest
 
 from tests import lka_arena
 
-
 _CASES = lka_arena.cases()
 
 #: Seconds a test may take; the arena allows far longer, but none of

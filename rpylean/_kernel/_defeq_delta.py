@@ -6,6 +6,26 @@ mixin (`_DefEqDeltaMixin`) for `KernelChecker`.
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
 from rpylean._env._analyses import init_ctor_body
+from rpylean._kernel._ll import (
+    _LF_CLASSIFIED,
+    _LF_CTOR_BODY,
+    _LF_CTOR_BODY_KNOWN,
+    _LF_DELTA,
+    _LF_HINT_OVF,
+    _LF_HINT_SHIFT,
+    _LF_NAT_BINOP,
+    _LF_NAT_SUCC,
+    KIND_APP,
+    KIND_APPS,
+    KIND_FORALL,
+    KIND_LAMBDA,
+    KIND_PROJ,
+    M_WHNF,
+    _s32,
+    _u32,
+    is_leaf,
+    leaf_index,
+)
 from rpylean._scalar._vm import eval_closed_scalar
 from rpylean.objects import (
     HINT_ABBREV,
@@ -16,28 +36,6 @@ from rpylean.objects import (
     nat_op_bigint,
     nat_op_id,
 )
-
-from rpylean._kernel._ll import (
-    KIND_APP,
-    KIND_APPS,
-    KIND_FORALL,
-    KIND_LAMBDA,
-    KIND_PROJ,
-    M_WHNF,
-    _LF_CLASSIFIED,
-    _LF_CTOR_BODY,
-    _LF_CTOR_BODY_KNOWN,
-    _LF_DELTA,
-    _LF_HINT_OVF,
-    _LF_HINT_SHIFT,
-    _LF_NAT_BINOP,
-    _LF_NAT_SUCC,
-    _s32,
-    _u32,
-    is_leaf,
-    leaf_index,
-)
-
 
 _LD_TRUE = 1
 _LD_UNDEF = 0
@@ -172,9 +170,9 @@ class _DefEqDeltaMixin(object):
                 return True
             head1 = arena.head(h1)
             head2 = arena.head(h2)
-            if depth > 0 and self._same_const(head1, head2):
-                if self._proj_lazy_eq_same_const(h1, h2, head1, depth):
-                    return True
+            if (depth > 0 and self._same_const(head1, head2)
+                    and self._proj_lazy_eq_same_const(h1, h2, head1, depth)):
+                return True
             if self._proj_rem <= 0:
                 return False
             f1 = self._leaf_flags(head1)
@@ -281,10 +279,9 @@ class _DefEqDeltaMixin(object):
                     while j >= 0:
                         a1 = arena.spine_arg(m1 + j)
                         a2 = arena.spine_arg(m2 + j)
-                        if a1 != a2:
-                            if not self._proj_lazy_eq(a1, a2, 2):
-                                self._cache_failure(h1, h2)
-                                return False
+                        if a1 != a2 and not self._proj_lazy_eq(a1, a2, 2):
+                            self._cache_failure(h1, h2)
+                            return False
                         j -= 1
                     return True
                 finally:
@@ -548,18 +545,18 @@ class _DefEqDeltaMixin(object):
                     f1 = self._leaf_flags(head1)
                     f2 = self._leaf_flags(head2)
 
-            if ((f1 | f2) & _LF_NAT_BINOP) != 0:
-                if not arena.has_fvar(h1) and not arena.has_fvar(h2):
-                    if (f1 & _LF_NAT_BINOP) != 0 and arena.kind(h1) == KIND_APPS:
-                        reduced = self.try_reduce_nat_cheap(h1)
-                        if reduced != 0:
-                            h1 = reduced
-                            continue
-                    if (f2 & _LF_NAT_BINOP) != 0 and arena.kind(h2) == KIND_APPS:
-                        reduced = self.try_reduce_nat_cheap(h2)
-                        if reduced != 0:
-                            h2 = reduced
-                            continue
+            if (((f1 | f2) & _LF_NAT_BINOP) != 0
+                    and not arena.has_fvar(h1) and not arena.has_fvar(h2)):
+                if (f1 & _LF_NAT_BINOP) != 0 and arena.kind(h1) == KIND_APPS:
+                    reduced = self.try_reduce_nat_cheap(h1)
+                    if reduced != 0:
+                        h1 = reduced
+                        continue
+                if (f2 & _LF_NAT_BINOP) != 0 and arena.kind(h2) == KIND_APPS:
+                    reduced = self.try_reduce_nat_cheap(h2)
+                    if reduced != 0:
+                        h2 = reduced
+                        continue
 
             d1 = (f1 & _LF_DELTA) != 0
             d2 = (f2 & _LF_DELTA) != 0
@@ -588,9 +585,10 @@ class _DefEqDeltaMixin(object):
                 elif hint2 == HINT_ABBREV and hint1 != HINT_ABBREV:
                     side = 2
                 else:
-                    if hint1 != HINT_ABBREV and self._same_const(head1, head2):
-                        if self._try_lazy_delta_same_const(h1, h2, head1, f1):
-                            return _LD_TRUE
+                    if (hint1 != HINT_ABBREV
+                            and self._same_const(head1, head2)
+                            and self._try_lazy_delta_same_const(h1, h2, head1, f1)):
+                        return _LD_TRUE
 
                     # Unfold a regular non-Nat-binop definition before forcing native
                     # Nat reduction on the other side's potentially expensive args

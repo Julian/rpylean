@@ -49,8 +49,8 @@ walk and points at its Lean source.
 from __future__ import print_function
 
 from rpython.rlib.rarithmetic import intmask, r_uint
+from rpython.rtyper.lltypesystem import lltype, rffi
 from rpython.rtyper.lltypesystem.lltype import FuncType, Ptr, Struct, Void
-from rpython.rtyper.lltypesystem import rffi, lltype
 from rpython.translator.tool.cbuild import ExternalCompilationInfo
 
 from rpylean._rlib.rraw import load_u32

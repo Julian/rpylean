@@ -16,7 +16,6 @@ from rpython.rlib.rbigint import rbigint
 from rpython.rlib.rstring import StringBuilder
 from rpython.rlib.rutf8 import unichr_as_utf8_append
 
-
 _HEX = "0123456789abcdef"
 _MAX_DIV10 = sys.maxint // 10
 _MAX_MOD10 = sys.maxint % 10

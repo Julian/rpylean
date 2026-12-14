@@ -29,8 +29,8 @@ from rpython.rlib.objectmodel import newlist_hint, not_rpython, we_are_translate
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
-from rpylean._objects import _dag
 from rpylean import objects
+from rpylean._objects import _dag
 from rpylean._parser._general import (  # noqa: F401
     EXPORT_VERSION,
     parse_cursor_general,
@@ -69,7 +69,6 @@ from rpylean.exceptions import (  # noqa: F401
     ReflexiveKError,
     UnknownQuotient,
 )
-
 
 # ---- EnvironmentBuilder & public entry points ----------------------------
 # `DeclarationHook` is defined in `rpylean.environment` and re-exported here.
@@ -272,11 +271,11 @@ class EnvironmentBuilder(object):
         """Reclaim checked proof-only scratch nodes when the scratch window
         exceeds its reset threshold."""
         dag = self.dag
-        if dag is not None and dag.compacting:
-            if dag.scratch_hi - dag.scratch_ie_base >= dag.scratch_threshold:
-                counts = self._refcount
-                assert counts is not None
-                dag.reset_scratch(counts.data, counts.length, release_all=release_all)
+        if (dag is not None and dag.compacting
+                and dag.scratch_hi - dag.scratch_ie_base >= dag.scratch_threshold):
+            counts = self._refcount
+            assert counts is not None
+            dag.reset_scratch(counts.data, counts.length, release_all=release_all)
 
     def _dag_sbit(self, eidx):
         counts = self._refcount

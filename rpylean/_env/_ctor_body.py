@@ -13,7 +13,6 @@ from rpylean._env._proj_rule import (
     compute_proj_field_rule_dag,
     simple_proj,
 )
-from rpylean._rlib.rraw import s32 as _s32
 from rpylean._objects._dag import (
     DAG_APP,
     DAG_BVAR,
@@ -26,11 +25,11 @@ from rpylean._objects._dag import (
     DAG_SHARED_BIT,
     DAG_TAG_MASK,
 )
+from rpylean._rlib.rraw import s32 as _s32
 from rpylean.objects import (
     Constructor,
     Definition,
 )
-
 
 # ---- Bound-variable occurrence & bitmask helpers ---------------------------
 

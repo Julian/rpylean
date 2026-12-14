@@ -6,7 +6,9 @@ helpers live in `_swar_dag.py`).
 """
 
 from rpython.rlib.objectmodel import (
-    always_inline, dont_inline, not_rpython,
+    always_inline,
+    dont_inline,
+    not_rpython,
 )
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
@@ -373,17 +375,16 @@ def _make_chunk_fast(mode):
     def _chunk_fast(line, pos, end, target, stop_on_decl=False):
         if not _USE_FAST_WORDS:
             return ~pos
-        if is_plain:
-            if (target.dag is not None
-                    and not target.dag.binder_names
-                    and target._refcount is not None):
-                if target.dag.compacting:
-                    return _parse_chunk_fast_dag_compact_raw(
-                        line, pos, end, target, stop_on_decl,
-                    )
-                return _parse_chunk_fast_dag_raw(
+        if is_plain and (target.dag is not None
+                and not target.dag.binder_names
+                and target._refcount is not None):
+            if target.dag.compacting:
+                return _parse_chunk_fast_dag_compact_raw(
                     line, pos, end, target, stop_on_decl,
                 )
+            return _parse_chunk_fast_dag_raw(
+                line, pos, end, target, stop_on_decl,
+            )
         if is_dag or is_dag_compact:
             counts = target._refcount
             assert counts is not None

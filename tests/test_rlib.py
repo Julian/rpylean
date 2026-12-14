@@ -7,8 +7,8 @@ import os
 import signal
 import sys
 
-import pytest
 from rpython.rtyper.lltypesystem import lltype, rffi
+import pytest
 
 from rpylean._rlib import (
     count,
@@ -28,23 +28,21 @@ from rpylean._rlib import (
     rzstd,
 )
 from rpylean._rlib.rjson import (
-    Cursor,
     JSON_FALSE,
     JSON_NULL,
     JSON_TRUE,
-    JSONError,
+    MAX_DEPTH,
+    Cursor,
     JsonArray,
     JsonBigInt,
     JsonBool,
+    JSONError,
     JsonFloat,
     JsonInt,
     JsonNull,
     JsonObject,
-    JsonStr,
-    MAX_DEPTH,
     loads,
 )
-
 
 # ---- rjson ----------------------------------------------------------------
 
@@ -870,10 +868,9 @@ class TestRRawMap(object):
         with rrawmap.PairMap(capacity=4) as cm:
             cm.set(1, 2, 3)
         assert cm.mask == -1
-        with pytest.raises(RuntimeError):
-            with rrawmap.PairMap(capacity=4) as cm2:
-                cm2.set(1, 2, 3)
-                raise RuntimeError("boom")
+        with pytest.raises(RuntimeError), rrawmap.PairMap(capacity=4) as cm2:
+            cm2.set(1, 2, 3)
+            raise RuntimeError("boom")
         assert cm2.mask == -1
 
 
@@ -1048,6 +1045,7 @@ class TestMiscRlib(object):
 class TestRZstd(object):
     def test_compress_decompress_roundtrip_and_stream_primitives(self):
         import struct
+
         from rpython.rlib.rarithmetic import r_uint
 
         payload = (
@@ -1122,6 +1120,7 @@ class TestRZstd(object):
 
     def test_stream_with_dictionary_and_short_prefill_peek(self, tmpdir):
         import struct
+
         from rpython.rlib.rarithmetic import r_uint
 
         # 1. Raw-content dictionary round-trip.

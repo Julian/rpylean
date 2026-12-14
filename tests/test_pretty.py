@@ -36,18 +36,17 @@ from rpylean.objects import (
     NAT_ZERO,
     PROP,
     TYPE,
-    Name,
     BVar,
     FlatDAG,
     LevelSucc,
     LitNat,
     LitStr,
+    Name,
     arrow,
     forall,
     fun,
     names,
 )
-
 
 u = Name.simple("u").level()
 v = Name.simple("v").level()
@@ -249,11 +248,6 @@ constants = {
             "(i : Nat) → α i",
         ),
         (
-            i.implicit_binder(type=NAT),
-            alpha.app(b0),
-            "{i : Nat} → α i",
-        ),
-        (
             i.binder(type=NAT),
             P.app(b0),
             "∀ (i : Nat), P i",
@@ -308,7 +302,6 @@ constants = {
         "(i : Nat) → p",
         "{i : Nat} → α i",
         "(i : Nat) → α i",  # dependent type, so show the real binder
-        "{i : Nat} → α i",
         "(i : Nat) → P i",
         "{i : Nat} → P i",
         "{i : Nat} → p",

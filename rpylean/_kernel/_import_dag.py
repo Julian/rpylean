@@ -10,7 +10,19 @@ from rpython.rlib.objectmodel import (
 )
 from rpython.rlib.rarithmetic import intmask
 
-from rpylean.exceptions import IncorrectLevelCount
+from rpylean._kernel._ll import (
+    _ANON_BINDER,
+    _LGEN_MASK,
+    _LGEN_SIZE,
+    _alloc_u32_uninit,
+    _alloc_words,
+    _grow_u32_uninit,
+    _next_cache_gen,
+    _s32,
+    _subst_lvl_inline,
+    _u32,
+    _zero_words,
+)
 from rpylean._objects._dag import (
     DAG_APP,
     DAG_BVAR,
@@ -28,24 +40,11 @@ from rpylean._objects._dag import (
     DAG_SUB_SHIFT,
     DAG_TAG_MASK,
 )
+from rpylean.exceptions import IncorrectLevelCount
 from rpylean.objects import (
     Const,
     LevelParam,
     Name,
-)
-
-from rpylean._kernel._ll import (
-    _ANON_BINDER,
-    _LGEN_MASK,
-    _LGEN_SIZE,
-    _alloc_u32_uninit,
-    _alloc_words,
-    _grow_u32_uninit,
-    _next_cache_gen,
-    _s32,
-    _subst_lvl_inline,
-    _u32,
-    _zero_words,
 )
 
 _DAG_P_SETS = 1 << 14
@@ -501,10 +500,10 @@ class _ImportDagMixin(object):
             return self.spine_arg(arg_base + bid) if bid < m else self.bvar(bid - m)
         has_lp = False
         lgen = 0
-        if np > 0 and (hdr & DAG_LP_BIT) != 0:
-            if not _is_identity_levels(params, clevels, np):
-                has_lp = True
-                lgen = self._level_cache_gen(params, clevels)
+        if (np > 0 and (hdr & DAG_LP_BIT) != 0
+                and not _is_identity_levels(params, clevels, np)):
+            has_lp = True
+            lgen = self._level_cache_gen(params, clevels)
         fgen = _next_cache_gen()
         if has_lp:
             self._cs_params = params
@@ -702,10 +701,9 @@ def _install_import_dag_subst(arena_cls):
         def _non_app_core(self, dag, eidx, hdr, params, clevels, gen, depth, cs_lgen):
             base = eidx * 3
             tag = hdr & DAG_TAG_MASK
-            if is_plain:
-                if (tag == DAG_BVAR or tag == DAG_SORT
-                        or tag == DAG_CONST or tag == DAG_LIT):
-                    return self._import_dag_leaf(dag, eidx, hdr, base)
+            if is_plain and (tag == DAG_BVAR or tag == DAG_SORT
+                    or tag == DAG_CONST or tag == DAG_LIT):
+                return self._import_dag_leaf(dag, eidx, hdr, base)
             nodes = dag.nodes
             if is_subst and tag == DAG_BVAR:
                 bid = _s32(nodes[base + 1])

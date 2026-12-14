@@ -7,6 +7,10 @@ from rpython.rlib.objectmodel import always_inline
 from rpython.rlib.rarithmetic import intmask, r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
+from rpylean._objects._exprs import (  # noqa: F401
+    _canonical_const,
+    _canonical_sort,
+)
 from rpylean._objects._ir import (  # noqa: F401
     KIND_APP,
     KIND_APPS,
@@ -20,6 +24,11 @@ from rpylean._objects._ir import (  # noqa: F401
     leaf_index,
     rec_id,
     rec_index,
+)
+from rpylean._objects._levels import (
+    _LVL_CLOSED,
+    _LVL_PARAM,
+    _LVL_SUCC_PARAM,
 )
 from rpylean._rlib.rraw import (  # noqa: F401
     I32_ARRAY as _I32_ARRAY,
@@ -51,23 +60,13 @@ from rpylean._rlib.rrawmap import (  # noqa: F401
     U32Map,
     mix_int as _spread,
 )
-from rpylean._objects._exprs import (  # noqa: F401
-    _canonical_const,
-    _canonical_sort,
-)
-from rpylean._objects._levels import (
-    _LVL_CLOSED,
-    _LVL_PARAM,
-    _LVL_SUCC_PARAM,
-)
 from rpylean.objects import (
-    Binder,
-    Name,
     PROP,
+    Binder,
     FVar,
     LevelSucc,
+    Name,
 )
-
 
 #: Shared placeholder binder used by `ExprArena` / `KernelChecker` during warm
 #: checking (`record_nodes=False`), where binder names and styles do not affect

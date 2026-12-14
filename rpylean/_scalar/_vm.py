@@ -21,8 +21,13 @@ from rpython.rlib import jit
 from rpython.rlib.objectmodel import always_inline, dont_inline
 from rpython.rlib.rbigint import rbigint
 
+from rpylean._objects._exprs import (
+    _BIG_ONE,
+    _BIG_ZERO,
+)
 from rpylean._scalar._code import CodeCache
 from rpylean._scalar._nodes import (
+    _V_ATOM,
     CTOR_NAT_SUCC,
     CTOR_QUOT_MK,
     TAG_APP,
@@ -60,6 +65,7 @@ from rpylean._scalar._nodes import (
     KUpdate,
     RecNatThunk,
     Thunk,
+    Val,
     VBigNat,
     VClosure,
     VCtor,
@@ -70,22 +76,15 @@ from rpylean._scalar._nodes import (
     VLitStr,
     VPartialCtor,
     VSmallNat,
-    Val,
-    _EvalBail,
-    _V_ATOM,
     _add_small_int,
     _eval_nat_op,
+    _EvalBail,
     extend_env,
     lookup_env,
     mk_nat_from_bigint,
     mk_small_nat,
 )
-from rpylean._objects._exprs import (
-    _BIG_ONE,
-    _BIG_ZERO,
-)
 from rpylean.objects import NAT_OP_NONE as OP_NONE
-
 
 # ---- The meta-traced call-by-need abstract machine -----------------------
 

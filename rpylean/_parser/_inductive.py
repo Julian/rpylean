@@ -17,7 +17,6 @@ from rpylean import objects
 from rpylean._objects import _decls
 from rpylean.exceptions import MalformedLine, ReflexiveKError
 
-
 _IND_TYPE_UINTS = ["name", "numIndices", "numNested", "numParams", "type"]
 _IND_TYPE_BOOLS = ["isRec", "isReflexive", "isUnsafe"]
 _IND_TYPE_LISTS = ["all", "ctors", "levelParams"]

@@ -15,10 +15,8 @@ from rpylean._display._pretty import (  # noqa: F401
 )
 from rpylean._display._printers import Printer  # noqa: F401
 from rpylean._display._tokens import (  # noqa: F401
-    BufferTokenWriter,
     DECL_NAME,
     DEFAULT_THEME,
-    Diagnostic,
     ERROR,
     FORMAT_COLOR,
     FORMAT_PLAIN,
@@ -28,6 +26,8 @@ from rpylean._display._tokens import (  # noqa: F401
     PLAIN,
     PROMPT,
     PUNCT,
+    BufferTokenWriter,
+    Diagnostic,
     writer_from_arg,
 )
 from rpylean._display._tracer import StreamTracer, Tracer  # noqa: F401

@@ -14,7 +14,6 @@ from rpython.rlib.rstack import _stack_set_length_fraction
 from rpython.rtyper.lltypesystem import rffi
 from rpython.translator.tool.cbuild import ExternalCompilationInfo
 
-
 #: Default stack size to request, where the system's hard limit allows it.
 WANTED = 1024 * 1024 * 1024
 

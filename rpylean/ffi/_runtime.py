@@ -73,7 +73,6 @@ from rpython.rlib.rarithmetic import intmask
 from rpython.rlib.rbigint import rbigint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
-from rpylean.ffi import _lltypes as _lean
 from rpylean._objects._dag import (
     DAG_FORALL,
     DAG_LAM,
@@ -123,16 +122,16 @@ from rpylean._objects._lean_abi import (
     binder_style_from_lean as _binder_style,
     limbs_to_bigint as _mpz_limbs_to_bigint,
 )
+from rpylean.ffi import _lltypes as _lean
 from rpylean.objects import (
     HINT_ABBREV,
     HINT_OPAQUE,
-    Name,
     LEVEL_ZERO,
+    Name,
     RecRule,
     level_imax,
     level_max,
 )
-
 
 # Pointer-keyed hash-cons caches for the Lean `lean_object *`
 # Expr/Level/Name subtrees. Lean's runtime shares Expr/Level structure

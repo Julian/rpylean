@@ -32,7 +32,6 @@ from rpylean._parser._ltar_dict import load_zstd_dict
 from rpylean._rlib import rposix, rraw, rzstd
 from rpylean.exceptions import LtarError
 
-
 _O_BINARY = getattr(os, "O_BINARY", 0)
 _MAX_SIGNED = r_ulonglong(sys.maxint)
 _SB_HINT_MAX = 65536

@@ -7,7 +7,6 @@ projection-chain field rule analysis (`_ProjFieldRule`,
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
 from rpylean._env._lookup import find_decl
-from rpylean._rlib.rraw import s32 as _s32
 from rpylean._objects._dag import (
     DAG_APP,
     DAG_BVAR,
@@ -18,6 +17,7 @@ from rpylean._objects._dag import (
     DAG_SUB_SHIFT,
     DAG_TAG_MASK,
 )
+from rpylean._rlib.rraw import s32 as _s32
 from rpylean.objects import Definition
 
 
@@ -287,7 +287,7 @@ def compute_proj_field_rule_dag(cb, fidx, store, max_depth, init_cb):
                 store, base_id, False, max_depth, init_cb,
             )
             if (len(names) > 0 and not eta_short
-                    and (_s32(nodes[end_id * 3]) & DAG_TAG_MASK) == DAG_BVAR):
-                if _s32(nodes[end_id * 3 + 1]) == stripped:
-                    return _ProjFieldRule(k, -1, 0, 1, names, indices)
+                    and (_s32(nodes[end_id * 3]) & DAG_TAG_MASK) == DAG_BVAR
+                    and _s32(nodes[end_id * 3 + 1]) == stripped):
+                return _ProjFieldRule(k, -1, 0, 1, names, indices)
     return None

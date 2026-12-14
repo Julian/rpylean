@@ -15,13 +15,12 @@ import sys
 
 from rpython.rlib.objectmodel import always_inline, dont_inline, not_rpython
 from rpython.rlib.rarithmetic import intmask, r_uint, r_ulonglong
-from rpython.rlib.rdynload import DLOpenError, RTLD_LAZY, dlclose, dlopen, dlsym
+from rpython.rlib.rdynload import RTLD_LAZY, DLOpenError, dlclose, dlopen, dlsym
 from rpython.rlib.rstring import StringBuilder
 from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean._rlib import rposix, rraw
 from rpylean._rlib.rdynload import shared_library_name
-
 
 DEFAULT_IN_BUF_SIZE = 128 * 1024
 DEFAULT_OUT_BUF_SIZE = 256 * 1024

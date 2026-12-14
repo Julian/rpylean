@@ -2,7 +2,6 @@ from __future__ import print_function
 
 from rpylean.display import (
     DECL_NAME,
-    Diagnostic,
     ERROR,
     FORMAT_PLAIN,
     LITERAL,
@@ -10,12 +9,13 @@ from rpylean.display import (
     NO_SPAN,
     PLAIN,
     PUNCT,
+    Diagnostic,
     decl_tokens,
     expr_tokens,
     name_tokens,
     using_render_budget,
 )
-from rpylean.objects import Name, SAFETY_UNSAFE
+from rpylean.objects import SAFETY_UNSAFE, Name
 
 
 def _invalid_decl_tokens(label, detail):

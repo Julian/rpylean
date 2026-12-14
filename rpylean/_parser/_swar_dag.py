@@ -12,11 +12,11 @@ from rpylean._parser._compact import (
     _prescan_dag_in_raw,
     _try_prescan_compact_rare,
 )
-from rpylean._parser._refcount import _PrescanOverflow, _RC_SAT
+from rpylean._parser._refcount import _RC_SAT, _PrescanOverflow
 from rpylean._parser._swar_ops import (
     _MASK48,
-    _W2_COLON,
     _W2_COL_Q,
+    _W2_COLON,
     _W4_BVAR_IE0,
     _W4_US_0,
     _W4_US_1,

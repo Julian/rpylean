@@ -8,21 +8,21 @@ from rpylean._env._lookup import get_resolver
 from rpylean.environment import CheckResult, Environment, Resolver, using_resolver
 from rpylean.exceptions import (
     AlreadyDeclared,
-    DuplicateLevels,
-    UnknownDeclaration,
     ConstructorFieldCountMismatch,
+    DuplicateLevels,
+    IncorrectLevelCount,
     InvalidConstructorResult,
     InvalidDeclaration,
     InvalidInductive,
     InvalidQuotient,
     InvalidRecursorRule,
-    IncorrectLevelCount,
     NonPositiveOccurrence,
     NotAFunction,
     NotAProp,
     NotASort,
     NotYetDeclared,
     TypeMismatch,
+    UnknownDeclaration,
     UnsafeReference,
 )
 from rpylean.objects import (
@@ -37,17 +37,17 @@ from rpylean.objects import (
     NAT_SUCC,
     NAT_ZERO,
     PROP,
+    SAFETY_PARTIAL,
+    SAFETY_UNSAFE,
     STRING,
     TYPE,
-    Name,
     BVar,
     LevelParam,
     LitNat,
     LitStr,
+    Name,
     Quotient,
     RecRule,
-    SAFETY_PARTIAL,
-    SAFETY_UNSAFE,
     Sort,
     arrow,
     forall,
@@ -55,7 +55,6 @@ from rpylean.objects import (
     names,
     syntactic_eq,
 )
-
 
 a, x, y, f, T = names("a", "x", "y", "f", "T")
 b0, b1 = BVar(0), BVar(1)
@@ -668,7 +667,6 @@ class TestRecursorRuleShape(object):
 
     def test_rule_count_mismatch_rejected(self):
         from rpylean.exceptions import InvalidRecursorRule
-        from rpylean.objects import RecRule
         U, mk, ind = self._build_unit_ind()
         # Recursor with zero rules but inductive has one ctor.
         bad_rec = U.child("rec").recursor(
@@ -1454,11 +1452,10 @@ class TestResolver(object):
             def resolve(self, name):
                 pass
 
-        with using_resolver(Empty()):
-            with pytest.raises(UnknownDeclaration):
-                Environment.EMPTY.check_decl(
-                    Name.simple("b").axiom(type=Name.simple("A").const()),
-                )
+        with using_resolver(Empty()), pytest.raises(UnknownDeclaration):
+            Environment.EMPTY.check_decl(
+                Name.simple("b").axiom(type=Name.simple("A").const()),
+            )
 
     def test_no_resolver(self):
         with pytest.raises(UnknownDeclaration):
@@ -1475,10 +1472,9 @@ class TestResolver(object):
         assert get_resolver() is None
         with using_resolver(r1):
             assert get_resolver() is r1
-            with pytest.raises(RuntimeError):
-                with using_resolver(r2):
-                    assert get_resolver() is r2
-                    raise RuntimeError("boom")
+            with pytest.raises(RuntimeError), using_resolver(r2):
+                assert get_resolver() is r2
+                raise RuntimeError("boom")
             assert get_resolver() is r1
         assert get_resolver() is None
 
@@ -1763,6 +1759,7 @@ class TestSafety(object):
     def test_ndjson_unsafe_nat_literal_rejected(self):
         # Exact NDJSON reproducer from #40 (both AST and FlatDAG parser paths).
         from StringIO import StringIO
+
         from rpylean.parser import EnvironmentBuilder, prescan_refcounts
 
         ndjson = "\n".join([
@@ -2253,9 +2250,8 @@ class TestEnvironmentAPI(object):
             assert syntactic_eq(tc.eval_scalar_expr(expr), LitNat.int(5))
         assert tc._released is True
 
-        with pytest.raises(RuntimeError):
-            with env.checker() as tc2:
-                raise RuntimeError("boom")
+        with pytest.raises(RuntimeError), env.checker() as tc2:
+            raise RuntimeError("boom")
         assert tc2._released is True
 
     def test_recursors_for_prop_polymorphic_and_edge_cases(self):
@@ -2348,10 +2344,9 @@ class TestEnvironmentAPI(object):
         d = Name.simple("warm_decl").definition(type=TYPE, value=PROP)
         env = Environment.having([d])
         reset_spare()
-        with pytest.raises(RuntimeError):
-            with env.checker(d, allow_warm=True) as kc:
-                kc.arena.import_expr(PROP)
-                raise RuntimeError("abort mid-check")
+        with pytest.raises(RuntimeError), env.checker(d, allow_warm=True) as kc:
+            kc.arena.import_expr(PROP)
+            raise RuntimeError("abort mid-check")
         assert kc._released is True
         assert _SPARE.checker is None or _SPARE.checker._is_clean is True
 
@@ -2944,6 +2939,7 @@ class TestWaveB2Fixes(object):
 class TestRecursorSpecFlatDagSeam(object):
     def test_zero_export_import_expr_during_inductive_and_recursor_check(self):
         from StringIO import StringIO
+
         from rpylean._kernel._arena import ExprArena
         from rpylean.parser import EnvironmentBuilder, validate_export_metadata
 

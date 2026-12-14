@@ -12,11 +12,17 @@ from rpython.rlib.rbigint import rbigint
 import pytest
 
 from rpylean import parser
-from rpylean.parser import EnvironmentBuilder
 from rpylean.objects import (
-    Name, LEVEL_ZERO, BVar, LitNat, LitStr,
-    SAFETY_PARTIAL, SAFETY_SAFE, SAFETY_UNSAFE,
+    LEVEL_ZERO,
+    SAFETY_PARTIAL,
+    SAFETY_SAFE,
+    SAFETY_UNSAFE,
+    BVar,
+    LitNat,
+    LitStr,
+    Name,
 )
+from rpylean.parser import EnvironmentBuilder
 
 
 def parse(source):
@@ -209,16 +215,16 @@ def test_mdata_unwraps_inner_expr_and_prescans():
         '{"axiom":{"isUnsafe":false,"levelParams":[],"name":1,"type":2}}',
     ]) + "\n"
 
-    with _reference_prescan(body) as exp_rc:
-        with parser.prescan_refcounts(StringIO(body)) as got_rc:
-            assert got_rc == exp_rc
+    with _reference_prescan(body) as exp_rc, \
+            parser.prescan_refcounts(StringIO(body)) as got_rc:
+        assert got_rc == exp_rc
 
-            b = EnvironmentBuilder()
-            b.set_refcount(got_rc)
-            b.consume(StringIO(body))
-            assert len(b.declarations) == 1
-            assert b.declarations[0].name == Name.simple("P")
-            assert b.declarations[0].type == b.levels[1].sort()
+        b = EnvironmentBuilder()
+        b.set_refcount(got_rc)
+        b.consume(StringIO(body))
+        assert len(b.declarations) == 1
+        assert b.declarations[0].name == Name.simple("P")
+        assert b.declarations[0].type == b.levels[1].sort()
 
 
 def test_mdata_missing_expr_rejected():
@@ -340,9 +346,9 @@ def test_prescan_refcounts_matches_scan_builder():
         '{"def":{"all":[5],"hints":{"regular":1},"levelParams":[],"name":5,"safety":"safe","type":5,"value":6}}',
         '{"thm":{"levelParams":[],"name":6,"type":0,"value":7}}',
     ]) + "\n"
-    with _reference_prescan(body) as exp_rc:
-        with parser.prescan_refcounts(StringIO(body)) as got:
-            assert got == exp_rc
+    with _reference_prescan(body) as exp_rc, \
+            parser.prescan_refcounts(StringIO(body)) as got:
+        assert got == exp_rc
 
 
 class _TinyChunkStream(object):
@@ -428,14 +434,14 @@ def test_compact_fast_paths_all_record_kinds():
         '{"opaque":{"isUnsafe":true,"levelParams":[11],"name":10,"type":16,"value":18}}',
     ]) + "\n"
     # Verify prescan_refcounts matches independent JSON oracle identically
-    with _reference_prescan(body) as exp_rc:
-        with parser.prescan_refcounts(StringIO(body)) as got_rc:
-            assert got_rc == exp_rc
+    with _reference_prescan(body) as exp_rc, \
+            parser.prescan_refcounts(StringIO(body)) as got_rc:
+        assert got_rc == exp_rc
 
-            # Verify compact-parsed builder matches general-parsed builder identically
-            b_compact = EnvironmentBuilder()
-            b_compact.set_refcount(got_rc)
-            b_compact.consume(StringIO(body))
+        # Verify compact-parsed builder matches general-parsed builder identically
+        b_compact = EnvironmentBuilder()
+        b_compact.set_refcount(got_rc)
+        b_compact.consume(StringIO(body))
 
     b_general = EnvironmentBuilder()
     for line in body.splitlines():
@@ -604,10 +610,9 @@ def test_refcount_table_saturating_u8():
 
 
 def test_refcount_table_context_manager_frees_on_exception():
-    with pytest.raises(RuntimeError):
-        with parser.RefCountTable(16) as rc:
-            rc.bump(0)
-            raise RuntimeError("boom")
+    with pytest.raises(RuntimeError), parser.RefCountTable(16) as rc:
+        rc.bump(0)
+        raise RuntimeError("boom")
     assert rc._freed is True
 
 
@@ -643,24 +648,24 @@ def test_streaming_prescan_with_saturated_and_dead_exprs():
     )
     body = "\n".join(lines) + "\n"
 
-    with _reference_prescan(body) as exp_rc:
-        with parser.prescan_refcounts(StringIO(body)) as rc:
-            assert rc == exp_rc
-            assert rc.get(0) == 255
-            assert rc.get(1) == 0
+    with _reference_prescan(body) as exp_rc, \
+            parser.prescan_refcounts(StringIO(body)) as rc:
+        assert rc == exp_rc
+        assert rc.get(0) == 255
+        assert rc.get(1) == 0
 
-            b_rc = EnvironmentBuilder()
-            b_rc.set_refcount(rc)
-            b_rc.consume(StringIO(body))
+        b_rc = EnvironmentBuilder()
+        b_rc.set_refcount(rc)
+        b_rc.consume(StringIO(body))
 
-            b_plain = EnvironmentBuilder()
-            b_plain.consume(StringIO(body))
-            assert b_rc.declarations[0].type == b_plain.declarations[0].type
-            # Saturated expr 0 is marked shared; dead expr 1 was skipped;
-            # single-use expr 2 is unshared in the FlatDAG.
-            assert b_rc.dag.is_shared(0)
-            assert b_rc.exprs[1] is None
-            assert not b_rc.dag.is_shared(2)
+        b_plain = EnvironmentBuilder()
+        b_plain.consume(StringIO(body))
+        assert b_rc.declarations[0].type == b_plain.declarations[0].type
+        # Saturated expr 0 is marked shared; dead expr 1 was skipped;
+        # single-use expr 2 is unshared in the FlatDAG.
+        assert b_rc.dag.is_shared(0)
+        assert b_rc.exprs[1] is None
+        assert not b_rc.dag.is_shared(2)
 
 
 @pytest.mark.parametrize(
@@ -1094,9 +1099,8 @@ def test_stream_raw_buf_overflow_guard(monkeypatch):
     long_no_nl = "x" * 100
     with pytest.raises(MalformedLine):
         _stream._consume_stream(_TinyChunkStream(long_no_nl, 32), EnvironmentBuilder())
-    with parser.RefCountTable(16) as rc:
-        with pytest.raises(MalformedLine):
-            _stream._prescan_stream(_TinyChunkStream(long_no_nl, 32), rc)
+    with parser.RefCountTable(16) as rc, pytest.raises(MalformedLine):
+        _stream._prescan_stream(_TinyChunkStream(long_no_nl, 32), rc)
 
 
 def test_deep_json_nesting_and_metadata_edge_cases():
@@ -1122,9 +1126,9 @@ def test_deep_json_nesting_and_metadata_edge_cases():
         '{"\\u0069e":0,"sort":0}\n'
         '{"ie":1,"app":{"\\u0066n":0,"arg":0}}\n'
     )
-    with _reference_prescan(escaped) as exp_rc:
-        with parser.prescan_refcounts(StringIO(escaped)) as got_rc:
-            assert got_rc == exp_rc
+    with _reference_prescan(escaped) as exp_rc, \
+            parser.prescan_refcounts(StringIO(escaped)) as got_rc:
+        assert got_rc == exp_rc
     b = parse(escaped)
     assert len(b.exprs) == 2
 
@@ -1145,11 +1149,11 @@ def test_prescan_inductive_stream_parity_and_edge_cases():
         '"\\u0072ules":[{"\\u0072hs":1,"nfields":0},{"nfields":1}]}],"ignored":{"k":1}}}\n'
     )
     body_dom = body_stream.replace('{"inductive":', ' {"inductive":')
-    with parser.prescan_refcounts(StringIO(body_stream)) as rc_stream:
-        with parser.prescan_refcounts(StringIO(body_dom)) as rc_dom:
-            assert rc_stream == rc_dom
-            # eidx 0 bumped twice (missing type + missing rhs), 1 twice, 2 once, 3 once.
-            assert [rc_stream.get(i) for i in range(4)] == [2, 2, 1, 1]
+    with parser.prescan_refcounts(StringIO(body_stream)) as rc_stream, \
+            parser.prescan_refcounts(StringIO(body_dom)) as rc_dom:
+        assert rc_stream == rc_dom
+        # eidx 0 bumped twice (missing type + missing rhs), 1 twice, 2 once, 3 once.
+        assert [rc_stream.get(i) for i in range(4)] == [2, 2, 1, 1]
 
     deep = "[" * 130 + "]" * 130
     for bad in (

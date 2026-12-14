@@ -8,7 +8,6 @@ from rpython.rlib.objectmodel import dont_inline
 
 from rpylean._env._lookup import find_decl
 from rpylean._env._proj_rule import simple_proj
-from rpylean._rlib.rraw import s32 as _s32
 from rpylean._objects._dag import (
     DAG_APP,
     DAG_BVAR,
@@ -18,13 +17,13 @@ from rpylean._objects._dag import (
     DAG_SORT,
     DAG_TAG_MASK,
 )
+from rpylean._rlib.rraw import s32 as _s32
 from rpylean.objects import (
-    Definition,
     LEVEL_ZERO,
+    Definition,
     LevelParam,
     LevelZero,
 )
-
 
 # ---- Static prop-argument bitmask analysis ---------------------------------
 

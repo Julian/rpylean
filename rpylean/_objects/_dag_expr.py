@@ -26,12 +26,12 @@ from rpylean._objects._dag_tags import (
 )
 from rpylean._objects._exprs import (
     App,
-    BVar,
     Binder,
+    BVar,
     Const,
-    FVar,
     ForAll,
     FunBase,
+    FVar,
     Lambda,
     Let,
     LitNat,
@@ -141,10 +141,9 @@ class _FlatDAGExprMixin(object):
                 if (ahdr & DAG_TAG_MASK) == DAG_BVAR:
                     bid = _s32(nodes[arg * 3 + 1])
                     return depth <= bid < depth + limit
-            elif (ahdr >> DAG_LBR_SHIFT) <= depth:
-                if (fhdr & DAG_TAG_MASK) == DAG_BVAR:
-                    bid = _s32(nodes[fn * 3 + 1])
-                    return depth <= bid < depth + limit
+            elif (ahdr >> DAG_LBR_SHIFT) <= depth and (fhdr & DAG_TAG_MASK) == DAG_BVAR:
+                bid = _s32(nodes[fn * 3 + 1])
+                return depth <= bid < depth + limit
         return self._has_bvar_lt_iter(nid, limit, depth)
 
     def lookup_interned_expr(self, expr):

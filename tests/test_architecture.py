@@ -8,7 +8,6 @@ Architectural invariants for `rpylean`'s package hierarchy:
 import ast
 import os
 
-
 _RPYLEAN_ROOT = os.path.join(os.path.dirname(os.path.dirname(__file__)), "rpylean")
 
 _PRIVATE_PACKAGES = (
@@ -105,7 +104,7 @@ def test_no_circular_module_imports():
 
     # Standard 3-color DFS cycle check.
     WHITE, GRAY, BLACK = 0, 1, 2
-    color = dict((m, WHITE) for m in graph)
+    color = {m: WHITE for m in graph}
     stack = []
 
     def dfs(u):
@@ -139,7 +138,7 @@ def test_no_circular_layer_imports():
                 deps.add(imp_layer)
 
     WHITE, GRAY, BLACK = 0, 1, 2
-    color = dict((k, WHITE) for k in graph)
+    color = {k: WHITE for k in graph}
     stack = []
 
     def dfs(u):
@@ -161,41 +160,41 @@ def test_no_circular_layer_imports():
 
 def test_layer_boundaries():
     allowed_deps = {
-        "_rlib": set(["_rlib"]),
-        "_objects": set(["_rlib", "_objects"]),
-        "objects": set(["_objects"]),
-        "_display": set(["_rlib", "_display", "objects"]),
-        "display": set(["_display"]),
-        "exceptions": set(["display", "objects"]),
-        "_env": set(["_rlib", "_env", "_objects", "objects", "exceptions"]),
-        "_scalar": set(["_rlib", "_scalar", "_env", "_objects", "objects"]),
-        "_kernel": set(["_rlib", "_kernel", "_env", "_scalar", "_objects", "objects", "exceptions"]),
-        "kernel": set(["_kernel"]),
-        "_parser": set(["_rlib", "_parser", "_objects", "objects", "exceptions"]),
-        "ffi": set(["_rlib", "ffi", "_objects", "objects"]),
-        "exporter": set(["_rlib", "_objects", "objects", "__version__"]),
-        "environment": set([
+        "_rlib": {"_rlib"},
+        "_objects": {"_rlib", "_objects"},
+        "objects": {"_objects"},
+        "_display": {"_rlib", "_display", "objects"},
+        "display": {"_display"},
+        "exceptions": {"display", "objects"},
+        "_env": {"_rlib", "_env", "_objects", "objects", "exceptions"},
+        "_scalar": {"_rlib", "_scalar", "_env", "_objects", "objects"},
+        "_kernel": {"_rlib", "_kernel", "_env", "_scalar", "_objects", "objects", "exceptions"},
+        "kernel": {"_kernel"},
+        "_parser": {"_rlib", "_parser", "_objects", "objects", "exceptions"},
+        "ffi": {"_rlib", "ffi", "_objects", "objects"},
+        "exporter": {"_rlib", "_objects", "objects", "__version__"},
+        "environment": {
             "_rlib", "display", "_env", "_scalar", "_objects", "objects",
             "exceptions", "exporter", "kernel",
-        ]),
-        "parser": set(["_rlib", "_parser", "_objects", "objects", "exceptions", "environment"]),
-        "repl": set(["_rlib", "display", "objects", "exceptions", "environment"]),
-        "_runner": set([
+        },
+        "parser": {"_rlib", "_parser", "_objects", "objects", "exceptions", "environment"},
+        "repl": {"_rlib", "display", "objects", "exceptions", "environment"},
+        "_runner": {
             "_rlib", "display", "_runner", "objects", "exceptions",
             "environment", "exporter", "ffi", "kernel",
-        ]),
-        "_cli_ffi": set([
+        },
+        "_cli_ffi": {
             "_runner", "objects", "exporter", "ffi",
-        ]),
-        "cli": set([
+        },
+        "cli": {
             "_rlib", "display", "_runner", "objects", "exceptions",
             "parser", "repl", "_cli_ffi", "__version__",
-        ]),
+        },
     }
 
     for mod, path in _iter_modules():
         layer = _layer_of(mod)
-        deps = set(_layer_of(imp) for imp in _rpylean_imports(path))
+        deps = {_layer_of(imp) for imp in _rpylean_imports(path)}
         deps.discard("")
         if layer in allowed_deps:
             bad = deps - allowed_deps[layer]
@@ -207,7 +206,8 @@ def test_objects_public_surface():
     import rpylean.objects as objects_mod
 
     all_set = set(objects_mod.__all__)
-    tree = ast.parse(open(os.path.join(_RPYLEAN_ROOT, "objects.py")).read())
+    with open(os.path.join(_RPYLEAN_ROOT, "objects.py")) as fp:
+        tree = ast.parse(fp.read())
     imported = set()
     for node in tree.body:
         if isinstance(node, ast.ImportFrom):

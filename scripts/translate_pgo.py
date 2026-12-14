@@ -19,7 +19,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from _common import find_tests_dir, repo_root  # noqa: E402
+from _common import find_tests_dir, repo_root
 
 
 def default_training_corpora() -> list[Path]:

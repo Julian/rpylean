@@ -14,26 +14,7 @@ from rpython.rlib.objectmodel import (
 )
 from rpython.rtyper.lltypesystem import lltype
 
-from rpylean._objects._exprs import (
-    _mk_const1,
-    _mk_const2,
-)
-from rpylean.objects import (
-    PROP,
-    BVar,
-    Const,
-    FVar,
-    LitNat,
-    LitStr,
-    Sort,
-)
-
 from rpylean._kernel._ll import (
-    F_A,
-    F_B,
-    F_INFO,
-    KIND_APP,
-    KIND_APPS,
     _ANON_FVAR,
     _BVAR_ARR_LEN,
     _I32_ARRAY,
@@ -44,6 +25,11 @@ from rpylean._kernel._ll import (
     _TABLE_SLOT_MASK,
     _U32_ARRAY,
     _WARM_MAX_LEAVES,
+    F_A,
+    F_B,
+    F_INFO,
+    KIND_APP,
+    KIND_APPS,
     _alloc_i32,
     _alloc_u32,
     _alloc_u32_uninit,
@@ -64,6 +50,19 @@ from rpylean._kernel._ll import (
     leaf_id,
     leaf_index,
     rec_index,
+)
+from rpylean._objects._exprs import (
+    _mk_const1,
+    _mk_const2,
+)
+from rpylean.objects import (
+    PROP,
+    BVar,
+    Const,
+    FVar,
+    LitNat,
+    LitStr,
+    Sort,
 )
 
 _SORT_CACHE_SIZE = 128
@@ -570,12 +569,11 @@ def _install_const_leaf_probes(arena_cls):
             while cur != 0:
                 j = leaf_index(cur)
                 le = self.leaves[j]
-                if isinstance(le, Const):
-                    if le.name is name:
-                        el = le.levels
-                        if (len(el) == k and el[0] is nl0
-                                and (k < 2 or el[1] is nl1)):
-                            return cur
+                if isinstance(le, Const) and le.name is name:
+                    el = le.levels
+                    if (len(el) == k and el[0] is nl0
+                            and (k < 2 or el[1] is nl1)):
+                        return cur
                 cur = _s32(self.leaf_next[j])
             return 0
         return _probe

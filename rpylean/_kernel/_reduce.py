@@ -11,8 +11,22 @@ from rpylean._env._analyses import (
     simple_minor,
 )
 from rpylean._env._lookup import constructor_decls, find_decl, get_decl
-from rpylean._rlib.rutf8 import decode_codepoints
-from rpylean._scalar._vm import eval_closed_scalar
+from rpylean._kernel._ll import (
+    _LF_CTOR,
+    _LF_DELTA,
+    _LF_NAT_BINOP,
+    _LF_NAT_SUCC,
+    _LF_NAT_ZERO,
+    _LF_QUOT_MK,
+    KIND_APP,
+    KIND_APPS,
+    KIND_LAMBDA,
+    M_WHNF,
+    _s32,
+    _u32,
+    is_leaf,
+    leaf_index,
+)
 from rpylean._objects._dag import (
     DAG_LAM,
     DAG_TAG_MASK,
@@ -24,6 +38,8 @@ from rpylean._objects._exprs import (
     _NAT_SUCC_NAME,
     _mk_litnat,
 )
+from rpylean._rlib.rutf8 import decode_codepoints
+from rpylean._scalar._vm import eval_closed_scalar
 from rpylean.objects import (
     LEVEL_ZERO,
     NAT_ZERO,
@@ -35,24 +51,6 @@ from rpylean.objects import (
     Recursor,
     nat_binop_value,
 )
-
-from rpylean._kernel._ll import (
-    KIND_APP,
-    KIND_APPS,
-    KIND_LAMBDA,
-    M_WHNF,
-    _LF_CTOR,
-    _LF_DELTA,
-    _LF_NAT_BINOP,
-    _LF_NAT_SUCC,
-    _LF_NAT_ZERO,
-    _LF_QUOT_MK,
-    _s32,
-    _u32,
-    is_leaf,
-    leaf_index,
-)
-
 
 _CHAR_NAME = Name.simple("Char")
 _LIST_CONS_NAME = Name.from_str("List.cons")
@@ -320,9 +318,9 @@ class _ReduceMixin(object):
                     return 0
                 return arena.leaf_for(_mk_litnat(lit.val.sub(_BIG_ONE)))
             return 0
-        if arena.kind(h) == KIND_APP:
-            if (self._leaf_flags(arena.field_a(h)) & _LF_NAT_SUCC) != 0:
-                return arena.field_b(h)
+        if (arena.kind(h) == KIND_APP
+                and (self._leaf_flags(arena.field_a(h)) & _LF_NAT_SUCC) != 0):
+            return arena.field_b(h)
         return 0
 
     def _try_quot_lift_spine(self, mark, n):
@@ -702,13 +700,13 @@ def _install_nat_reducers(checker_cls):
                     if lit is not None:
                         return lit.val if succs == 0 else lit.val.add(rbigint.fromint(succs))
                     return None
-                if arena.kind(h) == KIND_APP:
-                    if (self._leaf_flags(arena.field_a(h)) & _LF_NAT_SUCC) != 0:
-                        succs += 1
-                        h = arena.field_b(h)
-                        if eval_succ:
-                            h = self.whnf(h)
-                        continue
+                if (arena.kind(h) == KIND_APP
+                        and (self._leaf_flags(arena.field_a(h)) & _LF_NAT_SUCC) != 0):
+                    succs += 1
+                    h = arena.field_b(h)
+                    if eval_succ:
+                        h = self.whnf(h)
+                    continue
                 return None
         _fn.__name__ = "_nat_value" if eval_succ else "_nat_value_cheap"
         return _fn

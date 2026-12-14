@@ -8,6 +8,9 @@ from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import rffi
 
 from rpylean._kernel._ll import (
+    _INFO_MASK,
+    _KIND_MASK,
+    _TABLE_SLOT_MASK,
     F_A,
     F_B,
     F_INFO,
@@ -18,9 +21,6 @@ from rpylean._kernel._ll import (
     KIND_LET,
     KIND_PAIR,
     KIND_PROJ,
-    _INFO_MASK,
-    _KIND_MASK,
-    _TABLE_SLOT_MASK,
     _grow_u32_uninit,
     _pack_key,
     _s32,

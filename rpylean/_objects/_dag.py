@@ -48,12 +48,12 @@ from rpython.rtyper.lltypesystem import lltype, rffi
 from rpylean._objects._dag_expr import _FlatDAGExprMixin
 from rpylean._objects._dag_prop import _FlatDAGPropMixin
 from rpylean._objects._dag_scratch import (  # noqa: F401
+    _DAG_PAGE_ALIGN_NODES,
     DAG_COMPACT_MIN_NODES,
     DAG_PARALLEL_SCRATCH_RESET_THRESHOLD,
     DAG_SCRATCH_RESET_THRESHOLD,
-    _DAG_PAGE_ALIGN_NODES,
-    _FlatDAGScratchMixin,
     _alloc_compacting_buffers,
+    _FlatDAGScratchMixin,
 )
 from rpylean._objects._dag_tags import (
     DAG_APP,
@@ -76,17 +76,17 @@ from rpylean._objects._dag_tags import (
     DAG_TAG_MASK,
 )
 from rpylean._objects._flat_names import (  # noqa: F401
+    _MMAP_MIN_BYTES,
     FlatNames,
     OutOfOrderDAG,
-    _MMAP_MIN_BYTES,
 )
 from rpylean._objects._levels import LEVEL_ZERO
 from rpylean._objects._names import Name
 from rpylean._rlib import rposix
 from rpylean._rlib.rraw import (
     SIGNED_ARRAY as _SIGNED_ARRAY,
-    U32_ARRAY as _U32_ARRAY,
     U8_ARRAY as _U8_ARRAY,
+    U32_ARRAY as _U32_ARRAY,
     alloc_u32 as _alloc_u32,
     alloc_u32_mmap as _alloc_u32_mmap,
     alloc_u32_uninit as _alloc_u32_uninit,
@@ -245,7 +245,7 @@ class FlatDAG(object):
     @always_inline
     def has_binder_names(self):
         """Whether the opt-in binder-name side table is allocated."""
-        return True if self.binder_names else False
+        return bool(self.binder_names)
 
     def binder_name(self, nid):
         """Return the preserved binder `Name` for `nid`, or `Name.ANONYMOUS`."""

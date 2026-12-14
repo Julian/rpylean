@@ -1,15 +1,14 @@
 from __future__ import print_function
 
-import os
 from sys import stderr
 from time import clock
 from traceback import print_exc
+import os
 
 from rpython.rlib import rgc
 from rpython.rlib.listsort import make_timsort_class
 from rpython.rlib.objectmodel import always_inline, not_rpython, we_are_translated
 
-from rpylean.display import StreamTracer, Tracer  # noqa: F401 (re-exported)
 from rpylean._env._analyses import PropMaskStore, prewarm_decl_batch
 from rpylean._env._lookup import (  # noqa: F401 (Resolver/using_resolver re-exported)
     DeclStore,
@@ -18,8 +17,11 @@ from rpylean._env._lookup import (  # noqa: F401 (Resolver/using_resolver re-exp
     get_decl,
     using_resolver,
 )
+from rpylean._objects._dag import FlatDAG
+from rpylean._objects._decls import NO_GROUP
 from rpylean._rlib import r_dict_eq, rgcstats
 from rpylean._scalar._vm import ScalarVM
+from rpylean.display import StreamTracer, Tracer  # noqa: F401 (re-exported)
 from rpylean.exceptions import (
     AlreadyDeclared,
     CheckError,
@@ -30,8 +32,6 @@ from rpylean.exceptions import (
 )
 from rpylean.exporter import Exporter
 from rpylean.kernel import acquire, recursors_of
-from rpylean._objects._dag import FlatDAG
-from rpylean._objects._decls import NO_GROUP
 from rpylean.objects import (
     Constructor,
     Inductive,
@@ -278,9 +278,9 @@ class Environment(object):
         env_decls = self.declarations
         if isinstance(name, StrName):
             cached_dict = name._decl_dict
-            if cached_dict is not None:
-                if cached_dict is env_decls or name in env_decls:
-                    self._raise_already_declared(name)
+            if (cached_dict is not None
+                    and (cached_dict is env_decls or name in env_decls)):
+                self._raise_already_declared(name)
         elif name in env_decls:
             self._raise_already_declared(name)
 
@@ -555,7 +555,7 @@ class Environment(object):
                 stderr.write(decl.name.str())
                 stderr.write("\n\n")
                 if os.environ.get("RPYLEAN_PDB"):
-                    import pdb
+                    import pdb  # noqa: T100
                     pdb.post_mortem()
             raise
         finally:

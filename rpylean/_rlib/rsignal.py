@@ -13,7 +13,6 @@ from __future__ import absolute_import
 
 from rpython.rlib import rsignal as _rsignal
 
-
 # Both names are auto-imported from the host `signal` module by
 # `rsignal.setup()`, so this resolves to a constant at translation time.
 if hasattr(_rsignal, "SIGINFO"):

@@ -3,6 +3,8 @@ Kernel-native binary `Nat` arithmetic op dispatch and `rbigint` evaluation.
 """
 
 from rpylean._objects._exprs import (
+    _BIG_ZERO,
+    _REDUCE_POW_MAX_EXP,
     BOOL_FALSE,
     BOOL_TRUE,
     NAT_ADD,
@@ -19,12 +21,9 @@ from rpylean._objects._exprs import (
     NAT_SHIFT_RIGHT,
     NAT_SUB,
     NAT_XOR,
-    _BIG_ZERO,
-    _REDUCE_POW_MAX_EXP,
     _mk_litnat,
 )
 from rpylean._objects._names import name_eq
-
 
 NAT_OP_NONE = 0
 NAT_OP_ADD = 1

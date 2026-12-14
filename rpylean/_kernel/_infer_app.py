@@ -5,29 +5,28 @@ Application type inference and checking mixin for `KernelChecker`.
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
 from rpylean._env._lookup import get_decl
-from rpylean.exceptions import NotAFunction
-from rpylean._objects._dag import (
-    DAG_BVAR,
-    DAG_FORALL,
-    DAG_LBR_SHIFT,
-    DAG_TAG_MASK,
-)
-from rpylean.objects import Const
-
 from rpylean._kernel._ll import (
-    KIND_APP,
-    KIND_FORALL,
-    KIND_LAMBDA,
     _CHECKED_PERM,
     _KIND_MASK,
     _LEAF_INFER_PROMOTE,
     _LEAF_INFER_SEEN,
+    KIND_APP,
+    KIND_FORALL,
+    KIND_LAMBDA,
     _s32,
     _u32,
     is_leaf,
     leaf_index,
     rec_index,
 )
+from rpylean._objects._dag import (
+    DAG_BVAR,
+    DAG_FORALL,
+    DAG_LBR_SHIFT,
+    DAG_TAG_MASK,
+)
+from rpylean.exceptions import NotAFunction
+from rpylean.objects import Const
 
 
 class _InferAppMixin(object):
@@ -106,14 +105,15 @@ class _InferAppMixin(object):
                         return self._infer_app1_push(
                             fn, j, arg, False, 0, 0, 0,
                         )
-                    if fn_type < _LEAF_INFER_PROMOTE and not self.def_eq_hooked:
-                        if isinstance(arena.leaves[j], Const):
-                            arena.leaf_infer[j] = _u32(
-                                _LEAF_INFER_SEEN if fn_type == 0 else fn_type + 1,
-                            )
-                            return self._infer_app1_push(
-                                fn, j, arg, True, expected, exp_start, exp_n,
-                            )
+                    if (fn_type < _LEAF_INFER_PROMOTE
+                            and not self.def_eq_hooked
+                            and isinstance(arena.leaves[j], Const)):
+                        arena.leaf_infer[j] = _u32(
+                            _LEAF_INFER_SEEN if fn_type == 0 else fn_type + 1,
+                        )
+                        return self._infer_app1_push(
+                            fn, j, arg, True, expected, exp_start, exp_n,
+                        )
                     fn_type = self._infer_leaf(fn, True)
                 elif check:
                     cg = _s32(arena.leaf_checked[j])
@@ -364,9 +364,9 @@ class _InferAppMixin(object):
         if plen > 0 and (chdr & DAG_TAG_MASK) == DAG_BVAR:
             bid = _s32(nodes[cur_id * 3 + 1])
             return arena.spine_arg(mark + bid) if bid < plen else arena.bvar(bid - plen)
-        if expected != 0 and exp_n == 0:
-            if arena.dag_inst_eq_buf(dag, cur_id, params, clevels, mark, plen, expected):
-                return expected
+        if (expected != 0 and exp_n == 0
+                and arena.dag_inst_eq_buf(dag, cur_id, params, clevels, mark, plen, expected)):
+            return expected
         if plen > 0:
             return arena.import_const_dag_subst_buf(e, decl, dag, cur_id, mark, plen)
         return arena.import_const_dag(e, decl, dag, cur_id)

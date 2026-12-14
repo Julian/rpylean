@@ -7,15 +7,16 @@ from __future__ import absolute_import
 from rpython.rtyper.lltypesystem import lltype, rffi
 from rpython.translator.tool.cbuild import ExternalCompilationInfo
 
-
 _propagate_dag_eci = ExternalCompilationInfo(
     includes=["stdint.h", "stddef.h"],
     post_include_bits=[
-        "RPY_EXTERN intptr_t rpylean_propagate_dag_run("
-        "uint32_t *nodes, uint8_t *rc_data, intptr_t rc_len, "
-        "const uint8_t *level_lp, intptr_t levels_len, "
-        "const uint8_t *name_ok, intptr_t name_ok_len, "
-        "intptr_t start, intptr_t limit);",
+        (
+            "RPY_EXTERN intptr_t rpylean_propagate_dag_run("
+            "uint32_t *nodes, uint8_t *rc_data, intptr_t rc_len, "
+            "const uint8_t *level_lp, intptr_t levels_len, "
+            "const uint8_t *name_ok, intptr_t name_ok_len, "
+            "intptr_t start, intptr_t limit);"
+        ),
     ],
     separate_module_sources=["""
 #include <stdint.h>

@@ -12,8 +12,72 @@ from rpylean._env._analyses import (
     _PROP_MASK_DONE,
     init_prop_mask,
 )
-from rpylean._kernel._inductive import STAGE_IND_ONLY, STAGE_PRE_BLOCK
 from rpylean._env._lookup import find_decl
+from rpylean._kernel._arena import ExprArena
+from rpylean._kernel._decl import _DeclChecker, check_declaration
+from rpylean._kernel._defeq import _DefEqMixin, _install_def_eq_slow
+from rpylean._kernel._defeq_delta import _DefEqDeltaMixin
+from rpylean._kernel._inductive import STAGE_IND_ONLY, STAGE_PRE_BLOCK
+from rpylean._kernel._infer import _InferMixin
+from rpylean._kernel._infer_app import _InferAppMixin
+from rpylean._kernel._infer_pat import (
+    _InferPatMixin,
+    _install_infer_lambda_expected,
+)
+from rpylean._kernel._ll import (
+    _LF_CLASSIFIED,
+    _LF_CTOR,
+    _LF_DELTA,
+    _LF_HINT_OVF,
+    _LF_HINT_SHIFT,
+    _LF_NAT_BINOP,
+    _LF_NAT_SUCC,
+    _LF_NAT_ZERO,
+    _LF_QUOT_LIFT,
+    _LF_QUOT_MK,
+    _LF_RECURSOR,
+    _MEMO_LIMIT,
+    _OPEN_RECORDS,
+    _WARM_MAX_EQV,
+    _WARM_MAX_FAILED,
+    _WARM_MAX_LEAVES,
+    _WARM_MAX_NEQ,
+    _WARM_MAX_RECS,
+    KIND_FORALL,
+    IntMap,
+    IntSet,
+    PairMap,
+    _next_cache_gen,
+    _s32,
+    _u32,
+    is_leaf,
+    leaf_index,
+)
+from rpylean._kernel._pool import (
+    _SPARE,  # noqa: F401
+    _init_warm_cohort,
+    acquire as _pool_acquire,
+    release,
+    reset_spare,  # noqa: F401
+)
+from rpylean._kernel._proj import _ProjMixin
+from rpylean._kernel._reduce import _install_nat_reducers, _ReduceMixin
+from rpylean._kernel._whnf import (
+    _install_unfold_fast,
+    _WhnfMixin,
+)
+from rpylean._objects._dag import (
+    DAG_BVAR,
+    DAG_FORALL,
+    DAG_LAM,
+    DAG_LBR_SHIFT,
+    DAG_TAG_MASK,
+)
+from rpylean._objects._exprs import (
+    _NAT_SUCC_NAME,
+    _QUOT_LIFT_NAME,
+    _QUOT_MK_NAME,
+)
 from rpylean._rlib import rgcstats
 from rpylean._scalar._vm import eval_closed_scalar
 from rpylean.exceptions import (
@@ -27,18 +91,6 @@ from rpylean.exceptions import (
     UndeclaredLevelParam,
     UnsafeReference,
     WallTimeExceeded,
-)
-from rpylean._objects._dag import (
-    DAG_BVAR,
-    DAG_FORALL,
-    DAG_LAM,
-    DAG_LBR_SHIFT,
-    DAG_TAG_MASK,
-)
-from rpylean._objects._exprs import (
-    _NAT_SUCC_NAME,
-    _QUOT_LIFT_NAME,
-    _QUOT_MK_NAME,
 )
 from rpylean.objects import (
     BOOL_FALSE,
@@ -57,59 +109,6 @@ from rpylean.objects import (
     Quotient,
     Recursor,
     is_nat_binop,
-)
-
-from rpylean._kernel._ll import (
-    IntMap,
-    IntSet,
-    KIND_FORALL,
-    PairMap,
-    _LF_CLASSIFIED,
-    _LF_CTOR,
-    _LF_DELTA,
-    _LF_HINT_OVF,
-    _LF_HINT_SHIFT,
-    _LF_NAT_BINOP,
-    _LF_NAT_SUCC,
-    _LF_NAT_ZERO,
-    _LF_QUOT_LIFT,
-    _LF_QUOT_MK,
-    _LF_RECURSOR,
-    _MEMO_LIMIT,
-    _next_cache_gen,
-    _OPEN_RECORDS,
-    _WARM_MAX_EQV,
-    _WARM_MAX_FAILED,
-    _WARM_MAX_LEAVES,
-    _WARM_MAX_NEQ,
-    _WARM_MAX_RECS,
-    _s32,
-    _u32,
-    is_leaf,
-    leaf_index,
-)
-from rpylean._kernel._arena import ExprArena
-from rpylean._kernel._decl import _DeclChecker, check_declaration
-from rpylean._kernel._defeq import _DefEqMixin, _install_def_eq_slow
-from rpylean._kernel._defeq_delta import _DefEqDeltaMixin
-from rpylean._kernel._infer import _InferMixin
-from rpylean._kernel._infer_app import _InferAppMixin
-from rpylean._kernel._infer_pat import (
-    _InferPatMixin,
-    _install_infer_lambda_expected,
-)
-from rpylean._kernel._pool import (
-    _SPARE,  # noqa: F401
-    _init_warm_cohort,
-    acquire as _pool_acquire,
-    release,
-    reset_spare,  # noqa: F401
-)
-from rpylean._kernel._proj import _ProjMixin
-from rpylean._kernel._reduce import _ReduceMixin, _install_nat_reducers
-from rpylean._kernel._whnf import (
-    _WhnfMixin,
-    _install_unfold_fast,
 )
 
 
@@ -579,14 +578,14 @@ class KernelChecker(object):
                     flags |= _LF_QUOT_LIFT
                 elif dk.kind == Quotient.KIND_CTOR and name.syntactic_eq(_QUOT_MK_NAME):
                     flags |= _LF_QUOT_MK
-            elif isinstance(dk, Definition):
-                if (dk.has_delta_reduce_target()
-                        and len(const.levels) == len(decl.levels)):
-                    flags |= _LF_DELTA
-                    henc = dk.hint + 2
-                    if henc < 0 or henc >= _LF_HINT_OVF:
-                        henc = _LF_HINT_OVF
-                    flags |= (henc << _LF_HINT_SHIFT)
+            elif (isinstance(dk, Definition)
+                    and dk.has_delta_reduce_target()
+                    and len(const.levels) == len(decl.levels)):
+                flags |= _LF_DELTA
+                henc = dk.hint + 2
+                if henc < 0 or henc >= _LF_HINT_OVF:
+                    henc = _LF_HINT_OVF
+                flags |= (henc << _LF_HINT_SHIFT)
             self.arena.leaf_head_kind[j] = _u32(flags)
         return flags
 
@@ -836,9 +835,9 @@ class KernelChecker(object):
                 and dag.tag(type_id) == DAG_FORALL
                 and dag.tag(value_id) == DAG_LAM
                 and dag.loose_bvar_range(type_id) == 0
-                and arena.nrecs - self._decl_start_recs < _OPEN_RECORDS):
-            if self._check_value_joint_dag(dag, type_id, value_id, prop):
-                return None
+                and arena.nrecs - self._decl_start_recs < _OPEN_RECORDS
+                and self._check_value_joint_dag(dag, type_id, value_id, prop)):
+            return None
         ty = arena.import_dag(dag, type_id)
         val = arena.import_dag(dag, value_id)
         return self._check_value_imported(

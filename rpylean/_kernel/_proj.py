@@ -9,6 +9,25 @@ from rpylean._env._analyses import (
     init_ctor_body,
     pack_proj_chain_key,
 )
+from rpylean._kernel._ll import (
+    _DB_TAG_SHIFT,
+    _LEAF_INFER_SEEN,
+    _LF_CTOR,
+    _LF_DELTA,
+    _LF_NAT_BINOP,
+    _LF_QUOT_LIFT,
+    _LF_RECURSOR,
+    KIND_APP,
+    KIND_APPS,
+    KIND_LET,
+    KIND_PROJ,
+    M_WHNF,
+    M_WHNF_CORE,
+    _s32,
+    _u32,
+    is_leaf,
+    leaf_index,
+)
 from rpylean._objects._dag import (
     DAG_BVAR,
     DAG_TAG_MASK,
@@ -18,26 +37,6 @@ from rpylean.objects import (
     Constructor,
     Definition,
     LitStr,
-)
-
-from rpylean._kernel._ll import (
-    KIND_APP,
-    KIND_APPS,
-    KIND_LET,
-    KIND_PROJ,
-    M_WHNF,
-    M_WHNF_CORE,
-    _DB_TAG_SHIFT,
-    _LEAF_INFER_SEEN,
-    _LF_CTOR,
-    _LF_DELTA,
-    _LF_NAT_BINOP,
-    _LF_QUOT_LIFT,
-    _LF_RECURSOR,
-    _s32,
-    _u32,
-    is_leaf,
-    leaf_index,
 )
 
 
@@ -212,9 +211,8 @@ class _ProjMixin(object):
         uses = cb.uses_lets
         assert uses is not None
         need_mask = uses[raw_idx] & ((1 << nlets) - 1)
-        if need_mask != 0 and popped > 1:
-            if not dag.has_bvar_lt(raw_id, nlets):
-                need_mask = 0
+        if need_mask != 0 and popped > 1 and not dag.has_bvar_lt(raw_id, nlets):
+            need_mask = 0
         arena._spine_top = smark + total
         try:
             self._eval_cb_let_vals(
@@ -289,9 +287,8 @@ class _ProjMixin(object):
                 base = arena.spine_arg(amark + na - cm + rule.target_bvar)
                 arena.unapp_pop(amark)
             else:
-                if cm > 0:
-                    if arena.app_arity(cur) < cm:
-                        break
+                if cm > 0 and arena.app_arity(cur) < cm:
+                    break
                 base = arena.spine_arg(mark + cur_extra - 1 - rule.target_extra)
             cur_extra -= rule.tail_start
             names = rule.struct_names

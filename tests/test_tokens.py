@@ -3,9 +3,7 @@ from __future__ import print_function
 from StringIO import StringIO
 
 from rpylean._display._tokens import (
-    BufferTokenWriter,
     DEFAULT_THEME,
-    Diagnostic,
     FORMAT_COLOR,
     FORMAT_PLAIN,
     KEYWORD,
@@ -13,6 +11,8 @@ from rpylean._display._tokens import (
     NO_SPAN,
     PLAIN,
     SORT,
+    BufferTokenWriter,
+    Diagnostic,
     TokenWriter,
 )
 

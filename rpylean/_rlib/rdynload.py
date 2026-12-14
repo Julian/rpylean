@@ -6,7 +6,6 @@ from __future__ import absolute_import
 
 import sys
 
-
 if sys.platform == "win32":
     def shared_library_name(name, prefix="lib"):
         """Return the platform shared library filename for ``name``.

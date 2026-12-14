@@ -1,6 +1,7 @@
 from __future__ import print_function
 
 from functools import wraps
+
 from rpython.rlib.rstring import StringBuilder
 
 from rpylean._rlib.rcli import UsageError

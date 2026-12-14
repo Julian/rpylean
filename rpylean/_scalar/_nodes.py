@@ -29,7 +29,6 @@ from rpylean.objects import (
     nat_op_bigint,
 )
 
-
 # ---- Bail signal ---------------------------------------------------------
 
 class _EvalBail(Exception):

@@ -11,16 +11,15 @@ from rpython.rlib.objectmodel import always_inline, not_rpython
 from rpylean._objects._exprs import ForAll
 from rpylean._objects._levels import LEVEL_ZERO
 from rpylean._objects._names import (
-    Name,
     SAFETY_PARTIAL,
     SAFETY_SAFE,
     SAFETY_UNSAFE,
-    _Item,
+    Name,
     _attach_methods,
+    _Item,
     _safety_of,
     name_dict,
 )
-
 
 _EMPTY_LEVEL_NAMES = []    # shared empty list[Name] for monomorphic Declaration
 _LEVEL_NAME1_CACHE = name_dict()
@@ -323,7 +322,7 @@ class DeclarationKind(_Item):
         the given name and safety belongs to (see `Declaration.group`),
         or ``None`` when it belongs to none.
         """
-        return None
+        return
 
     # Returns the value associated with this declaration kind.
     # This is the def value for a Definition, and `None` for things like Inductive
@@ -336,7 +335,7 @@ class DeclarationKind(_Item):
     def get_value(self):
         """The value expression of this declaration kind (`Definition`,
         `Theorem`, or `Opaque`), or ``None`` if absent/dropped."""
-        return None
+        return
 
     def get_value_id(self):
         return -1
@@ -344,7 +343,7 @@ class DeclarationKind(_Item):
     def get_constructors(self):
         """The walked constructor `Declaration`s if this is an `Inductive`,
         or ``None`` otherwise."""
-        return None
+        return
 
     def is_opaque_type_head(self):
         """Whether a constant of this kind can never WHNF-unfold into a `ForAll`."""

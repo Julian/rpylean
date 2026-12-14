@@ -6,8 +6,14 @@ AST sharing/caching helpers.
 from rpython.rlib.debug import make_sure_not_resized
 from rpython.rlib.jit import unroll_safe
 from rpython.rlib.objectmodel import (
-    always_inline, compute_hash, instantiate, newlist_hint,
-    not_rpython, r_dict, specialize, we_are_translated,
+    always_inline,
+    compute_hash,
+    instantiate,
+    newlist_hint,
+    not_rpython,
+    r_dict,
+    specialize,
+    we_are_translated,
 )
 from rpython.rlib.rbigint import rbigint
 
@@ -19,8 +25,8 @@ from rpylean._objects._levels import (
 from rpylean._objects._names import (
     Name,
     StrName,
-    _Item,
     _attach_methods,
+    _Item,
     _mix1,
     _next_uid,
     name_dict,
@@ -28,7 +34,6 @@ from rpylean._objects._names import (
 )
 from rpylean._rlib import count
 from rpylean._rlib.rutf8 import decode_codepoints
-
 
 _EMPTY_LEVELS = []         # shared empty list[Level] for monomorphic Const
 _LEVEL_PAIR_SIZE = 1 << 12

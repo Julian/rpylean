@@ -12,16 +12,6 @@ from rpython.rlib.rarithmetic import intmask, r_uint
 from rpython.rtyper.lltypesystem import lltype
 
 from rpylean._kernel._ll import (
-    F_A,
-    F_B,
-    F_INFO,
-    KIND_APP,
-    KIND_APPS,
-    KIND_FORALL,
-    KIND_LAMBDA,
-    KIND_LET,
-    KIND_PAIR,
-    KIND_PROJ,
     _APP_PACK_LIMIT,
     _APP_SLOT_MASK,
     _HEAVY_ENC,
@@ -38,6 +28,16 @@ from rpylean._kernel._ll import (
     _SIZE_SHIFT,
     _TABLE_SLOT_MASK,
     _TABLE_TAG_MASK,
+    F_A,
+    F_B,
+    F_INFO,
+    KIND_APP,
+    KIND_APPS,
+    KIND_FORALL,
+    KIND_LAMBDA,
+    KIND_LET,
+    KIND_PAIR,
+    KIND_PROJ,
     _alloc_words,
     _free_words,
     _grow_u32_uninit,
@@ -200,9 +200,9 @@ class _ConsMixin(object):
 
     @always_inline
     def _cons_app_impl(self, fn, arg):
-        if not is_leaf(fn):
-            if (_s32(self.recs[rec_index(fn) << 2]) & _KIND_MASK) <= KIND_APPS:
-                return self._cons_app_extend(fn, arg)
+        if (not is_leaf(fn)
+                and (_s32(self.recs[rec_index(fn) << 2]) & _KIND_MASK) <= KIND_APPS):
+            return self._cons_app_extend(fn, arg)
         if (fn | arg) >= self._app_limit:
             return self._cons_general_wide(KIND_APP, fn, arg, 0)
         pair = (fn << 21) | arg

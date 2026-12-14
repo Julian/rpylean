@@ -308,9 +308,9 @@ def _match_binfo_at(line, p, end):
     elif w == _W8_BINFO_INST0:
         if p + 13 <= end and _load_u64(line, p + 5) == _W8_BINFO_INST1:
             return _exprs._BINDER_INSTANCE, p + 13
-    elif w == _W8_BINFO_STR0:
-        if p + 15 <= end and _load_u64(line, p + 7) == _W8_BINFO_INST1:
-            return _exprs._BINDER_STRICT_IMPLICIT, p + 15
+    elif (w == _W8_BINFO_STR0 and p + 15 <= end
+            and _load_u64(line, p + 7) == _W8_BINFO_INST1):
+        return _exprs._BINDER_STRICT_IMPLICIT, p + 15
     return -1, p
 
 

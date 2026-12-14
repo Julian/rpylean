@@ -46,18 +46,17 @@ from rpylean._parser._lgz_wire import (
     _OP_SCALAR_ZERO,
     _OP_SHARE,
     _SPECULATIVE_FALLBACK_MAX,
+    _append_idx,
     _BackrefTable,
     _LgzCVal,
     _LgzObj,
     _NamePool,
-    _append_idx,
     _sc_byte,
     _unpack_u32_le_uint,
     read_lgz_header,  # noqa: F401
 )
 from rpylean._rlib import rposix
 from rpylean.exceptions import LtarError
-
 
 # ---- Streaming LGZ bytecode decoder ---------------------------------------
 

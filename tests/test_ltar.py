@@ -23,7 +23,6 @@ from rpylean.objects import (
     level_max,
 )
 
-
 # ---- Minimal LGZ + LTAR binary encoder for deterministic unit tests -------
 
 class _LgzWriter(object):
@@ -447,7 +446,7 @@ class TestLtarDecoder(object):
         res = _ltar.load_ltar_path(p, keep_binder_names=True)
         try:
             assert len(res.declarations) == 8
-            by_name = dict((d.name.str(), d.materialize(res.dag)) for d in res.declarations)
+            by_name = {d.name.str(): d.materialize(res.dag) for d in res.declarations}
 
             # Axiom P
             d_p = by_name["P"]
@@ -861,7 +860,7 @@ class TestLtarDecoder(object):
                 # Shared names and levels must be strictly deduplicated across entries.
                 dag_name_strs = [nm.str() for nm in res.dag.names]
                 assert len(dag_name_strs) == len(set(dag_name_strs))
-                assert len(res.dag.levels) == len(set(id(lv) for lv in res.dag.levels))
+                assert len(res.dag.levels) == len({id(lv) for lv in res.dag.levels})
                 # Exactly 5 distinct levels across all 8 modules:
                 # 0, succ 0, param u, succ (param u), max (param u) (succ 0).
                 assert len(res.dag.levels) == 5
@@ -889,6 +888,7 @@ class TestLtarDecoder(object):
 
     def test_lean_abi_limbs_to_bigint_and_tables(self):
         from rpython.rlib.rarithmetic import r_ulonglong
+
         from rpylean._objects import _lean_abi
         from rpylean.objects import SAFETY_PARTIAL
 
@@ -928,6 +928,7 @@ class TestLtarDecoder(object):
         """`_NamePool` interns each Name chain component exactly once and
         caches `to_dag[tid]` for both FlatNames entries and `big_names`."""
         from rpython.rlib.rbigint import rbigint
+
         from rpylean._parser._lgz_wire import _NamePool
 
         dag = FlatDAG.new_interning(64)
@@ -1063,9 +1064,10 @@ class TestTopoOrder(object):
     def test_shuffled_inductive_and_litnat_and_quotient(self):
         # Build Eq, Nat, Quot, Quot.mk, plus defs using LitNat(7).
         # Give them in completely scrambled reverse order and verify full kernel check!
-        from rpylean.objects import BVar, ForAll, Lambda, Sort
-        from rpylean._objects._exprs import _mk_litnat
         from rpython.rlib.rbigint import rbigint
+
+        from rpylean._objects._exprs import _mk_litnat
+        from rpylean.objects import BVar, ForAll, Lambda, Sort
 
         u = Name.simple("u")
         lu = u.as_level_param()
@@ -1200,7 +1202,7 @@ class TestTopoOrder(object):
                 _topo.order_declarations(decls, dag, n)
             cycle_names = [nm.str() for nm in exc.value.cycle]
             assert cycle_names[0] == cycle_names[-1]
-            assert set(cycle_names) == set(["A", "B"])
+            assert set(cycle_names) == {"A", "B"}
         finally:
             dag.free()
 
@@ -1333,6 +1335,7 @@ def _build_valid_ltar_bytes(reverse_order=True):
 
 def _run_cli(argv, expected_exit=0):
     from io import BytesIO
+
     from rpylean.cli import cli as rpylean_cli
 
     stdin = BytesIO()

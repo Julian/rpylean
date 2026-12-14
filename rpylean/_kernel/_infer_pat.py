@@ -5,6 +5,25 @@ for `KernelChecker`.
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
+from rpylean._kernel._ll import (
+    _CHECKED_PERM,
+    _KIND_MASK,
+    _LEAF_INFER_SEEN,
+    _OPEN_RECORDS,
+    KIND_APPS,
+    KIND_FORALL,
+    KIND_LAMBDA,
+    KIND_LET,
+    M_CHECKED_GEN,
+    M_INFER,
+    MEMO_SLOTS,
+    _inst_fvars_rev,
+    _s32,
+    _u32,
+    is_leaf,
+    leaf_index,
+    rec_index,
+)
 from rpylean._objects._dag import (
     DAG_BVAR,
     DAG_FORALL,
@@ -12,26 +31,6 @@ from rpylean._objects._dag import (
     DAG_LP_BIT,
     DAG_SHARED_BIT,
     DAG_TAG_MASK,
-)
-
-from rpylean._kernel._ll import (
-    KIND_APPS,
-    KIND_FORALL,
-    KIND_LAMBDA,
-    KIND_LET,
-    MEMO_SLOTS,
-    M_CHECKED_GEN,
-    M_INFER,
-    _CHECKED_PERM,
-    _KIND_MASK,
-    _LEAF_INFER_SEEN,
-    _OPEN_RECORDS,
-    _inst_fvars_rev,
-    _s32,
-    _u32,
-    is_leaf,
-    leaf_index,
-    rec_index,
 )
 
 
@@ -98,13 +97,12 @@ class _InferPatMixin(object):
                 if not (arena.nrecs - self._decl_start_recs >= _OPEN_RECORDS
                         and arena.is_heavy(h)):
                     return self._infer_let_miss_expected(h, ri, mbase, expected)
-            elif hk == KIND_LAMBDA:
-                if (arena.kind(expected) == KIND_FORALL
-                        and arena.field_a(h) == arena.field_a(expected)
-                        and arena.loose_bvar_range(expected) == 0
-                        and not (arena.nrecs - self._decl_start_recs >= _OPEN_RECORDS
-                                 and arena.is_heavy(h))):
-                    return self._infer_lambda_miss_expected(h, ri, mbase, expected)
+            elif hk == KIND_LAMBDA and (arena.kind(expected) == KIND_FORALL
+                    and arena.field_a(h) == arena.field_a(expected)
+                    and arena.loose_bvar_range(expected) == 0
+                    and not (arena.nrecs - self._decl_start_recs >= _OPEN_RECORDS
+                             and arena.is_heavy(h))):
+                return self._infer_lambda_miss_expected(h, ri, mbase, expected)
         return self._infer_miss(h, ri, mbase, True)
 
     @always_inline

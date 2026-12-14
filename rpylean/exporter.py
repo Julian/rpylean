@@ -31,10 +31,7 @@ env and produces the same diagnostics as `rpylean ffi check Init`.
 
 from rpython.rlib.objectmodel import not_rpython, r_dict, specialize
 
-from rpylean._rlib.rjson import (
-    encode_bool as _json_bool,
-    encode_str as json_string,
-)
+from rpylean import __version__ as _RPYLEAN_VERSION
 from rpylean._objects._dag import (
     DAG_APP,
     DAG_BVAR,
@@ -49,6 +46,10 @@ from rpylean._objects._dag import (
     FlatDAG,
 )
 from rpylean._objects._exprs import _BINDER_INFO_NAMES
+from rpylean._rlib.rjson import (
+    encode_bool as _json_bool,
+    encode_str as json_string,
+)
 from rpylean._rlib.rraw import s32 as _s32
 from rpylean.objects import (
     HINT_ABBREV,
@@ -56,9 +57,6 @@ from rpylean.objects import (
     SAFETY_PARTIAL,
     SAFETY_SAFE,
     SAFETY_UNSAFE,
-    Name,
-    NumName,
-    StrName,
     Constructor,
     DeclKindVisitor,
     Definition,
@@ -70,12 +68,13 @@ from rpylean.objects import (
     LevelZero,
     LitNat,
     LitStr,
+    Name,
+    NumName,
     Recursor,
+    StrName,
     name_dict,
     syntactic_eq,
 )
-from rpylean import __version__ as _RPYLEAN_VERSION
-
 
 EXPORT_VERSION = "3.1.0"
 
@@ -310,9 +309,8 @@ class Exporter(object):
 
     def _resolve(self, nid, expr):
         dag = self.dag
-        if dag is not None and nid >= 0:
-            if expr is None or dag.has_binder_names():
-                return dag, nid
+        if dag is not None and nid >= 0 and (expr is None or dag.has_binder_names()):
+            return dag, nid
         assert expr is not None
         ast_dag = self._ensure_ast_dag()
         resolved = ast_dag.intern_expr(expr)
@@ -527,7 +525,7 @@ class Exporter(object):
         elif isinstance(level, LevelParam):
             body = '"param":%d' % self.name_id(level.name)
         else:
-            raise RuntimeError("emit_level: unsupported level")
+            raise RuntimeError("emit_level: unsupported level")  # noqa: TRY004
         lid = self._next_level
         self._next_level = lid + 1
         self.stream.write('{"il":%d,%s}\n' % (lid, body))

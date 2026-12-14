@@ -32,17 +32,16 @@ from rpylean._display._tokens import (
 )
 from rpylean.objects import (
     Binder,
-    DeclKindVisitor,
     Declaration,
+    DeclKindVisitor,
     Expr,
-    FVar,
     FlatDAG,
+    FVar,
     Inductive,
     Name,
     Sort,
     name_dict,
 )
-
 
 _TAG_BVAR = FlatDAG.TAG_BVAR
 _TAG_SORT = FlatDAG.TAG_SORT

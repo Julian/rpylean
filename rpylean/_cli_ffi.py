@@ -23,7 +23,6 @@ from rpylean.ffi import (
 )
 from rpylean.objects import Name
 
-
 FFI_SHARED_FLAGS = [
     (
         "module",

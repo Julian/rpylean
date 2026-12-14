@@ -18,16 +18,15 @@ from rpylean.objects import (
     PROP,
     STRING,
     TYPE,
-    Name,
     BVar,
     LitNat,
     LitStr,
+    Name,
     arrow,
     forall,
     fun,
     names,
 )
-
 
 Empty, T, true, a, f, x = names("Empty", "T", "True", "a", "f", "x")
 EMPTY = Empty.inductive(type=TYPE)

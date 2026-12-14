@@ -16,7 +16,6 @@ from rpython.rlib.rfile import create_popen_file
 from rpylean._rlib import rposix, rraw, rzstd
 from rpylean.exceptions import LtarError
 
-
 _IS_WIN32 = sys.platform == "win32"
 _O_BINARY = getattr(os, "O_BINARY", 0)
 

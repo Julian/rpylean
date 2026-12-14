@@ -10,8 +10,8 @@ from rpython.rtyper.lltypesystem import rffi
 
 from rpylean._objects._names import (
     Name,
-    _Item,
     _attach_methods,
+    _Item,
     _mix1,
     _mix2,
     name_dict,
@@ -160,7 +160,7 @@ class Level(_Item):
 
     def check_params(self, allowed):
         """Return the first `LevelParam` name not in ``allowed``, or None."""
-        return None
+        return
 
     @elidable
     def hash(self):
@@ -301,9 +301,9 @@ class Level(_Item):
             return self
         if isinstance(other, LevelZero):
             return self
-        if isinstance(other, LevelMax):
-            if syntactic_eq(other.lhs, self) or syntactic_eq(other.rhs, self):
-                return other
+        if (isinstance(other, LevelMax)
+                and (syntactic_eq(other.lhs, self) or syntactic_eq(other.rhs, self))):
+            return other
         if other.leq(self):
             return self
         if self.leq(other):
@@ -641,9 +641,9 @@ class LevelIMax(Level):
     def leq(self, other, balance):
         # A max on the right may contain this imax outright; look
         # there before decomposing the imax, which loses information.
-        if isinstance(other, LevelMax):
-            if self.leq(other.lhs, balance) or self.leq(other.rhs, balance):
-                return True
+        if (isinstance(other, LevelMax)
+                and (self.leq(other.lhs, balance) or self.leq(other.rhs, balance))):
+            return True
         return self.rhs.imax_leq(self, other, balance)
 
     def gt(self, other, balance):

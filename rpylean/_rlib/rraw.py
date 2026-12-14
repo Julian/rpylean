@@ -24,7 +24,6 @@ from rpython.translator.tool.cbuild import ExternalCompilationInfo
 
 from rpylean._rlib import rposix
 
-
 IS_LITTLE_ENDIAN = sys.byteorder == "little"
 IS_64BIT = sys.maxint > 2147483647
 

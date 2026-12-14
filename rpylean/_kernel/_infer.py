@@ -9,45 +9,21 @@ from rpython.rlib.objectmodel import always_inline, dont_inline, import_from_mix
 
 from rpylean._env._analyses import init_proj_cache
 from rpylean._env._lookup import _decl_visible, find_decl, get_decl
-from rpylean.exceptions import (
-    InvalidProjection,
-    LooseBoundVariable,
-    NotASort,
-    TypeMismatch,
-)
-from rpylean._objects._dag import (
-    DAG_BVAR,
-    DAG_LBR_SHIFT,
-    DAG_TAG_MASK,
-)
-from rpylean.objects import (
-    SAFETY_SAFE,
-    Const,
-    FVar,
-    Inductive,
-    LEVEL_ZERO,
-    LitNat,
-    LitStr,
-    NAT,
-    STRING,
-    Sort,
-)
-
 from rpylean._kernel._infer_open import _InferOpenMixin
 from rpylean._kernel._ll import (
-    KIND_APPS,
-    KIND_FORALL,
-    KIND_LAMBDA,
-    KIND_LET,
-    KIND_PROJ,
-    MEMO_SLOTS,
-    M_CHECKED_GEN,
-    M_INFER,
     _CHECKED_PERM,
     _KIND_MASK,
     _LEAF_INFER_SEEN,
     _LF_FVAR_OPEN,
     _OPEN_RECORDS,
+    KIND_APPS,
+    KIND_FORALL,
+    KIND_LAMBDA,
+    KIND_LET,
+    KIND_PROJ,
+    M_CHECKED_GEN,
+    M_INFER,
+    MEMO_SLOTS,
     _inst_fvars_rev,
     _s32,
     _subst_level_fast,
@@ -55,6 +31,29 @@ from rpylean._kernel._ll import (
     is_leaf,
     leaf_index,
     rec_index,
+)
+from rpylean._objects._dag import (
+    DAG_BVAR,
+    DAG_LBR_SHIFT,
+    DAG_TAG_MASK,
+)
+from rpylean.exceptions import (
+    InvalidProjection,
+    LooseBoundVariable,
+    NotASort,
+    TypeMismatch,
+)
+from rpylean.objects import (
+    LEVEL_ZERO,
+    NAT,
+    SAFETY_SAFE,
+    STRING,
+    Const,
+    FVar,
+    Inductive,
+    LitNat,
+    LitStr,
+    Sort,
 )
 
 

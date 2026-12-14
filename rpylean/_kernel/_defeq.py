@@ -6,6 +6,19 @@ factory for `KernelChecker`.
 from rpython.rlib.objectmodel import always_inline, dont_inline, try_inline
 
 from rpylean._env._lookup import constructor_decls
+from rpylean._kernel._defeq_delta import _LD_TRUE
+from rpylean._kernel._ll import (
+    _LF_CTOR,
+    KIND_APP,
+    KIND_APPS,
+    KIND_FORALL,
+    KIND_LAMBDA,
+    KIND_PROJ,
+    _inst_fvars_rev,
+    _s32,
+    is_leaf,
+    leaf_index,
+)
 from rpylean.objects import (
     Const,
     Constructor,
@@ -13,20 +26,6 @@ from rpylean.objects import (
     LitNat,
     LitStr,
     Sort,
-)
-
-from rpylean._kernel._defeq_delta import _LD_TRUE
-from rpylean._kernel._ll import (
-    KIND_APP,
-    KIND_APPS,
-    KIND_FORALL,
-    KIND_LAMBDA,
-    KIND_PROJ,
-    _LF_CTOR,
-    _inst_fvars_rev,
-    _s32,
-    is_leaf,
-    leaf_index,
 )
 
 
@@ -154,11 +153,10 @@ class _DefEqMixin(object):
             s2 = self.infer(t2, False)
             if s2 != self.h_prop:
                 s2 = self.whnf(s2)
-            if s2 == self.h_prop:
-                if self.def_eq(t1, t2):
-                    if tracer.recording:
-                        tracer.pi_hit()
-                    return True
+            if s2 == self.h_prop and self.def_eq(t1, t2):
+                if tracer.recording:
+                    tracer.pi_hit()
+                return True
 
         if h2 == self.h_true:
             h1 = self.whnf(h1)
@@ -239,10 +237,10 @@ class _DefEqMixin(object):
         elif kind1 == kind2:
             if kind1 == KIND_LAMBDA or kind1 == KIND_FORALL:
                 return self._def_eq_binders(h1, h2)
-            elif kind1 == KIND_PROJ:
-                if (arena.field_b(h1) == arena.field_b(h2)
-                        and self.def_eq(arena.field_a(h1), arena.field_a(h2))):
-                    return True
+            elif (kind1 == KIND_PROJ
+                    and arena.field_b(h1) == arena.field_b(h2)
+                    and self.def_eq(arena.field_a(h1), arena.field_a(h2))):
+                return True
 
         eta2 = self.try_eta_expand(h1, h2)
         if eta2 != 0:
@@ -343,9 +341,8 @@ class _DefEqMixin(object):
         while j >= 0:
             a1 = arena.field_b(h1) if kind1 == KIND_APP else _s32(arena.app_args[arena.field_b(h1) + j])
             a2 = arena.field_b(h2) if kind2 == KIND_APP else _s32(arena.app_args[arena.field_b(h2) + j])
-            if a1 != a2 or self.def_eq_hooked:
-                if not self.def_eq(a1, a2):
-                    return False
+            if (a1 != a2 or self.def_eq_hooked) and not self.def_eq(a1, a2):
+                return False
             j -= 1
         return True
 
@@ -381,11 +378,10 @@ class _DefEqMixin(object):
             if nf > 0:
                 d1 = _inst_fvars_rev(arena, d1, fvars, nf)
                 d2 = d1 if same_d else _inst_fvars_rev(arena, d2, fvars, nf)
-            if not same_d or self.def_eq_hooked:
-                if not self.def_eq(d1, d2):
-                    if nf > 0:
-                        self._close_fvars(fvars)
-                    return False
+            if (not same_d or self.def_eq_hooked) and not self.def_eq(d1, d2):
+                if nf > 0:
+                    self._close_fvars(fvars)
+                return False
             nxt1 = arena.field_b(h1)
             nxt2 = arena.field_b(h2)
             if nxt1 == nxt2 and not self.def_eq_hooked:
@@ -536,14 +532,15 @@ def _install_def_eq_slow(checker_cls):
             arena = self.arena
             if self._eqv_count > 0:
                 k1 = arena.kind(h1)
-                if (k1 == KIND_APP or k1 == KIND_APPS) and arena.kind(h2) == k1:
-                    if self._spine_cheap_eq(h1, h2):
-                        self._union(h1, h2)
-                        if hooked and tracing:
-                            assert tracer is not None
-                            tracer.eqv_hit()
-                            return self._traced_result(True)
-                        return True
+                if ((k1 == KIND_APP or k1 == KIND_APPS)
+                        and arena.kind(h2) == k1
+                        and self._spine_cheap_eq(h1, h2)):
+                    self._union(h1, h2)
+                    if hooked and tracing:
+                        assert tracer is not None
+                        tracer.eqv_hit()
+                        return self._traced_result(True)
+                    return True
             result = self._def_eq_uncached(h1, h2)
             if result:
                 self._union(h1, h2)

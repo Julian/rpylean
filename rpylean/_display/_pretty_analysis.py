@@ -5,12 +5,11 @@ DAG-id resolution, and `Prop`-type / quantifier classification.
 """
 
 from rpylean.objects import (
+    LEVEL_ZERO,
     Definition,
     FlatDAG,
-    LEVEL_ZERO,
     syntactic_eq,
 )
-
 
 _TAG_BVAR = FlatDAG.TAG_BVAR
 _TAG_SORT = FlatDAG.TAG_SORT

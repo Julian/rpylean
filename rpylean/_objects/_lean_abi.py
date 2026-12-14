@@ -28,7 +28,6 @@ from rpylean._objects._names import (
 )
 from rpylean._rlib import rraw
 
-
 # ---- Lean 4 constructor tags ----------------------------------------------
 
 #: `List` (`Init.Prelude`): 0=nil, 1=cons(head, tail).

@@ -21,7 +21,6 @@ from rpylean.exceptions import ExportError
 from rpylean.parser import from_export
 from tests import lka_arena
 
-
 _CASES = [
     each for each in lka_arena.cases() if not each[0].startswith("perf/")
 ]

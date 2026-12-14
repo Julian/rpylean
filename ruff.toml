@@ -79,6 +79,7 @@ ignore = [
 
 [lint.isort]
 from-first = true
+combine-as-imports = true
 known-first-party = ["rpylean", "tests"]
 extra-standard-library = [
     "ConfigParser",

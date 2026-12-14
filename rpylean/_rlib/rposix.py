@@ -15,7 +15,6 @@ from rpython.rlib.rstring import StringBuilder
 from rpython.rtyper.lltypesystem import lltype, rffi
 from rpython.translator.tool.cbuild import ExternalCompilationInfo
 
-
 _SC_NPROCESSORS_ONLN = getattr(_rposix, "sysconf_names", {}).get(
     "SC_NPROCESSORS_ONLN", -1,
 )

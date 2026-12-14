@@ -6,12 +6,15 @@ Core Lean `Name` representation, global hash-consed name tables, base
 from rpython.rlib.debug import make_sure_not_resized
 from rpython.rlib.jit import elidable
 from rpython.rlib.objectmodel import (
-    always_inline, compute_hash, dont_inline, not_rpython, specialize,
+    always_inline,
+    compute_hash,
+    dont_inline,
+    not_rpython,
+    specialize,
 )
 from rpython.rlib.rbigint import rbigint
 
 from rpylean._rlib import count
-
 
 #: A declaration's `DefinitionSafety`. Ordered by how much a declaration
 #: is trusted to do: one may use exactly the constants whose safety is

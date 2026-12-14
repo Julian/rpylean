@@ -47,6 +47,7 @@ The walker (`rpylean.ffi._runtime`) catalogues the rest of the
 layouts we depend on, ctor by ctor.
 """
 from __future__ import print_function
+
 from os.path import join
 import os
 
@@ -56,8 +57,7 @@ from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean._rlib.rdynload import shared_library_name
 from rpylean._rlib.rposix import redirect_fd
-from rpylean.ffi import _lltypes as _lean
-from rpylean.ffi import _runtime
+from rpylean.ffi import _lltypes as _lean, _runtime
 from rpylean.ffi._lltypes import FFIError
 from rpylean.objects import NumName, StrName
 
