@@ -197,6 +197,7 @@ class _InferAppMixin(object):
             self._saw_nonperm = True
         return decl
 
+    @always_inline
     def _infer_app_rem_finish(self, head, mark, n, start_i, plen, fn_type,
                               expected, exp_start, exp_n):
         fn_type = self._infer_app_rem_buf(
@@ -242,10 +243,9 @@ class _InferAppMixin(object):
                 )
                 plen = 0
             domain = arena.field_a(fn_type)
-            matched = False
-            arg_type = 0
             if plen == 0 or arena.loose_bvar_range(domain) == 0:
                 arg_type = self.infer_expected(arg, domain)
+                self._check_arg_eq(arg, domain, arg_type, head, n - 1 - i)
             elif is_leaf(domain):
                 bid = (_s32(arena.leaf_meta[leaf_index(domain)]) >> 1) - 1
                 if bid < plen:
@@ -253,22 +253,20 @@ class _InferAppMixin(object):
                 else:
                     domain = arena.bvar(bid - plen)
                 arg_type = self.infer_expected(arg, domain)
+                self._check_arg_eq(arg, domain, arg_type, head, n - 1 - i)
             else:
                 if not self.def_eq_hooked:
                     arg_type = self._infer_pat_dispatch(
                         arg, domain, mark + i + 1, plen, True,
                     )
-                    if arg_type == 0:
-                        matched = True
                 else:
                     arg_type = self.infer(arg, True)
-                if not matched:
-                    if (not is_leaf(arg_type)
-                            and not self.def_eq_hooked
-                            and arena.inst_eq_buf(
-                                domain, mark + i + 1, plen, arg_type)):
-                        matched = True
-                    elif plen == 1:
+                if arg_type != 0 and not (
+                        not is_leaf(arg_type)
+                        and not self.def_eq_hooked
+                        and arena.inst_eq_buf(
+                            domain, mark + i + 1, plen, arg_type)):
+                    if plen == 1:
                         domain = arena.instantiate(
                             domain, arena.spine_arg(mark + i + 1), 0,
                         )
@@ -276,8 +274,7 @@ class _InferAppMixin(object):
                         domain = arena.instantiate_multi_buf(
                             domain, mark + i + 1, plen, 0,
                         )
-            if not matched:
-                self._check_arg_eq(arg, domain, arg_type, head, n - 1 - i)
+                    self._check_arg_eq(arg, domain, arg_type, head, n - 1 - i)
             fn_type = arena.field_b(fn_type)
             if arena.loose_bvar_range(fn_type) == 0:
                 plen = 0
@@ -307,9 +304,12 @@ class _InferAppMixin(object):
         sm = arena._spine_top
         arena.spine_push(arg)
         try:
-            return self._infer_app_rem_finish(
-                fn, sm, 1, 0, 0, fn_type,
-                expected if exp_n == 0 else 0, 0, 0,
+            fn_type = self._infer_app_rem_buf(fn, sm, 1, 0, 0, fn_type)
+            rem_plen = self._rem_plen
+            if rem_plen == 0:
+                return fn_type
+            return self._finish_app_rem(
+                fn_type, sm, rem_plen, expected if exp_n == 0 else 0, 0, 0,
             )
         finally:
             arena.unapp_pop(sm)
@@ -324,24 +324,17 @@ class _InferAppMixin(object):
         tbase = tid * 3
         dom_id = _s32(nodes[tbase + 1])
         body_id = _s32(nodes[tbase + 2])
-        matched = False
-        domain = 0
         if (not is_leaf(arg)
                 and (_s32(arena.recs[rec_index(arg) << 2]) & _KIND_MASK) == KIND_LAMBDA
                 and (_s32(nodes[dom_id * 3]) & DAG_TAG_MASK) == DAG_FORALL):
             arg_type = self._infer_lambda_expected_dag(
                 arg, e, decl, dag, dom_id, 0, 0,
             )
-            if arg_type == 0:
-                matched = True
         else:
             arg_type = self.infer(arg, True)
-        if not matched:
-            if arena.dag_inst_eq_buf(dag, dom_id, params, clevels, 0, 0, arg_type):
-                matched = True
-            else:
-                domain = arena.import_const_dag(e, decl, dag, dom_id)
-        if not matched:
+        if arg_type != 0 and not arena.dag_inst_eq_buf(
+                dag, dom_id, params, clevels, 0, 0, arg_type):
+            domain = arena.import_const_dag(e, decl, dag, dom_id)
             self._check_arg_eq(arg, domain, arg_type, fn, 0)
         nodes = dag.nodes
         bhdr = _s32(nodes[body_id * 3])
@@ -387,9 +380,6 @@ class _InferAppMixin(object):
             arg = arena.spine_arg(mark + i)
             dom_id = _s32(nodes[cbase + 1])
             dom_hdr = _s32(nodes[dom_id * 3])
-            matched = False
-            domain = 0
-            arg_type = 0
             if plen > 0 and (dom_hdr & DAG_TAG_MASK) == DAG_BVAR:
                 bid = _s32(nodes[dom_id * 3 + 1])
                 if bid < plen:
@@ -397,6 +387,7 @@ class _InferAppMixin(object):
                 else:
                     domain = arena.bvar(bid - plen)
                 arg_type = self.infer_expected(arg, domain)
+                self._check_arg_eq(arg, domain, arg_type, head, n - 1 - i)
             else:
                 dom_n = 0 if (plen == 0 or (dom_hdr >> DAG_LBR_SHIFT) == 0) else plen
                 if (not is_leaf(arg)
@@ -405,23 +396,18 @@ class _InferAppMixin(object):
                     arg_type = self._infer_lambda_expected_dag(
                         arg, e, decl, dag, dom_id, mark + i + 1, dom_n,
                     )
-                    if arg_type == 0:
-                        matched = True
                 else:
                     arg_type = self.infer(arg, True)
-                if not matched:
-                    if arena.dag_inst_eq_buf(
-                            dag, dom_id, params, clevels, mark + i + 1, dom_n,
-                            arg_type):
-                        matched = True
-                    elif dom_n == 0:
+                if arg_type != 0 and not arena.dag_inst_eq_buf(
+                        dag, dom_id, params, clevels, mark + i + 1, dom_n,
+                        arg_type):
+                    if dom_n == 0:
                         domain = arena.import_const_dag(e, decl, dag, dom_id)
                     else:
                         domain = arena.import_const_dag_subst_buf(
                             e, decl, dag, dom_id, mark + i + 1, dom_n,
                         )
-            if not matched:
-                self._check_arg_eq(arg, domain, arg_type, head, n - 1 - i)
+                    self._check_arg_eq(arg, domain, arg_type, head, n - 1 - i)
             nodes = dag.nodes
             cur_id = _s32(nodes[cbase + 2])
             if (_s32(nodes[cur_id * 3]) >> DAG_LBR_SHIFT) == 0:

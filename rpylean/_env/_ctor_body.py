@@ -1,5 +1,5 @@
 """
-Bound-variable bitmasks (`_dag_bvar_mask`, `_dag_has_bvar_lt`), simple
+Bound-variable bitmasks (`_dag_bvar_mask`), simple
 projection/argument-picker encoding (`simple_proj`), and lazy constructor-body
 projection/mask/peel analysis (`init_ctor_body`, `_CtorBody`) on `FlatDAG`.
 """
@@ -1029,12 +1029,3 @@ def init_ctor_body(kind, store, max_depth=6):
         return _NO_CTOR_BODY
     cache.ctor_body = _NO_CTOR_BODY
     return _NO_CTOR_BODY
-
-
-
-def _dag_has_bvar_lt(dag, nid, limit, depth):
-    """Whether `FlatDAG` node ``nid`` mentions any ``BVar(j)`` with
-    ``depth <= j < depth + limit`` (conservatively `True` on >62 or deep trees)."""
-    if limit <= 0 or dag.loose_bvar_range(nid) <= depth:
-        return False
-    return _dag_bvar_mask(dag, nid, limit, depth, {}) != 0

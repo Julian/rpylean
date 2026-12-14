@@ -9,7 +9,6 @@ Thin re-export facade over:
 """
 
 from rpylean._env._ctor_body import (  # noqa: F401
-    _dag_has_bvar_lt,
     init_ctor_body,
     pack_proj_chain_key,
     simple_proj,

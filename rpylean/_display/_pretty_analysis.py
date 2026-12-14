@@ -24,77 +24,15 @@ _TAG_LIT = FlatDAG.TAG_LIT
 _TAG_FVAR = FlatDAG.TAG_FVAR
 
 
-def _dag_has_bvar_lt_iter(dag, nid, k, depth):
-    stack = [(nid, depth)]
-    seen = None
-    steps = 0
-    while stack:
-        cur, d = stack.pop()
-        if dag.loose_bvar_range(cur) <= d:
-            continue
-        if d > 256:
-            return True
-        tag = dag.tag(cur)
-        if tag == _TAG_BVAR:
-            bid = dag.node_a(cur)
-            if d <= bid < d + k:
-                return True
-            continue
-        steps += 1
-        if steps > 8:
-            if seen is None:
-                seen = {}
-            key = (cur, d)
-            if key in seen:
-                continue
-            if len(seen) >= 8192:
-                return True
-            seen[key] = True
-        if tag == _TAG_APP:
-            stack.append((dag.node_b(cur), d))
-            stack.append((dag.node_a(cur), d))
-        elif tag == _TAG_LAM or tag == _TAG_FORALL:
-            stack.append((dag.node_b(cur), d + 1))
-            stack.append((dag.node_a(cur), d))
-        elif tag == _TAG_LET:
-            stack.append((dag.node_let_body(cur), d + 1))
-            stack.append((dag.node_let_value(cur), d))
-            stack.append((dag.node_a(cur), d))
-        elif tag == _TAG_PROJ:
-            stack.append((dag.node_a(cur), d))
-    return False
-
-
-def dag_has_bvar_lt(dag, nid, k, depth):
+def dag_has_bvar_lt(dag, nid, k, depth=0):
     """Whether `FlatDAG` node ``nid`` contains a bound variable referring to
     indices ``[depth, depth + k)``."""
-    if k <= 0 or dag.loose_bvar_range(nid) <= depth:
-        return False
-    while dag.tag(nid) == _TAG_PROJ:
-        nid = dag.node_a(nid)
-        if dag.loose_bvar_range(nid) <= depth:
-            return False
-    tag = dag.tag(nid)
-    if tag == _TAG_BVAR:
-        bid = dag.node_a(nid)
-        return depth <= bid < depth + k
-    if tag == _TAG_APP:
-        fn = dag.node_a(nid)
-        arg = dag.node_b(nid)
-        if dag.loose_bvar_range(fn) <= depth:
-            if dag.tag(arg) == _TAG_BVAR:
-                bid = dag.node_a(arg)
-                return depth <= bid < depth + k
-        elif dag.loose_bvar_range(arg) <= depth:
-            if dag.tag(fn) == _TAG_BVAR:
-                bid = dag.node_a(fn)
-                return depth <= bid < depth + k
-    return _dag_has_bvar_lt_iter(dag, nid, k, depth)
+    return dag.has_bvar_lt(nid, k, depth)
 
 
 def _uses_bvar0(dag, nid, depth):
     """Whether ``BVar(depth)`` occurs free in `FlatDAG` node ``nid``."""
-    return dag_has_bvar_lt(dag, nid, 1, depth)
+    return dag.has_bvar_lt(nid, 1, depth)
 
 
 def _levels_syntactic_eq(lvls_a, lvls_b):

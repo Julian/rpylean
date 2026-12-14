@@ -6,7 +6,7 @@ and structure projection field-type cache (`init_proj_cache`).
 
 from rpython.rlib.objectmodel import dont_inline
 
-from rpylean._env._ctor_body import _dag_const_nlevels, _dag_has_bvar_lt
+from rpylean._env._ctor_body import _dag_const_nlevels
 from rpylean._env._lookup import find_decl
 from rpylean._rlib.rraw import s32 as _s32
 from rpylean._objects._dag import (
@@ -390,7 +390,7 @@ def init_proj_cache(ind, struct_decl, ctor_decl, dag):
             while (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_FORALL:
                 ft_id = _s32(nodes[cur_id * 3 + 1])
                 field_ids.append(ft_id)
-                uses.append(_dag_has_bvar_lt(dag, ft_id, fi, 0))
+                uses.append(dag.has_bvar_lt(ft_id, fi))
                 cur_id = _s32(nodes[cur_id * 3 + 2])
                 fi += 1
     ind._proj_field_ids = field_ids

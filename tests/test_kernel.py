@@ -257,17 +257,19 @@ class TestRecords(object):
                 depth += 1
             assert depth == 20000
 
-    def test_rehash_app_wide_preserves_apps_table(self):
+    def test_rebuild_wide_table_preserves_apps_table(self):
         with ExprArena(capacity=4) as store:
             fh = store.leaf_for(f.const())
             xh = store.leaf_for(x.const())
             yh = store.leaf_for(y.const())
-            # Create a KIND_APPS record and promote app_table to app_wide.
-            h_apps = store.cons_app(store.cons_app(fh, xh), yh)
+            # Create 1-arg KIND_APP and multi-arg KIND_APPS records, then promote to wide mode.
+            h_app = store.cons_app(fh, xh)
+            h_apps = store.cons_app(h_app, yh)
             store._promote_apps_to_wide()
-            store._rehash_app_wide()
-            # Multi-arg apps_table and app_args must survive wide rehash intact.
-            assert store.cons_app(store.cons_app(fh, xh), yh) == h_apps
+            store._rebuild_other_wide((store.tmask + 1) * 2)
+            # Both 1-arg wide table and multi-arg apps_table must survive wide rebuild intact.
+            assert store.cons_app(fh, xh) == h_app
+            assert store.cons_app(h_app, yh) == h_apps
             assert store.export_expr(h_apps) == f.const().app(x.const()).app(y.const())
 
     def test_free_is_idempotent(self):
@@ -520,12 +522,13 @@ class TestU32Map(object):
         yh = store.import_expr(y.const())
         h1 = store.cons_app(fh, xh)
         h2 = store.cons_app(h1, yh)
-        # Force promotion to wide 16-byte app_wide table and verify hash-consing.
+        # Force promotion to unified wide table and verify hash-consing.
         store._promote_apps_to_wide()
         assert store._app_limit == 0
+        assert store._other_limit == 0
         assert store.cons_app(fh, xh) == h1
         assert store.cons_app(h1, yh) == h2
-        # Insert enough new apps in wide mode to exercise _rehash_app_wide.
+        # Insert enough new apps in wide mode to exercise wide rehashing.
         cur = h2
         seen = []
         for _ in range(100):
@@ -2859,31 +2862,36 @@ class TestKernelCheckerLifecycle(object):
             assert kc.ensure_sort_expr(NAT) is None
             assert kc.infer_sort_expr(NAT) is not None
 
-    def test_cons_app_wide_promotion_rehash_and_reset(self):
-        from rpylean._kernel._ll import _APP_PACK_LIMIT
+    def test_cons_app_promote_wide_rehash_and_reset(self):
+        from rpylean._kernel._ll import _APP_PACK_LIMIT, _OTHER_PACK_LIMIT
 
         with ExprArena(capacity=16) as arena:
             h_f = arena.import_expr(Name.simple("f").const())
             args = [arena.import_expr(Name.simple("a%d" % i).const()) for i in range(40)]
-            # Build packed apps before promotion (exercises _spread_app + _rehash_apps).
+            # Build packed apps and non-app records before promotion.
             pre = [arena.cons_app(h_f, a) for a in args[:12]]
+            pre_lam = arena.lam(x.binder(type=NAT), h_f, args[0])
             for a, h in zip(args[:12], pre):
                 assert arena.cons_app(h_f, a) == h
-            # Force promotion to app_wide by lowering _app_limit below active handle ids.
+            # Force promotion to unified wide table by lowering _app_limit below active handles.
             arena._app_limit = 1
-            # Existing pre-promotion apps must still deduplicate losslessly in app_wide.
+            # Existing pre-promotion apps and non-app records must deduplicate losslessly.
             for a, h in zip(args[:12], pre):
                 assert arena.cons_app(h_f, a) == h
             assert arena._app_limit == 0
-            # Insert enough new wide apps to trigger _rehash_app_wide, then verify hits.
+            assert arena._other_limit == 0
+            assert arena.lam(x.binder(type=NAT), h_f, args[0]) == pre_lam
+            # Insert enough new wide apps to trigger wide rehash, then verify hits.
             post = [arena.cons_app(h_f, a) for a in args[12:]]
             for a, h in zip(args[:12], pre):
                 assert arena.cons_app(h_f, a) == h
             for a, h in zip(args[12:], post):
                 assert arena.cons_app(h_f, a) == h
-            # Reset must free app_wide and restore packed app_table cleanly.
+            assert arena.lam(x.binder(type=NAT), h_f, args[0]) == pre_lam
+            # Reset must restore packed app_table and table cleanly.
             arena.reset()
             assert arena._app_limit == _APP_PACK_LIMIT
+            assert arena._other_limit == _OTHER_PACK_LIMIT
             h_f2 = arena.import_expr(Name.simple("f").const())
             h_a0 = arena.import_expr(Name.simple("a0").const())
             h_app = arena.cons_app(h_f2, h_a0)

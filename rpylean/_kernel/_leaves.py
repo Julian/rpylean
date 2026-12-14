@@ -12,6 +12,7 @@ from rpython.rlib.objectmodel import (
     specialize,
     try_inline,
 )
+from rpython.rtyper.lltypesystem import lltype
 
 from rpylean._objects._exprs import (
     _mk_const1,
@@ -35,16 +36,30 @@ from rpylean._kernel._ll import (
     KIND_APPS,
     _ANON_FVAR,
     _BVAR_ARR_LEN,
+    _I32_ARRAY,
     _INFO_MASK,
     _KIND_MASK,
     _LF_CLASSIFIED,
+    _SIGNED_ARRAY,
     _TABLE_SLOT_MASK,
+    _U32_ARRAY,
+    _WARM_MAX_LEAVES,
+    _alloc_i32,
+    _alloc_u32,
+    _alloc_u32_uninit,
+    _alloc_words,
+    _free_i32,
+    _free_u32,
+    _free_words,
     _grow_i32,
     _grow_u32,
     _grow_u32_uninit,
     _grow_words,
     _s32,
     _u32,
+    _zero_i32,
+    _zero_u32,
+    _zero_words,
     is_leaf,
     leaf_id,
     leaf_index,
@@ -90,6 +105,76 @@ class _LeavesMixin(object):
     """Leaf table, arena-local leaf caches, and spine buffer helpers for `ExprArena`."""
 
     # ---- leaves ----------------------------------------------------------
+
+    def _alloc_leaves(self, cap):
+        self.leaf_cap = cap
+        self.leaf_meta = _alloc_u32_uninit(cap)
+        self.leaf_whnf = _alloc_u32(cap)
+        self.leaf_infer = _alloc_u32(cap)
+        self.leaf_checked = _alloc_u32(cap)
+        self.leaf_delta = _alloc_i32(cap)
+        self.leaf_delta_body = _alloc_words(cap)
+        self.leaf_next = _alloc_u32(cap)
+        self.leaf_eqv = _alloc_u32(cap)
+        self.leaf_head_kind = _alloc_u32(cap)
+        self.leaf_prop_mask = _alloc_words(cap)
+
+    def _free_leaves(self):
+        if self.leaf_meta:
+            _free_u32(self.leaf_meta)
+            self.leaf_meta = lltype.nullptr(_U32_ARRAY)
+        if self.leaf_whnf:
+            _free_u32(self.leaf_whnf)
+            self.leaf_whnf = lltype.nullptr(_U32_ARRAY)
+        if self.leaf_infer:
+            _free_u32(self.leaf_infer)
+            self.leaf_infer = lltype.nullptr(_U32_ARRAY)
+        if self.leaf_checked:
+            _free_u32(self.leaf_checked)
+            self.leaf_checked = lltype.nullptr(_U32_ARRAY)
+        if self.leaf_delta:
+            _free_i32(self.leaf_delta)
+            self.leaf_delta = lltype.nullptr(_I32_ARRAY)
+        if self.leaf_delta_body:
+            _free_words(self.leaf_delta_body)
+            self.leaf_delta_body = lltype.nullptr(_SIGNED_ARRAY)
+        if self.leaf_next:
+            _free_u32(self.leaf_next)
+            self.leaf_next = lltype.nullptr(_U32_ARRAY)
+        if self.leaf_eqv:
+            _free_u32(self.leaf_eqv)
+            self.leaf_eqv = lltype.nullptr(_U32_ARRAY)
+        if self.leaf_head_kind:
+            _free_u32(self.leaf_head_kind)
+            self.leaf_head_kind = lltype.nullptr(_U32_ARRAY)
+        if self.leaf_prop_mask:
+            _free_words(self.leaf_prop_mask)
+            self.leaf_prop_mask = lltype.nullptr(_SIGNED_ARRAY)
+        self.leaf_cap = 0
+
+    def _shrink_leaves(self, cap):
+        self._free_leaves()
+        self._alloc_leaves(cap)
+        self.leaves = _new_fixed_list(cap, PROP)
+        self.leaf_decl = _new_fixed_list(cap, None)
+        self.nleaves = 0
+
+    def _reset_leaves(self):
+        leaves = self.nleaves
+        if self.leaf_cap > _WARM_MAX_LEAVES:
+            self._shrink_leaves(16384)
+        elif self.leaf_cap > 16384 and leaves * 8 < self.leaf_cap:
+            self._shrink_leaves(2048)
+        else:
+            _zero_u32(self.leaf_whnf, leaves)
+            _zero_u32(self.leaf_infer, leaves)
+            _zero_u32(self.leaf_checked, leaves)
+            _zero_i32(self.leaf_delta, leaves)
+            _zero_words(self.leaf_delta_body, leaves)
+            _zero_u32(self.leaf_next, leaves)
+            _zero_u32(self.leaf_eqv, leaves)
+            _zero_u32(self.leaf_head_kind, leaves)
+            _zero_words(self.leaf_prop_mask, leaves)
 
     @dont_inline
     def _grow_leaves(self):

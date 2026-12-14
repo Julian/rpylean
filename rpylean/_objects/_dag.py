@@ -892,6 +892,87 @@ class FlatDAG(object):
             cur = _s32(nodes[cur * 3 + 1])
         return cur, args
 
+    @dont_inline
+    def _has_bvar_lt_iter(self, nid, limit, depth):
+        nodes = self.nodes
+        stack = [(nid, depth)]
+        seen = None
+        steps = 0
+        while stack:
+            cur, d = stack.pop()
+            base = cur * 3
+            hdr = _s32(nodes[base])
+            if (hdr >> DAG_LBR_SHIFT) <= d:
+                continue
+            if d > 256:
+                return True
+            tag = hdr & DAG_TAG_MASK
+            if tag == DAG_BVAR:
+                bid = _s32(nodes[base + 1])
+                if d <= bid < d + limit:
+                    return True
+                continue
+            steps += 1
+            if steps > 8:
+                if seen is None:
+                    seen = {}
+                key = (cur, d)
+                if key in seen:
+                    continue
+                if len(seen) >= 8192:
+                    return True
+                seen[key] = True
+            if tag == DAG_APP:
+                stack.append((_s32(nodes[base + 2]), d))
+                stack.append((_s32(nodes[base + 1]), d))
+            elif tag == DAG_LAM or tag == DAG_FORALL:
+                stack.append((_s32(nodes[base + 2]), d + 1))
+                stack.append((_s32(nodes[base + 1]), d))
+            elif tag == DAG_LET:
+                pidx = _s32(nodes[base + 2])
+                lpairs = self.let_pairs
+                stack.append((_s32(lpairs[(pidx << 1) + 1]), d + 1))
+                stack.append((_s32(lpairs[pidx << 1]), d))
+                stack.append((_s32(nodes[base + 1]), d))
+            elif tag == DAG_PROJ:
+                stack.append((_s32(nodes[base + 1]), d))
+        return False
+
+    def has_bvar_lt(self, root_id, limit, depth=0):
+        """Whether node ``root_id`` contains a bound variable referring to
+        indices ``[depth, depth + limit)`` (conservatively `True` on deep or
+        very large DAGs)."""
+        if limit <= 0:
+            return False
+        nodes = self.nodes
+        nid = root_id
+        hdr = _s32(nodes[nid * 3])
+        if (hdr >> DAG_LBR_SHIFT) <= depth:
+            return False
+        while (hdr & DAG_TAG_MASK) == DAG_PROJ:
+            nid = _s32(nodes[nid * 3 + 1])
+            hdr = _s32(nodes[nid * 3])
+            if (hdr >> DAG_LBR_SHIFT) <= depth:
+                return False
+        tag = hdr & DAG_TAG_MASK
+        if tag == DAG_BVAR:
+            bid = _s32(nodes[nid * 3 + 1])
+            return depth <= bid < depth + limit
+        if tag == DAG_APP:
+            fn = _s32(nodes[nid * 3 + 1])
+            arg = _s32(nodes[nid * 3 + 2])
+            fhdr = _s32(nodes[fn * 3])
+            ahdr = _s32(nodes[arg * 3])
+            if (fhdr >> DAG_LBR_SHIFT) <= depth:
+                if (ahdr & DAG_TAG_MASK) == DAG_BVAR:
+                    bid = _s32(nodes[arg * 3 + 1])
+                    return depth <= bid < depth + limit
+            elif (ahdr >> DAG_LBR_SHIFT) <= depth:
+                if (fhdr & DAG_TAG_MASK) == DAG_BVAR:
+                    bid = _s32(nodes[fn * 3 + 1])
+                    return depth <= bid < depth + limit
+        return self._has_bvar_lt_iter(nid, limit, depth)
+
     def lookup_interned_expr(self, expr):
         emap = self._intern_expr_map
         if emap is None:

@@ -2,7 +2,12 @@
 Direct `FlatDAG` -> `ExprArena` import and generation-cache mixin.
 """
 
-from rpython.rlib.objectmodel import always_inline, dont_inline, try_inline
+from rpython.rlib.objectmodel import (
+    always_inline,
+    dont_inline,
+    specialize,
+    try_inline,
+)
 from rpython.rlib.rarithmetic import intmask
 
 from rpylean.exceptions import IncorrectLevelCount
@@ -41,6 +46,7 @@ from rpylean._kernel._ll import (
     KIND_PROJ,
     _ANON_BINDER,
     _LGEN_MASK,
+    _LGEN_SIZE,
     _alloc_u32_uninit,
     _alloc_words,
     _grow_u32_uninit,
@@ -59,6 +65,14 @@ _DAG_P_BASE_MASK = (_DAG_P_SETS - 1) << 2
 _DAG_T_SETS = 1 << 13
 _DAG_T_WORDS = _DAG_T_SETS << 2
 _DAG_T_BASE_MASK = (_DAG_T_SETS - 1) << 2
+
+
+@specialize.call_location()
+def _clear_fixed_list(lst, size):
+    i = 0
+    while i < size:
+        lst[i] = None
+        i += 1
 
 
 @always_inline
@@ -208,6 +222,22 @@ class _ImportDagMixin(object):
             self._lgenN_g[slot] = lgen
             self._lgenN_dirty = True
         return lgen
+
+    def _clear_lgen_caches(self):
+        if self._lgen1_dirty:
+            _clear_fixed_list(self._lgen1_p, _LGEN_SIZE)
+            _clear_fixed_list(self._lgen1_l, _LGEN_SIZE)
+            self._lgen1_dirty = False
+        if self._lgen2_dirty:
+            _clear_fixed_list(self._lgen2_p0, _LGEN_SIZE)
+            _clear_fixed_list(self._lgen2_p1, _LGEN_SIZE)
+            _clear_fixed_list(self._lgen2_l0, _LGEN_SIZE)
+            _clear_fixed_list(self._lgen2_l1, _LGEN_SIZE)
+            self._lgen2_dirty = False
+        if self._lgenN_dirty:
+            _clear_fixed_list(self._lgenN_p, _LGEN_SIZE)
+            _clear_fixed_list(self._lgenN_l, _LGEN_SIZE)
+            self._lgenN_dirty = False
 
     def _clear_cs_state(self):
         n = self._cs_gens_len
