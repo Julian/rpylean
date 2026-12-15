@@ -5,7 +5,6 @@ for `ExprArena`.
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
 from rpython.rlib.rarithmetic import r_uint
-from rpython.rtyper.lltypesystem import rffi
 
 from rpylean._kernel._ll import (
     _INFO_MASK,
@@ -21,6 +20,7 @@ from rpylean._kernel._ll import (
     KIND_LET,
     KIND_PAIR,
     KIND_PROJ,
+    IntMap,
     _grow_u32_uninit,
     _pack_key,
     _s32,
@@ -41,16 +41,23 @@ class _SubstMixin(object):
     def _next_call_epoch(self):
         gen = self._call_epoch + 1
         if gen >= (1 << 23):
-            _zero_words(self.call_slot, self.cap)
-            gen = 1
+            gen = self._wrap_call_epoch()
         self._call_epoch = gen
         return gen
 
+    @dont_inline
+    def _wrap_call_epoch(self):
+        _zero_words(self.call_slot, self.cap)
+        if self._ctx_gens is not None:
+            self._ctx_gens.clear()
+        return 1
+
     @always_inline
-    def _buf_all_closed(self, sub_buf, n):
+    def _buf_all_closed(self, base, n):
+        buf = self._spine_buf
         i = 0
         while i < n:
-            if self.loose_bvar_range(_s32(sub_buf[i])) != 0:
+            if self.loose_bvar_range(_s32(buf[base + i])) != 0:
                 return False
             i += 1
         return True
@@ -138,17 +145,16 @@ class _SubstMixin(object):
             return self.bvar(id - count)
         gen = self._next_call_epoch()
         self._inst_all_closed = -1
-        sub_buf = rffi.ptradd(buf, start)
         try:
             if depth == 0:
-                return self._inst_multi_buf_d0(h, sub_buf, count, gen << 8)
-            ac = self._buf_all_closed(sub_buf, count)
+                return self._inst_multi_buf_d0(h, start, count, gen << 8)
+            ac = self._buf_all_closed(start, count)
             if ac and depth < 256:
                 return self._inst_multi_buf_closed(
-                    h, sub_buf, count, (gen << 8) | depth,
+                    h, start, count, (gen << 8) | depth,
                 )
             return self._inst_multi_buf_oneshot(
-                h, sub_buf, count, depth, gen, ac,
+                h, start, count, depth, gen, ac,
             )
         finally:
             self._subst_top = 0
@@ -186,15 +192,53 @@ class _SubstMixin(object):
         n = len(substs)
         if n == 0:
             return h
+        if n == 1:
+            return self.instantiate(h, substs[0], 0)
         if is_leaf(h):
             id = (_s32(self.leaf_meta[leaf_index(h)]) >> 1) - 1
             return substs[id] if id < n else self.bvar(id - n)
-        key = _pack_key(h, chain, 0)
-        r = self._multi_memo.get_packed(key, h, chain, 0)
-        if r != 0:
-            return r
-        r = self.instantiate_multi(h, substs, 0)
-        self._multi_memo.set_packed(key, h, chain, 0, r)
+        ri = rec_index(h)
+        ctx_gens = self._ctx_gens
+        if chain != 0:
+            ctx_gen = ctx_gens.get(chain, 0) if ctx_gens is not None else 0
+            if ctx_gen != 0:
+                entry = self.call_slot[ri]
+                if (entry >> 32) == (ctx_gen << 8):
+                    return entry & _TABLE_SLOT_MASK
+            key = _pack_key(h, chain, 0)
+            r = self._multi_memo.get_packed(key, h, chain, 0)
+            if r != 0:
+                if ctx_gen != 0:
+                    self.call_slot[ri] = ((ctx_gen << 8) << 32) | r
+                return r
+            if ctx_gen == 0:
+                ctx_gen = self._next_call_epoch()
+                if ctx_gens is None:
+                    ctx_gens = self._ctx_gens = IntMap(
+                        1 << 6, keep_cap=1 << 10, limit=1 << 16,
+                    )
+                ctx_gens.set(chain, ctx_gen)
+        else:
+            key = 0
+            ctx_gen = self._next_call_epoch()
+        mark = self._spine_top
+        self.ensure_spine_room(n)
+        buf = self._spine_buf
+        i = 0
+        while i < n:
+            buf[mark + i] = _u32(substs[i])
+            i += 1
+        self._spine_top = mark + n
+        self._inst_all_closed = -1
+        try:
+            r = self._inst_multi_buf_d0(h, mark, n, ctx_gen << 8)
+        finally:
+            self._subst_top = 0
+            if self._call_memo.size > 0:
+                self._call_memo.clear()
+            self.unapp_pop(mark)
+        if chain != 0:
+            self._multi_memo.set_packed(key, h, chain, 0, r)
         return r
 
     def shift(self, h, count, depth=0):
@@ -388,7 +432,7 @@ def _install_inst_family(arena_cls):
                 return self.bvar(bid - 1)
             rel = bid - d
             if rel < n:
-                s = _s32(buf[rel])
+                s = _s32(self._spine_buf[buf + rel])
                 if is_closed:
                     return s
                 if is_d0:
@@ -405,7 +449,7 @@ def _install_inst_family(arena_cls):
                 bid = (m >> 1) - 1
                 if is_single:
                     return sub if bid == 0 else self.bvar(bid - 1)
-                return _s32(buf[bid]) if bid < n else self.bvar(bid - n)
+                return _s32(self._spine_buf[buf + bid]) if bid < n else self.bvar(bid - n)
             return _leaf_subst_depth(self, x, sub, buf, n, depth, all_closed)
 
         @always_inline
@@ -563,7 +607,7 @@ def _install_inst_family(arena_cls):
                     b = _s32(recs[base + F_B])
                     d = 0 if is_d0 else (tag & 0xFF)
                     r = _non_app_body(
-                        self, h, ri, kind, a, b, sub, None, 1,
+                        self, h, ri, kind, a, b, sub, 0, 1,
                         tag, d, 0, True,
                     )
                     _store_slot(self, ri, h, tag, d, 0, r)
@@ -625,7 +669,7 @@ def _install_inst_family(arena_cls):
             if is_single:
                 def _app_fn(self, h, ri, sub, tag):
                     d = 0 if is_d0 else (tag & 0xFF)
-                    return _app_core(self, h, ri, sub, None, 1, tag, d, 0, True)
+                    return _app_core(self, h, ri, sub, 0, 1, tag, d, 0, True)
             else:
                 def _app_fn(self, h, ri, buf, n, tag):
                     d = 0 if is_d0 else (tag & 0xFF)
@@ -681,16 +725,16 @@ def _install_inst_family(arena_cls):
         if is_single:
             if is_d0:
                 def fn(self, h, sub, tag):
-                    return _body(self, h, sub, None, 1, tag, 0, 0, True)
+                    return _body(self, h, sub, 0, 1, tag, 0, 0, True)
                 fn.__name__ = "_inst_d0"
             elif is_closed:
                 def fn(self, h, sub, tag):
-                    return _body(self, h, sub, None, 1, tag, 0, 0, True)
+                    return _body(self, h, sub, 0, 1, tag, 0, 0, True)
                 fn.__name__ = "_inst_closed"
             else:
                 @dont_inline
                 def fn(self, h, sub, depth, gen, sub_closed):
-                    return _body(self, h, sub, None, 1, 0, depth, gen, sub_closed)
+                    return _body(self, h, sub, 0, 1, 0, depth, gen, sub_closed)
                 fn.__name__ = "_inst_oneshot"
         else:
             if is_d0:

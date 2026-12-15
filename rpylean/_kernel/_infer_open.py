@@ -97,7 +97,7 @@ class _InferOpenMixin(object):
         arena.ensure_spine_room(n)
         arena._spine_top = cmark + n
         try:
-            j = 0
+            j = i + 1
             while j < n:
                 m = self._materialize(arena.spine_arg(mark + j), ctx, chain)
                 arena._spine_buf[cmark + j] = _u32(m)
@@ -107,18 +107,40 @@ class _InferOpenMixin(object):
         finally:
             arena.unapp_pop(cmark)
 
+    def _check_open_arg_eq(
+        self, arg, domain, arg_type, head, arg_idx, ctx, chain,
+    ):
+        if self.tracer.recording:
+            ok = self._def_eq_argcheck_traced(domain, arg_type, head, arg_idx)
+        else:
+            ok = self.def_eq(domain, arg_type)
+        if not ok:
+            self._raise_type_mismatch(
+                self._materialize(arg, ctx, chain), domain, arg_type,
+            )
+
     def _infer_open_app(self, h, ctx, chain, check):
         arena = self.arena
-        tracer = self.tracer
         mark = arena._spine_top
         head = arena.unapp_push(h)
         try:
             n = arena._spine_top - mark
             fn_type = self._infer_open(head, ctx, chain, check)
+            plen = 0
             i = n - 1
             while i >= 0:
                 arg = arena.spine_arg(mark + i)
                 if arena.kind(fn_type) != KIND_FORALL:
+                    if plen > 0:
+                        if plen == 1:
+                            fn_type = arena.instantiate(
+                                fn_type, arena.spine_arg(mark + i + 1), 0,
+                            )
+                        else:
+                            fn_type = arena.instantiate_multi_buf(
+                                fn_type, mark + i + 1, plen, 0,
+                            )
+                        plen = 0
                     fn_type_whnf = self.whnf(fn_type)
                     if arena.kind(fn_type_whnf) != KIND_FORALL:
                         self._infer_open_not_a_function(
@@ -128,26 +150,77 @@ class _InferOpenMixin(object):
                 if check:
                     arg_type = self._infer_open(arg, ctx, chain, True)
                     domain = arena.field_a(fn_type)
-                    if tracer.recording:
-                        ok = self._def_eq_argcheck_traced(
-                            domain, arg_type, head, n - 1 - i,
+                    if plen == 0 or arena.loose_bvar_range(domain) == 0:
+                        self._check_open_arg_eq(
+                            arg, domain, arg_type, head, n - 1 - i, ctx, chain,
                         )
-                    else:
-                        ok = self.def_eq(domain, arg_type)
-                    if not ok:
-                        self._raise_type_mismatch(
-                            self._materialize(arg, ctx, chain),
-                            domain,
-                            arg_type,
+                    elif is_leaf(domain):
+                        bid = (
+                            (_s32(arena.leaf_meta[leaf_index(domain)]) >> 1) - 1
+                        )
+                        if bid < plen:
+                            domain = arena.spine_arg(mark + i + 1 + bid)
+                        else:
+                            domain = arena.bvar(bid - plen)
+                        self._check_open_arg_eq(
+                            arg, domain, arg_type, head, n - 1 - i, ctx, chain,
+                        )
+                    elif not (
+                            not is_leaf(arg_type)
+                            and not self.def_eq_hooked
+                            and arena.inst_eq_buf(
+                                domain, mark + i + 1, plen, arg_type)):
+                        if plen == 1:
+                            domain = arena.instantiate(
+                                domain, arena.spine_arg(mark + i + 1), 0,
+                            )
+                        else:
+                            domain = arena.instantiate_multi_buf(
+                                domain, mark + i + 1, plen, 0,
+                            )
+                        self._check_open_arg_eq(
+                            arg, domain, arg_type, head, n - 1 - i, ctx, chain,
                         )
                 body = arena.field_b(fn_type)
-                if arena.loose_bvar_range(body) > 0:
-                    fn_type = arena.instantiate(
-                        body, self._materialize(arg, ctx, chain), 0,
-                    )
+                if arena.loose_bvar_range(body) == 0:
+                    plen = 0
+                elif (plen > 0
+                        and arena.loose_bvar_range(arg) > 0
+                        and (not check or arena.is_heavy(arg))):
+                    if plen == 1:
+                        body = arena.instantiate(
+                            body, arena.spine_arg(mark + i + 1), 1,
+                        )
+                    else:
+                        body = arena.instantiate_multi_buf(
+                            body, mark + i + 1, plen, 1,
+                        )
+                    plen = 0
+                    if arena.loose_bvar_range(body) > 0:
+                        mat_arg = self._materialize(arg, ctx, chain)
+                        arena._spine_buf[mark + i] = _u32(mat_arg)
+                        plen = 1
                 else:
-                    fn_type = body
+                    mat_arg = self._materialize(arg, ctx, chain)
+                    arena._spine_buf[mark + i] = _u32(mat_arg)
+                    plen += 1
+                fn_type = body
                 i -= 1
+            if plen > 0:
+                if is_leaf(fn_type):
+                    bid = (
+                        (_s32(arena.leaf_meta[leaf_index(fn_type)]) >> 1) - 1
+                    )
+                    return (
+                        arena.spine_arg(mark + bid)
+                        if bid < plen
+                        else arena.bvar(bid - plen)
+                    )
+                if plen == 1:
+                    return arena.instantiate(
+                        fn_type, arena.spine_arg(mark), 0,
+                    )
+                return arena.instantiate_multi_buf(fn_type, mark, plen, 0)
             return fn_type
         finally:
             arena.unapp_pop(mark)
@@ -216,7 +289,7 @@ class _InferOpenMixin(object):
             if check:
                 type_h = self._materialize(arena.field_a(h), ctx, chain)
                 self._ensure_sort(type_h, True)
-                value_type = self.infer(value, True)
+                value_type = self.infer_expected(value, type_h)
                 if not self.def_eq(value_type, type_h):
                     self._raise_type_mismatch(value, type_h, value_type)
             chain = self._push(ctx, chain, value)

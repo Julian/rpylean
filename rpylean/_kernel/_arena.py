@@ -117,7 +117,7 @@ class ExprArena(object):
         # Substitution & binder shifting (_SubstMixin)
         '_subst_stack', '_subst_cap', '_subst_top',
         '_inst_memo', '_shift_memo', '_bind_memo', '_multi_memo',
-        '_call_memo', '_bind_lo', '_bind_span', '_inst_all_closed',
+        '_ctx_gens', '_call_memo', '_bind_lo', '_bind_span', '_inst_all_closed',
         # Pattern equality matching (_PatEqMixin)
         '_pe_params', '_pe_clevels',
         # AST import/export & depth/level generation caches (_ImportMixin)
@@ -217,6 +217,10 @@ class ExprArena(object):
         self._shift_memo = SubstMemo(1 << 10)
         self._bind_memo = SubstMemo(1 << 10)
         self._multi_memo = SubstMemo(1 << 11)
+        #: Lazy `chain -> call_epoch` map so repeated `instantiate_multi_ctx`
+        #: calls under the same open context reuse `call_slot` entries across
+        #: shared subDAGs instead of re-walking them every call.
+        self._ctx_gens = None
         #: Scratch memo for rare multi-depth collisions in one-shot substitutions.
         self._call_memo = IntMap(1 << 11, keep_cap=1 << 14)
         self._freed = False
@@ -447,6 +451,8 @@ class ExprArena(object):
         self._shift_memo.clear()
         self._bind_memo.clear()
         self._multi_memo.clear()
+        if self._ctx_gens is not None:
+            self._ctx_gens.clear()
         self._call_memo.clear()
         if self._expr_cache is not None:
             self._expr_cache.clear()
@@ -479,6 +485,9 @@ class ExprArena(object):
         self._shift_memo.free()
         self._bind_memo.free()
         self._multi_memo.free()
+        if self._ctx_gens is not None:
+            self._ctx_gens.free()
+            self._ctx_gens = None
         self._call_memo.free()
         _free_words(self._sort_val)
         _free_words(self._c0_val)

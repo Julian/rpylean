@@ -646,3 +646,245 @@ class TestInferOpen(object):
             assert tm.export_expr(tm._infer_open_app(th_app, tctx, tchain, True)) == NAT
             assert "f #0" in tracer.argchecks
             tm._pop(tctx, 1)
+
+    def test_open_app_dependent_plen_batching_and_whnf(self):
+        from rpylean.objects import HINT_ABBREV, Name
+
+        y = Name.simple("y")
+        nat_decl = NAT.name.inductive(type=TYPE)
+        str_decl = STRING.name.inductive(type=TYPE)
+        # Dependent telescope returning a BVar, a dependent App, and a WHNF Pi.
+        # `idT : ∀ (A : Type) (x : A), A`
+        A = Name.simple("A").binder(type=TYPE)
+        id_t = Name.simple("idT").axiom(type=forall(A, x.binder(type=b0))(b1))
+        # `P : Nat -> Type` and `mkP : ∀ (a : Nat) (b : Nat) (h : P a), P b`
+        P = Name.simple("P").axiom(type=arrow(NAT, TYPE))
+        mk_p = Name.simple("mkP").axiom(
+            type=forall(
+                x.binder(type=NAT),
+                y.binder(type=NAT),
+                Name.simple("h").binder(type=P.const().app(b1)),
+            )(P.const().app(b1)),
+        )
+        # `mkP_alias : ∀ (a : Nat), Alias a` where `Alias a := ∀ (b : Nat), P a -> P b`
+        alias_decl = Name.simple("Alias").definition(
+            type=arrow(NAT, TYPE),
+            value=fun(x.binder(type=NAT))(
+                forall(y.binder(type=NAT))(arrow(P.const().app(b1), P.const().app(b0))),
+            ),
+            hint=HINT_ABBREV,
+        )
+        mk_p_whnf = Name.simple("mkPWhnf").axiom(
+            type=forall(x.binder(type=NAT))(alias_decl.const().app(b0)),
+        )
+        p0 = Name.simple("p0").axiom(type=P.const().app(LitNat.int(0)))
+        env = Environment.having(
+            [nat_decl, str_decl, id_t, P, mk_p, alias_decl, mk_p_whnf, p0],
+        )
+
+        with env.checker() as m:
+            store = m.arena
+            ctx = []
+            h_nat = store.import_expr(NAT)
+            h_zero = store.import_expr(LitNat.int(0))
+            chain = m._push(ctx, 0, h_zero)
+            chain = m._push(ctx, chain, h_nat)
+            # ctx = [Nat (b0), 0 (b1)]
+
+            # BVar domain + BVar return type with plen > 1
+            h_id = store.import_expr(id_t.const().app(b0, b1))
+            assert m.export_expr(m._infer_open_app(h_id, ctx, chain, True)) == NAT
+            assert m.export_expr(m._infer_open_app(h_id, ctx, chain, False)) == NAT
+
+            # Dependent domain checked via inst_eq_buf + dependent return type
+            h_mkp = store.import_expr(
+                mk_p.const().app(b1, LitNat.int(1), p0.const()),
+            )
+            assert m.export_expr(m._infer_open_app(h_mkp, ctx, chain, True)) == (
+                P.const().app(LitNat.int(1))
+            )
+
+            # Dependent domain mismatch raises TypeMismatch with materialized arg
+            h_bad_mkp = store.import_expr(
+                mk_p.const().app(LitNat.int(1), b1, p0.const()),
+            )
+            with pytest.raises(TypeMismatch):
+                m._infer_open_app(h_bad_mkp, ctx, chain, True)
+
+            # Pending plen flushed before WHNF unfolding of `Alias a`
+            h_whnf = store.import_expr(
+                mk_p_whnf.const().app(b1, LitNat.int(1), p0.const()),
+            )
+            assert m.export_expr(m._infer_open_app(h_whnf, ctx, chain, True)) == (
+                P.const().app(LitNat.int(1))
+            )
+
+            # NotAFunction after a dependent argument was materialized in-place
+            h_over = store.import_expr(
+                id_t.const().app(b0, b1, LitNat.int(2)),
+            )
+            with pytest.raises(NotAFunction) as exc_info:
+                m._infer_open_app(h_over, ctx, chain, True)
+            assert exc_info.value.expr == id_t.const().app(NAT, LitNat.int(0))
+            assert exc_info.value.inferred_type == NAT
+            assert store._spine_top == 0
+
+            # Multi-arg NotAFunction when check=False after dependent arg
+            with pytest.raises(NotAFunction):
+                m._infer_open_app(h_over, ctx, chain, False)
+            assert store._spine_top == 0
+            m._pop(ctx, 2)
+
+    def test_open_app_heavy_non_dependent_arg_whnf_plen2_defeq_and_traced(self):
+        from rpylean.objects import HINT_ABBREV, BVar, Name
+
+        y = Name.simple("y")
+        nat_decl = NAT.name.inductive(type=TYPE)
+        P = Name.simple("P").axiom(type=arrow(NAT, TYPE))
+        # `idNat x := x` for def_eq unfolding after inst_eq_buf miss.
+        id_nat = Name.simple("idNat").definition(
+            type=arrow(NAT, NAT),
+            value=fun(x.binder(type=NAT))(b0),
+            hint=HINT_ABBREV,
+        )
+        # `mkP2 : ∀ (a : Nat) (b : Nat) (h : P (idNat a)), P b`
+        mk_p2 = Name.simple("mkP2").axiom(
+            type=forall(
+                x.binder(type=NAT),
+                y.binder(type=NAT),
+                Name.simple("h").binder(type=P.const().app(id_nat.const().app(b1))),
+            )(P.const().app(b1)),
+        )
+        # `Alias2 a b := P a -> P b` (forces flushing plen == 2 before WHNF).
+        alias2 = Name.simple("Alias2").definition(
+            type=arrow(NAT, NAT, TYPE),
+            value=fun(x.binder(type=NAT), y.binder(type=NAT))(
+                arrow(P.const().app(b1), P.const().app(b0)),
+            ),
+            hint=HINT_ABBREV,
+        )
+        mk_whnf2 = Name.simple("mkWhnf2").axiom(
+            type=forall(x.binder(type=NAT), y.binder(type=NAT))(
+                alias2.const().app(b1, b0),
+            ),
+        )
+        # `useFn : ∀ (T : Type) (f : T) (x : Nat), Nat` (BVar fn_type before WHNF).
+        use_fn = Name.simple("useFn").axiom(
+            type=forall(
+                Name.simple("T").binder(type=TYPE),
+                Name.simple("fn").binder(type=b0),
+            )(b1),
+        )
+        # `choose : ∀ (a : Nat) (b : Nat) (h1 : P a) (h2 : P b), P a`
+        # Note `h1` is non-dependent even though `a` and `b` are pending!
+        choose = Name.simple("choose").axiom(
+            type=forall(
+                x.binder(type=NAT),
+                y.binder(type=NAT),
+                Name.simple("h1").binder(type=P.const().app(b1)),
+                Name.simple("h2").binder(type=P.const().app(b1)),
+            )(P.const().app(BVar(3))),
+        )
+        p0 = Name.simple("p0").axiom(type=P.const().app(LitNat.int(0)))
+        step_p = Name.simple("stepP").axiom(
+            type=forall(x.binder(type=NAT))(
+                arrow(P.const().app(b0), P.const().app(b0)),
+            ),
+        )
+        fn_nat = Name.simple("fnNat").axiom(type=arrow(NAT, NAT))
+        env = Environment.having([
+            nat_decl, P, id_nat, mk_p2, alias2, mk_whnf2,
+            use_fn, choose, p0, step_p, fn_nat,
+        ])
+
+        with env.checker() as m:
+            store = m.arena
+            ctx = []
+            h_zero = store.import_expr(LitNat.int(0))
+            h_nat = store.import_expr(NAT)
+            chain = m._push(ctx, 0, h_zero)
+            chain = m._push(ctx, chain, h_nat)
+            # ctx = [Nat (b0), 0 (b1)]
+
+            # inst_eq_buf miss (`P (idNat 0)` vs `P 0`) falls back to
+            # instantiate_multi_buf + def_eq unfolding and succeeds.
+            h_defeq = store.import_expr(
+                mk_p2.const().app(b1, LitNat.int(1), p0.const()),
+            )
+            assert m.export_expr(m._infer_open_app(h_defeq, ctx, chain, True)) == (
+                P.const().app(LitNat.int(1))
+            )
+
+            # Flushing plen == 2 before WHNF unfolding of `Alias2 a b`.
+            h_w2 = store.import_expr(
+                mk_whnf2.const().app(b1, LitNat.int(1), p0.const()),
+            )
+            assert m.export_expr(m._infer_open_app(h_w2, ctx, chain, True)) == (
+                P.const().app(LitNat.int(1))
+            )
+
+            # BVar `fn_type` (with plen == 2) instantiated before WHNF.
+            h_bvar_fn = store.import_expr(
+                use_fn.const().app(arrow(NAT, NAT), fn_nat.const(), b1),
+            )
+            assert m.export_expr(m._infer_open_app(h_bvar_fn, ctx, chain, True)) == NAT
+
+            # Heavy open non-dependent proof arg after dependent type params
+            # must NOT be materialized (check=True and check=False).
+            heavy = p0.const()
+            for _ in range(300):
+                heavy = step_p.const().app(b1, heavy)
+            h_heavy = store.import_expr(heavy)
+            assert store.is_heavy(h_heavy)
+            assert store.loose_bvar_range(h_heavy) > 0
+            h_choose = store.import_expr(
+                choose.const().app(b1, b1, heavy, p0.const()),
+            )
+            from rpylean._kernel._ll import _pack_key
+
+            hk = _pack_key(h_heavy, chain, 0)
+            res_true = m._infer_open_app(h_choose, ctx, chain, True)
+            assert m.export_expr(res_true) == P.const().app(LitNat.int(0))
+            assert store._multi_memo.get_packed(hk, h_heavy, chain, 0) == 0
+            res_false = m._infer_open_app(h_choose, ctx, chain, False)
+            assert m.export_expr(res_false) == P.const().app(LitNat.int(0))
+            assert store._multi_memo.get_packed(hk, h_heavy, chain, 0) == 0
+
+            # `_infer_open_let` with `infer_expected` fast paths (App & Lambda)
+            h_let_ok = store.import_expr(
+                x.let(
+                    type=P.const().app(b1),
+                    value=mk_p2.const().app(b1, b1, p0.const()),
+                    body=b0,
+                ),
+            )
+            assert m.export_expr(
+                m._infer_open_let(h_let_ok, ctx, chain, True),
+            ) == P.const().app(LitNat.int(0))
+            h_let_lam = store.import_expr(
+                x.let(
+                    type=arrow(NAT, NAT),
+                    value=fun(y.binder(type=NAT))(b0),
+                    body=b0,
+                ),
+            )
+            assert m.export_expr(
+                m._infer_open_let(h_let_lam, ctx, chain, True),
+            ) == arrow(NAT, NAT)
+            m._pop(ctx, 2)
+
+        # Traced (`def_eq_hooked=True`) dependent `plen > 0` domain must skip
+        # `inst_eq_buf` and record the argcheck trace.
+        tracer = StreamTracer()
+        traced_env = Environment.having([nat_decl, P, id_nat, mk_p2, p0], tracer=tracer)
+        with traced_env.checker() as tm:
+            tstore = tm.arena
+            tctx = []
+            tchain = tm._push(tctx, 0, tstore.import_expr(LitNat.int(0)))
+            tchain = tm._push(tctx, tchain, tstore.import_expr(NAT))
+            th = tstore.import_expr(mk_p2.const().app(b1, LitNat.int(1), p0.const()))
+            assert tm.export_expr(tm._infer_open_app(th, tctx, tchain, True)) == (
+                P.const().app(LitNat.int(1))
+            )
+            assert "mkP2 #2" in tracer.argchecks
+            tm._pop(tctx, 2)

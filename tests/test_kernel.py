@@ -2550,6 +2550,211 @@ class TestJointCheckAndInferExpected(object):
             # instantiate_multi_ctx with empty subst list returns h unchanged.
             assert store.instantiate_multi_ctx(h_named, [], 0) == h_named
 
+    def test_instantiate_multi_ctx_reuses_call_epoch_and_handles_wrap_and_reset(self):
+        from rpylean._kernel._ll import KIND_PAIR, rec_index
+
+        with ExprArena(capacity=64) as store:
+            h_f = store.import_expr(f.const())
+            h_x = store.import_expr(x.const())
+            h_y = store.import_expr(y.const())
+            h_z = store.import_expr(Name.simple("z").const())
+
+            # Shared subDAG `sub = f b0 b1` embedded in two distinct roots,
+            # plus a nested lambda `lam = fun (_ : Nat) => f b1 b2`.
+            h_sub = store.import_expr(f.const().app(b0, b1))
+            h_r1 = store.cons_app(h_f, h_sub)
+            h_r2 = store.cons_app(h_x, h_sub)
+            h_lam = store.import_expr(
+                fun(x.binder(type=NAT))(f.const().app(b1, b2)),
+            )
+
+            ctx1 = [h_x, h_y]
+            chain1 = store.cons(KIND_PAIR, h_x, h_y)
+            ctx2 = [h_z, h_y]
+            chain2 = store.cons(KIND_PAIR, h_z, h_y)
+
+            out1 = store.instantiate_multi_ctx(h_r1, ctx1, chain1)
+            assert store.export_expr(out1) == f.const().app(
+                f.const().app(x.const(), y.const()),
+            )
+            epoch_after_first = store._call_epoch
+            assert store._ctx_gens is not None
+            ctx1_gen = store._ctx_gens.get(chain1, 0)
+            assert ctx1_gen == epoch_after_first
+            # Shared subnode `h_sub` must be stamped with `ctx1_gen << 8`.
+            assert (store.call_slot[rec_index(h_sub)] >> 32) == (ctx1_gen << 8)
+
+            # Second call with same chain reuses `ctx1_gen` without bumping epoch
+            # (even if `_multi_memo` is cleared).
+            store._multi_memo.clear()
+            out2 = store.instantiate_multi_ctx(h_r2, ctx1, chain1)
+            assert store._call_epoch == epoch_after_first
+            assert store.export_expr(out2) == x.const().app(
+                f.const().app(x.const(), y.const()),
+            )
+
+            # Nested binder (depth > 0) under same chain1 works & stays sound.
+            out_lam1 = store.instantiate_multi_ctx(h_lam, ctx1, chain1)
+            assert store.export_expr(out_lam1) == fun(x.binder(type=NAT))(
+                f.const().app(x.const(), y.const()),
+            )
+
+            # Different chain gets a fresh epoch and produces distinct result.
+            out_r1_c2 = store.instantiate_multi_ctx(h_r1, ctx2, chain2)
+            assert store._call_epoch == epoch_after_first + 1
+            assert store.export_expr(out_r1_c2) == f.const().app(
+                f.const().app(Name.simple("z").const(), y.const()),
+            )
+
+            # Returning to chain1 after chain2 overwrote `call_slot` still works.
+            store._multi_memo.clear()
+            assert store.instantiate_multi_ctx(h_r1, ctx1, chain1) == out1
+            assert store.instantiate_multi_ctx(h_lam, ctx1, chain1) == out_lam1
+
+            # Wraparound of `_call_epoch` clears `_ctx_gens` and `call_slot` so
+            # post-wrap `gen = 1` can never collide with pre-wrap `ctx_gen`.
+            store._call_epoch = (1 << 23) - 1
+            wrapped_gen = store._next_call_epoch()
+            assert wrapped_gen == 1
+            assert store._ctx_gens.size == 0
+            assert store.call_slot[rec_index(h_sub)] == 0
+            store._multi_memo.clear()
+            assert store.instantiate_multi_ctx(h_r1, ctx2, chain2) == out_r1_c2
+
+            # `arena.reset()` clears `_ctx_gens`.
+            assert store._ctx_gens.size > 0
+            store.reset()
+            assert store._ctx_gens.size == 0
+
+            # Single-element `instantiate_multi_ctx` delegates cleanly.
+            h_one = store.import_expr(f.const().app(b0))
+            h_a = store.import_expr(x.const())
+            assert store.export_expr(
+                store.instantiate_multi_ctx(h_one, [h_a], h_a),
+            ) == f.const().app(x.const())
+
+    def test_instantiate_multi_ctx_same_handle_multi_depth_nonclosed_and_chain0(self):
+        from rpylean._kernel._ll import KIND_PAIR, rec_index
+
+        with ExprArena(capacity=64) as store:
+            h_x = store.import_expr(x.const())
+            h_y = store.import_expr(y.const())
+            h_z = store.import_expr(Name.simple("z").const())
+            h_b0 = store.bvar(0)
+
+            # Same exact record `h_sub = f b0 b1` appears at BOTH depth 0 and
+            # depth 1 under the SAME chain, tested in both orders!
+            h_sub = store.import_expr(f.const().app(b0, b1))
+            h_d1 = store.lam(x.binder(type=NAT), store.import_expr(NAT), h_sub)
+            h_both_01 = store.cons_app(h_sub, h_d1)
+            h_both_10 = store.cons_app(h_d1, h_sub)
+
+            ctx1 = [h_x, h_y]
+            chain1 = store.cons(KIND_PAIR, h_x, h_y)
+            exp_d0 = f.const().app(x.const(), y.const())
+            exp_d1 = fun(x.binder(type=NAT))(f.const().app(b0, x.const()))
+
+            # Order 1: depth 0 first, then depth 1 on same `h_sub`.
+            out01 = store.instantiate_multi_ctx(h_both_01, ctx1, chain1)
+            assert store.export_expr(out01) == exp_d0.app(exp_d1)
+            # Second call with same chain hits depth-0 slot and recomputes depth-1.
+            store._multi_memo.clear()
+            assert store.instantiate_multi_ctx(h_both_10, ctx1, chain1) == (
+                store.cons_app(store.import_expr(exp_d1), store.import_expr(exp_d0))
+            )
+
+            # Order 2 (fresh chain): depth 1 populates `call_slot[ri]` first,
+            # then a separate depth-0 call on the same handle must NOT return
+            # the depth-1 result!
+            ctx2 = [h_z, h_y]
+            chain2 = store.cons(KIND_PAIR, h_z, h_y)
+            out_d1_only = store.instantiate_multi_ctx(h_d1, ctx2, chain2)
+            assert store.export_expr(out_d1_only) == fun(x.binder(type=NAT))(
+                f.const().app(b0, Name.simple("z").const()),
+            )
+            out_d0_only = store.instantiate_multi_ctx(h_sub, ctx2, chain2)
+            assert store.export_expr(out_d0_only) == f.const().app(
+                Name.simple("z").const(), y.const(),
+            )
+
+            # `_multi_memo` hit repopulates `call_slot[ri]` after another chain
+            # evicted `call_slot[rec_index(h_both_01)]`.
+            ctx1_gen = store._ctx_gens.get(chain1, 0)
+            store.instantiate_multi_ctx(h_both_01, ctx2, chain2)
+            assert (store.call_slot[rec_index(h_both_01)] >> 32) != (ctx1_gen << 8)
+            assert store.instantiate_multi_ctx(h_both_01, ctx1, chain1) == out01
+            assert (store.call_slot[rec_index(h_both_01)] >> 32) == (ctx1_gen << 8)
+
+            # Non-closed `substs` (contains `bvar(0)`) exercises `_inst_multi_buf_oneshot`
+            # + `shift` under a reused `ctx_gen`.
+            ctx_open = [h_b0, h_x]
+            chain_open = store.cons(KIND_PAIR, h_b0, h_x)
+            out_open = store.instantiate_multi_ctx(h_both_01, ctx_open, chain_open)
+            assert store.export_expr(out_open) == f.const().app(b0, x.const()).app(
+                fun(x.binder(type=NAT))(f.const().app(b0, b1)),
+            )
+            store._multi_memo.clear()
+            assert store.instantiate_multi_ctx(h_both_01, ctx_open, chain_open) == out_open
+
+            # `chain == 0` must not collide in `_multi_memo` across distinct substs.
+            c0_a = store.instantiate_multi_ctx(h_sub, [h_x, h_y], 0)
+            c0_b = store.instantiate_multi_ctx(h_sub, [h_z, h_y], 0)
+            assert c0_a != c0_b
+            assert store.export_expr(c0_a) == f.const().app(x.const(), y.const())
+            assert store.export_expr(c0_b) == f.const().app(
+                Name.simple("z").const(), y.const(),
+            )
+
+    def test_instantiate_multi_buf_survives_spine_growth(self):
+        from rpylean._kernel._ll import KIND_PAIR
+
+        # Regression test: `_cons_app_extend` / `_cons_apps_flatten_head` inside
+        # `_inst_multi_buf_*` can trigger `_grow_spine()`, freeing the old
+        # `_spine_buf`. Reading substitutes by integer offset from `self._spine_buf`
+        # must stay valid across reallocations.
+        with ExprArena(capacity=64) as store:
+            h_f = store.import_expr(f.const())
+            h_x = store.import_expr(x.const())
+            h_y = store.import_expr(y.const())
+            h_fa = store.cons_app(h_f, h_x)
+            # Fill right up to initial `_spine_cap` (4096) so flattening
+            # `(b0 x) = ((f x) x)` forces `_grow_spine()` mid-walk before `b1` is read!
+            n = store._spine_cap
+            substs = [h_fa, h_y] + [h_x] * (n - 2)
+            # `g (b0 x) b1`: flattened as KIND_APPS(g, [b1, (b0 x)]) so k=0
+            # processes `b1` or k=1 processes `b0 x`; include BOTH orders so
+            # `_grow_spine()` is guaranteed to happen before another BVar read.
+            h_term = store.import_expr(
+                g.const().app(b0.app(x.const()), b1, b0.app(x.const()), b1),
+            )
+            old_cap = store._spine_cap
+            out = store.instantiate_multi(h_term, substs, 0)
+            assert store._spine_cap > old_cap
+            exp = g.const().app(
+                f.const().app(x.const(), x.const()),
+                y.const(),
+                f.const().app(x.const(), x.const()),
+                y.const(),
+            )
+            assert store.export_expr(out) == exp
+
+            # Also test `instantiate_multi_ctx` triggering `_grow_spine()`.
+            store.reset()
+            h_f = store.import_expr(f.const())
+            h_x = store.import_expr(x.const())
+            h_y = store.import_expr(y.const())
+            h_fa = store.cons_app(h_f, h_x)
+            n = store._spine_cap
+            substs = [h_fa, h_y] + [h_x] * (n - 2)
+            chain = store.cons(KIND_PAIR, h_fa, h_y)
+            h_term = store.import_expr(
+                g.const().app(b0.app(x.const()), b1, b0.app(x.const()), b1),
+            )
+            old_cap = store._spine_cap
+            out_ctx = store.instantiate_multi_ctx(h_term, substs, chain)
+            assert store._spine_cap > old_cap
+            assert store.export_expr(out_ctx) == exp
+
     def test_fvar_open_prevents_capture_in_def_eq_binders(self):
         from rpylean.environment import Environment
         from rpylean.objects import HINT_ABBREV
