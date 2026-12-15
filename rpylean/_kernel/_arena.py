@@ -132,7 +132,7 @@ class ExprArena(object):
         'rec_node', '_rec_node_dirty', 'nodes', 'record_nodes',
         '_expr_cache',
         # Direct FlatDAG import caches & spine (_ImportDagMixin)
-        '_dag_p', '_dag_t',
+        '_dag_p', '_dag_t', '_dag_t_base_gen',
         '_dag_spine', '_dag_spine_cap', '_dag_spine_len',
     ]
 
@@ -260,6 +260,7 @@ class ExprArena(object):
         self._lit_val = _alloc_words(_LIT_CACHE_SIZE)
         self._dag_p = lltype.nullptr(_SIGNED_ARRAY)
         self._dag_t = lltype.nullptr(_SIGNED_ARRAY)
+        self._dag_t_base_gen = 0
         self._dag_spine = lltype.nullptr(_U32_ARRAY)
         self._dag_spine_cap = 0
         self._dag_spine_len = 0
@@ -446,6 +447,7 @@ class ExprArena(object):
         self._arena_gen = _next_cache_gen()
         self.clear_fvar_gens()
         self._clear_cs_state()
+        self._dag_t_base_gen = 0
         self._clear_lgen_caches()
         self._inst_memo.clear()
         self._shift_memo.clear()

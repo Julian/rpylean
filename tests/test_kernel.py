@@ -4385,3 +4385,97 @@ class TestExportToDagAndIsolatedImport(object):
                 assert dag.node_fvar_type_id(nid_anon) > 0
         finally:
             dag.free()
+
+    def test_dag_t_preserves_multi_depth_and_guards_exhaustion(self):
+        from rpython.rlib.rarithmetic import intmask
+
+        from rpylean._kernel._import_dag import _DAG_T_BASE_MASK, _DAG_T_SHIFT
+        from rpylean._kernel._ll import _u32
+        from rpylean._objects._dag import DAG_LAM, DAG_SHARED_BIT, FlatDAG
+
+        with ExprArena(capacity=64) as arena:
+            arena._ensure_dag_caches()
+
+            # 1. `_dag_t_put` preserves live entries across different active
+            # binder depths (`dgen >= _dag_t_base_gen`) using both 2-way slots,
+            # while reclaiming dead entries (`< _dag_t_base_gen`), and refuses
+            # to store exhausted `dgen <= 0`.
+            base_gen = 100
+            arena._dag_t_base_gen = base_gen
+            d1 = 101
+            d2 = 102
+            e1 = 42
+            b1 = (
+                (intmask(e1 * 2654435761) ^ intmask(d1 * 2246822519))
+                >> _DAG_T_SHIFT
+            ) & _DAG_T_BASE_MASK
+            e2 = 1
+            while (
+                (intmask(e2 * 2654435761) ^ intmask(d2 * 2246822519))
+                >> _DAG_T_SHIFT
+            ) & _DAG_T_BASE_MASK != b1:
+                e2 += 1
+            arena._dag_t_put(e1, d1, 111)
+            arena._dag_t_put(e2, d2, 222)
+            assert arena._dag_t_get(e1, d1) == 111
+            assert arena._dag_t_get(e2, d2) == 222
+
+            arena._dag_t_base_gen = 200
+            d3 = 201
+            e3 = 1
+            while (
+                (intmask(e3 * 2654435761) ^ intmask(d3 * 2246822519))
+                >> _DAG_T_SHIFT
+            ) & _DAG_T_BASE_MASK != b1:
+                e3 += 1
+            arena._dag_t_put(e3, d3, 333)
+            assert arena._dag_t_get(e3, d3) == 333
+            assert arena._dag_t[b1] == ((d3 << 32) | e3)
+
+            # Exhausted `dgen <= 0` is never stored (cannot alias on `-1`).
+            arena._dag_t_put(42, -1, 999)
+            arena._dag_t_put(42, 0, 999)
+            assert arena._dag_t_get(42, -1) == 0
+            assert arena._dag_t_get(42, 0) == 0
+
+            # 2. Same `eidx` across 3 different depths in `_dag_t` all survive
+            # simultaneously (`dgen` mixed into set index).
+            arena._dag_t_base_gen = 300
+            arena._dag_t_put(77, 301, 10)
+            arena._dag_t_put(77, 302, 20)
+            arena._dag_t_put(77, 303, 30)
+            assert arena._dag_t_get(77, 301) == 10
+            assert arena._dag_t_get(77, 302) == 20
+            assert arena._dag_t_get(77, 303) == 30
+
+            # 3. End-to-end `import_dag_fvars_buf` with shared node under
+            # multiple nested binders keeps node `4` resident at BOTH depths!
+            dag = FlatDAG(16, [Name.ANONYMOUS, f, x], [LEVEL_ZERO])
+            try:
+                dag.set_sort(1, 0, False, 0)
+                dag.set_const0(2, 1, 0)  # f
+                dag.set_bvar(3, 2, 0)
+                dag.set_app(4, 2, 3, DAG_SHARED_BIT)  # shared `f b2`
+                dag.set_binder(5, DAG_LAM, 0, 2, 1, 4, 0)
+                dag.set_binder(6, DAG_LAM, 0, 2, 1, 5, 0)
+                dag.set_app(7, 5, 6, 0)
+
+                fv0 = arena._new_anon_fvar_leaf()
+                fv1 = arena._new_anon_fvar_leaf()
+                arena._fvar_buf[0] = _u32(fv0)
+                arena._fvar_buf[1] = _u32(fv1)
+                saved = arena._dag_t_base_gen
+                h_res = arena.import_dag_fvars_buf(dag, 7, 2)
+                assert arena._dag_t_base_gen == saved
+                assert arena._dag_t_get(4, arena._fvar_gens[1]) != 0
+                assert arena._dag_t_get(4, arena._fvar_gens[2]) != 0
+                assert arena.export_expr(h_res) == (
+                    fun(Name.ANONYMOUS.binder(PROP))(f.const().app(arena.leaf(fv0))).app(
+                        fun(Name.ANONYMOUS.binder(PROP), Name.ANONYMOUS.binder(PROP))(
+                            f.const().app(arena.leaf(fv1)),
+                        ),
+                    )
+                )
+                arena.clear_fvar_gens()
+            finally:
+                dag.free()

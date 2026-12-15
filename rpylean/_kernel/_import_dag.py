@@ -47,12 +47,17 @@ from rpylean.objects import (
     Name,
 )
 
-_DAG_P_SETS = 1 << 14
+_DAG_P_BITS = 14
+_DAG_P_SETS = 1 << _DAG_P_BITS
 _DAG_P_WORDS = _DAG_P_SETS << 2
 _DAG_P_BASE_MASK = (_DAG_P_SETS - 1) << 2
-_DAG_T_SETS = 1 << 13
+_DAG_P_SHIFT = 30 - _DAG_P_BITS
+
+_DAG_T_BITS = 14
+_DAG_T_SETS = 1 << _DAG_T_BITS
 _DAG_T_WORDS = _DAG_T_SETS << 2
 _DAG_T_BASE_MASK = (_DAG_T_SETS - 1) << 2
+_DAG_T_SHIFT = 30 - _DAG_T_BITS
 
 
 @specialize.call_location()
@@ -275,7 +280,7 @@ class _ImportDagMixin(object):
     @always_inline
     def _dag_p_get(self, eidx, gen):
         key = (gen << 32) | eidx
-        base = (intmask(eidx * 2654435761) >> 16) & _DAG_P_BASE_MASK
+        base = (intmask(eidx * 2654435761) >> _DAG_P_SHIFT) & _DAG_P_BASE_MASK
         p = self._dag_p
         if p[base] == key:
             return p[base + 1]
@@ -286,7 +291,7 @@ class _ImportDagMixin(object):
     @always_inline
     def _dag_p_put(self, eidx, gen, h):
         key = (gen << 32) | eidx
-        base = (intmask(eidx * 2654435761) >> 16) & _DAG_P_BASE_MASK
+        base = (intmask(eidx * 2654435761) >> _DAG_P_SHIFT) & _DAG_P_BASE_MASK
         p = self._dag_p
         k0 = p[base]
         if (k0 >> 32) < self._arena_gen or k0 == key:
@@ -306,7 +311,10 @@ class _ImportDagMixin(object):
     @always_inline
     def _dag_t_get(self, eidx, dgen):
         key = (dgen << 32) | eidx
-        base = (intmask(eidx * 2654435761) >> 17) & _DAG_T_BASE_MASK
+        base = (
+            (intmask(eidx * 2654435761) ^ intmask(dgen * 2246822519))
+            >> _DAG_T_SHIFT
+        ) & _DAG_T_BASE_MASK
         t = self._dag_t
         if t[base] == key:
             return t[base + 1]
@@ -316,16 +324,22 @@ class _ImportDagMixin(object):
 
     @always_inline
     def _dag_t_put(self, eidx, dgen, h):
+        if dgen <= 0:
+            return
         key = (dgen << 32) | eidx
-        base = (intmask(eidx * 2654435761) >> 17) & _DAG_T_BASE_MASK
+        base = (
+            (intmask(eidx * 2654435761) ^ intmask(dgen * 2246822519))
+            >> _DAG_T_SHIFT
+        ) & _DAG_T_BASE_MASK
         t = self._dag_t
+        base_gen = self._dag_t_base_gen
         k0 = t[base]
-        if (k0 >> 32) != dgen or k0 == key:
+        if (k0 >> 32) < base_gen or k0 == key:
             t[base] = key
             t[base + 1] = h
             return
         k1 = t[base + 2]
-        if (k1 >> 32) != dgen or k1 == key:
+        if (k1 >> 32) < base_gen or k1 == key:
             t[base + 2] = key
             t[base + 3] = h
             return
@@ -473,11 +487,14 @@ class _ImportDagMixin(object):
         self._fvar_nf = nf
         if fgen <= 0:
             fgen = _next_cache_gen()
+        prev_base = self._dag_t_base_gen
+        self._dag_t_base_gen = fgen
         mark = self._dag_spine_len
         try:
             return self._import_dag_fvars_d0_rec(dag, eidx, fgen)
         finally:
             self._dag_spine_len = mark
+            self._dag_t_base_gen = prev_base
 
     @dont_inline
     def import_const_dag_subst_buf(self, const, decl, dag, root_id, arg_base, m):
@@ -510,11 +527,14 @@ class _ImportDagMixin(object):
             self._cs_clevels = clevels
         self._cs_base = arg_base
         self._cs_m = m
+        prev_base = self._dag_t_base_gen
+        self._dag_t_base_gen = fgen
         mark = self._dag_spine_len
         try:
             return self._import_dag_const_subst_d0_rec(dag, root_id, fgen, lgen)
         finally:
             self._dag_spine_len = mark
+            self._dag_t_base_gen = prev_base
             self._clear_cs_state()
 
 
