@@ -6,6 +6,7 @@ operating directly on `ExprId` handles in `checker.arena`.
 
 from rpython.rlib.objectmodel import import_from_mixin
 
+from rpylean._env._analyses import simple_proj_dag
 from rpylean._env._lookup import _decl_visible, find_decl, get_decl
 from rpylean._kernel._ll import (
     KIND_APP,
@@ -31,11 +32,6 @@ from rpylean._kernel._recursor_gen import (
     _names_eq,
     _RecursorGenMixin,
     _take,
-)
-from rpylean._objects._dag import (
-    DAG_BVAR,
-    DAG_LAM,
-    DAG_TAG_MASK,
 )
 from rpylean.exceptions import (
     ConstructorFieldCountMismatch,
@@ -123,25 +119,8 @@ def _is_verified_type_annotation(head, arity, declarations, current, dag=None):
     dk = decl.kind
     if not isinstance(dk, Definition):
         return False
-    if dk.value_id < 0 or dag is None:
-        return False
-    nodes = dag.nodes
-    v = dk.value_id
-    if (_s32(nodes[v * 3]) & DAG_TAG_MASK) != DAG_LAM:
-        return False
-    b1 = _s32(nodes[v * 3 + 2])
-    if arity == 1:
-        return (
-            (_s32(nodes[b1 * 3]) & DAG_TAG_MASK) == DAG_BVAR
-            and _s32(nodes[b1 * 3 + 1]) == 0
-        )
-    if (_s32(nodes[b1 * 3]) & DAG_TAG_MASK) != DAG_LAM:
-        return False
-    b2 = _s32(nodes[b1 * 3 + 2])
-    return (
-        (_s32(nodes[b2 * 3]) & DAG_TAG_MASK) == DAG_BVAR
-        and _s32(nodes[b2 * 3 + 1]) == 1
-    )
+    sp, _ = simple_proj_dag(dk, dag)
+    return sp == ((1 << 10) if arity == 1 else ((2 << 10) | 1))
 
 
 _OCC_KNOWN = 1

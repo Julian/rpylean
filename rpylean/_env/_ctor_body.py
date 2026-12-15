@@ -6,17 +6,15 @@ on `FlatDAG`.
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
-from rpylean._env._lookup import find_decl
 from rpylean._env._proj_rule import (
     _NO_PROJ_RULE,
-    _dag_const_nlevels,
+    _dag_const_decl,
     compute_proj_field_rule_dag,
     simple_proj,
 )
 from rpylean._objects._dag import (
     DAG_APP,
     DAG_BVAR,
-    DAG_CONST,
     DAG_FORALL,
     DAG_LAM,
     DAG_LBR_SHIFT,
@@ -292,11 +290,8 @@ class _CtorBody(object):
             while (_s32(nodes[node * 3]) & DAG_TAG_MASK) == DAG_APP:
                 node = _s32(nodes[node * 3 + 1])
                 n_app += 1
-            nhdr = _s32(nodes[node * 3])
-            if (nhdr & DAG_TAG_MASK) != DAG_CONST:
-                break
-            c2_decl = find_decl(decls, dag.get_name(_s32(nodes[node * 3 + 1])))
-            if c2_decl is None or _dag_const_nlevels(dag, node, nhdr) != len(c2_decl.levels):
+            c2_decl = _dag_const_decl(dag, decls, node)
+            if c2_decl is None:
                 break
             c2_kind = c2_decl.kind
             if isinstance(c2_kind, Constructor):
@@ -357,6 +352,23 @@ class _CtorBody(object):
                 return bid - cur_nlets
         return -1
 
+    def _select_arg_idx(self, fidxs, pbase, ptop, store, depth):
+        if self.delegate_decl is None:
+            fidx = fidxs[ptop - 1]
+            if fidx < 0:
+                return -1, 0
+            idx = self.num_params + fidx
+            if idx >= self.nargs:
+                return -1, 0
+            return idx, 1
+        inner_cb = self._inner_cb()
+        ibid, ipop = inner_cb.bvar_field_chain(
+            fidxs, pbase, ptop, store, depth,
+        )
+        if ibid < 0:
+            return -1, 0
+        return inner_cb.m - 1 - ibid, ipop
+
     def bvar_field_chain(self, fidxs, pbase, ptop, store, depth=6):
         """When applying the projection chain `fidxs[pbase .. ptop)` (innermost
         first at `ptop - 1`) to this `_CtorBody` statically selects one of its
@@ -374,25 +386,12 @@ class _CtorBody(object):
             return -1, 0
         if depth <= 0:
             return -1, 0
-        nlets = self.nlets
-        if self.delegate_decl is None:
-            fidx = fidxs[ptop - 1]
-            if fidx < 0:
-                return -1, 0
-            idx = self.num_params + fidx
-            if idx >= self.nargs:
-                return -1, 0
-            ipop = 1
-        else:
-            inner_cb = self._inner_cb()
-            ibid, ipop = inner_cb.bvar_field_chain(
-                fidxs, pbase, ptop, store, depth - 1,
-            )
-            if ibid < 0:
-                return -1, 0
-            idx = inner_cb.m - 1 - ibid
+        idx, ipop = self._select_arg_idx(fidxs, pbase, ptop, store, depth - 1)
+        if idx < 0:
+            return -1, 0
         nid, cur_nlets, extra = self._peel_dag_expr(
-            self.arg_ids[idx], nlets, fidxs, pbase, ptop - ipop, store, depth - 1,
+            self.arg_ids[idx], self.nlets, fidxs, pbase, ptop - ipop,
+            store, depth - 1,
         )
         bid = self._peel_bvar_id_dag(dag, nid, cur_nlets)
         if bid >= 0:
@@ -417,36 +416,19 @@ class _CtorBody(object):
 
     def _compute_peel_result(self, fidxs, pbase, ptop, store):
         dag = store.dag
-        nlets = self.nlets
         arg_ids = self.arg_ids
         if dag is None or arg_ids is None:
             return _NO_PEEL
-        if self.delegate_decl is None:
-            fidx = fidxs[ptop - 1]
-            idx = self.num_params + fidx
-            if fidx < 0 or idx >= self.nargs:
-                return _NO_PEEL
-            raw_field_id, cur_nlets, extra = self._peel_dag_expr(
-                arg_ids[idx], nlets, fidxs, pbase, ptop - 1, store, 6,
-            )
-            bvar_id = self._peel_bvar_id_dag(dag, raw_field_id, cur_nlets)
-            return _PeelResult(
-                cur_nlets, 1 + extra, bvar_id, idx, raw_field_id,
-            )
-        inner_cb = self._inner_cb()
-        inner_m = inner_cb.m
-        ibid, ipop = inner_cb.bvar_field_chain(fidxs, pbase, ptop, store, 6)
-        if ibid >= 0:
-            arg_idx = inner_m - 1 - ibid
-            raw_field_id, cur_nlets, extra = self._peel_dag_expr(
-                arg_ids[arg_idx], nlets,
-                fidxs, pbase, ptop - ipop, store, 6,
-            )
-            bvar_id = self._peel_bvar_id_dag(dag, raw_field_id, cur_nlets)
-            return _PeelResult(
-                cur_nlets, ipop + extra, bvar_id, arg_idx, raw_field_id,
-            )
-        return _NO_PEEL
+        idx, ipop = self._select_arg_idx(fidxs, pbase, ptop, store, 6)
+        if idx < 0:
+            return _NO_PEEL
+        raw_field_id, cur_nlets, extra = self._peel_dag_expr(
+            arg_ids[idx], self.nlets, fidxs, pbase, ptop - ipop, store, 6,
+        )
+        bvar_id = self._peel_bvar_id_dag(dag, raw_field_id, cur_nlets)
+        return _PeelResult(
+            cur_nlets, ipop + extra, bvar_id, idx, raw_field_id,
+        )
 
 
 def _expand_let_deps(bm, nlets, let_deps):
@@ -491,6 +473,20 @@ def _compute_uses_lets_masks_dag(dag, let_val_ids, arg_ids):
 _NO_CTOR_BODY = _CtorBody(-1, 0, None)
 
 
+def _build_ctor_body(dag, m, num_params, delegate_decl, let_val_ids, rev_arg_ids):
+    n_app = len(rev_arg_ids)
+    arg_ids = [rev_arg_ids[n_app - 1 - i] for i in range(n_app)]
+    uses_lets = (
+        _compute_uses_lets_masks_dag(dag, let_val_ids, arg_ids)
+        if let_val_ids is not None
+        else None
+    )
+    return _CtorBody(
+        m, num_params, uses_lets, delegate_decl,
+        let_val_ids=let_val_ids, arg_ids=arg_ids,
+    )
+
+
 @dont_inline
 def init_ctor_body(kind, store, max_depth=6):
     """Inspect `kind.value_id` on `FlatDAG` once and cache a `_CtorBody` when
@@ -530,28 +526,15 @@ def init_ctor_body(kind, store, max_depth=6):
         dag_rev_arg_ids.append(_s32(nodes[node_id * 3 + 2]))
         node_id = _s32(nodes[node_id * 3 + 1])
     n_app = len(dag_rev_arg_ids)
-    nhdr = _s32(nodes[node_id * 3])
-    if (nhdr & DAG_TAG_MASK) != DAG_CONST:
-        cache.ctor_body = _NO_CTOR_BODY
-        return _NO_CTOR_BODY
-    target_decl = find_decl(declarations, dag.get_name(_s32(nodes[node_id * 3 + 1])))
+    target_decl = _dag_const_decl(dag, declarations, node_id)
     if target_decl is None:
-        cache.ctor_body = _NO_CTOR_BODY
-        return _NO_CTOR_BODY
-    if _dag_const_nlevels(dag, node_id, nhdr) != len(target_decl.levels):
         cache.ctor_body = _NO_CTOR_BODY
         return _NO_CTOR_BODY
     target_kind = target_decl.kind
     if isinstance(target_kind, Constructor):
-        dag_arg_ids = [dag_rev_arg_ids[n_app - 1 - i] for i in range(n_app)]
-        uses_lets = (
-            _compute_uses_lets_masks_dag(dag, dag_let_val_ids, dag_arg_ids)
-            if dag_let_val_ids is not None
-            else None
-        )
-        cb = _CtorBody(
-            m, target_kind.num_params, uses_lets,
-            let_val_ids=dag_let_val_ids, arg_ids=dag_arg_ids,
+        cb = _build_ctor_body(
+            dag, m, target_kind.num_params, None,
+            dag_let_val_ids, dag_rev_arg_ids,
         )
         cache.ctor_body = cb
         return cb
@@ -564,15 +547,8 @@ def init_ctor_body(kind, store, max_depth=6):
         if inner_cb is None:
             inner_cb = init_ctor_body(target_kind, store, max_depth - 1)
         if inner_cb.m >= 0 and n_app == inner_cb.m:
-            dag_arg_ids = [dag_rev_arg_ids[n_app - 1 - i] for i in range(n_app)]
-            uses_lets = (
-                _compute_uses_lets_masks_dag(dag, dag_let_val_ids, dag_arg_ids)
-                if dag_let_val_ids is not None
-                else None
-            )
-            cb = _CtorBody(
-                m, 0, uses_lets, target_decl,
-                let_val_ids=dag_let_val_ids, arg_ids=dag_arg_ids,
+            cb = _build_ctor_body(
+                dag, m, 0, target_decl, dag_let_val_ids, dag_rev_arg_ids,
             )
             cache.ctor_body = cb
             return cb

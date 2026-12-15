@@ -31,7 +31,53 @@ def _dag_const_nlevels(dag, nid, hdr):
     return _s32(dag.level_ids[_s32(dag.nodes[nid * 3 + 2])])
 
 
+def _dag_const_decl(dag, declarations, nid):
+    """If `FlatDAG` node ``nid`` is a `DAG_CONST` whose declaration exists and
+    matches its universe-level arity, return that `Declaration`; else None."""
+    nodes = dag.nodes
+    hdr = _s32(nodes[nid * 3])
+    if (hdr & DAG_TAG_MASK) != DAG_CONST:
+        return None
+    decl = find_decl(declarations, dag.get_name(_s32(nodes[nid * 3 + 1])))
+    if decl is None or _dag_const_nlevels(dag, nid, hdr) != len(decl.levels):
+        return None
+    return decl
+
+
 # ---- Simple projection / argument-picker encoding --------------------------
+
+def simple_proj_dag(kind, dag):
+    """Read-only inspection of `kind.value_id` on `FlatDAG` (never mutates
+    `kind._cache`). Returns ``(encoded, struct_name)`` where ``encoded`` is
+    ``(m << 10) | bid`` for an argument-picker, ``(1 << 30) | (fidx << 20) |
+    (m << 10) | bid`` for a projection wrapper, or ``-1``."""
+    if kind.value_id >= 0 and dag is not None:
+        nodes = dag.nodes
+        cur_id = kind.value_id
+        m = 0
+        while (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_LAM:
+            cur_id = _s32(nodes[cur_id * 3 + 2])
+            m += 1
+        if 0 < m < 1024:
+            cbase = cur_id * 3
+            tag = _s32(nodes[cbase]) & DAG_TAG_MASK
+            if tag == DAG_BVAR:
+                bid = _s32(nodes[cbase + 1])
+                if 0 <= bid < m:
+                    return (m << 10) | bid, None
+            elif tag == DAG_PROJ:
+                inner_id = _s32(nodes[cbase + 1])
+                pidx = _s32(nodes[cbase + 2])
+                ppairs = dag.proj_pairs
+                fidx = _s32(ppairs[(pidx << 1) + 1])
+                if ((_s32(nodes[inner_id * 3]) & DAG_TAG_MASK) == DAG_BVAR
+                        and 0 <= fidx < 1024):
+                    bid = _s32(nodes[inner_id * 3 + 1])
+                    if 0 <= bid < m:
+                        v = (1 << 30) | (fidx << 20) | (m << 10) | bid
+                        return v, dag.get_name(_s32(ppairs[pidx << 1]))
+    return -1, None
+
 
 def simple_proj(kind, dag=None):
     """Cached encoding for simple argument-picker (`λ... => BVar(b)`) or
@@ -48,37 +94,11 @@ def simple_proj(kind, dag=None):
 @dont_inline
 def _init_simple_proj(kind, dag=None):
     c = kind._ensure_cache()
-    if kind.value_id >= 0 and dag is not None:
-        nodes = dag.nodes
-        cur_id = kind.value_id
-        m = 0
-        while (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_LAM:
-            cur_id = _s32(nodes[cur_id * 3 + 2])
-            m += 1
-        if 0 < m < 1024:
-            cbase = cur_id * 3
-            tag = _s32(nodes[cbase]) & DAG_TAG_MASK
-            if tag == DAG_BVAR:
-                bid = _s32(nodes[cbase + 1])
-                if 0 <= bid < m:
-                    v = (m << 10) | bid
-                    c.simple_proj = v
-                    return v
-            elif tag == DAG_PROJ:
-                inner_id = _s32(nodes[cbase + 1])
-                pidx = _s32(nodes[cbase + 2])
-                ppairs = dag.proj_pairs
-                fidx = _s32(ppairs[(pidx << 1) + 1])
-                if ((_s32(nodes[inner_id * 3]) & DAG_TAG_MASK) == DAG_BVAR
-                        and 0 <= fidx < 1024):
-                    bid = _s32(nodes[inner_id * 3 + 1])
-                    if 0 <= bid < m:
-                        v = (1 << 30) | (fidx << 20) | (m << 10) | bid
-                        c.simple_proj = v
-                        c.simple_proj_name = dag.get_name(_s32(ppairs[pidx << 1]))
-                        return v
-    c.simple_proj = -1
-    return -1
+    v, sname = simple_proj_dag(kind, dag)
+    c.simple_proj = v
+    if sname is not None:
+        c.simple_proj_name = sname
+    return v
 
 
 # ---- Static projection-chain field rule analysis ---------------------------
@@ -163,11 +183,8 @@ def _peel_proj_chain_dag(store, nid, allow_eta_short, max_depth, init_cb):
             while (_s32(nodes[node * 3]) & DAG_TAG_MASK) == DAG_APP:
                 rev_args.append(_s32(nodes[node * 3 + 2]))
                 node = _s32(nodes[node * 3 + 1])
-            nhdr = _s32(nodes[node * 3])
-            if (nhdr & DAG_TAG_MASK) != DAG_CONST:
-                break
-            g_decl = find_decl(declarations, dag.get_name(_s32(nodes[node * 3 + 1])))
-            if g_decl is None or _dag_const_nlevels(dag, node, nhdr) != len(g_decl.levels):
+            g_decl = _dag_const_decl(dag, declarations, node)
+            if g_decl is None:
                 break
             mg, bg, sname, fidx = _match_proj_wrapper(g_decl, dag)
             if mg < 0 or sname is None:
@@ -184,12 +201,8 @@ def _peel_proj_chain_dag(store, nid, allow_eta_short, max_depth, init_cb):
                 while (_s32(nodes[in_node * 3]) & DAG_TAG_MASK) == DAG_APP:
                     in_node = _s32(nodes[in_node * 3 + 1])
                     in_na += 1
-                inhdr = _s32(nodes[in_node * 3])
-                if (inhdr & DAG_TAG_MASK) != DAG_CONST:
-                    break
-                h_decl = find_decl(declarations, dag.get_name(_s32(nodes[in_node * 3 + 1])))
-                if (h_decl is None
-                        or _dag_const_nlevels(dag, in_node, inhdr) != len(h_decl.levels)):
+                h_decl = _dag_const_decl(dag, declarations, in_node)
+                if h_decl is None:
                     break
                 h_kind = h_decl.kind
                 if not isinstance(h_kind, Definition):

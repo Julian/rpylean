@@ -124,36 +124,13 @@ class _DefEqDeltaMixin(object):
     @dont_inline
     def _proj_lazy_eq_same_const(self, h1, h2, head1, depth):
         arena = self.arena
-        m1 = arena._spine_top
-        arena.unapp_push(h1)
-        try:
-            n1 = arena._spine_top - m1
-            m2 = arena._spine_top
-            arena.unapp_push(h2)
-            n2 = arena._spine_top - m2
-            if n1 != n2:
-                return False
-            pmask = -1
-            j = n1 - 1
-            k = 0
-            while j >= 0:
-                a1 = arena.spine_arg(m1 + j)
-                a2 = arena.spine_arg(m2 + j)
-                if a1 != a2:
-                    if pmask == -1:
-                        pmask = self._prop_mask_for(head1)
-                    if k < 62 and (pmask & (1 << k)) != 0:
-                        j -= 1
-                        k += 1
-                        continue
-                    if not self._proj_lazy_eq(a1, a2, depth - 1):
-                        return False
-                j -= 1
-                k += 1
-            self._union(h1, h2)
-            return True
-        finally:
-            arena.unapp_pop(m1)
+        n1 = arena.app_arity(h1)
+        if n1 != arena.app_arity(h2):
+            return False
+        if not self._same_arity_args_eq(head1, head1, h1, h2, n1, True, depth):
+            return False
+        self._union(h1, h2)
+        return True
 
     def _proj_lazy_eq(self, h1, h2, depth):
         """Bounded cheap definitional equality check for two projected
@@ -463,40 +440,13 @@ class _DefEqDeltaMixin(object):
                 and not arena.has_fvar(h1)
                 and not arena.has_fvar(h2)):
             return self._same_nat_binop_eq(h1, h2)
-        m1 = arena._spine_top
-        arena.unapp_push(h1)
-        try:
-            n1 = arena._spine_top - m1
-            m2 = arena._spine_top
-            arena.unapp_push(h2)
-            n2 = arena._spine_top - m2
-            if n1 != n2 or self._failed_before(h1, h2):
-                return False
-            pmask = -1
-            j = n1 - 1
-            k = 0
-            while j >= 0:
-                a1 = arena.spine_arg(m1 + j)
-                a2 = arena.spine_arg(m2 + j)
-                if a1 != a2:
-                    if pmask == -1:
-                        pmask = self._prop_mask_for(head1)
-                    if k < 62 and (pmask & (1 << k)) != 0:
-                        j -= 1
-                        k += 1
-                        continue
-                    if not self.def_eq(a1, a2):
-                        self._cache_failure(h1, h2)
-                        return False
-                elif self.def_eq_hooked:
-                    if not self.def_eq(a1, a2):
-                        self._cache_failure(h1, h2)
-                        return False
-                j -= 1
-                k += 1
-            return True
-        finally:
-            arena.unapp_pop(m1)
+        n1 = arena.app_arity(h1)
+        if n1 != arena.app_arity(h2) or self._failed_before(h1, h2):
+            return False
+        if not self._same_arity_args_eq(head1, head1, h1, h2, n1, False, 0):
+            self._cache_failure(h1, h2)
+            return False
+        return True
 
     @dont_inline
     def _try_lazy_delta_step_both(self, new1, new2):

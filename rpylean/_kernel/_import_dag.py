@@ -1016,16 +1016,8 @@ def _install_import_dag_subst(arena_cls):
 
     _, _, fvars_depth_rec = _make_dag_walker('fvars', False)
     _, _, fvars_d0_rec = _make_dag_walker('fvars', True, fvars_depth_rec)
-
-    def _import_dag_fvars_d0_entry(self, dag, eidx, dgen):
-        return fvars_d0_rec(self, dag, eidx, dgen)
-
-    arena_cls._import_dag_fvars_d0_rec = _import_dag_fvars_d0_entry
+    arena_cls._import_dag_fvars_d0_rec = fvars_d0_rec
 
     _, _, cs_depth_rec = _make_dag_walker('const_subst', False)
     _, _, cs_d0_rec = _make_dag_walker('const_subst', True, cs_depth_rec)
-
-    def _import_dag_const_subst_d0_entry(self, dag, eidx, dgen, lgen):
-        return cs_d0_rec(self, dag, eidx, dgen, lgen)
-
-    arena_cls._import_dag_const_subst_d0_rec = _import_dag_const_subst_d0_entry
+    arena_cls._import_dag_const_subst_d0_rec = cs_d0_rec

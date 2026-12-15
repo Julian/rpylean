@@ -206,9 +206,9 @@ class _LeavesMixin(object):
         return leaf_id(j)
 
     @dont_inline
-    def _bvar_miss(self, id):
+    def _bvar_miss(self, id, e=None):
         if 0 <= id < _BVAR_ARR_LEN:
-            h = self._new_leaf(BVar(id))
+            h = self._new_leaf(BVar(id) if e is None else e)
             self._bvar_arr[id] = h
             if id + 1 > self._bvar_max:
                 self._bvar_max = id + 1
@@ -216,7 +216,7 @@ class _LeavesMixin(object):
         h = self._bvar_leaves.get(id, 0)
         if h != 0:
             return h
-        h = self._new_leaf(BVar(id))
+        h = self._new_leaf(BVar(id) if e is None else e)
         self._bvar_leaves[id] = h
         return h
 
@@ -228,23 +228,6 @@ class _LeavesMixin(object):
                 return h
         return self._bvar_miss(id)
 
-    @dont_inline
-    def _bvar_leaf_slow(self, e):
-        assert isinstance(e, BVar)
-        id = e.id
-        if 0 <= id < _BVAR_ARR_LEN:
-            h = self._new_leaf(e)
-            self._bvar_arr[id] = h
-            if id + 1 > self._bvar_max:
-                self._bvar_max = id + 1
-            return h
-        h = self._bvar_leaves.get(id, 0)
-        if h != 0:
-            return h
-        h = self._new_leaf(e)
-        self._bvar_leaves[id] = h
-        return h
-
     @always_inline
     def _bvar_leaf_fast(self, e):
         assert isinstance(e, BVar)
@@ -253,7 +236,7 @@ class _LeavesMixin(object):
             h = self._bvar_arr[bid]
             if h != 0:
                 return h
-        return self._bvar_leaf_slow(e)
+        return self._bvar_miss(bid, e)
 
     @always_inline
     def has_fvar_leaf(self, fvar):
@@ -318,40 +301,6 @@ class _LeavesMixin(object):
             if (v >> 32) == self._leaf_gen:
                 return v & _TABLE_SLOT_MASK
         return self._sort_leaf_miss(nl)
-
-    @dont_inline
-    def _const_leaf0_miss(self, name):
-        h31 = ((name.hash() * 1000003) ^ 0xC057) & 0x7FFFFFFF
-        key = h31 if h31 != 0 else 1
-        head = self._content_head.get(key, 0)
-        cur = head
-        while cur != 0:
-            j = leaf_index(cur)
-            le = self.leaves[j]
-            if isinstance(le, Const) and le.name is name and len(le.levels) == 0:
-                idx = name.hash() & _C0_CACHE_MASK
-                self._c0_name[idx] = name
-                self._c0_val[idx] = (self._leaf_gen << 32) | cur
-                return cur
-            cur = _s32(self.leaf_next[j])
-        h = self._new_leaf(name.const_empty())
-        self.leaf_next[leaf_index(h)] = _u32(head)
-        self._content_head.set(key, h)
-        idx = name.hash() & _C0_CACHE_MASK
-        self._c0_name[idx] = name
-        self._c0_val[idx] = (self._leaf_gen << 32) | h
-        return h
-
-    @always_inline
-    def const0_for(self, name):
-        """Canonical leaf handle for `Const(name, [])`, cached in an
-        arena-local direct-mapped table without mutating `Expr`."""
-        idx = name.hash() & _C0_CACHE_MASK
-        if self._c0_name[idx] is name:
-            v = self._c0_val[idx]
-            if (v >> 32) == self._leaf_gen:
-                return v & _TABLE_SLOT_MASK
-        return self._const_leaf0_miss(name)
 
     def const_for(self, name, levels):
         """Canonical leaf handle for `Const(name, levels)` without allocating
@@ -549,7 +498,7 @@ class _LeavesMixin(object):
 
 
 def _install_const_leaf_probes(arena_cls):
-    """Import-time factory installing `_const_leaf1..2` onto `ExprArena`."""
+    """Import-time factory installing `const0_for` and `_const_leaf1..2` onto `ExprArena`."""
     @always_inline
     def _norm_lvl(l):
         nl = l._normal
@@ -557,50 +506,69 @@ def _install_const_leaf_probes(arena_cls):
             nl = l.normalize()
         return nl
 
-    def _make_probe(k):
-        @always_inline
-        def _probe(self, name, nl0, nl1):
-            h = (name.hash() * 1000003) ^ nl0.hash()
+    def _make_miss(k):
+        @dont_inline
+        def _miss(self, name, idx, nl0=None, nl1=None):
+            h = name.hash()
+            if k >= 1:
+                h = (h * 1000003) ^ nl0.hash()
             if k >= 2:
                 h = (h * 1000003) ^ nl1.hash()
-            h31 = (((h * 1000003) ^ 0xC057) & 0x7FFFFFFF)
+            h31 = ((h * 1000003) ^ 0xC057) & 0x7FFFFFFF
             key = h31 if h31 != 0 else 1
-            cur = self._content_head.get(key, 0)
+            head = self._content_head.get(key, 0)
+            cur = head
             while cur != 0:
                 j = leaf_index(cur)
                 le = self.leaves[j]
                 if isinstance(le, Const) and le.name is name:
                     el = le.levels
-                    if (len(el) == k and el[0] is nl0
+                    if (len(el) == k
+                            and (k < 1 or el[0] is nl0)
                             and (k < 2 or el[1] is nl1)):
-                        return cur
+                        break
                 cur = _s32(self.leaf_next[j])
-            return 0
-        return _probe
+            if cur == 0:
+                if k == 0:
+                    e = name.const_empty()
+                elif k == 1:
+                    e = _mk_const1(name, nl0)
+                else:
+                    e = _mk_const2(name, nl0, nl1)
+                cur = self._new_leaf(e)
+                self.leaf_next[leaf_index(cur)] = _u32(head)
+                self._content_head.set(key, cur)
+            v = (self._leaf_gen << 32) | cur
+            if k == 0:
+                self._c0_name[idx] = name
+                self._c0_val[idx] = v
+            elif k == 1:
+                self._c1_name[idx] = name
+                self._c1_l0[idx] = nl0
+                self._c1_val[idx] = v
+            else:
+                self._c2_name[idx] = name
+                self._c2_l0[idx] = nl0
+                self._c2_l1[idx] = nl1
+                self._c2_val[idx] = v
+            return cur
+        _miss.__name__ = "_const_leaf%d_miss" % k
+        return _miss
 
-    _probe1 = _make_probe(1)
-    _probe2 = _make_probe(2)
+    _const_leaf0_miss = _make_miss(0)
+    _const_leaf1_miss = _make_miss(1)
+    _const_leaf2_miss = _make_miss(2)
 
-    @dont_inline
-    def _const_leaf1_miss(self, name, nl0, idx):
-        cur = _probe1(self, name, nl0, nl0)
-        if cur == 0:
-            cur = self._leaf_for_miss(_mk_const1(name, nl0))
-        self._c1_name[idx] = name
-        self._c1_l0[idx] = nl0
-        self._c1_val[idx] = (self._leaf_gen << 32) | cur
-        return cur
-
-    @dont_inline
-    def _const_leaf2_miss(self, name, nl0, nl1, idx):
-        cur = _probe2(self, name, nl0, nl1)
-        if cur == 0:
-            cur = self._leaf_for_miss(_mk_const2(name, nl0, nl1))
-        self._c2_name[idx] = name
-        self._c2_l0[idx] = nl0
-        self._c2_l1[idx] = nl1
-        self._c2_val[idx] = (self._leaf_gen << 32) | cur
-        return cur
+    @always_inline
+    def const0_for(self, name):
+        """Canonical leaf handle for `Const(name, [])`, cached in an
+        arena-local direct-mapped table without mutating `Expr`."""
+        idx = name.hash() & _C0_CACHE_MASK
+        if self._c0_name[idx] is name:
+            v = self._c0_val[idx]
+            if (v >> 32) == self._leaf_gen:
+                return v & _TABLE_SLOT_MASK
+        return self._const_leaf0_miss(name, idx)
 
     @always_inline
     def _const_leaf1(self, name, l0):
@@ -610,7 +578,7 @@ def _install_const_leaf_probes(arena_cls):
             v = self._c1_val[idx]
             if (v >> 32) == self._leaf_gen:
                 return v & _TABLE_SLOT_MASK
-        return self._const_leaf1_miss(name, nl0, idx)
+        return self._const_leaf1_miss(name, idx, nl0)
 
     @always_inline
     def _const_leaf2(self, name, l0, l1):
@@ -623,9 +591,11 @@ def _install_const_leaf_probes(arena_cls):
             v = self._c2_val[idx]
             if (v >> 32) == self._leaf_gen:
                 return v & _TABLE_SLOT_MASK
-        return self._const_leaf2_miss(name, nl0, nl1, idx)
+        return self._const_leaf2_miss(name, idx, nl0, nl1)
 
+    arena_cls._const_leaf0_miss = _const_leaf0_miss
     arena_cls._const_leaf1_miss = _const_leaf1_miss
     arena_cls._const_leaf2_miss = _const_leaf2_miss
+    arena_cls.const0_for = const0_for
     arena_cls._const_leaf1 = _const_leaf1
     arena_cls._const_leaf2 = _const_leaf2

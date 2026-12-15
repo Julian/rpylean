@@ -515,6 +515,7 @@ class KernelChecker(object):
         ty = self.infer(head, False)
         mask = 0
         fvars = []
+        extra_opened = None
         k = 0
         while k < 62:
             if arena.kind(ty) != KIND_FORALL:
@@ -522,6 +523,10 @@ class KernelChecker(object):
                 if nf > 0:
                     if arena.loose_bvar_range(ty) > 0:
                         ty = arena.instantiate_multi_rev(ty, fvars, nf, 0)
+                    if extra_opened is None:
+                        extra_opened = fvars
+                    else:
+                        extra_opened.extend(fvars)
                     fvars = []
                 ty = self.whnf(ty)
                 if arena.kind(ty) != KIND_FORALL:
@@ -547,6 +552,8 @@ class KernelChecker(object):
             k += 1
         if len(fvars) > 0:
             self._close_fvars(fvars)
+        if extra_opened is not None:
+            self._close_fvars(extra_opened)
         res = _PROP_MASK_DONE | mask
         arena.leaf_prop_mask[j] = res
         if decl is not None and len(decl.levels) == 0:
@@ -625,11 +632,6 @@ class KernelChecker(object):
         if s is not None:
             return s
         return arena.sort_leaf(self.whnf(t))
-
-    def infer_sort_expr(self, expr):
-        """Infer the type of ``expr`` and WHNF it inside the arena without an
-        intermediate export/import round-trip, returning its `Sort` or ``None``."""
-        return self.infer_sort(self.arena.import_expr(expr))
 
     def _ensure_sort_handle(self, h, expr, dag, type_id):
         arena = self.arena

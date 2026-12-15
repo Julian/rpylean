@@ -14,7 +14,10 @@ from rpylean._env._ctor_body import (  # noqa: F401
     pack_proj_chain_key,
 )
 from rpylean._env._lookup import find_decl
-from rpylean._env._proj_rule import simple_proj  # noqa: F401
+from rpylean._env._proj_rule import (  # noqa: F401
+    simple_proj,
+    simple_proj_dag,
+)
 from rpylean._env._prop_mask import (  # noqa: F401
     _PROP_MASK_DONE,
     PropMaskStore,

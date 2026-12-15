@@ -126,14 +126,9 @@ class _InferOpenMixin(object):
                 arg = arena.spine_arg(mark + i)
                 if arena.kind(fn_type) != KIND_FORALL:
                     if plen > 0:
-                        if plen == 1:
-                            fn_type = arena.instantiate(
-                                fn_type, arena.spine_arg(mark + i + 1), 0,
-                            )
-                        else:
-                            fn_type = arena.instantiate_multi_buf(
-                                fn_type, mark + i + 1, plen, 0,
-                            )
+                        fn_type = arena.inst_buf_d0(
+                            fn_type, mark + i + 1, plen,
+                        )
                         plen = 0
                     fn_type_whnf = self.whnf(fn_type)
                     if arena.kind(fn_type_whnf) != KIND_FORALL:
@@ -147,25 +142,17 @@ class _InferOpenMixin(object):
                     skip_eq = False
                     if plen > 0 and arena.loose_bvar_range(domain) > 0:
                         if is_leaf(domain):
-                            bid = (
-                                (_s32(arena.leaf_meta[leaf_index(domain)]) >> 1) - 1
+                            domain = arena.inst_bvar_buf(
+                                domain, mark + i + 1, plen,
                             )
-                            if bid < plen:
-                                domain = arena.spine_arg(mark + i + 1 + bid)
-                            else:
-                                domain = arena.bvar(bid - plen)
                         elif (not is_leaf(arg_type)
                                 and not self.def_eq_hooked
                                 and arena.inst_eq_buf(
                                     domain, mark + i + 1, plen, arg_type)):
                             skip_eq = True
-                        elif plen == 1:
-                            domain = arena.instantiate(
-                                domain, arena.spine_arg(mark + i + 1), 0,
-                            )
                         else:
-                            domain = arena.instantiate_multi_buf(
-                                domain, mark + i + 1, plen, 0,
+                            domain = arena.inst_buf_d0(
+                                domain, mark + i + 1, plen,
                             )
                     if not skip_eq:
                         if self.tracer.recording:
@@ -205,19 +192,8 @@ class _InferOpenMixin(object):
                 i -= 1
             if plen > 0:
                 if is_leaf(fn_type):
-                    bid = (
-                        (_s32(arena.leaf_meta[leaf_index(fn_type)]) >> 1) - 1
-                    )
-                    return (
-                        arena.spine_arg(mark + bid)
-                        if bid < plen
-                        else arena.bvar(bid - plen)
-                    )
-                if plen == 1:
-                    return arena.instantiate(
-                        fn_type, arena.spine_arg(mark), 0,
-                    )
-                return arena.instantiate_multi_buf(fn_type, mark, plen, 0)
+                    return arena.inst_bvar_buf(fn_type, mark, plen)
+                return arena.inst_buf_d0(fn_type, mark, plen)
             return fn_type
         finally:
             arena.unapp_pop(mark)

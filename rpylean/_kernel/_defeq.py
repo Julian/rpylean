@@ -3,7 +3,7 @@ Core definitional equality, union-find, eta, and unit equality mixin and
 factory for `KernelChecker`.
 """
 
-from rpython.rlib.objectmodel import always_inline, dont_inline, try_inline
+from rpython.rlib.objectmodel import always_inline, dont_inline, specialize, try_inline
 
 from rpylean._env._lookup import constructor_decls
 from rpylean._kernel._defeq_delta import _LD_TRUE
@@ -294,25 +294,59 @@ class _DefEqMixin(object):
                 return self.def_eq(h1, self._expand_litstr(s2))
         return False
 
-    def _def_eq_app(self, h1, h2, kind1, kind2):
+    @specialize.arg(6)
+    def _same_arity_args_eq(self, head1, head2, h1, h2, n, is_lazy, depth):
         arena = self.arena
-        if kind1 == KIND_APP and kind2 == KIND_APP:
-            fn1 = arena.field_a(h1)
-            fn2 = arena.field_a(h2)
-            if not self.def_eq(fn1, fn2):
-                return False
+        if n == 0:
+            return True
+        if n == 1:
             a1 = arena.field_b(h1)
             a2 = arena.field_b(h2)
             if a1 != a2:
-                pmask = self._prop_mask_for(fn1)
-                if pmask == 0 and is_leaf(fn2):
-                    pmask = self._prop_mask_for(fn2)
+                pmask = self._prop_mask_for(head1)
+                if not is_lazy and pmask == 0 and head2 != head1 and is_leaf(head2):
+                    pmask = self._prop_mask_for(head2)
                 if (pmask & 1) != 0:
                     return True
-                return self.def_eq(a1, a2)
-            if self.def_eq_hooked:
+                return (
+                    self._proj_lazy_eq(a1, a2, depth - 1)
+                    if is_lazy else self.def_eq(a1, a2)
+                )
+            if not is_lazy and self.def_eq_hooked:
                 return self.def_eq(a1, a2)
             return True
+        off1 = arena.field_b(h1)
+        off2 = arena.field_b(h2)
+        pmask = -1
+        j = n - 1
+        k = 0
+        while j >= 0:
+            a1 = _s32(arena.app_args[off1 + j])
+            a2 = _s32(arena.app_args[off2 + j])
+            if a1 != a2:
+                if pmask == -1:
+                    pmask = self._prop_mask_for(head1)
+                    if not is_lazy and pmask == 0 and head2 != head1 and is_leaf(head2):
+                        pmask = self._prop_mask_for(head2)
+                if k < 62 and (pmask & (1 << k)) != 0:
+                    j -= 1
+                    k += 1
+                    continue
+                ok = (
+                    self._proj_lazy_eq(a1, a2, depth - 1)
+                    if is_lazy else self.def_eq(a1, a2)
+                )
+                if not ok:
+                    return False
+            elif not is_lazy and self.def_eq_hooked:
+                if not self.def_eq(a1, a2):
+                    return False
+            j -= 1
+            k += 1
+        return True
+
+    def _def_eq_app(self, h1, h2, kind1, kind2):
+        arena = self.arena
         n1 = 1 if kind1 == KIND_APP else arena.info(h1)
         n2 = 1 if kind2 == KIND_APP else arena.info(h2)
         if n1 == n2:
@@ -320,31 +354,7 @@ class _DefEqMixin(object):
             head2 = arena.field_a(h2)
             if not self.def_eq(head1, head2):
                 return False
-            off1 = arena.field_b(h1)
-            off2 = arena.field_b(h2)
-            pmask = -1
-            j = n1 - 1
-            k = 0
-            while j >= 0:
-                a1 = _s32(arena.app_args[off1 + j])
-                a2 = _s32(arena.app_args[off2 + j])
-                if a1 != a2:
-                    if pmask == -1:
-                        pmask = self._prop_mask_for(head1)
-                        if pmask == 0 and is_leaf(head2):
-                            pmask = self._prop_mask_for(head2)
-                    if k < 62 and (pmask & (1 << k)) != 0:
-                        j -= 1
-                        k += 1
-                        continue
-                    if not self.def_eq(a1, a2):
-                        return False
-                elif self.def_eq_hooked:
-                    if not self.def_eq(a1, a2):
-                        return False
-                j -= 1
-                k += 1
-            return True
+            return self._same_arity_args_eq(head1, head2, h1, h2, n1, False, 0)
         m = n1 if n1 < n2 else n2
         if n1 > m:
             p1 = arena.cons_apps_buf(

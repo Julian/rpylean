@@ -62,8 +62,7 @@ class _InferAppMixin(object):
                         expected, exp_start, exp_n):
         arena = self.arena
         if is_leaf(fn_type):
-            bid = (_s32(arena.leaf_meta[leaf_index(fn_type)]) >> 1) - 1
-            return arena.spine_arg(mark + bid) if bid < plen else arena.bvar(bid - plen)
+            return arena.inst_bvar_buf(fn_type, mark, plen)
         if expected != 0 and not self.def_eq_hooked:
             if exp_n == 0:
                 if (not is_leaf(expected)
@@ -72,9 +71,7 @@ class _InferAppMixin(object):
             elif arena.inst_eq_inst_buf(
                     fn_type, mark, plen, expected, exp_start, exp_n):
                 return 0
-        if plen == 1:
-            return arena.instantiate(fn_type, arena.spine_arg(mark), 0)
-        return arena.instantiate_multi_buf(fn_type, mark, plen, 0)
+        return arena.inst_buf_d0(fn_type, mark, plen)
 
     @dont_inline
     def _infer_app1_push(self, fn, j, arg, check, expected, exp_start, exp_n):
@@ -137,24 +134,19 @@ class _InferAppMixin(object):
             if is_leaf(body):
                 bid = (_s32(arena.leaf_meta[leaf_index(body)]) >> 1) - 1
                 return arg if bid == 0 else arena.bvar(bid - 1)
-            if expected != 0 and not self.def_eq_hooked:
-                if exp_n == 0:
-                    if not is_leaf(expected):
-                        sm = arena._spine_top
-                        arena.spine_push(arg)
-                        ok_exp = arena.inst_eq_buf(body, sm, 1, expected)
-                        arena.unapp_pop(sm)
-                        if ok_exp:
+            if (expected != 0 and not self.def_eq_hooked
+                    and (exp_n != 0 or not is_leaf(expected))):
+                sm = arena._spine_top
+                arena.spine_push(arg)
+                try:
+                    if exp_n == 0:
+                        if arena.inst_eq_buf(body, sm, 1, expected):
                             return expected
-                else:
-                    sm = arena._spine_top
-                    arena.spine_push(arg)
-                    ok_exp = arena.inst_eq_inst_buf(
-                        body, sm, 1, expected, exp_start, exp_n,
-                    )
-                    arena.unapp_pop(sm)
-                    if ok_exp:
+                    elif arena.inst_eq_inst_buf(
+                            body, sm, 1, expected, exp_start, exp_n):
                         return 0
+                finally:
+                    arena.unapp_pop(sm)
             return arena.instantiate(body, arg, 0)
         mark = arena._spine_top
         head = arena.unapp_push(h)
@@ -231,14 +223,7 @@ class _InferAppMixin(object):
     def _infer_app_rem_whnf(self, head, mark, n, i, plen, fn_type):
         arena = self.arena
         if plen > 0:
-            if plen == 1:
-                fn_type = arena.instantiate(
-                    fn_type, arena.spine_arg(mark + i + 1), 0,
-                )
-            else:
-                fn_type = arena.instantiate_multi_buf(
-                    fn_type, mark + i + 1, plen, 0,
-                )
+            fn_type = arena.inst_buf_d0(fn_type, mark + i + 1, plen)
         fn_type = self.whnf(fn_type)
         if arena.kind(fn_type) != KIND_FORALL:
             self._not_a_function_buf(head, mark, n, i, fn_type)
@@ -264,11 +249,7 @@ class _InferAppMixin(object):
                 arg_type = self.infer_expected(arg, domain)
                 self._check_arg_eq(arg, domain, arg_type, head, n - 1 - i)
             elif is_leaf(domain):
-                bid = (_s32(arena.leaf_meta[leaf_index(domain)]) >> 1) - 1
-                if bid < plen:
-                    domain = arena.spine_arg(mark + i + 1 + bid)
-                else:
-                    domain = arena.bvar(bid - plen)
+                domain = arena.inst_bvar_buf(domain, mark + i + 1, plen)
                 arg_type = self.infer_expected(arg, domain)
                 self._check_arg_eq(arg, domain, arg_type, head, n - 1 - i)
             else:
@@ -283,14 +264,7 @@ class _InferAppMixin(object):
                         and not self.def_eq_hooked
                         and arena.inst_eq_buf(
                             domain, mark + i + 1, plen, arg_type)):
-                    if plen == 1:
-                        domain = arena.instantiate(
-                            domain, arena.spine_arg(mark + i + 1), 0,
-                        )
-                    else:
-                        domain = arena.instantiate_multi_buf(
-                            domain, mark + i + 1, plen, 0,
-                        )
+                    domain = arena.inst_buf_d0(domain, mark + i + 1, plen)
                     self._check_arg_eq(arg, domain, arg_type, head, n - 1 - i)
             fn_type = arena.field_b(fn_type)
             if arena.loose_bvar_range(fn_type) == 0:
@@ -459,12 +433,8 @@ class _InferAppMixin(object):
             i -= 1
         if plen > 0:
             if is_leaf(fn_type):
-                bid = (_s32(arena.leaf_meta[leaf_index(fn_type)]) >> 1) - 1
-                return arena.spine_arg(mark + bid) if bid < plen else arena.bvar(bid - plen)
-            if plen == 1:
-                fn_type = arena.instantiate(fn_type, arena.spine_arg(mark), 0)
-            else:
-                fn_type = arena.instantiate_multi_buf(fn_type, mark, plen, 0)
+                return arena.inst_bvar_buf(fn_type, mark, plen)
+            fn_type = arena.inst_buf_d0(fn_type, mark, plen)
         return fn_type
 
     def _not_a_function_buf(self, head, mark, n, i, fn_type):

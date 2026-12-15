@@ -102,14 +102,7 @@ class _ProjMixin(object):
             vh = arena.import_const_dag(const, decl, dag, let_val_ids[li])
             cnt = li + m
             if cnt > 0 and arena.loose_bvar_range(vh) > 0:
-                if cnt == 1:
-                    vh = arena.instantiate(
-                        vh, arena.spine_arg(base + nlets - li), 0,
-                    )
-                else:
-                    vh = arena.instantiate_multi_buf(
-                        vh, base + nlets - li, cnt, 0,
-                    )
+                vh = arena.inst_buf_d0(vh, base + nlets - li, cnt)
             arena._spine_buf[base + nlets - 1 - li] = _u32(vh)
             li += 1
 
@@ -183,18 +176,11 @@ class _ProjMixin(object):
                     if fh == _LEAF_INFER_SEEN:
                         fh = arena.import_const_dag(const, decl, dag, raw_id)
                         self._proj_field_cache.set(key, fh)
-                    if m == 1:
-                        return arena.instantiate(fh, arena.spine_arg(arg_base), 0)
-                    return arena.instantiate_multi_buf(fh, arg_base, m, 0)
+                    return arena.inst_buf_d0(fh, arg_base, m)
                 return arena.import_const_dag_subst_buf(
                     const, decl, dag, raw_id, arg_base, m,
                 )
-            fh = self._import_proj_field(j, popped, fidxs, ptop, const, decl)
-            if m == 0 or arena.loose_bvar_range(fh) == 0:
-                return fh
-            if m == 1:
-                return arena.instantiate(fh, arena.spine_arg(arg_base), 0)
-            return arena.instantiate_multi_buf(fh, arg_base, m, 0)
+            return self._import_proj_field(j, popped, fidxs, ptop, const, decl)
         raw_idx = meta >> 32
         if (_s32(nodes[raw_id * 3]) & DAG_TAG_MASK) == DAG_BVAR:
             bid = _s32(nodes[raw_id * 3 + 1])
@@ -222,15 +208,8 @@ class _ProjMixin(object):
             if total == 0 or arena.loose_bvar_range(fh) == 0:
                 return fh
             if is_leaf(fh):
-                bid = (_s32(arena.leaf_meta[leaf_index(fh)]) >> 1) - 1
-                return (
-                    arena.spine_arg(smark + bid)
-                    if bid < total
-                    else arena.bvar(bid - total)
-                )
-            if total == 1:
-                return arena.instantiate(fh, arena.spine_arg(smark), 0)
-            return arena.instantiate_multi_buf(fh, smark, total, 0)
+                return arena.inst_bvar_buf(fh, smark, total)
+            return arena.inst_buf_d0(fh, smark, total)
         finally:
             arena.unapp_pop(smark)
 
@@ -309,24 +288,23 @@ class _ProjMixin(object):
             return arena.apply_buf_rev(res, mark, cur_extra - 1)
         return 0
 
-    def _eval_direct_ctor_proj(self, j, const, decl, cb, arg_base, pb_pt):
-        """Evaluate a direct `_CtorBody` (``cb.delegate_const is None``) with
-        its ``cb.m`` lambda arguments sitting at `_spine_buf[arg_base:arg_base+cb.m]`."""
+    def _eval_ctor_proj(self, j, const, decl, cb, arg_base, pb_pt):
+        """Evaluate a direct or delegating `_CtorBody` with its ``cb.m``
+        lambda arguments sitting at `_spine_buf[arg_base:arg_base+cb.m]`."""
         pbase = pb_pt >> 24
         ptop = pb_pt & 0xFFFFFF
         fidxs = self._proj_fidxs
-        fidx = fidxs[ptop - 1]
-        if fidx < 0:
-            return 0
-        idx = cb.num_params + fidx
-        if idx >= cb.nargs:
-            return 0
-        m = cb.m
-        arg_ids = cb.arg_ids
-        assert arg_ids is not None
-        nlets = cb.nlets
         store = self.env.store
-        if nlets == 0 and ptop == pbase + 1:
+        is_direct = cb.delegate_decl is None
+        fidx = fidxs[ptop - 1]
+        if is_direct and cb.nlets == 0 and ptop == pbase + 1:
+            if fidx < 0:
+                return 0
+            idx = cb.num_params + fidx
+            if idx >= cb.nargs:
+                return 0
+            arg_ids = cb.arg_ids
+            assert arg_ids is not None
             raw_field_id = arg_ids[idx]
             cur_nlets = 0
             popped = 1
@@ -342,11 +320,12 @@ class _ProjMixin(object):
             if raw_field_id < 0:
                 return 0
             popped = peel.popped
-            if peel.bvar_id >= 0 and peel.bvar_id < m:
+            if peel.bvar_id >= 0 and peel.bvar_id < cb.m:
                 self._proj_popped = popped
                 return self.arena.spine_arg(arg_base + peel.bvar_id)
             cur_nlets = peel.cur_nlets
-        if popped == 1 and nlets == 0:
+            idx = peel.arg_idx
+        if is_direct and popped == 1 and cb.nlets == 0:
             rule = cb.proj_field_rule(fidx, store)
             if rule is not None and rule.req_extra == 0 and rule.target_bvar >= 0:
                 self._proj_popped = 1
@@ -359,34 +338,6 @@ class _ProjMixin(object):
         return self._eval_raw_field(
             j, const, decl, cb, arg_base,
             (idx << 32) | (ptop << 8) | (cur_nlets & 0xFF),
-        )
-
-    def _eval_delegate_ctor_proj(self, j, const, decl, cb, arg_base, pb_pt):
-        """Evaluate a delegating `_CtorBody` (`Outer := Inner a_0 ... a_{k-1}`)
-        when cached static projection-chain peeling resolves directly to one of
-        `Outer`'s arguments or a peeled DAG field; otherwise return 0 so
-        `_try_proj_fused` falls back to `try_unfold_head`."""
-        pbase = pb_pt >> 24
-        ptop = pb_pt & 0xFFFFFF
-        fidxs = self._proj_fidxs
-        store = self.env.store
-        ckey = pack_proj_chain_key(fidxs, pbase, ptop)
-        if ckey != 0:
-            peel = cb.get_peel_result(
-                ckey, fidxs, ptop - (ckey & 7), ptop, store,
-            )
-        else:
-            peel = cb._compute_peel_result(fidxs, pbase, ptop, store)
-        raw_field_id = peel.raw_field_id
-        if raw_field_id < 0:
-            return 0
-        self._proj_popped = peel.popped
-        if peel.bvar_id >= 0 and peel.bvar_id < cb.m:
-            return self.arena.spine_arg(arg_base + peel.bvar_id)
-        self._proj_raw_id = raw_field_id
-        return self._eval_raw_field(
-            j, const, decl, cb, arg_base,
-            (peel.arg_idx << 32) | (ptop << 8) | (peel.cur_nlets & 0xFF),
         )
 
     def _try_lazy_ctor_proj(self, cur, head, pbase, ptop):
@@ -418,13 +369,7 @@ class _ProjMixin(object):
         if is_leaf(cur):
             if m != 0:
                 return 0
-            if cb.delegate_decl is not None:
-                return self._eval_delegate_ctor_proj(
-                    j, const, decl, cb, 0, pb_pt,
-                )
-            return self._eval_direct_ctor_proj(
-                j, const, decl, cb, 0, pb_pt,
-            )
+            return self._eval_ctor_proj(j, const, decl, cb, 0, pb_pt)
         mark = arena._spine_top
         arena.unapp_push(cur)
         try:
@@ -434,9 +379,7 @@ class _ProjMixin(object):
             if cb.delegate_decl is not None:
                 if n != m:
                     return 0
-                return self._eval_delegate_ctor_proj(
-                    j, const, decl, cb, mark, pb_pt,
-                )
+                return self._eval_ctor_proj(j, const, decl, cb, mark, pb_pt)
             if fidx < 0:
                 return 0
             idx = cb.num_params + fidx
@@ -446,7 +389,7 @@ class _ProjMixin(object):
             if idx >= nargs:
                 self._proj_popped = 1
                 return arena.spine_arg(mark + (nargs + n - m - 1 - idx))
-            return self._eval_direct_ctor_proj(
+            return self._eval_ctor_proj(
                 j, const, decl, cb, mark + n - m, pb_pt,
             )
         finally:
@@ -496,7 +439,12 @@ class _ProjMixin(object):
         wk = decl.kind
         if not isinstance(wk, Definition):
             return 0
-        packed = self._pack_simple_proj_delta(wk, self.env.dag)
+        dc = wk._cache
+        if dc is not None and (
+                dc.simple_proj == -1
+                or (dc.ctor_body is not None and dc.ctor_body.m >= 0)):
+            return 0
+        packed = self._encode_def_fast_delta(wk, self.env.dag)
         if packed != 0:
             arena.leaf_delta_body[ch_j] = packed
         return packed

@@ -3,7 +3,7 @@ Substitution, de Bruijn shifting, and fvar-binding mixin and factories
 for `ExprArena`.
 """
 
-from rpython.rlib.objectmodel import always_inline, dont_inline
+from rpython.rlib.objectmodel import always_inline, dont_inline, try_inline
 from rpython.rlib.rarithmetic import r_uint
 
 from rpylean._kernel._ll import (
@@ -135,29 +135,18 @@ class _SubstMixin(object):
         self._inst_memo.set_packed(key, h, sub, 0, r)
         return r
 
-    def instantiate_multi(self, h, substs, depth=0):
-        """
-        ``h`` with ``substs[i]`` substituted for the bound variable
-        ``depth + i`` for every ``i``, all at once, and every looser
-        bound variable moved down by ``len(substs)``.
-        """
-        n = len(substs)
-        if n == 1:
-            return self.instantiate(h, substs[0], depth)
-        if n == 0 or self.loose_bvar_range(h) <= depth:
-            return h
-        mark = self._spine_top
-        self.ensure_spine_room(n)
-        buf = self._spine_buf
-        i = 0
-        while i < n:
-            buf[mark + i] = _u32(substs[i])
-            i += 1
-        self._spine_top = mark + n
-        try:
-            return self.instantiate_multi_buf(h, mark, n, depth)
-        finally:
-            self.unapp_pop(mark)
+    @try_inline
+    def inst_bvar_buf(self, h, start, count):
+        """Substitute a known-open BVar leaf ``h`` against `_spine_buf[start:start+count]`."""
+        bid = (_s32(self.leaf_meta[leaf_index(h)]) >> 1) - 1
+        return _s32(self._spine_buf[start + bid]) if bid < count else self.bvar(bid - count)
+
+    @try_inline
+    def inst_buf_d0(self, h, start, count):
+        """Instantiate ``h`` at depth 0 against ``count >= 1`` entries in `_spine_buf`."""
+        if count == 1:
+            return self.instantiate(h, _s32(self._spine_buf[start]), 0)
+        return self.instantiate_multi_buf(h, start, count, 0)
 
     @dont_inline
     def _grow_subst_stack(self, stop):
@@ -209,8 +198,7 @@ class _SubstMixin(object):
         if count == 0 or self.loose_bvar_range(h) == 0:
             return h
         if is_leaf(h):
-            id = (_s32(self.leaf_meta[leaf_index(h)]) >> 1) - 1
-            return _s32(buf[start + id]) if id < count else self.bvar(id - count)
+            return self.inst_bvar_buf(h, start, count)
         gen = self._next_call_epoch()
         self._inst_all_closed = -1
         try:

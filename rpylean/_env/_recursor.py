@@ -6,8 +6,7 @@ and structure projection field-type cache (`init_proj_cache`).
 
 from rpython.rlib.objectmodel import dont_inline
 
-from rpylean._env._lookup import find_decl
-from rpylean._env._proj_rule import _dag_const_nlevels
+from rpylean._env._proj_rule import _dag_const_decl
 from rpylean._objects._dag import (
     DAG_APP,
     DAG_BVAR,
@@ -185,15 +184,8 @@ def init_cases_body(kind, store):
     while (_s32(nodes[node_id * 3]) & DAG_TAG_MASK) == DAG_APP:
         rev_args.append(_s32(nodes[node_id * 3 + 2]))
         node_id = _s32(nodes[node_id * 3 + 1])
-    nhdr = _s32(nodes[node_id * 3])
-    if (nhdr & DAG_TAG_MASK) != DAG_CONST:
-        cache.cases_body = _NO_CASES_BODY
-        return _NO_CASES_BODY
-    target_decl = find_decl(declarations, dag.get_name(_s32(nodes[node_id * 3 + 1])))
+    target_decl = _dag_const_decl(dag, declarations, node_id)
     if target_decl is None:
-        cache.cases_body = _NO_CASES_BODY
-        return _NO_CASES_BODY
-    if _dag_const_nlevels(dag, node_id, nhdr) != len(target_decl.levels):
         cache.cases_body = _NO_CASES_BODY
         return _NO_CASES_BODY
     target_kind = target_decl.kind

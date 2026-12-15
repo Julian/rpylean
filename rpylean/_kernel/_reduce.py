@@ -126,17 +126,17 @@ class _ReduceMixin(object):
     def _expand_litstr(self, lit):
         return _expand_litstr(self.arena, lit)
 
-    def _apply_minor_extra(self, minor, mark, extra):
+    def _apply_minor_extra(self, minor, mark, extra, allow_beta=True):
         arena = self.arena
         if extra == 0:
             return minor
-        if arena.kind(minor) == KIND_LAMBDA:
+        if allow_beta and arena.kind(minor) == KIND_LAMBDA:
             return self._apply_stripped_body(minor, 0, mark, extra)
         return arena.apply_buf_rev(minor, mark, extra - 1)
 
-    def _apply_minor_one(self, minor, arg, mark, extra):
+    def _apply_minor_one(self, minor, arg, mark, extra, allow_beta=True):
         arena = self.arena
-        if arena.kind(minor) == KIND_LAMBDA:
+        if allow_beta and arena.kind(minor) == KIND_LAMBDA:
             if extra == 0:
                 if self.tracer.recording:
                     self.tracer.beta()
@@ -152,6 +152,38 @@ class _ReduceMixin(object):
             finally:
                 arena.unapp_pop(rmark)
         res = arena.cons_app(minor, arg)
+        return arena.apply_buf_rev(res, mark, extra - 1)
+
+    def _apply_minor_fields(self, minor, cmark, lo, hi, mark, extra, allow_beta=True):
+        nf = hi - lo + 1
+        if nf == 0:
+            return self._apply_minor_extra(minor, mark, extra, allow_beta)
+        arena = self.arena
+        if nf == 1:
+            return self._apply_minor_one(
+                minor, arena.spine_arg(cmark + hi), mark, extra, allow_beta,
+            )
+        if allow_beta and arena.kind(minor) == KIND_LAMBDA:
+            rmark = arena._spine_top
+            try:
+                i = 0
+                while i < extra:
+                    arena.spine_push(arena.spine_arg(mark + i))
+                    i += 1
+                i = lo
+                while i <= hi:
+                    arena.spine_push(arena.spine_arg(cmark + i))
+                    i += 1
+                return self._apply_stripped_body(
+                    minor, 0, rmark, arena._spine_top - rmark,
+                )
+            finally:
+                arena.unapp_pop(rmark)
+        res = minor
+        i = hi
+        while i >= lo:
+            res = arena.cons_app(res, arena.spine_arg(cmark + i))
+            i -= 1
         return arena.apply_buf_rev(res, mark, extra - 1)
 
     @dont_inline
@@ -246,31 +278,9 @@ class _ReduceMixin(object):
                     tracer.delta(const.name)
                     tracer.iota(rec_decl.name)
                 minor = arena.spine_arg(mark + extra + mb)
-                if nf == 0:
-                    return self._apply_minor_extra(minor, mark, extra)
-                if nf == 1:
-                    return self._apply_minor_one(
-                        minor, arena.spine_arg(cmark + hi), mark, extra,
-                    )
-                if arena.kind(minor) == KIND_LAMBDA:
-                    rmark = arena._spine_top
-                    i = 0
-                    while i < extra:
-                        arena.spine_push(arena.spine_arg(mark + i))
-                        i += 1
-                    i = lo
-                    while i <= hi:
-                        arena.spine_push(arena.spine_arg(cmark + i))
-                        i += 1
-                    return self._apply_stripped_body(
-                        minor, 0, rmark, arena._spine_top - rmark,
-                    )
-                res = minor
-                i = hi
-                while i >= lo:
-                    res = arena.cons_app(res, arena.spine_arg(cmark + i))
-                    i -= 1
-                return arena.apply_buf_rev(res, mark, extra - 1)
+                return self._apply_minor_fields(
+                    minor, cmark, lo, hi, mark, extra,
+                )
             finally:
                 arena.unapp_pop(cmark)
         finally:
@@ -360,12 +370,10 @@ class _ReduceMixin(object):
                 succ_case = arena.spine_arg(mark + major_idx + 1)
                 zero_case = arena.spine_arg(mark + major_idx + 2)
                 if lit.val.eq(_BIG_ZERO):
-                    if major_idx == 0:
-                        return zero_case
-                    if (arena.kind(zero_case) == KIND_LAMBDA
-                            and not (tracer.recording and tracer.writes)):
-                        return self._apply_stripped_body(zero_case, 0, mark, major_idx)
-                    return arena.apply_buf_rev(zero_case, mark, major_idx - 1)
+                    return self._apply_minor_extra(
+                        zero_case, mark, major_idx,
+                        not (tracer.recording and tracer.writes),
+                    )
                 pred = arena.leaf_for(
                     _mk_litnat(lit.val.sub(_BIG_ONE)),
                 )
@@ -447,39 +455,10 @@ class _ReduceMixin(object):
                 )
                 rec_fields = rule._rec_fields
                 if rec_fields is None:
-                    if nf == 0:
-                        if major_idx == 0:
-                            return minor
-                        if (arena.kind(minor) == KIND_LAMBDA
-                                and not (tracer.recording and tracer.writes)):
-                            return self._apply_stripped_body(minor, 0, mark, major_idx)
-                        return arena.apply_buf_rev(minor, mark, major_idx - 1)
-                    if (arena.kind(minor) == KIND_LAMBDA
-                            and not (tracer.recording and tracer.writes)):
-                        if nf == 1 and major_idx == 0:
-                            if tracer.recording:
-                                tracer.beta()
-                            return arena.instantiate(
-                                arena.field_b(minor), arena.spine_arg(cmark + hi), 0,
-                            )
-                        rmark = arena._spine_top
-                        i = 0
-                        while i < major_idx:
-                            arena.spine_push(arena.spine_arg(mark + i))
-                            i += 1
-                        i = lo
-                        while i <= hi:
-                            arena.spine_push(arena.spine_arg(cmark + i))
-                            i += 1
-                        return self._apply_stripped_body(
-                            minor, 0, rmark, arena._spine_top - rmark,
-                        )
-                    res = minor
-                    i = hi
-                    while i >= lo:
-                        res = arena.cons_app(res, arena.spine_arg(cmark + i))
-                        i -= 1
-                    return arena.apply_buf_rev(res, mark, major_idx - 1)
+                    return self._apply_minor_fields(
+                        minor, cmark, lo, hi, mark, major_idx,
+                        not (tracer.recording and tracer.writes),
+                    )
                 # Standard non-indexed recursive rule (e.g. List.cons, Nat.succ,
                 # Poly.add, Expr.add): build `rec_prefix` from the spine!
                 rec_prefix = arena.cons_apps_buf(

@@ -64,12 +64,6 @@ class _InferMixin(object):
 
     # ---- inference -------------------------------------------------------
 
-    def fvar_for_domain(self, h, domain):
-        """Non-scoped lookup/creation of the canonical FVar for ``(h, domain)``."""
-        fv = self._open_fvar(h, domain)
-        self._close_fvar(fv)
-        return fv
-
     def _open_fvar(self, h, domain):
         """
         Return the canonical free variable opening binder record ``h``
@@ -190,18 +184,12 @@ class _InferMixin(object):
             return self._infer_leaf(h, check)
         ri = rec_index(h)
         mbase = ri * MEMO_SLOTS
-        memos = arena.memos
         if check:
-            cg = _s32(memos[mbase + M_CHECKED_GEN])
-            if cg >= self.check_gen:
-                if cg != _CHECKED_PERM:
-                    self._saw_nonperm = True
-                t = _s32(memos[mbase + M_INFER])
-                if t != 0:
-                    return t
-                return self._infer_miss(h, ri, mbase, False)
+            t = self._checked_rec_type(h, ri, mbase)
+            if t != 0:
+                return t
         else:
-            t = _s32(memos[mbase + M_INFER])
+            t = _s32(arena.memos[mbase + M_INFER])
             if t != 0:
                 return t
         return self._infer_miss(h, ri, mbase, check)
@@ -551,14 +539,7 @@ class _InferMixin(object):
         while i >= 0:
             if arena.kind(ctor_type) != KIND_FORALL:
                 if plen > 0:
-                    if plen == 1:
-                        ctor_type = arena.instantiate(
-                            ctor_type, arena.spine_arg(tmark + i + 1), 0,
-                        )
-                    else:
-                        ctor_type = arena.instantiate_multi_buf(
-                            ctor_type, tmark + i + 1, plen, 0,
-                        )
+                    ctor_type = arena.inst_buf_d0(ctor_type, tmark + i + 1, plen)
                     plen = 0
                 ctor_type = self.whnf(ctor_type)
                 if arena.kind(ctor_type) != KIND_FORALL:
@@ -572,10 +553,7 @@ class _InferMixin(object):
                 plen += 1
             i -= 1
         if plen > 0:
-            if plen == 1:
-                ctor_type = arena.instantiate(ctor_type, arena.spine_arg(tmark), 0)
-            else:
-                ctor_type = arena.instantiate_multi_buf(ctor_type, tmark, plen, 0)
+            ctor_type = arena.inst_buf_d0(ctor_type, tmark, plen)
         return ctor_type
 
     @dont_inline
@@ -734,9 +712,7 @@ class _InferMixin(object):
                 if field_index == 0:
                     if nt == 0:
                         return ft_h
-                    if nt == 1:
-                        return arena.instantiate(ft_h, arena.spine_arg(tmark), 0)
-                    return arena.instantiate_multi_buf(ft_h, tmark, nt, 0)
+                    return arena.inst_buf_d0(ft_h, tmark, nt)
                 uses = struct_kind._proj_field_uses_earlier
                 assert uses is not None
                 mat_struct = 0

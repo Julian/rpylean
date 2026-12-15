@@ -426,12 +426,12 @@ class TestInstantiateMulti(object):
         s0 = store.import_expr(x.const())
         s1 = store.import_expr(f.const().app(y.const()))
         s2 = store.import_expr(b0)
-        multi = store.instantiate_multi(h, [s0, s1, s2], 0)
+        multi = store.instantiate_multi_rev(h, [s2, s1, s0], 3, 0)
         # substs[i] replaces bvar i: apply innermost-first sequentially.
         seq = store.instantiate(store.instantiate(store.instantiate(h, s0, 0), s1, 0), s2, 0)
         assert multi == seq
-        assert store.instantiate_multi(h, [s0], 0) == store.instantiate(h, s0, 0)
-        assert store.instantiate_multi(h, [], 0) == h
+        assert store.instantiate_multi_rev(h, [s0], 1, 0) == store.instantiate(h, s0, 0)
+        assert store.instantiate_multi_rev(h, [], 0, 0) == h
 
     def test_shared_subterm_at_multiple_depths(self, store):
         # Same subterm `shared` appears at depth 0 and depth 1 in one call,
@@ -441,7 +441,7 @@ class TestInstantiateMulti(object):
         h = store.import_expr(e)
         s0 = store.import_expr(x.const())
         s1 = store.import_expr(y.const())
-        multi = store.instantiate_multi(h, [s0, s1], 0)
+        multi = store.instantiate_multi_rev(h, [s1, s0], 2, 0)
         seq = store.instantiate(store.instantiate(h, s0, 0), s1, 0)
         assert multi == seq
         # Also verify `instantiate_multi_buf` matches `instantiate_multi`.
@@ -2444,8 +2444,10 @@ class TestJointCheckAndInferExpected(object):
             dom = store.import_expr(NAT)
             pi1 = store.import_expr(arrow(NAT, NAT))
             pi2 = store.import_expr(arrow(NAT, PROP))
-            fv1 = m.fvar_for_domain(pi1, dom)
-            fv2 = m.fvar_for_domain(pi2, dom)
+            fv1 = m._open_fvar(pi1, dom)
+            m._close_fvar(fv1)
+            fv2 = m._open_fvar(pi2, dom)
+            m._close_fvar(fv2)
             fv3 = m._fresh_fvar(pi1, dom)
             assert fv1 != fv2 and fv2 != fv3 and fv1 != fv3
             assert store.leaves[leaf_index(fv1)] is _ANON_FVAR
@@ -2822,7 +2824,7 @@ class TestJointCheckAndInferExpected(object):
                 g.const().app(b0.app(x.const()), b1, b0.app(x.const()), b1),
             )
             old_cap = store._spine_cap
-            out = store.instantiate_multi(h_term, substs, 0)
+            out = store.instantiate_multi_rev(h_term, list(reversed(substs)), len(substs), 0)
             assert store._spine_cap > old_cap
             exp = g.const().app(
                 f.const().app(x.const(), x.const()),
@@ -2880,8 +2882,10 @@ class TestJointCheckAndInferExpected(object):
                 assert not m.def_eq(h_id, const_fv)
             finally:
                 m._close_fvar(fv)
-            # After closing, `fvar_for_domain` reuses `fv` (no leak of `_LF_FVAR_OPEN`).
-            assert m.fvar_for_domain(h_id, store.field_a(h_id)) == fv
+            # After closing, `_open_fvar` reuses `fv` (no leak of `_LF_FVAR_OPEN`).
+            fv2 = m._open_fvar(h_id, store.field_a(h_id))
+            m._close_fvar(fv2)
+            assert fv2 == fv
 
     def test_cow_identity_levels_does_not_mutate_name_level_cache(self):
         from rpylean._objects._dag import FlatDAG
@@ -3158,7 +3162,7 @@ class TestKernelCheckerLifecycle(object):
             assert syntactic_eq(kc.whnf_expr(expr), LitNat.int(7))
             assert syntactic_eq(kc.infer_expr(LitNat.int(7)), NAT)
             assert kc.ensure_sort_expr(NAT) is None
-            assert kc.infer_sort_expr(NAT) is not None
+            assert kc.infer_sort(kc.arena.import_expr(NAT)) is not None
 
     def test_cons_app_promote_wide_rehash_and_reset(self):
         from rpylean._kernel._ll import _APP_PACK_LIMIT, _OTHER_PACK_LIMIT

@@ -3,13 +3,12 @@ Expected-type and pattern-guided lambda/app/let inference mixin and factory
 for `KernelChecker`.
 """
 
-from rpython.rlib.objectmodel import always_inline, dont_inline
+from rpython.rlib.objectmodel import always_inline, dont_inline, try_inline
 
 from rpylean._kernel._ll import (
     _CHECKED_PERM,
     _KIND_MASK,
     _LEAF_INFER_SEEN,
-    _OPEN_RECORDS,
     KIND_APPS,
     KIND_FORALL,
     KIND_LAMBDA,
@@ -94,14 +93,12 @@ class _InferPatMixin(object):
             if hk <= KIND_APPS:
                 return self._infer_app_miss_expected(h, ri, mbase, expected)
             if hk == KIND_LET:
-                if not (arena.nrecs - self._decl_start_recs >= _OPEN_RECORDS
-                        and arena.is_heavy(h)):
+                if not self._use_open_infer(h):
                     return self._infer_let_miss_expected(h, ri, mbase, expected)
             elif hk == KIND_LAMBDA and (arena.kind(expected) == KIND_FORALL
                     and arena.field_a(h) == arena.field_a(expected)
                     and arena.loose_bvar_range(expected) == 0
-                    and not (arena.nrecs - self._decl_start_recs >= _OPEN_RECORDS
-                             and arena.is_heavy(h))):
+                    and not self._use_open_infer(h)):
                 return self._infer_lambda_miss_expected(h, ri, mbase, expected)
         return self._infer_miss(h, ri, mbase, True)
 
@@ -259,8 +256,7 @@ class _InferPatMixin(object):
         t = self._checked_rec_type(h, ri, mbase)
         if t != 0:
             return t
-        if (arena.nrecs - self._decl_start_recs >= _OPEN_RECORDS
-                and arena.is_heavy(h)):
+        if self._use_open_infer(h):
             return self._infer_miss(h, ri, mbase, True)
         prev_np = self._saw_nonperm
         self._saw_nonperm = False
@@ -320,6 +316,30 @@ def _install_infer_lambda_expected(checker_cls):
             exp_body = arena.import_const_dag(const_e, decl, dag, t_id)
             return 0 if (r == exp_body or self.def_eq(exp_body, r)) else r
 
+        @try_inline
+        def _check_open_codomain(
+            self, v, t_h, const_e, decl, dag, t_id, buf_start, buf_n,
+        ):
+            arena = self.arena
+            if is_dag:
+                r = self._cheap_beta(self.infer(v, True))
+                if arena.dag_inst_eq_buf(
+                        dag, t_id, decl.levels, const_e.levels,
+                        buf_start, buf_n, r):
+                    return 0
+                exp_body = arena.import_const_dag_subst_buf(
+                    const_e, decl, dag, t_id, buf_start, buf_n,
+                )
+                return 0 if (r == exp_body or self.def_eq(exp_body, r)) else r
+            r = self._infer_pat_dispatch(v, t_h, buf_start, buf_n, False)
+            if r == 0:
+                return 0
+            r = self._cheap_beta(r)
+            if arena.inst_eq_buf(t_h, buf_start, buf_n, r):
+                return 0
+            exp_body = arena.instantiate_multi_buf(t_h, buf_start, buf_n, 0)
+            return 0 if self.def_eq(exp_body, r) else r
+
         @dont_inline
         def _check_multi(self, h, exp_pat, const_e, decl, dag, dom_id,
                          exp_n, k, smark, records, fvars):
@@ -377,32 +397,18 @@ def _install_infer_lambda_expected(checker_cls):
             if tcur_is_bvar:
                 if is_dag:
                     bid = _s32(nodes[tcur_id * 3 + 1])
+                    exp_body = (
+                        arena.spine_arg(cur_start + bid)
+                        if bid < cur_n
+                        else arena.bvar(bid - cur_n)
+                    )
                 else:
-                    bid = (_s32(arena.leaf_meta[leaf_index(tcur)]) >> 1) - 1
-                exp_body = (
-                    arena.spine_arg(cur_start + bid)
-                    if bid < cur_n
-                    else arena.bvar(bid - cur_n)
-                )
+                    exp_body = arena.inst_bvar_buf(tcur, cur_start, cur_n)
                 r = self._cheap_beta(self.infer_expected(vcur, exp_body))
                 return 0 if (r == exp_body or self.def_eq(exp_body, r)) else r
-            if is_dag:
-                r = self._cheap_beta(self.infer(vcur, True))
-                if arena.dag_inst_eq_buf(
-                        dag, tcur_id, params, clevels, cur_start, cur_n, r):
-                    return 0
-                exp_body = arena.import_const_dag_subst_buf(
-                    const_e, decl, dag, tcur_id, cur_start, cur_n,
-                )
-                return 0 if (r == exp_body or self.def_eq(exp_body, r)) else r
-            r = self._infer_pat_dispatch(vcur, tcur, cur_start, cur_n, False)
-            if r == 0:
-                return 0
-            r = self._cheap_beta(r)
-            if arena.inst_eq_buf(tcur, cur_start, cur_n, r):
-                return 0
-            exp_body = arena.instantiate_multi_buf(tcur, cur_start, cur_n, 0)
-            return 0 if self.def_eq(exp_body, r) else r
+            return _check_open_codomain(
+                self, vcur, tcur, const_e, decl, dag, tcur_id, cur_start, cur_n,
+            )
         _check_multi.__name__ = "_check_multi_dag" if is_dag else "_check_multi_pat"
 
         def _body(self, h, exp_pat, const_e, decl, dag, dom_id,
@@ -416,8 +422,7 @@ def _install_infer_lambda_expected(checker_cls):
             t = self._checked_rec_type(h, ri, mbase)
             if t != 0:
                 return t
-            if (arena.nrecs - self._decl_start_recs >= _OPEN_RECORDS
-                    and arena.is_heavy(h)):
+            if self._use_open_infer(h):
                 return self._infer_miss(h, ri, mbase, True)
             if is_dag:
                 if not arena.dag_inst_eq_buf(
@@ -501,38 +506,10 @@ def _install_infer_lambda_expected(checker_cls):
                     arena._spine_buf[smark] = _u32(fvar)
                     total = 1 + exp_n
                     try:
-                        if is_dag:
-                            r = self._cheap_beta(self.infer(vc, True))
-                            if arena.dag_inst_eq_buf(
-                                    dag, tc_id, params, clevels, smark, total, r):
-                                r = 0
-                            else:
-                                exp_body = arena.import_const_dag_subst_buf(
-                                    const_e, decl, dag, tc_id, smark, total,
-                                )
-                                if r == exp_body or self.def_eq(exp_body, r):
-                                    r = 0
-                        else:
-                            if not is_leaf(vc):
-                                vk = _s32(arena.recs[rec_index(vc) << 2]) & _KIND_MASK
-                                if vk <= KIND_APPS:
-                                    r = self._infer_app_expected_pat(vc, tc, smark, total)
-                                elif vk == KIND_LET:
-                                    r = self._infer_let_expected_pat(vc, tc, smark, total)
-                                else:
-                                    r = self.infer(vc, True)
-                            else:
-                                r = self.infer(vc, True)
-                            if r != 0:
-                                r = self._cheap_beta(r)
-                                if arena.inst_eq_buf(tc, smark, total, r):
-                                    r = 0
-                                else:
-                                    exp_body = arena.instantiate_multi_buf(
-                                        tc, smark, total, 0,
-                                    )
-                                    if self.def_eq(exp_body, r):
-                                        r = 0
+                        r = _check_open_codomain(
+                            self, vc, tc, const_e, decl, dag, tc_id,
+                            smark, total,
+                        )
                     finally:
                         arena.unapp_pop(smark)
                 if fvar != 0:

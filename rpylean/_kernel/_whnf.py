@@ -5,7 +5,7 @@ for `KernelChecker`.
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
-from rpylean._env._analyses import init_cases_body, simple_proj
+from rpylean._env._analyses import init_cases_body
 from rpylean._kernel._ll import (
     _DB_BVAR_TAG,
     _DB_PROJ_TAG,
@@ -302,15 +302,9 @@ class _WhnfMixin(object):
         if arena.loose_bvar_range(body) == 0:
             res = body
         elif is_leaf(body):
-            bid = (_s32(arena.leaf_meta[leaf_index(body)]) >> 1) - 1
-            if bid < k:
-                res = arena.spine_arg(mark + n - k + bid)
-            else:
-                res = arena.bvar(bid - k)
-        elif k == 1:
-            res = arena.instantiate(body, arena.spine_arg(mark + n - 1), 0)
+            res = arena.inst_bvar_buf(body, mark + n - k, k)
         else:
-            res = arena.instantiate_multi_buf(body, mark + n - k, k, 0)
+            res = arena.inst_buf_d0(body, mark + n - k, k)
         return arena.apply_buf_rev(res, mark, n - 1 - k)
 
     @always_inline
@@ -433,23 +427,18 @@ class _WhnfMixin(object):
             )
         return 0
 
-    def _pack_simple_proj_delta(self, dkind, dag):
-        """Encode a cached `simple_proj(dkind, dag)` argument-picker or
-        projection-wrapper definition into a `leaf_delta_body` word, or 0."""
-        sp = simple_proj(dkind, dag)
-        if sp < 0:
+    def _encode_def_fast_delta(self, dkind, dag):
+        """Read-only pack of an argument-picker or projection-wrapper
+        `Definition` directly from `FlatDAG` (never mutates `dkind._cache`)."""
+        if dkind.value_id < 0 or dag is None:
             return 0
-        pm = (sp >> 10) & 0x3FF
-        pb = sp & 0x3FF
-        if (sp & (1 << 30)) == 0:
-            return _DB_BVAR_TAG | (pm << 32) | pb
-        if pm >= 256:
-            return 0
-        dc = dkind._cache
-        assert dc is not None
-        sname = dc.simple_proj_name
-        assert sname is not None
-        return self._pack_proj_delta(pm, pb, sname, (sp >> 20) & 0x3FF)
+        nodes = dag.nodes
+        cur_id = dkind.value_id
+        m = 0
+        while (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_LAM:
+            cur_id = _s32(nodes[cur_id * 3 + 2])
+            m += 1
+        return self._encode_fast_delta_dag(dag, m, cur_id)
 
     def _encode_fast_delta_dag(self, dag, m, cur_id):
         """Read-only pack of an argument-picker or structure-projection lambda
@@ -511,44 +500,27 @@ class _WhnfMixin(object):
                 if res != 0:
                     return res
         if m > 0 and (chdr >> DAG_LBR_SHIFT) > 0:
-            if arena.kind(h) == KIND_APP:
-                arena.leaf_delta_body[j] = _DB_SEEN_TAG
-                if self.tracer.recording:
-                    self.tracer.delta(const.name)
-                    self.tracer.beta()
-                cur1_id = cur_id if m == 1 else _s32(nodes[vid * 3 + 2])
-                sm = arena._spine_top
-                arena.spine_push(arena.field_b(h))
-                try:
-                    return arena.import_const_dag_subst_buf(
-                        const, decl, dag, cur1_id, sm, 1,
-                    )
-                finally:
-                    arena.unapp_pop(sm)
             mark = arena._spine_top
             arena.unapp_push(h)
             try:
                 n = arena._spine_top - mark
                 arena.leaf_delta_body[j] = _DB_SEEN_TAG
+                if self.tracer.recording:
+                    self.tracer.delta(const.name)
+                    betas = m if n >= m else n
+                    k = 0
+                    while k < betas:
+                        self.tracer.beta()
+                        k += 1
                 if n >= m:
-                    if self.tracer.recording:
-                        self.tracer.delta(const.name)
-                        k = 0
-                        while k < m:
-                            self.tracer.beta()
-                            k += 1
                     res = arena.import_const_dag_subst_buf(
                         const, decl, dag, cur_id, mark + n - m, m,
                     )
-                    if n > m and arena.kind(res) == KIND_LAMBDA:
+                    if n == m:
+                        return res
+                    if arena.kind(res) == KIND_LAMBDA:
                         return self._apply_stripped_body(res, 0, mark, n - m)
                     return arena.apply_buf_rev(res, mark, n - 1 - m)
-                if self.tracer.recording:
-                    self.tracer.delta(const.name)
-                    k = 0
-                    while k < n:
-                        self.tracer.beta()
-                        k += 1
                 cur_n_id = vid
                 k = 0
                 while k < n:
@@ -616,27 +588,17 @@ class _WhnfMixin(object):
             arena.leaf_delta_body[j] = packed
             return packed
         decl = self._leaf_decl(head, const)
-        if decl is None:
-            arena.leaf_delta_body[j] = -1
-            return -1
+        assert decl is not None
         dkind = decl.kind
-        if not isinstance(dkind, Definition):
-            arena.leaf_delta_body[j] = -1
-            return -1
+        assert isinstance(dkind, Definition)
         dag = self.env.dag
-        if dkind.value_id < 0 or dag is None:
-            arena.leaf_delta_body[j] = -1
-            return -1
+        assert dag is not None and dkind.value_id >= 0
         nodes = dag.nodes
         cur_id = dkind.value_id
         m = 0
         while (_s32(nodes[cur_id * 3]) & DAG_TAG_MASK) == DAG_LAM:
             cur_id = _s32(nodes[cur_id * 3 + 2])
             m += 1
-        fast_packed = self._encode_fast_delta_dag(dag, m, cur_id)
-        if fast_packed != 0:
-            arena.leaf_delta_body[j] = fast_packed
-            return fast_packed
         body_h = arena.import_const_dag(const, decl, dag, cur_id)
         if m == 0:
             arena.leaf_delta[j] = _i32(body_h)
