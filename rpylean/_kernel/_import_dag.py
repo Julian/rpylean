@@ -384,6 +384,7 @@ class _ImportDagMixin(object):
             self._dag_p_put(eidx, sgen, h)
         return h
 
+    @try_inline
     def import_dag(self, dag, eidx):
         """Import closed `FlatDAG` node ``eidx`` directly into this arena."""
         if not self._dag_p:
@@ -429,6 +430,7 @@ class _ImportDagMixin(object):
             raise IncorrectLevelCount(const.name, len(params), len(clevels))
         return self.import_dag_levels(dag, root_id, params, clevels)
 
+    @dont_inline
     def import_dag_isolated(
         self, dag, root_id, sgen, params=None, clevels=None, lgen=0,
     ):

@@ -35,6 +35,7 @@ class _DefEqMixin(object):
 
     # ---- definitional equality --------------------------------------------
 
+    @try_inline
     def _find(self, h):
         if self._eqv_count == 0:
             return h

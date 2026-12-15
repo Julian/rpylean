@@ -107,17 +107,11 @@ class _InferOpenMixin(object):
         finally:
             arena.unapp_pop(cmark)
 
-    def _check_open_arg_eq(
-        self, arg, domain, arg_type, head, arg_idx, ctx, chain,
-    ):
-        if self.tracer.recording:
-            ok = self._def_eq_argcheck_traced(domain, arg_type, head, arg_idx)
-        else:
-            ok = self.def_eq(domain, arg_type)
-        if not ok:
-            self._raise_type_mismatch(
-                self._materialize(arg, ctx, chain), domain, arg_type,
-            )
+    @dont_inline
+    def _raise_open_arg_mismatch(self, arg, domain, arg_type, ctx, chain):
+        self._raise_type_mismatch(
+            self._materialize(arg, ctx, chain), domain, arg_type,
+        )
 
     def _infer_open_app(self, h, ctx, chain, check):
         arena = self.arena
@@ -150,27 +144,22 @@ class _InferOpenMixin(object):
                 if check:
                     arg_type = self._infer_open(arg, ctx, chain, True)
                     domain = arena.field_a(fn_type)
-                    if plen == 0 or arena.loose_bvar_range(domain) == 0:
-                        self._check_open_arg_eq(
-                            arg, domain, arg_type, head, n - 1 - i, ctx, chain,
-                        )
-                    elif is_leaf(domain):
-                        bid = (
-                            (_s32(arena.leaf_meta[leaf_index(domain)]) >> 1) - 1
-                        )
-                        if bid < plen:
-                            domain = arena.spine_arg(mark + i + 1 + bid)
-                        else:
-                            domain = arena.bvar(bid - plen)
-                        self._check_open_arg_eq(
-                            arg, domain, arg_type, head, n - 1 - i, ctx, chain,
-                        )
-                    elif not (
-                            not is_leaf(arg_type)
-                            and not self.def_eq_hooked
-                            and arena.inst_eq_buf(
-                                domain, mark + i + 1, plen, arg_type)):
-                        if plen == 1:
+                    skip_eq = False
+                    if plen > 0 and arena.loose_bvar_range(domain) > 0:
+                        if is_leaf(domain):
+                            bid = (
+                                (_s32(arena.leaf_meta[leaf_index(domain)]) >> 1) - 1
+                            )
+                            if bid < plen:
+                                domain = arena.spine_arg(mark + i + 1 + bid)
+                            else:
+                                domain = arena.bvar(bid - plen)
+                        elif (not is_leaf(arg_type)
+                                and not self.def_eq_hooked
+                                and arena.inst_eq_buf(
+                                    domain, mark + i + 1, plen, arg_type)):
+                            skip_eq = True
+                        elif plen == 1:
                             domain = arena.instantiate(
                                 domain, arena.spine_arg(mark + i + 1), 0,
                             )
@@ -178,9 +167,17 @@ class _InferOpenMixin(object):
                             domain = arena.instantiate_multi_buf(
                                 domain, mark + i + 1, plen, 0,
                             )
-                        self._check_open_arg_eq(
-                            arg, domain, arg_type, head, n - 1 - i, ctx, chain,
-                        )
+                    if not skip_eq:
+                        if self.tracer.recording:
+                            ok = self._def_eq_argcheck_traced(
+                                domain, arg_type, head, n - 1 - i,
+                            )
+                        else:
+                            ok = self.def_eq(domain, arg_type)
+                        if not ok:
+                            self._raise_open_arg_mismatch(
+                                arg, domain, arg_type, ctx, chain,
+                            )
                 body = arena.field_b(fn_type)
                 if arena.loose_bvar_range(body) == 0:
                     plen = 0
@@ -188,11 +185,11 @@ class _InferOpenMixin(object):
                         and arena.loose_bvar_range(arg) > 0
                         and (not check or arena.is_heavy(arg))):
                     if plen == 1:
-                        body = arena.instantiate(
+                        body = arena._instantiate_depth(
                             body, arena.spine_arg(mark + i + 1), 1,
                         )
                     else:
-                        body = arena.instantiate_multi_buf(
+                        body = arena._instantiate_multi_buf_depth(
                             body, mark + i + 1, plen, 1,
                         )
                     plen = 0

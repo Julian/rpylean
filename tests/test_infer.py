@@ -619,6 +619,7 @@ class TestInferOpen(object):
             "_materialize",
             "_infer_open",
             "_infer_open_not_a_function",
+            "_raise_open_arg_mismatch",
             "_infer_open_app",
             "_infer_open_lambda",
             "_infer_open_forall",
@@ -628,16 +629,17 @@ class TestInferOpen(object):
             assert name in _InferOpenMixin.__dict__, name
             assert name in _InferMixin.__dict__, name
             assert name in KernelChecker.__dict__, name
-        assert getattr(
-            _InferMixin.__dict__["_infer_open_not_a_function"],
-            "_dont_inline_",
-            False,
-        )
-        assert getattr(
-            KernelChecker.__dict__["_infer_open_not_a_function"],
-            "_dont_inline_",
-            False,
-        )
+        for cold_name in ("_infer_open_not_a_function", "_raise_open_arg_mismatch"):
+            assert getattr(
+                _InferMixin.__dict__[cold_name],
+                "_dont_inline_",
+                False,
+            )
+            assert getattr(
+                KernelChecker.__dict__[cold_name],
+                "_dont_inline_",
+                False,
+            )
 
     def test_open_lambda_forall_let_app_and_errors(self):
         nat_decl = NAT.name.inductive(type=TYPE)

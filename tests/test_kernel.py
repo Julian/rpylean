@@ -2677,13 +2677,107 @@ class TestJointCheckAndInferExpected(object):
                 Name.simple("z").const(), y.const(),
             )
 
-            # `_multi_memo` hit repopulates `call_slot[ri]` after another chain
-            # evicted `call_slot[rec_index(h_both_01)]`.
+            # `A -> B -> A` switch after `_multi_memo.clear()` (miss) restores
+            # `ctx1_gen` via `_get_ctx_gen` and updates `call_slot[ri]` + MRU.
             ctx1_gen = store._ctx_gens.get(chain1, 0)
             store.instantiate_multi_ctx(h_both_01, ctx2, chain2)
+            assert store._last_ctx_chain == chain2
+            assert (store.call_slot[rec_index(h_both_01)] >> 32) != (ctx1_gen << 8)
+            assert store.instantiate_multi_ctx(h_both_01, ctx1, chain1) == out01
+            assert store._last_ctx_chain == chain1 and store._last_ctx_gen == ctx1_gen
+            assert (store.call_slot[rec_index(h_both_01)] >> 32) == (ctx1_gen << 8)
+
+            # True same-chain `_multi_memo` hit repopulates `call_slot[ri]` after
+            # `instantiate(...)` overwrote `call_slot[ri]` while MRU stayed `chain1`.
+            _ = store.instantiate(h_both_01, h_z, 0)
+            assert store._last_ctx_chain == chain1
             assert (store.call_slot[rec_index(h_both_01)] >> 32) != (ctx1_gen << 8)
             assert store.instantiate_multi_ctx(h_both_01, ctx1, chain1) == out01
             assert (store.call_slot[rec_index(h_both_01)] >> 32) == (ctx1_gen << 8)
+
+            # True cross-chain `_multi_memo` hit (`chain1 -> chain2 -> chain1`)
+            # returns the memoized handle directly without allocating or corrupting.
+            out01_c2 = store.instantiate_multi_ctx(h_both_01, ctx2, chain2)
+            assert store.instantiate_multi_ctx(h_both_01, ctx1, chain1) == out01
+            assert store.instantiate_multi_ctx(h_both_01, ctx2, chain2) == out01_c2
+
+            # `_wrap_call_epoch()` triggered inside `_get_ctx_gen` clears MRU and
+            # `_ctx_gens`, then assigns fresh epoch `1` to the new chain cleanly.
+            store._call_epoch = (1 << 23) - 1
+            chain_wrap = store.cons(KIND_PAIR, h_z, h_x)
+            out_wrap = store.instantiate_multi_ctx(h_sub, [h_z, h_x], chain_wrap)
+            assert store.export_expr(out_wrap) == f.const().app(
+                Name.simple("z").const(), x.const(),
+            )
+            assert store._last_ctx_chain == chain_wrap
+            assert store._last_ctx_gen == 1
+            assert store._ctx_gens.get(chain1, 0) == 0
+            assert store._ctx_gens.get(chain_wrap, 0) == 1
+
+            # `_ctx_gens` hitting its `IntMap` limit wipes safely and allocates
+            # a fresh unique epoch on re-entry without colliding in `call_slot`.
+            from rpylean._kernel._ll import IntMap
+            store._ctx_gens.free()
+            store._ctx_gens = IntMap(4, keep_cap=4, limit=4)
+            store._last_ctx_chain = 0
+            store._last_ctx_gen = 0
+            store._multi_memo.clear()
+            for idx_lim in range(6):
+                c_lim = 10000 + idx_lim
+                g_lim = store._get_ctx_gen(c_lim)
+                assert g_lim > 0 and store._last_ctx_chain == c_lim
+            prev_ep = store._call_epoch
+            out_after_lim = store.instantiate_multi_ctx(h_sub, ctx1, chain1)
+            assert store.export_expr(out_after_lim) == exp_d0
+            assert store._last_ctx_chain == chain1 and store._last_ctx_gen > prev_ep
+
+            # `_instantiate_depth` / `_instantiate_multi_buf_depth` edge cases:
+            # `count=0`, `count=1`, leaf bvars (`id < depth`, closed & open subs,
+            # `rel >= count`), `depth >= 256` fallback, and clean scratch stacks.
+            h_f = store.import_expr(f.const())
+            h_b1 = store.bvar(1)
+            h_b2 = store.bvar(2)
+            h_b3 = store.bvar(3)
+            h_open_sub = store.cons_app(h_f, h_b0)
+            smark = store._spine_top
+            store.spine_push(h_x)
+            store.spine_push(h_open_sub)
+            assert store.instantiate_multi_buf(h_sub, smark, 0, 1) == h_sub
+            assert store.export_expr(
+                store.instantiate_multi_buf(h_b0, smark, 1, 1),
+            ) == b0
+            assert store.export_expr(
+                store.instantiate_multi_buf(h_b1, smark, 1, 1),
+            ) == x.const()
+            assert store.export_expr(
+                store.instantiate_multi_buf(h_b2, smark, 2, 1),
+            ) == f.const().app(b1)  # open sub shifted by depth=1
+            assert store.export_expr(
+                store.instantiate_multi_buf(h_b3, smark, 2, 1),
+            ) == b1  # rel = 2 >= count = 2 -> bvar(3 - 2)
+            # `depth >= 256` triggers `_inst_oneshot` / `_inst_multi_buf_oneshot`.
+            h_deep_b = store.cons_app(h_f, store.bvar(260))
+            assert store.export_expr(
+                store.instantiate(h_deep_b, h_x, 260),
+            ) == f.const().app(x.const())
+            assert store.export_expr(
+                store.instantiate_multi_buf(h_deep_b, smark, 2, 260),
+            ) == f.const().app(x.const())
+            assert store._subst_top == 0 and store._call_memo.size == 0
+            store.unapp_pop(smark)
+
+            # `reset()` clears MRU fields `_last_ctx_chain` / `_last_ctx_gen`.
+            store.reset()
+            assert store._last_ctx_chain == 0 and store._last_ctx_gen == 0
+
+            # Re-bind handles after reset for remaining open-sub & chain==0 checks.
+            h_x = store.import_expr(x.const())
+            h_y = store.import_expr(y.const())
+            h_z = store.import_expr(Name.simple("z").const())
+            h_b0 = store.bvar(0)
+            h_sub = store.import_expr(f.const().app(b0, b1))
+            h_d1 = store.lam(x.binder(type=NAT), store.import_expr(NAT), h_sub)
+            h_both_01 = store.cons_app(h_sub, h_d1)
 
             # Non-closed `substs` (contains `bvar(0)`) exercises `_inst_multi_buf_oneshot`
             # + `shift` under a reused `ctx_gen`.

@@ -50,7 +50,24 @@ class _SubstMixin(object):
         _zero_words(self.call_slot, self.cap)
         if self._ctx_gens is not None:
             self._ctx_gens.clear()
+        self._last_ctx_chain = 0
+        self._last_ctx_gen = 0
         return 1
+
+    @dont_inline
+    def _get_ctx_gen(self, chain):
+        ctx_gens = self._ctx_gens
+        ctx_gen = ctx_gens.get(chain, 0) if ctx_gens is not None else 0
+        if ctx_gen == 0:
+            ctx_gen = self._next_call_epoch()
+            if ctx_gens is None:
+                ctx_gens = self._ctx_gens = IntMap(
+                    1 << 6, keep_cap=1 << 10, limit=1 << 16,
+                )
+            ctx_gens.set(chain, ctx_gen)
+        self._last_ctx_chain = chain
+        self._last_ctx_gen = ctx_gen
+        return ctx_gen
 
     @always_inline
     def _buf_all_closed(self, base, n):
@@ -62,18 +79,16 @@ class _SubstMixin(object):
             i += 1
         return True
 
-    def instantiate(self, h, sub, depth=0):
-        """
-        ``h`` with ``sub`` substituted for the bound variable ``depth``
-        and every looser bound variable moved down by one (the binder
-        that bound it is gone).
-        """
+    @dont_inline
+    def _instantiate_depth(self, h, sub, depth):
+        """Out-of-line `depth > 0` single substitution so `instantiate(..., 0)`
+        stays constant-folded to `depth == 0` across all hot callers."""
         if self.loose_bvar_range(h) <= depth:
             return h
         if is_leaf(h):
             id = (_s32(self.leaf_meta[leaf_index(h)]) >> 1) - 1
             if id == depth:
-                return sub if (depth == 0 or self.loose_bvar_range(sub) == 0) else self.shift(sub, depth, 0)
+                return sub if self.loose_bvar_range(sub) == 0 else self.shift(sub, depth, 0)
             return self.bvar(id - 1)
         key = _pack_key(h, sub, depth)
         r = self._inst_memo.get_packed(key, h, sub, depth)
@@ -81,19 +96,43 @@ class _SubstMixin(object):
             return r
         gen = self._next_call_epoch()
         try:
-            if depth == 0:
-                r = self._inst_d0(h, sub, gen << 8)
+            sc = self.loose_bvar_range(sub) == 0
+            if sc and depth < 256:
+                r = self._inst_closed(h, sub, (gen << 8) | depth)
             else:
-                sc = self.loose_bvar_range(sub) == 0
-                if sc and depth < 256:
-                    r = self._inst_closed(h, sub, (gen << 8) | depth)
-                else:
-                    r = self._inst_oneshot(h, sub, depth, gen, sc)
+                r = self._inst_oneshot(h, sub, depth, gen, sc)
         finally:
             self._subst_top = 0
             if self._call_memo.size > 0:
                 self._call_memo.clear()
         self._inst_memo.set_packed(key, h, sub, depth, r)
+        return r
+
+    def instantiate(self, h, sub, depth=0):
+        """
+        ``h`` with ``sub`` substituted for the bound variable ``depth``
+        and every looser bound variable moved down by one (the binder
+        that bound it is gone).
+        """
+        if depth != 0:
+            return self._instantiate_depth(h, sub, depth)
+        if self.loose_bvar_range(h) == 0:
+            return h
+        if is_leaf(h):
+            id = (_s32(self.leaf_meta[leaf_index(h)]) >> 1) - 1
+            return sub if id == 0 else self.bvar(id - 1)
+        key = _pack_key(h, sub, 0)
+        r = self._inst_memo.get_packed(key, h, sub, 0)
+        if r != 0:
+            return r
+        gen = self._next_call_epoch()
+        try:
+            r = self._inst_d0(h, sub, gen << 8)
+        finally:
+            self._subst_top = 0
+            if self._call_memo.size > 0:
+                self._call_memo.clear()
+        self._inst_memo.set_packed(key, h, sub, 0, r)
         return r
 
     def instantiate_multi(self, h, substs, depth=0):
@@ -126,14 +165,13 @@ class _SubstMixin(object):
         self._subst_stack = _grow_u32_uninit(self._subst_stack, stop, ncap)
         self._subst_cap = ncap
 
-    def instantiate_multi_buf(self, h, start, count, depth=0):
-        """
-        Like `instantiate_multi`, reading ``count`` substitutes directly from
-        ``self._spine_buf[start + rel]`` (zero list allocation or slice copy).
-        """
+    @dont_inline
+    def _instantiate_multi_buf_depth(self, h, start, count, depth):
+        """Out-of-line `depth > 0` multi-substitution so
+        `instantiate_multi_buf(..., 0)` stays constant-folded to `depth == 0`."""
         buf = self._spine_buf
         if count == 1:
-            return self.instantiate(h, _s32(buf[start]), depth)
+            return self._instantiate_depth(h, _s32(buf[start]), depth)
         if count == 0 or self.loose_bvar_range(h) <= depth:
             return h
         if is_leaf(h):
@@ -141,13 +179,10 @@ class _SubstMixin(object):
             rel = id - depth
             if rel < count:
                 sub = _s32(buf[start + rel])
-                return sub if (depth == 0 or self.loose_bvar_range(sub) == 0) else self.shift(sub, depth, 0)
+                return sub if self.loose_bvar_range(sub) == 0 else self.shift(sub, depth, 0)
             return self.bvar(id - count)
         gen = self._next_call_epoch()
-        self._inst_all_closed = -1
         try:
-            if depth == 0:
-                return self._inst_multi_buf_d0(h, start, count, gen << 8)
             ac = self._buf_all_closed(start, count)
             if ac and depth < 256:
                 return self._inst_multi_buf_closed(
@@ -156,6 +191,30 @@ class _SubstMixin(object):
             return self._inst_multi_buf_oneshot(
                 h, start, count, depth, gen, ac,
             )
+        finally:
+            self._subst_top = 0
+            if self._call_memo.size > 0:
+                self._call_memo.clear()
+
+    def instantiate_multi_buf(self, h, start, count, depth=0):
+        """
+        Like `instantiate_multi`, reading ``count`` substitutes directly from
+        ``self._spine_buf[start + rel]`` (zero list allocation or slice copy).
+        """
+        if depth != 0:
+            return self._instantiate_multi_buf_depth(h, start, count, depth)
+        buf = self._spine_buf
+        if count == 1:
+            return self.instantiate(h, _s32(buf[start]), 0)
+        if count == 0 or self.loose_bvar_range(h) == 0:
+            return h
+        if is_leaf(h):
+            id = (_s32(self.leaf_meta[leaf_index(h)]) >> 1) - 1
+            return _s32(buf[start + id]) if id < count else self.bvar(id - count)
+        gen = self._next_call_epoch()
+        self._inst_all_closed = -1
+        try:
+            return self._inst_multi_buf_d0(h, start, count, gen << 8)
         finally:
             self._subst_top = 0
             if self._call_memo.size > 0:
@@ -198,13 +257,14 @@ class _SubstMixin(object):
             id = (_s32(self.leaf_meta[leaf_index(h)]) >> 1) - 1
             return substs[id] if id < n else self.bvar(id - n)
         ri = rec_index(h)
-        ctx_gens = self._ctx_gens
         if chain != 0:
-            ctx_gen = ctx_gens.get(chain, 0) if ctx_gens is not None else 0
-            if ctx_gen != 0:
+            if chain == self._last_ctx_chain:
+                ctx_gen = self._last_ctx_gen
                 entry = self.call_slot[ri]
                 if (entry >> 32) == (ctx_gen << 8):
                     return entry & _TABLE_SLOT_MASK
+            else:
+                ctx_gen = 0
             key = _pack_key(h, chain, 0)
             r = self._multi_memo.get_packed(key, h, chain, 0)
             if r != 0:
@@ -212,12 +272,7 @@ class _SubstMixin(object):
                     self.call_slot[ri] = ((ctx_gen << 8) << 32) | r
                 return r
             if ctx_gen == 0:
-                ctx_gen = self._next_call_epoch()
-                if ctx_gens is None:
-                    ctx_gens = self._ctx_gens = IntMap(
-                        1 << 6, keep_cap=1 << 10, limit=1 << 16,
-                    )
-                ctx_gens.set(chain, ctx_gen)
+                ctx_gen = self._get_ctx_gen(chain)
         else:
             key = 0
             ctx_gen = self._next_call_epoch()
