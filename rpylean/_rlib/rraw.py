@@ -125,22 +125,28 @@ _c_memmove = rffi.llexternal(
 )
 
 
+@specialize.ll()
+def _copy_raw_elems(dst, src, count, elem_size, force_memcpy=False):
+    if count <= 0:
+        return
+    if we_are_translated() or force_memcpy:
+        rffi.c_memcpy(
+            rffi.cast(rffi.VOIDP, dst),
+            rffi.cast(rffi.CONST_VOIDP, src),
+            count * elem_size,
+        )
+    else:
+        i = 0
+        while i < count:
+            dst[i] = src[i]
+            i += 1
+
+
 def _make_grow(alloc_fn, free_fn, elem_size, name):
     @dont_inline
     def grow(arr, used, cap):
         new = alloc_fn(cap)
-        if used > 0:
-            if we_are_translated():
-                rffi.c_memcpy(
-                    rffi.cast(rffi.VOIDP, new),
-                    rffi.cast(rffi.CONST_VOIDP, arr),
-                    used * elem_size,
-                )
-            else:
-                i = 0
-                while i < used:
-                    new[i] = arr[i]
-                    i += 1
+        _copy_raw_elems(new, arr, used, elem_size)
         free_fn(arr)
         return new
 
@@ -230,18 +236,10 @@ def make_mmap_array_ops(arr_type, elem_type, alloc_fn, free_fn, grow_fn, suffix)
             raise MemoryError()
         if old_mmap_bytes > 0 or new_nbytes >= min_mmap_bytes:
             new_arr, new_mmap = alloc_mmap(new_count, min_mmap_bytes)
-            if old_count > 0:
-                if we_are_translated() or (old_mmap_bytes > 0 and new_mmap > 0):
-                    rffi.c_memcpy(
-                        rffi.cast(rffi.VOIDP, new_arr),
-                        rffi.cast(rffi.CONST_VOIDP, arr),
-                        old_count * elem_size,
-                    )
-                else:
-                    i = 0
-                    while i < old_count:
-                        new_arr[i] = arr[i]
-                        i += 1
+            _copy_raw_elems(
+                new_arr, arr, old_count, elem_size,
+                force_memcpy=(old_mmap_bytes > 0 and new_mmap > 0),
+            )
             free_mmap(arr, old_mmap_bytes)
             return new_arr, new_mmap
         return grow_fn(arr, old_count, new_count), 0
@@ -311,78 +309,49 @@ def copy_str_to_raw_buf(dst, dst_off, src):
             i += 1
 
 
-@always_inline
-@specialize.argtype(0)
-def load_u64(buf, p):
-    """Load an unaligned native-endian unsigned 64-bit word from ``buf`` at
-    byte ``p``. Requires a 64-bit platform (``IS_64BIT``)."""
-    if not IS_64BIT:
-        raise ValueError("load_u64 requires a 64-bit platform")
-    if we_are_translated():
-        return llop.raw_load(
-            lltype.Unsigned, rffi.cast(llmemory.Address, buf), p,
-        )
-    if IS_LITTLE_ENDIAN:
-        return (
-            r_uint(ord(buf[p]))
-            | (r_uint(ord(buf[p + 1])) << 8)
-            | (r_uint(ord(buf[p + 2])) << 16)
-            | (r_uint(ord(buf[p + 3])) << 24)
-            | (r_uint(ord(buf[p + 4])) << 32)
-            | (r_uint(ord(buf[p + 5])) << 40)
-            | (r_uint(ord(buf[p + 6])) << 48)
-            | (r_uint(ord(buf[p + 7])) << 56)
-        )
-    return (
-        (r_uint(ord(buf[p])) << 56)
-        | (r_uint(ord(buf[p + 1])) << 48)
-        | (r_uint(ord(buf[p + 2])) << 40)
-        | (r_uint(ord(buf[p + 3])) << 32)
-        | (r_uint(ord(buf[p + 4])) << 24)
-        | (r_uint(ord(buf[p + 5])) << 16)
-        | (r_uint(ord(buf[p + 6])) << 8)
-        | r_uint(ord(buf[p + 7]))
-    )
+def _make_load_uint(ll_type, nbytes, name, doc, require_64bit=False):
+    @always_inline
+    @specialize.argtype(0)
+    def load_fn(buf, p):
+        if require_64bit and not IS_64BIT:
+            raise ValueError("%s requires a 64-bit platform" % name)
+        if we_are_translated():
+            val = llop.raw_load(ll_type, rffi.cast(llmemory.Address, buf), p)
+            if ll_type is lltype.Unsigned:
+                return val
+            return rffi.cast(lltype.Unsigned, val)
+        res = r_uint(0)
+        if IS_LITTLE_ENDIAN:
+            k = 0
+            while k < nbytes:
+                res |= r_uint(ord(buf[p + k])) << (k * 8)
+                k += 1
+        else:
+            k = 0
+            while k < nbytes:
+                res = (res << 8) | r_uint(ord(buf[p + k]))
+                k += 1
+        return res
+
+    load_fn.__name__ = name
+    load_fn.__doc__ = doc
+    return load_fn
 
 
-@always_inline
-@specialize.argtype(0)
-def load_u32(buf, p):
-    """Load an unaligned native-endian unsigned 32-bit word from ``buf`` at
-    byte ``p``."""
-    if we_are_translated():
-        return rffi.cast(
-            lltype.Unsigned,
-            llop.raw_load(rffi.UINT, rffi.cast(llmemory.Address, buf), p),
-        )
-    if IS_LITTLE_ENDIAN:
-        return (
-            r_uint(ord(buf[p]))
-            | (r_uint(ord(buf[p + 1])) << 8)
-            | (r_uint(ord(buf[p + 2])) << 16)
-            | (r_uint(ord(buf[p + 3])) << 24)
-        )
-    return (
-        (r_uint(ord(buf[p])) << 24)
-        | (r_uint(ord(buf[p + 1])) << 16)
-        | (r_uint(ord(buf[p + 2])) << 8)
-        | r_uint(ord(buf[p + 3]))
-    )
-
-
-@always_inline
-@specialize.argtype(0)
-def load_u16(buf, p):
-    """Load an unaligned native-endian unsigned 16-bit word from ``buf`` at
-    byte ``p``."""
-    if we_are_translated():
-        return rffi.cast(
-            lltype.Unsigned,
-            llop.raw_load(rffi.USHORT, rffi.cast(llmemory.Address, buf), p),
-        )
-    if IS_LITTLE_ENDIAN:
-        return r_uint(ord(buf[p])) | (r_uint(ord(buf[p + 1])) << 8)
-    return (r_uint(ord(buf[p])) << 8) | r_uint(ord(buf[p + 1]))
+load_u64 = _make_load_uint(
+    lltype.Unsigned, 8, "load_u64",
+    "Load an unaligned native-endian unsigned 64-bit word from ``buf`` at\n"
+    "byte ``p``. Requires a 64-bit platform (``IS_64BIT``).",
+    require_64bit=True,
+)
+load_u32 = _make_load_uint(
+    rffi.UINT, 4, "load_u32",
+    "Load an unaligned native-endian unsigned 32-bit word from ``buf`` at byte ``p``.",
+)
+load_u16 = _make_load_uint(
+    rffi.USHORT, 2, "load_u16",
+    "Load an unaligned native-endian unsigned 16-bit word from ``buf`` at byte ``p``.",
+)
 
 
 @always_inline

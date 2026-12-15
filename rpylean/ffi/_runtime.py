@@ -559,31 +559,22 @@ def _thunk_get(thunk_get_core, thunk):
     return val
 
 
+class _StopOnFirst(object):
+    _attrs_ = []
+
+    def on_constant(self, name_obj, ci_obj):
+        return True
+
+
+_STOP_ON_FIRST = _StopOnFirst()
+
+
 def is_empty_imported_consts(kenv, thunk_get_core):
     """Return True iff ``kenv.constants.map₁`` has no imported constants."""
     cmap = _lean.ctor_get(kenv, 0)
-    imported = _lean.ctor_get(cmap, 0)
-    tree = _lean.ctor_get(imported, 1)
-    if _lean.is_scalar(tree):
-        return True
-    tag = _lean.ptr_tag(tree)
-    if tag == 0:  # mod(modIdx, ConstTrie)
-        ct = _lean.ctor_get(tree, 1)
-        return (
-            _lean.ptr_tag(ct) == 1
-            and _lean.array_size(_lean.ctor_get(ct, 1)) == 0
-        )
-    if tag == 1:  # merged(key, entry?, children)
-        return (
-            _lean.obj_tag(_lean.ctor_get(tree, 1)) == 0
-            and _lean.array_size(_lean.ctor_get(tree, 2)) == 0
-        )
-    if tag == 2:  # lazy(key, entry?, Thunk children)
-        if _lean.obj_tag(_lean.ctor_get(tree, 1)) != 0:
-            return False
-        children = _thunk_get(thunk_get_core, _lean.ctor_get(tree, 2))
-        return _lean.array_size(children) == 0
-    return False
+    return not _walk_imported_consts(
+        _lean.ctor_get(cmap, 0), thunk_get_core, _STOP_ON_FIRST,
+    )
 
 
 def _push_array_rev(stack, arr):
@@ -592,6 +583,7 @@ def _push_array_rev(stack, arr):
         stack.append(_lean.array_get(arr, i))
 
 
+@specialize.argtype(1)
 def _walk_const_trie(root, callback):
     """Walk a `Lean.ConstTrie ConstantInfo`, returning True if stopped early."""
     stack = [root]
@@ -614,12 +606,18 @@ def _walk_const_trie(root, callback):
     return False
 
 
+@specialize.argtype(2)
 def _walk_imported_consts(imported, thunk_get_core, callback):
     """Walk a `Lean.ImportedConsts ConstantInfo`, returning True if stopped early."""
     # ImportedConsts: [0]=cache?, [1]=tree : ImportedTree ConstantInfo
-    stack = [_lean.ctor_get(imported, 1)]
+    tree = _lean.ctor_get(imported, 1)
+    if _lean.is_scalar(tree):
+        return False
+    stack = [tree]
     while stack:
         node = stack.pop()
+        if _lean.is_scalar(node):
+            continue
         tag = _lean.ptr_tag(node)
         if tag == 0:  # mod(modIdx, tree)
             if _walk_const_trie(_lean.ctor_get(node, 1), callback):

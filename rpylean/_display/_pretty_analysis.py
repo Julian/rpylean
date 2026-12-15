@@ -249,20 +249,16 @@ def _is_prop_type(dag, owns_dag, nid, constants, init_env):
         elif tag == _TAG_CONST:
             decl = constants.get(dag.node_const_name(current), None)
             if decl is not None:
-                if checking_type:
-                    val_id = _decl_delta_target_id(dag, owns_dag, decl)
-                    if val_id >= 0:
-                        new_ls = _const_level_subst(
-                            decl, dag.node_const_levels(current), lsubst,
-                        )
-                        stack.append((val_id, None, new_ls, True))
-                else:
-                    dt_id = _decl_type_id(dag, owns_dag, decl)
-                    if dt_id >= 0:
-                        new_ls = _const_level_subst(
-                            decl, dag.node_const_levels(current), lsubst,
-                        )
-                        stack.append((dt_id, None, new_ls, True))
+                target_id = (
+                    _decl_delta_target_id(dag, owns_dag, decl)
+                    if checking_type
+                    else _decl_type_id(dag, owns_dag, decl)
+                )
+                if target_id >= 0:
+                    new_ls = _const_level_subst(
+                        decl, dag.node_const_levels(current), lsubst,
+                    )
+                    stack.append((target_id, None, new_ls, True))
         elif tag == _TAG_APP:
             head, args = dag.unapp_ids(current)
             if dag.tag(head) != _TAG_CONST:

@@ -2,13 +2,7 @@
 Reduction and def_eq tracing hooks for `Environment`.
 """
 
-from rpylean._display._pretty import (
-    _EMPTY_CONSTANTS,
-    _NO_MARK,
-    _ExprFormatter,
-    _tokens_from_format,
-    expr_tokens,
-)
+from rpylean._display._pretty import expr_tokens
 from rpylean._display._tokens import TRACE
 from rpylean.objects import name_dict
 
@@ -235,8 +229,8 @@ class StreamTracer(Tracer):
         if self._writer is None:
             return
         self._write_def_eq_tokens(
-            _dag_expr_tokens(dag, nid1, declarations),
-            _dag_expr_tokens(dag, nid2, declarations),
+            expr_tokens(None, declarations, dag=dag, nid=nid1, owns_dag=dag._intern_mode),
+            expr_tokens(None, declarations, dag=dag, nid=nid2, owns_dag=dag._intern_mode),
         )
 
     def counted_enter(self):
@@ -276,7 +270,9 @@ class StreamTracer(Tracer):
         self.whnf_step_count += 1
         if self._writer is None:
             return
-        self._write_whnf_tokens(_dag_expr_tokens(dag, nid, declarations))
+        self._write_whnf_tokens(
+            expr_tokens(None, declarations, dag=dag, nid=nid, owns_dag=dag._intern_mode),
+        )
 
     def _inc_name(self, counts, name):
         counts[name] = counts.get(name, 0) + 1
@@ -363,18 +359,6 @@ class StreamTracer(Tracer):
         _write_by_name(writer, "iota fires", self.iota_by_name)
         _write_by_name(writer, "delta unfolds", self.delta_by_name)
         _write_by_name(writer, "native nat reductions", self.nat_reduce_by_name)
-
-
-def _dag_expr_tokens(dag, nid, declarations):
-    """Render ``nid`` from ``dag`` to display tokens.
-
-    When ``dag._intern_mode`` is True (e.g., a temporary per-trace `FlatDAG`),
-    ``owns_dag=True`` ensures declaration types are interned into ``dag``
-    rather than indexing ``dag`` with another `FlatDAG`'s `decl.type_id`.
-    """
-    constants = _EMPTY_CONSTANTS if declarations is None else declarations
-    fmt = _ExprFormatter(dag, dag._intern_mode, constants, _NO_MARK, None)
-    return _tokens_from_format(fmt.sub_expr(nid), None)
 
 
 def _write_by_name(writer, label, counts):

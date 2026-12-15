@@ -262,24 +262,22 @@ class Command(_CommandLike):
             return True
         return len(nxt) >= 2 and nxt[0] == "-" and nxt[1] in self._short_options
 
+    def _format_opt(self, opt, desc):
+        short = self._long_to_short.get(opt, None)
+        if short is not None:
+            return "  -%s, --%s: %s" % (short, opt, desc)
+        return "  --%s: %s" % (opt, desc)
+
     def help(self, executable):
         executable = _format_executable(executable, self._executable)
-        options = []
-        for opt, desc in self._options.iteritems():
-            short = self._long_to_short.get(opt, None)
-            if short is not None:
-                options.append("  -%s, --%s: %s" % (short, opt, desc))
-            else:
-                options.append("  --%s: %s" % (opt, desc))
-
+        options = [
+            self._format_opt(opt, desc)
+            for opt, desc in self._options.iteritems()
+        ]
         if self._flags:
             options.append("")
             for flag, (desc, _, _) in self._flags.iteritems():
-                short = self._long_to_short.get(flag, None)
-                if short is not None:
-                    options.append("  -%s, --%s: %s" % (short, flag, desc))
-                else:
-                    options.append("  --%s: %s" % (flag, desc))
+                options.append(self._format_opt(flag, desc))
             options.append("")
 
         options.append("  --help: Show this help message")
@@ -305,6 +303,34 @@ class Command(_CommandLike):
         raise UsageError(message)
 
 
+def _register_subcommand(
+    commands, executable, metavars, help, options, flags, name,
+    short_options, prefix="", shared_options=None,
+):
+    def _subcommand(fn):
+        sub_name = fn.__name__.replace("_", "-") if name is None else name
+        assert sub_name not in commands, sub_name
+        merged = (
+            list(shared_options) + list(options or [])
+            if shared_options is not None
+            else (options or [])
+        )
+        full_name = "%s %s" % (prefix, sub_name) if prefix else sub_name
+        command = commands[sub_name] = Command(
+            name=full_name,
+            help=help.strip("\n"),
+            metavars=metavars,
+            options=merged,
+            flags=flags or [],
+            run=fn,
+            executable=executable,
+            short_options=short_options,
+        )
+        return command
+
+    return _subcommand
+
+
 class CLI(object):
     _attrs_ = ['executable', 'tagline', 'version_str', '_default', '_commands']
 
@@ -321,25 +347,10 @@ class CLI(object):
         self, metavars, help, options=None, flags=None, name=None,
         short_options=None,
     ):
-        def _subcommand(fn):
-            # Underscores in the function name become hyphens in the
-            # subcommand name, matching the option-naming convention
-            # (e.g. "max-fail", "filter-match").
-            cmd_name = fn.__name__.replace("_", "-") if name is None else name
-            assert cmd_name not in self._commands, cmd_name
-            command = self._commands[cmd_name] = Command(
-                name=cmd_name,
-                help=help.strip("\n"),
-                metavars=metavars,
-                options=options or [],
-                flags=flags or [],
-                run=fn,
-                executable=self.executable,
-                short_options=short_options,
-            )
-            return command
-
-        return _subcommand
+        return _register_subcommand(
+            self._commands, self.executable, metavars, help, options, flags,
+            name, short_options,
+        )
 
     def subcli(self, name, help, options=None):
         """Register a nested-subcommand group.
@@ -433,23 +444,10 @@ class SubCLI(_CommandLike):
         self, metavars, help, options=None, flags=None, name=None,
         short_options=None,
     ):
-        def _subcommand(fn):
-            sub_name = fn.__name__.replace("_", "-") if name is None else name
-            assert sub_name not in self._commands, sub_name
-            merged = list(self._options) + list(options or [])
-            command = self._commands[sub_name] = Command(
-                name="%s %s" % (self.name, sub_name),
-                help=help.strip("\n"),
-                metavars=metavars,
-                options=merged,
-                flags=flags or [],
-                run=fn,
-                executable=self._executable,
-                short_options=short_options,
-            )
-            return command
-
-        return _subcommand
+        return _register_subcommand(
+            self._commands, self._executable, metavars, help, options, flags,
+            name, short_options, prefix=self.name, shared_options=self._options,
+        )
 
     def run(self, executable, args, stdin, stdout, stderr):
         # Scan for the first positional argument — that's the sub-subcommand

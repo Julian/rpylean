@@ -151,14 +151,21 @@ def _read_optional_source(is_module, targets, stdin):
     return _read_lean_source(targets[0], stdin)
 
 
-def _report_ffi_error(msg, stderr, dlopen=False):
-    if dlopen:
-        stderr.write("error: failed to load Lean libraries: %s\n" % (msg,))
-    else:
-        stderr.write("error: %s\n" % (msg,))
-    return 1
+def _catch_ffi_errors(fn):
+    def wrapped(self, args, stdin, stdout, stderr):
+        try:
+            return fn(self, args, stdin, stdout, stderr)
+        except DLOpenError as err:
+            stderr.write("error: failed to load Lean libraries: %s\n" % (err.msg,))
+            return 1
+        except FFIError as err:
+            stderr.write("error: %s\n" % (err.msg,))
+            return 1
+    wrapped.__name__ = fn.__name__
+    return wrapped
 
 
+@_catch_ffi_errors
 def ffi_check(self, args, stdin, stdout, stderr):
     is_module, targets, prefix = _resolve_ffi_targets(
         self, args, stderr, allow_multiple_files=True,
@@ -171,28 +178,16 @@ def ffi_check(self, args, stdin, stdout, stderr):
     check_imports = bool(args.options["check-imports"])
 
     if is_module:
-        sources = None
-    else:
-        # File mode: read source files before loading Lean so missing files
-        # fail immediately, then elaborate and check each file in one session.
-        sources = []
-        for path in targets:
-            sources.append(_read_lean_source(path, stdin))
-
-    try:
-        if is_module:
-            return _ffi_check_modules(
-                prefix, targets, run, check_deps, stderr,
-            )
-        return _ffi_check_files(
-            prefix, sources, run, check_deps, check_imports, stderr,
-        )
-    except DLOpenError as err:
-        return _report_ffi_error(err.msg, stderr, dlopen=True)
-    except FFIError as err:
-        return _report_ffi_error(err.msg, stderr)
+        return _ffi_check_modules(prefix, targets, run, check_deps, stderr)
+    # File mode: read source files before loading Lean so missing files
+    # fail immediately, then elaborate and check each file in one session.
+    sources = [_read_lean_source(path, stdin) for path in targets]
+    return _ffi_check_files(
+        prefix, sources, run, check_deps, check_imports, stderr,
+    )
 
 
+@_catch_ffi_errors
 def ffi_repl(self, args, stdin, stdout, stderr):
     is_module, targets, prefix = _resolve_ffi_targets(
         self, args, stderr, allow_multiple_files=False,
@@ -204,24 +199,19 @@ def ffi_repl(self, args, stdin, stdout, stderr):
     source, file_name, module_name = _read_optional_source(
         is_module, targets, stdin,
     )
-    try:
-        if is_module:
-            env = _ffi_repl_modules(prefix, targets)
-        else:
-            return _ffi_repl_file(
-                prefix, source, file_name, module_name,
-                _run_repl, args, stdin, stdout, stderr,
-            )
-    except DLOpenError as err:
-        return _report_ffi_error(err.msg, stderr, dlopen=True)
-    except FFIError as err:
-        return _report_ffi_error(err.msg, stderr)
+    if not is_module:
+        return _ffi_repl_file(
+            prefix, source, file_name, module_name,
+            _run_repl, args, stdin, stdout, stderr,
+        )
+    env = _ffi_repl_modules(prefix, targets)
     try:
         return _run_repl(env, args, stdin, stdout, stderr)
     finally:
         env.close()
 
 
+@_catch_ffi_errors
 def ffi_export(self, args, stdin, stdout, stderr):
     is_module, targets, prefix = _resolve_ffi_targets(
         self, args, stderr, allow_multiple_files=False,
@@ -240,15 +230,10 @@ def ffi_export(self, args, stdin, stdout, stderr):
     )
 
     exporter = Exporter(stdout)
-    try:
-        ok, emit_names = _ffi_export_load(
-            prefix, is_module, targets, source, file_name, module_name,
-            filter_names, exporter, stderr,
-        )
-    except DLOpenError as err:
-        return _report_ffi_error(err.msg, stderr, dlopen=True)
-    except FFIError as err:
-        return _report_ffi_error(err.msg, stderr)
+    ok, emit_names = _ffi_export_load(
+        prefix, is_module, targets, source, file_name, module_name,
+        filter_names, exporter, stderr,
+    )
     if not ok:
         return 1
     exporter.export(emit_names)

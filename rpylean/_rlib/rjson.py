@@ -303,10 +303,7 @@ class Cursor(object):
     _attrs_ = ['line', 'pos', 'length']
 
     def __init__(self, line, start=0, end=-1):
-        assert start >= 0
-        self.line = line
-        self.pos = start
-        self.length = len(line) if end < 0 else end
+        self.reset(line, start, end)
 
     @always_inline
     def reset(self, line, start=0, end=-1):
@@ -397,23 +394,19 @@ class Cursor(object):
             i += 1
         return True
 
-    def read_key_span(self):
-        """Read an unescaped object key and following ``:`` without slicing.
-        Returns ``(start, end)``, or ``(-1, -1)`` without advancing past the
-        opening quote if the key contains a backslash escape."""
-        self.skip_ws()
+    def _scan_plain_string(self):
+        """Scan an unescaped JSON string starting at opening ``"`` at
+        ``self.pos``. Advances ``self.pos`` past closing ``"`` and returns
+        ``(start, end)``, or leaves ``self.pos`` unchanged and returns
+        ``(-1, -1)`` if a backslash escape is encountered."""
         line = self.line
         n = self.length
-        p = self.pos
-        if p >= n or line[p] != '"':
-            self._raise_expected('"')
-        i = p + 1
+        i = self.pos + 1
         start = i
         while i < n:
             c = line[i]
             if c == '"':
                 self.pos = i + 1
-                self.expect(':')
                 return start, i
             if c == '\\':
                 return -1, -1
@@ -422,25 +415,37 @@ class Cursor(object):
             i += 1
         raise JSONError("unterminated string at pos %d" % start)
 
+    def read_key_span(self):
+        """Read an unescaped object key and following ``:`` without slicing.
+        Returns ``(start, end)``, or ``(-1, -1)`` without advancing past the
+        opening quote if the key contains a backslash escape."""
+        self.skip_ws()
+        if self.pos >= self.length or self.line[self.pos] != '"':
+            self._raise_expected('"')
+        start, end = self._scan_plain_string()
+        if start >= 0:
+            self.expect(':')
+        return start, end
+
     def read_string(self):
         self.skip_ws()
         line = self.line
         n = self.length
         if self.pos >= n or line[self.pos] != '"':
             raise JSONError("expected string at pos %d" % self.pos)
+        start, end = self._scan_plain_string()
+        if start >= 0:
+            assert end >= 0
+            return line[start:end]
         i = self.pos + 1
         start = i
-        has_escape = False
         while i < n:
             c = line[i]
             if c == '"':
                 self.pos = i + 1
                 assert start >= 0
-                if not has_escape:
-                    return line[start:i]
                 return decode_escapes(line, start, i)
             if c == '\\':
-                has_escape = True
                 i += 2
             elif ord(c) < 0x20:
                 raise JSONError("unescaped control character at pos %d" % i)
@@ -451,25 +456,12 @@ class Cursor(object):
     def skip_string(self):
         """Validate and skip a JSON string without allocating on unescaped text."""
         self.skip_ws()
-        line = self.line
-        n = self.length
-        p = self.pos
-        if p >= n or line[p] != '"':
+        if self.pos >= self.length or self.line[self.pos] != '"':
             self._raise_expected('"')
-        i = p + 1
-        while i < n:
-            c = line[i]
-            if c == '"':
-                self.pos = i + 1
-                return
-            if c == '\\':
-                # Validate escape sequences via the full decoder.
-                self.read_string()
-                return
-            if ord(c) < 0x20:
-                raise JSONError("unescaped control character at pos %d" % i)
-            i += 1
-        raise JSONError("unterminated string at pos %d" % (p + 1))
+        start, _ = self._scan_plain_string()
+        if start < 0:
+            # Validate escape sequences via the full decoder.
+            self.read_string()
 
     @always_inline
     def _try_fast_uint(self):
@@ -601,15 +593,36 @@ class Cursor(object):
             return _SMALL_INTS[res]
         return JsonInt(res)
 
-    def skip_value(self, depth=0):
-        """Validate RFC 8259 syntax and skip any JSON value without building
-        DOM nodes (object duplicate keys are not tracked)."""
+    def _prepare_value(self, depth):
         if depth > MAX_DEPTH:
             raise JSONError("JSON nesting depth exceeded")
         self.skip_ws()
         if self.pos >= self.length:
             raise JSONError("unexpected end of input")
-        c = self.line[self.pos]
+        return self.line[self.pos]
+
+    def _read_keyword(self, c):
+        if c == 't':
+            if self.match_lit("true"):
+                return JSON_TRUE
+            raise JSONError("expected true at pos %d" % self.pos)
+        if c == 'f':
+            if self.match_lit("false"):
+                return JSON_FALSE
+            raise JSONError("expected false at pos %d" % self.pos)
+        if c == 'n':
+            if self.match_lit("null"):
+                return JSON_NULL
+            raise JSONError("expected null at pos %d" % self.pos)
+        raise JSONError(
+            "unexpected value at pos %d in %s"
+            % (self.pos, _snippet(self.line, self.pos, self.length))
+        )
+
+    def skip_value(self, depth=0):
+        """Validate RFC 8259 syntax and skip any JSON value without building
+        DOM nodes (object duplicate keys are not tracked)."""
+        c = self._prepare_value(depth)
         if c == '{':
             if depth >= MAX_DEPTH:
                 raise JSONError("JSON nesting depth exceeded")
@@ -646,22 +659,7 @@ class Cursor(object):
                 return
             self._read_number_value_slow()
             return
-        if c == 't':
-            if self.match_lit("true"):
-                return
-            raise JSONError("expected true at pos %d" % self.pos)
-        if c == 'f':
-            if self.match_lit("false"):
-                return
-            raise JSONError("expected false at pos %d" % self.pos)
-        if c == 'n':
-            if self.match_lit("null"):
-                return
-            raise JSONError("expected null at pos %d" % self.pos)
-        raise JSONError(
-            "unexpected value at pos %d in %s"
-            % (self.pos, _snippet(self.line, self.pos, self.length))
-        )
+        self._read_keyword(c)
 
     def read_array(self, depth=0):
         if depth >= MAX_DEPTH:
@@ -697,12 +695,7 @@ class Cursor(object):
             self.expect(',')
 
     def read_value(self, depth=0):
-        if depth > MAX_DEPTH:
-            raise JSONError("JSON nesting depth exceeded")
-        self.skip_ws()
-        if self.pos >= self.length:
-            raise JSONError("unexpected end of input")
-        c = self.line[self.pos]
+        c = self._prepare_value(depth)
         if c == '{':
             return self.read_object(depth)
         if c == '[':
@@ -711,22 +704,7 @@ class Cursor(object):
             return JsonStr(self.read_string())
         if c == '-' or ('0' <= c <= '9'):
             return self.read_number_value()
-        if c == 't':
-            if self.match_lit("true"):
-                return JSON_TRUE
-            raise JSONError("expected true at pos %d" % self.pos)
-        if c == 'f':
-            if self.match_lit("false"):
-                return JSON_FALSE
-            raise JSONError("expected false at pos %d" % self.pos)
-        if c == 'n':
-            if self.match_lit("null"):
-                return JSON_NULL
-            raise JSONError("expected null at pos %d" % self.pos)
-        raise JSONError(
-            "unexpected value at pos %d in %s"
-            % (self.pos, _snippet(self.line, self.pos, self.length))
-        )
+        return self._read_keyword(c)
 
 
 def loads(line, start=0, end=-1):

@@ -361,4 +361,7 @@ def interact(env, color="auto"):
     finally:
         _state.env = None
         if editor is not None:
-            editor.save_history()
+            try:
+                editor.save_history()
+            finally:
+                editor.close()

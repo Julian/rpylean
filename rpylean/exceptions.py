@@ -276,16 +276,24 @@ class InvalidDeclaration(_DiagnosticError):
         return self.inner.diagnostic_in(self.declaration, self.declarations)
 
 
-class UnknownDeclaration(KernelError):
-    """A constant refers to a name that the environment does not declare."""
+class _NamedKernelError(KernelError):
+    """A `KernelError` carrying a single `Name` rendered after ``_lead``."""
 
     _attrs_ = ['name']
+    _lead = ""
 
     def __init__(self, name):
         self.name = name
 
     def tokens(self):
-        return _named_error_tokens("unknown declaration ", self.name)
+        return _named_error_tokens(self._lead, self.name)
+
+
+class UnknownDeclaration(_NamedKernelError):
+    """A constant refers to a name that the environment does not declare."""
+
+    _attrs_ = []
+    _lead = "unknown declaration "
 
 
 class LooseBoundVariable(KernelError):
@@ -300,16 +308,11 @@ class LooseBoundVariable(KernelError):
         return [ERROR.emit("loose bound variable #%d" % self.bvar_id)]
 
 
-class UndeclaredLevelParam(KernelError):
+class UndeclaredLevelParam(_NamedKernelError):
     """A declaration mentions a universe parameter not listed in its levelParams."""
 
-    _attrs_ = ['param']
-
-    def __init__(self, param):
-        self.param = param
-
-    def tokens(self):
-        return _named_error_tokens("undeclared universe parameter ", self.param)
+    _attrs_ = []
+    _lead = "undeclared universe parameter "
 
 
 class IncorrectLevelCount(KernelError):
@@ -440,24 +443,23 @@ class InvalidProjection(KernelError):
 class CheckError(_DiagnosticError):
     """Base class for type-checking errors returned by declaration checking."""
 
-    _attrs_ = ['name', 'declaration', 'declarations', '_mark']
+    _attrs_ = ['name', 'declaration', 'declarations', '_mark', '_message']
     _prefix = ""
 
     name = None
     declaration = None
     declarations = None
     _mark = None
+    _message = ""
 
-    def __init__(self, declarations, name=None, mark=None):
+    def __init__(self, declarations, message="", name=None, mark=None):
         self.declarations = declarations
+        self._message = message
         self.name = name
         self._mark = mark
 
-    def _message_text(self):
-        raise NotImplementedError
-
     def _message_tokens(self):
-        return [MESSAGE.emit("\n" + self._message_text())]
+        return [MESSAGE.emit("\n" + self._message)]
 
     def _expr_message(self, lead, expr, tail=None):
         message = [MESSAGE.emit(lead)] + expr_tokens(expr, self.declarations)
@@ -481,29 +483,18 @@ class _NamedCheckError(CheckError):
 
     _attrs_ = []
 
-    def __init__(self, name=None):
+    def __init__(self, message, name=None):
+        self._message = message
         self.name = name
 
     def as_diagnostic(self):
-        text = self._message_text()
         if self.name is not None:
             return Diagnostic(
                 [PLAIN.emit("in "), DECL_NAME.emit(self.name.str())],
                 NO_SPAN,
-                [MESSAGE.emit(":\n" + text)],
+                [MESSAGE.emit(":\n" + self._message)],
             )
-        return Diagnostic([], NO_SPAN, [MESSAGE.emit(text)])
-
-
-class _SummaryCheckError(CheckError):
-    _attrs_ = ['summary']
-
-    def __init__(self, declarations, summary, name=None):
-        CheckError.__init__(self, declarations, name)
-        self.summary = summary
-
-    def _message_text(self):
-        return self.summary
+        return Diagnostic([], NO_SPAN, [MESSAGE.emit(self._message)])
 
 
 class _InferredTypeError(CheckError):
@@ -515,7 +506,7 @@ class _InferredTypeError(CheckError):
     _tail = None
 
     def __init__(self, declarations, expr, inferred_type, name=None):
-        CheckError.__init__(self, declarations, name, mark=expr)
+        CheckError.__init__(self, declarations, name=name, mark=expr)
         self.expr = expr
         self.inferred_type = inferred_type
 
@@ -530,7 +521,7 @@ class TypeMismatch(CheckError):
     _prefix = "Type mismatch in "
 
     def __init__(self, declarations, term, expected_type, inferred_type, name=None):
-        CheckError.__init__(self, declarations, name, mark=term)
+        CheckError.__init__(self, declarations, name=name, mark=term)
         self.term = term
         self.expected_type = expected_type
         self.inferred_type = inferred_type
@@ -547,15 +538,13 @@ class TypeMismatch(CheckError):
 class InvalidConstructorResult(CheckError):
     """A constructor's result type is not a valid application of its inductive."""
 
-    _attrs_ = ['ctor_type']
+    _attrs_ = []
     _prefix = "Invalid constructor "
 
     def __init__(self, declarations, ctor_type, name=None):
-        CheckError.__init__(self, declarations, name, mark=ctor_type)
-        self.ctor_type = ctor_type
-
-    def _message_text(self):
-        return "invalid return type"
+        CheckError.__init__(
+            self, declarations, "invalid return type", name=name, mark=ctor_type,
+        )
 
 
 class InvalidQuotient(CheckError):
@@ -564,39 +553,29 @@ class InvalidQuotient(CheckError):
     or prerequisites.
     """
 
-    _attrs_ = ['reason', 'quot_type']
+    _attrs_ = []
     _prefix = "Invalid quotient "
 
     def __init__(self, declarations, reason, quot_type, name=None):
-        CheckError.__init__(self, declarations, name, mark=quot_type)
-        self.reason = reason
-        self.quot_type = quot_type
-
-    def _message_text(self):
-        return self.reason
+        CheckError.__init__(
+            self, declarations, reason, name=name, mark=quot_type,
+        )
 
 
 class ConstructorFieldCountMismatch(CheckError):
     """A constructor's declared num_fields does not match its type's binders."""
 
-    _attrs_ = ['ctor_type', 'declared', 'actual']
+    _attrs_ = []
     _prefix = "Invalid constructor "
 
     def __init__(self, declarations, ctor_type, declared, actual, name=None):
-        CheckError.__init__(self, declarations, name, mark=ctor_type)
-        self.ctor_type = ctor_type
-        self.declared = declared
-        self.actual = actual
-
-    def _message_text(self):
-        return "constructor declares %d field%s but type has %d" % (
-            self.declared,
-            "s" if self.declared != 1 else "",
-            self.actual,
+        msg = "constructor declares %d field%s but type has %d" % (
+            declared, "s" if declared != 1 else "", actual,
         )
+        CheckError.__init__(self, declarations, msg, name=name, mark=ctor_type)
 
 
-class InvalidRecursorRule(_SummaryCheckError):
+class InvalidRecursorRule(CheckError):
     """
     A recursor's rule doesn't match its inductive's structure: missing
     or extra rules, a rule whose `ctor` isn't a constructor of the
@@ -607,7 +586,7 @@ class InvalidRecursorRule(_SummaryCheckError):
     _prefix = "Invalid recursor "
 
 
-class InvalidInductive(_SummaryCheckError):
+class InvalidInductive(CheckError):
     """An inductive block is one no recursor can be constructed for."""
 
     _attrs_ = []
@@ -620,15 +599,17 @@ class NotYetDeclared(CheckError):
     declaration, or itself.
     """
 
-    _attrs_ = ['const']
+    _attrs_ = []
     _prefix = "Invalid declaration "
 
     def __init__(self, declarations, const, name=None):
-        CheckError.__init__(self, declarations, name, mark=const)
-        self.const = const
-
-    def _message_text(self):
-        return "`%s` is not yet declared" % (self.const.name.str(),)
+        CheckError.__init__(
+            self,
+            declarations,
+            "`%s` is not yet declared" % (const.name.str(),),
+            name=name,
+            mark=const,
+        )
 
 
 class UnsafeReference(CheckError):
@@ -638,40 +619,30 @@ class UnsafeReference(CheckError):
     unsafe.
     """
 
-    _attrs_ = ['const', 'target_safety']
+    _attrs_ = []
     _prefix = "Invalid declaration "
 
     def __init__(self, declarations, const, target_safety, name=None):
-        CheckError.__init__(self, declarations, name, mark=const)
-        self.const = const
-        self.target_safety = target_safety
-
-    def _message_text(self):
-        target = self.const.name.str()
-        if self.target_safety == SAFETY_UNSAFE:
-            return (
-                "`%s` is unsafe; only an unsafe declaration may use it"
-                % (target,)
-            )
-        return "`%s` is partial; a safe declaration may not use it" % (target,)
+        target = const.name.str()
+        if target_safety == SAFETY_UNSAFE:
+            msg = "`%s` is unsafe; only an unsafe declaration may use it" % (target,)
+        else:
+            msg = "`%s` is partial; a safe declaration may not use it" % (target,)
+        CheckError.__init__(self, declarations, msg, name=name, mark=const)
 
 
 class NonPositiveOccurrence(CheckError):
     """A constructor field type has the inductive in a non-positive position."""
 
-    _attrs_ = ['field_type', 'field_number']
+    _attrs_ = []
     _prefix = "Invalid constructor "
 
     def __init__(self, declarations, field_type, field_number, name=None):
-        CheckError.__init__(self, declarations, name, mark=field_type)
-        self.field_type = field_type
-        self.field_number = field_number
-
-    def _message_text(self):
-        return (
+        msg = (
             "arg #%d has a non-positive occurrence of the datatype"
-            " being declared" % self.field_number
+            " being declared" % field_number
         )
+        CheckError.__init__(self, declarations, msg, name=name, mark=field_type)
 
 
 class NotASort(_InferredTypeError):
@@ -682,23 +653,12 @@ class NotASort(_InferredTypeError):
     _tail = "\nbut is expected to be a Sort (Type or Prop)"
 
 
-class NotAProp(CheckError):
+class NotAProp(_InferredTypeError):
     """The type of a theorem is not a proposition (Sort 0)."""
 
-    _attrs_ = ['expr', 'inferred_sort']
-    _prefix = "in "
-
-    def __init__(self, declarations, expr, inferred_sort, name=None):
-        CheckError.__init__(self, declarations, name, mark=expr)
-        self.expr = expr
-        self.inferred_sort = inferred_sort
-
-    def _message_tokens(self):
-        return self._expr_message(
-            "\nhas sort\n  ",
-            self.inferred_sort,
-            "\nbut the type of a theorem must be a proposition (Prop)",
-        )
+    _attrs_ = []
+    _lead = "\nhas sort\n  "
+    _tail = "\nbut the type of a theorem must be a proposition (Prop)"
 
 
 class NotAFunction(_InferredTypeError):
@@ -711,15 +671,12 @@ class NotAFunction(_InferredTypeError):
 class DeepRecursion(_NamedCheckError):
     """Checking the declaration nested deeper than the stack allows."""
 
-    _attrs_ = ['operation']
+    _attrs_ = []
 
     def __init__(self, operation, name=None):
-        _NamedCheckError.__init__(self, name)
-        #: What was recursing: the kernel operation that ran out of stack.
-        self.operation = operation
-
-    def _message_text(self):
-        return "deep recursion detected (in %s)" % self.operation
+        _NamedCheckError.__init__(
+            self, "deep recursion detected (in %s)" % operation, name,
+        )
 
 
 class WallTimeExceeded(_NamedCheckError):
@@ -729,18 +686,15 @@ class WallTimeExceeded(_NamedCheckError):
     limit by however long a single sub-WHNF takes.
     """
 
-    _attrs_ = ['elapsed', 'max_wall_time']
+    _attrs_ = []
     allow_cold_recheck = False
 
     def __init__(self, name, elapsed, max_wall_time):
-        _NamedCheckError.__init__(self, name)
-        self.elapsed = elapsed
-        self.max_wall_time = max_wall_time
-
-    def _message_text(self):
-        return (
+        _NamedCheckError.__init__(
+            self,
             "wall-time limit exceeded (%fs elapsed, limit %fs)"
-            % (self.elapsed, self.max_wall_time)
+            % (elapsed, max_wall_time),
+            name,
         )
 
 
@@ -751,49 +705,37 @@ class MemoryExceeded(_NamedCheckError):
     it. Sampled together with the wall-time check.
     """
 
-    _attrs_ = ['used', 'max_memory']
+    _attrs_ = []
     allow_cold_recheck = False
     flush_caches_on_error = True
 
     def __init__(self, name, used, max_memory):
-        _NamedCheckError.__init__(self, name)
-        self.used = used
-        self.max_memory = max_memory
-
-    def _message_text(self):
-        return (
+        _NamedCheckError.__init__(
+            self,
             "memory limit exceeded (%d MB, limit %d MB)"
-            % (self.used // (1024 * 1024),
-               self.max_memory // (1024 * 1024))
+            % (used // (1024 * 1024), max_memory // (1024 * 1024)),
+            name,
         )
 
 
 class UniverseTooHigh(CheckError):
     """A constructor field's type lives in a universe too high for the inductive."""
 
-    _attrs_ = [
-        'ctor_type', 'field_type',
-        'field_level', 'inductive_level',
-    ]
+    _attrs_ = ['field_type', '_tail']
     _prefix = "Invalid constructor "
 
     def __init__(
         self, declarations, ctor_type, field_type,
         field_level, inductive_level, name=None,
     ):
-        CheckError.__init__(self, declarations, name, mark=ctor_type)
-        self.ctor_type = ctor_type
+        CheckError.__init__(self, declarations, name=name, mark=ctor_type)
         self.field_type = field_type
-        self.field_level = field_level
-        self.inductive_level = inductive_level
+        self._tail = (
+            "\nat universe level %s, but the inductive is at"
+            " universe level %s" % (field_level.str(), inductive_level.str())
+        )
 
     def _message_tokens(self):
         return self._expr_message(
-            "\nhas field of type\n  ",
-            self.field_type,
-            "\nat universe level %s, but the inductive is at"
-            " universe level %s" % (
-                self.field_level.str(),
-                self.inductive_level.str(),
-            ),
+            "\nhas field of type\n  ", self.field_type, self._tail,
         )

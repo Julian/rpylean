@@ -43,8 +43,7 @@ if HAVE_MMAP_SHARED:
         includes=["stdint.h"],
         post_include_bits=[
             "RPY_EXTERN intptr_t rlib_pread(int fd, void *buf, intptr_t count, intptr_t offset);",
-            "RPY_EXTERN void *rlib_mmap_shared_anon(intptr_t size);",
-            "RPY_EXTERN void *rlib_mmap_private_anon(intptr_t size);",
+            "RPY_EXTERN void *rlib_mmap_anon(intptr_t size, int shared);",
             "RPY_EXTERN int rlib_release_anon_pages(void *ptr, intptr_t size);",
             "RPY_EXTERN int rlib_munmap(void *ptr, intptr_t size);",
         ],
@@ -66,30 +65,14 @@ RPY_EXTERN intptr_t rlib_pread(int fd, void *buf, intptr_t count, intptr_t offse
     return (intptr_t)n;
 }
 
-RPY_EXTERN void *rlib_mmap_shared_anon(intptr_t size) {
+RPY_EXTERN void *rlib_mmap_anon(intptr_t size, int shared) {
     void *p;
     if (size <= 0) {
         return NULL;
     }
     p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE,
-             MAP_SHARED | MAP_ANON, -1, 0);
-    if (p == MAP_FAILED) {
-        return NULL;
-    }
-    return p;
-}
-
-RPY_EXTERN void *rlib_mmap_private_anon(intptr_t size) {
-    void *p;
-    if (size <= 0) {
-        return NULL;
-    }
-    p = mmap(NULL, (size_t)size, PROT_READ | PROT_WRITE,
-             MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (p == MAP_FAILED) {
-        return NULL;
-    }
-    return p;
+             (shared ? MAP_SHARED : MAP_PRIVATE) | MAP_ANON, -1, 0);
+    return (p == MAP_FAILED) ? NULL : p;
 }
 
 RPY_EXTERN int rlib_release_anon_pages(void *ptr, intptr_t size) {
@@ -122,15 +105,9 @@ RPY_EXTERN int rlib_munmap(void *ptr, intptr_t size) {
         compilation_info=_mmap_pread_eci,
         save_err=rffi.RFFI_SAVE_ERRNO,
     )
-    _c_mmap_shared_anon = rffi.llexternal(
-        "rlib_mmap_shared_anon",
-        [lltype.Signed],
-        rffi.VOIDP,
-        compilation_info=_mmap_pread_eci,
-    )
-    _c_mmap_private_anon = rffi.llexternal(
-        "rlib_mmap_private_anon",
-        [lltype.Signed],
+    _c_mmap_anon = rffi.llexternal(
+        "rlib_mmap_anon",
+        [lltype.Signed, rffi.INT],
         rffi.VOIDP,
         compilation_info=_mmap_pread_eci,
     )
@@ -261,16 +238,21 @@ def write_all(fd, data):
         pos += n
 
 
-def read_all(fd):
-    """Read ``fd`` until EOF (retrying EINTR) and return the bytes as a str."""
-    sb = StringBuilder()
+def _read_eintr(fd, n):
     while True:
         try:
-            chunk = os.read(fd, 65536)
+            return os.read(fd, n)
         except OSError as err:
             if err.errno == errno.EINTR:
                 continue
             raise
+
+
+def read_all(fd):
+    """Read ``fd`` until EOF (retrying EINTR) and return the bytes as a str."""
+    sb = StringBuilder()
+    while True:
+        chunk = _read_eintr(fd, 65536)
         if not chunk:
             break
         sb.append(chunk)
@@ -283,14 +265,7 @@ def read_exact(fd, n):
     assert n >= 0
     if n == 0:
         return ""
-    while True:
-        try:
-            first = os.read(fd, n)
-            break
-        except OSError as err:
-            if err.errno == errno.EINTR:
-                continue
-            raise
+    first = _read_eintr(fd, n)
     if not first:
         return None
     if len(first) == n:
@@ -301,12 +276,7 @@ def read_exact(fd, n):
     while got < n:
         rem = n - got
         assert rem > 0
-        try:
-            chunk = os.read(fd, rem)
-        except OSError as err:
-            if err.errno == errno.EINTR:
-                continue
-            raise
+        chunk = _read_eintr(fd, rem)
         if not chunk:
             return None
         sb.append(chunk)
@@ -348,20 +318,22 @@ def raw_pread(fd, dst, count, offset):
     )
 
 
+def _mmap_anon(size, shared):
+    if not HAVE_MMAP_SHARED or size <= 0:
+        return lltype.nullptr(rffi.VOIDP.TO)
+    return _c_mmap_anon(size, rffi.cast(rffi.INT, 1 if shared else 0))
+
+
 def mmap_shared_anon(size):
     """Map ``size`` zero-filled bytes with ``MAP_SHARED | MAP_ANON``, or
     return a null ``VOIDP`` on failure / unsupported platforms."""
-    if not HAVE_MMAP_SHARED or size <= 0:
-        return lltype.nullptr(rffi.VOIDP.TO)
-    return _c_mmap_shared_anon(size)
+    return _mmap_anon(size, True)
 
 
 def mmap_private_anon(size):
     """Map ``size`` demand-paged zero-filled bytes with ``MAP_PRIVATE | MAP_ANON``,
     or return a null ``VOIDP`` on failure / unsupported platforms."""
-    if not HAVE_MMAP_SHARED or size <= 0:
-        return lltype.nullptr(rffi.VOIDP.TO)
-    return _c_mmap_private_anon(size)
+    return _mmap_anon(size, False)
 
 
 @specialize.argtype(0)

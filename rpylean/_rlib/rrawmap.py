@@ -41,6 +41,7 @@ class _RawOpenTable(object):
     :class:`PairMap`."""
 
     _attrs_ = ['entries', 'dirty', '_dirty_count', 'mask', 'size', 'keep_cap']
+    _words_per_slot = 1
 
     def _init_raw(self, capacity, keep_cap, words_per_slot):
         cap = 2
@@ -98,6 +99,13 @@ class _RawOpenTable(object):
             else:
                 self._dirty_count = -1
 
+    @always_inline
+    def _commit_grow(self, entries, mask, old_entries):
+        self.entries = entries
+        self.mask = mask
+        self._dirty_count = -1
+        _free_words(old_entries)
+
     def free(self):
         if self.mask >= 0:
             _free_words(self.entries)
@@ -113,7 +121,28 @@ class _RawOpenTable(object):
         self.free()
 
 
-class IntMap(_RawOpenTable):
+class _BoundedOpenTable(_RawOpenTable):
+    """`_RawOpenTable` subclass with optional capacity-limit eviction."""
+
+    _attrs_ = ['limit']
+
+    def __init__(self, capacity=1 << 10, keep_cap=1 << 15, limit=0):
+        self._init_raw(capacity, keep_cap, self._words_per_slot)
+        self.limit = limit
+
+    def clear(self):
+        self._clear_raw(self._words_per_slot)
+
+    def _evict_if_at_limit(self, old_cap):
+        if self.limit > 0 and old_cap >= self.limit:
+            _zero_words(self.entries, old_cap * self._words_per_slot)
+            self.size = 0
+            self._dirty_count = 0
+            return True
+        return False
+
+
+class IntMap(_BoundedOpenTable):
     """
     An open-addressed ``int -> int`` map in unmanaged memory. Keys must be
     non-zero (zero marks an empty slot). Key and value are interleaved in
@@ -121,14 +150,8 @@ class IntMap(_RawOpenTable):
     clear via a dirty-offset list without ``memset`` or shrink/grow churn.
     """
 
-    _attrs_ = ['limit']
-
-    def __init__(self, capacity=1 << 10, keep_cap=1 << 15, limit=0):
-        self._init_raw(capacity, keep_cap, 2)
-        self.limit = limit
-
-    def clear(self):
-        self._clear_raw(2)
+    _attrs_ = []
+    _words_per_slot = 2
 
     @always_inline
     def get(self, key, default):
@@ -170,10 +193,7 @@ class IntMap(_RawOpenTable):
 
     def _grow(self):
         old_cap = self.mask + 1
-        if self.limit > 0 and old_cap >= self.limit:
-            _zero_words(self.entries, old_cap << 1)
-            self.size = 0
-            self._dirty_count = 0
+        if self._evict_if_at_limit(old_cap):
             return
         old_entries = self.entries
         cap = old_cap * 2
@@ -191,26 +211,17 @@ class IntMap(_RawOpenTable):
                 entries[off] = k
                 entries[off + 1] = old_entries[i + 1]
             i += 2
-        self.entries = entries
-        self.mask = mask
-        self._dirty_count = -1
-        _free_words(old_entries)
+        self._commit_grow(entries, mask, old_entries)
 
 
-class IntSet(_RawOpenTable):
+class IntSet(_BoundedOpenTable):
     """
     A compact word-per-slot open-addressed set of non-zero signed integer
     keys, with sparse clearing and an optional capacity limit for pure caches.
     """
 
-    _attrs_ = ['limit']
-
-    def __init__(self, capacity=1 << 10, keep_cap=1 << 15, limit=0):
-        self._init_raw(capacity, keep_cap, 1)
-        self.limit = limit
-
-    def clear(self):
-        self._clear_raw(1)
+    _attrs_ = []
+    _words_per_slot = 1
 
     @always_inline
     def contains(self, key):
@@ -248,10 +259,7 @@ class IntSet(_RawOpenTable):
 
     def _grow(self):
         old_cap = self.mask + 1
-        if self.limit > 0 and old_cap >= self.limit:
-            _zero_words(self.entries, old_cap)
-            self.size = 0
-            self._dirty_count = 0
+        if self._evict_if_at_limit(old_cap):
             return
         old_entries = self.entries
         cap = old_cap * 2
@@ -266,10 +274,7 @@ class IntSet(_RawOpenTable):
                     j = (j + 1) & mask
                 entries[j] = k
             i += 1
-        self.entries = entries
-        self.mask = mask
-        self._dirty_count = -1
-        _free_words(old_entries)
+        self._commit_grow(entries, mask, old_entries)
 
 
 class U32Map(_RawOpenTable):
@@ -361,10 +366,7 @@ class U32Map(_RawOpenTable):
                     j = (j + 1) & mask
                 entries[j] = entry
             i += 1
-        self.entries = entries
-        self.mask = mask
-        self._dirty_count = -1
-        _free_words(old_entries)
+        self._commit_grow(entries, mask, old_entries)
 
     def free(self):
         if self.overflow is not None:
@@ -373,7 +375,7 @@ class U32Map(_RawOpenTable):
         _RawOpenTable.free(self)
 
 
-class PairMap(_RawOpenTable):
+class PairMap(_BoundedOpenTable):
     """
     An open-addressed ``(int, int) -> int`` map in unmanaged memory. The
     first half of a key must be non-zero (zero marks an empty slot). Keys
@@ -382,14 +384,8 @@ class PairMap(_RawOpenTable):
     list without ``memset`` or shrink/grow churn.
     """
 
-    _attrs_ = ['limit']
-
-    def __init__(self, capacity=1 << 10, keep_cap=1 << 15, limit=0):
-        self._init_raw(capacity, keep_cap, 3)
-        self.limit = limit
-
-    def clear(self):
-        self._clear_raw(3)
+    _attrs_ = []
+    _words_per_slot = 3
 
     @always_inline
     def get(self, k1, k2, default):
@@ -432,10 +428,7 @@ class PairMap(_RawOpenTable):
 
     def _grow(self):
         old_cap = self.mask + 1
-        if self.limit > 0 and old_cap >= self.limit:
-            _zero_words(self.entries, old_cap * 3)
-            self.size = 0
-            self._dirty_count = 0
+        if self._evict_if_at_limit(old_cap):
             return
         old_entries = self.entries
         cap = old_cap * 2
@@ -455,7 +448,4 @@ class PairMap(_RawOpenTable):
                 entries[off + 1] = k2
                 entries[off + 2] = old_entries[i + 2]
             i += 3
-        self.entries = entries
-        self.mask = mask
-        self._dirty_count = -1
-        _free_words(old_entries)
+        self._commit_grow(entries, mask, old_entries)

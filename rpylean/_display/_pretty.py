@@ -193,15 +193,16 @@ def name_with_levels_format(name, levels):
     """A ``Format`` for a declaration name with optional universe levels."""
     result = _format.text(DECL_NAME, name.user_name().str())
     if levels:
-        result = _format.append(result, _format.text(PUNCT, ".{"))
-        for i, level in enumerate(levels):
-            if i > 0:
-                result = _format.append(result, _format.text(PUNCT, ", "))
+        lvl_docs = []
+        for level in levels:
             each = level.str()
-            result = _format.append(
-                result, _format.text(LEVEL, each if each else "0"),
-            )
-        result = _format.append(result, _format.text(PUNCT, "}"))
+            lvl_docs.append(_format.text(LEVEL, each if each else "0"))
+        result = _format.concat([
+            result,
+            _format.text(PUNCT, ".{"),
+            _format.join(_format.text(PUNCT, ", "), lvl_docs),
+            _format.text(PUNCT, "}"),
+        ])
     return result
 
 
@@ -212,22 +213,17 @@ def format_name(name):
 
 def _binder_group_format(group):
     last_style = group[-1].style
+    names = [
+        _format.text(BINDER_NAME, slot.name.user_name().str())
+        for slot in group
+    ]
     if last_style == _BINDER_DEFAULT:
-        parts = []
-        for i, slot in enumerate(group):
-            if i > 0:
-                parts.append(_format.LINE)
-            parts.append(
-                _format.text(BINDER_NAME, slot.name.user_name().str()),
-            )
-        return _format.concat(parts)
-    parts = [_format.text(PUNCT, _BINDER_LEFT[last_style])]
-    for i, slot in enumerate(group):
-        if i > 0:
-            parts.append(_format.text(PLAIN, " "))
-        parts.append(_format.text(BINDER_NAME, slot.name.user_name().str()))
-    parts.append(_format.text(PUNCT, _BINDER_RIGHT[last_style]))
-    return _format.concat(parts)
+        return _format.join(_format.LINE, names)
+    return _format.concat([
+        _format.text(PUNCT, _BINDER_LEFT[last_style]),
+        _format.join(_format.text(PLAIN, " "), names),
+        _format.text(PUNCT, _BINDER_RIGHT[last_style]),
+    ])
 
 
 def _app_explicit_mask(dag, decl_type_nid, args):
@@ -360,6 +356,13 @@ class _ExprFormatter(object):
             self.bvar_env = env
         return env
 
+    def _instance_type_doc(self, type_nid):
+        return _format.concat([
+            _format.text(PUNCT, "["),
+            self.sub_expr(type_nid),
+            _format.text(PUNCT, "]"),
+        ])
+
     def _forall_binder_group_docs(self, binders, bvar_env):
         """
         A list of ``Format``s, one per ``∀`` binder group, grouped as Lean
@@ -382,19 +385,19 @@ class _ExprFormatter(object):
                        dag, b.type_nid, j - i, binders[j].type_nid, 0,
                    )):
                 j += 1
-            inner = []
-            for k in range(i, j):
-                if inner:
-                    inner.append(_format.LINE)
-                inner.append(
-                    _format.text(BINDER_NAME, binders[k].name.user_name().str()),
-                )
-            inner.append(_format.text(PUNCT, " :"))
-            inner.append(_format.LINE)
-            inner.append(self.sub_expr(b.type_nid))
+            names = [
+                _format.text(BINDER_NAME, binders[k].name.user_name().str())
+                for k in range(i, j)
+            ]
+            inner = _format.concat([
+                _format.join(_format.LINE, names),
+                _format.text(PUNCT, " :"),
+                _format.LINE,
+                self.sub_expr(b.type_nid),
+            ])
             docs.append(_format.concat([
                 _format.text(PUNCT, _BINDER_LEFT[bstyle]),
-                _format.fill(_format.nest(2, _format.concat(inner))),
+                _format.fill(_format.nest(2, inner)),
                 _format.text(PUNCT, _BINDER_RIGHT[bstyle]),
             ]))
             for k in range(i, j):
@@ -426,11 +429,7 @@ class _ExprFormatter(object):
                 if binder_used[i]:
                     binder_docs.append(self.sub_binder_slot(slot))
                 else:
-                    binder_docs.append(_format.concat([
-                        _format.text(PUNCT, "["),
-                        self.sub_expr(slot.type_nid),
-                        _format.text(PUNCT, "]"),
-                    ]))
+                    binder_docs.append(self._instance_type_doc(slot.type_nid))
                 last_style = -1
             elif bstyle != last_style and current_group:
                 binder_docs.append(_binder_group_format(current_group))
@@ -442,11 +441,7 @@ class _ExprFormatter(object):
         if current_group:
             binder_docs.append(_binder_group_format(current_group))
 
-        binder_doc = _format.NIL
-        for i, doc in enumerate(binder_docs):
-            if i > 0:
-                binder_doc = _format.append(binder_doc, _format.LINE)
-            binder_doc = _format.append(binder_doc, doc)
+        binder_doc = _format.join(_format.LINE, binder_docs)
 
         body_fmt = self.sub_expr(current)
         del bvar_env[base_len:]
@@ -548,11 +543,7 @@ class _ExprFormatter(object):
             inner = self.sub_expr(ty_nid)
             lhs = _parens(inner) if wrap else inner
         elif style == _BINDER_INSTANCE and not used and bname.has_macro_scopes():
-            lhs = _format.concat([
-                _format.text(PUNCT, "["),
-                self.sub_expr(ty_nid),
-                _format.text(PUNCT, "]"),
-            ])
+            lhs = self._instance_type_doc(ty_nid)
         else:
             lhs = self.sub_binder_slot(slot)
         head = _format.concat([lhs, _format.text(OPERATOR, " →")])
@@ -764,11 +755,14 @@ def binder_tokens(binder, constants=None, mark=None, span_holder=None):
         tmp.free()
 
 
-def expr_tokens(expr, constants=None, mark=None, span_holder=None, dag=None, nid=-1):
+def expr_tokens(
+    expr, constants=None, mark=None, span_holder=None,
+    dag=None, nid=-1, owns_dag=False,
+):
     if constants is None:
         constants = _EMPTY_CONSTANTS
     if dag is not None and nid >= 0 and mark is None:
-        fmt = _ExprFormatter(dag, False, constants, _NO_MARK, None)
+        fmt = _ExprFormatter(dag, owns_dag, constants, _NO_MARK, None)
         return _tokens_from_format(fmt.sub_expr(nid), span_holder)
     tmp = FlatDAG.new_interning(64)
     tmp.enable_binder_names()

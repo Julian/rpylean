@@ -343,6 +343,19 @@ def concat(parts):
     return result
 
 
+def join(sep, parts):
+    """Concatenate ``parts`` separated by ``sep``."""
+    n = len(parts)
+    if n == 0:
+        return NIL
+    result = parts[n - 1]
+    i = n - 2
+    while i >= 0:
+        result = append(parts[i], append(sep, result))
+        i -= 1
+    return result
+
+
 def nest(indent, inner):
     """Render ``inner`` with the indentation level increased by ``indent``."""
     return _Nest(indent, inner)

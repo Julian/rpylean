@@ -335,14 +335,12 @@ class _FFICollector(_FFICollectorBase):
         name = decl.name
         if name in self.checked:
             return False
-        if self.runner.should_skip(decl):
-            self.skipped[name] = True
-            return self.runner.on_declaration(decl)
-        declarations = self.env.declarations
-        if name in declarations:
-            decl = declarations[name]
-        else:
-            self.env.register_declaration(decl, ordered=False)
+        if not self.runner.should_skip(decl):
+            declarations = self.env.declarations
+            if name in declarations:
+                decl = declarations[name]
+            else:
+                self.env.register_declaration(decl, ordered=False)
         return self._finish_decl(decl)
 
     def _finish_decl(self, decl):

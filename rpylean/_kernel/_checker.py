@@ -697,7 +697,7 @@ class KernelChecker(object):
         if prop and not sort.level.eq(LEVEL_ZERO):
             err_ty = type_expr if type_expr is not None else dag.materialize(type_id)
             return NotAProp(
-                self.declarations, err_ty, inferred_sort=sort, name=None,
+                self.declarations, err_ty, sort, name=None,
             )
         val_ty = self.infer_expected(val, ty)
         if self.tracer.recording:

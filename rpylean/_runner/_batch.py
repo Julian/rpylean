@@ -486,8 +486,8 @@ class ParallelRunner(BaseRunner):
         had_error = False
         flush_stdout = self.print_mode is not None or self.slow_secs >= 0.0
 
-        if (errors is None and outputs is None
-                and worker_errors is None and res.total_checked == n):
+        all_ok = worker_errors is None and res.total_checked == n
+        if errors is None and outputs is None and all_ok:
             self.n_checked += n
             for decl in batch:
                 decl.drop_checked_value()
@@ -501,25 +501,19 @@ class ParallelRunner(BaseRunner):
                     if out_text is not None:
                         self.stdoutw.write_plain(out_text)
                         wrote_stdout = True
-                if errors is not None:
-                    err_text = errors[i]
-                    if err_text is not None:
-                        had_error = True
-                        self.stderrw.write_plain(err_text)
-                        self.failures += 1
-                        if 0 < self.abort_at <= self.failures:
-                            aborted = True
-                            break
-                    elif worker_errors is None and res.total_checked == n:
-                        batch[i].drop_checked_value()
-                elif worker_errors is None and res.total_checked == n:
+                err_text = errors[i] if errors is not None else None
+                if err_text is not None:
+                    had_error = True
+                    self.stderrw.write_plain(err_text)
+                    self.failures += 1
+                    if 0 < self.abort_at <= self.failures:
+                        aborted = True
+                        break
+                elif all_ok:
                     batch[i].drop_checked_value()
             if wrote_stdout and flush_stdout:
                 self.stdoutw.flush()
-            if worker_errors is None and res.total_checked == n:
-                self.n_checked += checked_in_batch
-            else:
-                self.n_checked += res.total_checked
+            self.n_checked += checked_in_batch if all_ok else res.total_checked
 
         if worker_errors is not None:
             had_error = True

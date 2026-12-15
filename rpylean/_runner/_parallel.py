@@ -444,33 +444,23 @@ def _finish_fork_pool(inflight):
                 rposix.close_quiet(rfd)
             _, status = rposix.waitpid(pid)
             pids[i] = -1
+            err_msg = None
             if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
-                if worker_errors is None:
-                    worker_errors = []
                 if os.WIFSIGNALED(status):
-                    worker_errors.append(
-                        "parallel worker killed by signal %d" % os.WTERMSIG(status)
-                    )
+                    err_msg = "parallel worker killed by signal %d" % os.WTERMSIG(status)
                 elif os.WIFEXITED(status):
-                    worker_errors.append(
-                        "parallel worker exited with code %d" % os.WEXITSTATUS(status)
-                    )
+                    err_msg = "parallel worker exited with code %d" % os.WEXITSTATUS(status)
                 else:
-                    worker_errors.append(
-                        "parallel worker terminated abnormally (status=%d)" % status
-                    )
-                continue
-            if read_err is not None:
+                    err_msg = "parallel worker terminated abnormally (status=%d)" % status
+            elif read_err is not None:
+                err_msg = read_err
+            else:
+                child_checked, err_msg = _merge_child_payload(data, parent_sink, n)
+                total_checked += child_checked
+            if err_msg is not None:
                 if worker_errors is None:
                     worker_errors = []
-                worker_errors.append(read_err)
-                continue
-            child_checked, parse_err = _merge_child_payload(data, parent_sink, n)
-            total_checked += child_checked
-            if parse_err is not None:
-                if worker_errors is None:
-                    worker_errors = []
-                worker_errors.append(parse_err)
+                worker_errors.append(err_msg)
     except:
         abort_parallel_batch(inflight)
         raise

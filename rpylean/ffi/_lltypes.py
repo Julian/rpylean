@@ -70,26 +70,23 @@ class FFIError(Exception):
 
 Object = Ptr(Struct('lean_object'))
 
-initialize_lean = Ptr(FuncType([], Void))
-enable_initializer_execution = Ptr(FuncType([], Object))
-io_mark_end_initialization = Ptr(FuncType([], Void))
-init_task_manager = Ptr(FuncType([], Void))
-finalize_task_manager = Ptr(FuncType([], Void))
-mk_string_from_bytes = Ptr(FuncType([rffi.CCHARP, rffi.SIZE_T], Object))
-mark_persistent = Ptr(FuncType([Object], Void))
+_FN_VOID = Ptr(FuncType([], Void))
+_FN_OBJ = Ptr(FuncType([], Object))
+_FN_OBJ_VOID = Ptr(FuncType([Object], Void))
+_FN_OBJ_OBJ = Ptr(FuncType([Object], Object))
+_FN_OBJ2_OBJ = Ptr(FuncType([Object, Object], Object))
 
-# Allocator and helpers we resolve inside libleanshared.
+initialize_lean = io_mark_end_initialization = init_task_manager = _FN_VOID
+finalize_task_manager = _FN_VOID
+enable_initializer_execution = array_empty_fn = _FN_OBJ
+mark_persistent = dec_ref_cold = _FN_OBJ_VOID
+thunk_get_core = to_kernel_env = _FN_OBJ_OBJ
+name_mk_string = array_push = init_search_path = environment_find = _FN_OBJ2_OBJ
+
+mk_string_from_bytes = Ptr(FuncType([rffi.CCHARP, rffi.SIZE_T], Object))
 alloc_object = Ptr(FuncType([rffi.SIZE_T], Object))
-name_mk_string = Ptr(FuncType([Object, Object], Object))
-array_empty_fn = Ptr(FuncType([], Object))
-array_push = Ptr(FuncType([Object, Object], Object))
-init_search_path = Ptr(FuncType([Object, Object], Object))
+cstr_to_nat = Ptr(FuncType([rffi.CCHARP], Object))
 options_update_bool = Ptr(FuncType([Object, Object, rffi.UCHAR], Object))
-thunk_get_core = Ptr(FuncType([Object], Object))
-# `@[export lean_elab_environment_to_kernel_env]`: `Environment → Kernel.Environment`
-to_kernel_env = Ptr(FuncType([Object], Object))
-# `@[export lean_environment_find]`: `Kernel.Environment → Name → Option ConstantInfo`
-environment_find = Ptr(FuncType([Object, Object], Object))
 import_modules_fn = Ptr(FuncType(
     # imports, opts, trustLevel, plugins, leakEnv, loadExts, level, arts
     [Object, Object, rffi.UINT, Object, rffi.UCHAR, rffi.UCHAR, rffi.UCHAR, Object],
@@ -262,8 +259,3 @@ def inc_mt(o):
 def thunk_get_val(o):
     """Atomically load `lean_thunk_object.m_value` with acquire ordering."""
     return rffi.cast(Object, _c_thunk_get_val(rffi.cast(rffi.VOIDP, o)))
-
-
-# Function pointer types for cold-path refcount helpers and big-nat parsing.
-dec_ref_cold = Ptr(FuncType([Object], Void))
-cstr_to_nat = Ptr(FuncType([rffi.CCHARP], Object))
