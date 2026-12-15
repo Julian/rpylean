@@ -64,6 +64,7 @@ TAG_OPAQUE = 10
 TAG_NAT_OP = 11
 TAG_FULL_CTOR = 12
 TAG_THUNK = 13
+TAG_INDUCT = 14
 
 
 # ---- Runtime slots (Values and Thunks) -----------------------------------
@@ -219,12 +220,52 @@ class VClosure(Val):
 
 
 class VAtom(Val):
-    """An inert non-reducible value (Sort, ForAll, opaque const, etc.)."""
+    """An inert non-reducible value (erased Prop field, open ForAll, etc.)."""
 
     _attrs_ = []
 
 
 _V_ATOM = VAtom()
+
+
+class VClosedAtom(Val):
+    """Unique identity token for a closed `Sort` or `ForAll` node. Two
+    `VClosedAtom`s are equal iff pointer-identical (`a is b`), which holds
+    only when both originated from the same closed syntactic node."""
+
+    _attrs_ = []
+
+
+class VInduct0(Val):
+    """An unapplied rigid `Inductive` type constructor (singleton per `CInduct`)."""
+
+    _attrs_ = ['ind_node']
+    _immutable_fields_ = ['ind_node']
+
+    def __init__(self, ind_node):
+        self.ind_node = ind_node
+
+
+class VInductN(Val):
+    """An applied rigid `Inductive` type constructor `I a_0 ... a_{k-1}`."""
+
+    _attrs_ = ['ind_node', 'ind_args']
+    _immutable_fields_ = ['ind_node', 'ind_args[*]']
+
+    def __init__(self, ind_node, ind_args):
+        self.ind_node = ind_node
+        self.ind_args = ind_args
+
+
+class VPartialApp(Val):
+    """An under-applied `CRec` or `CQuotLift` waiting for more arguments."""
+
+    _attrs_ = ['code', 'collected']
+    _immutable_fields_ = ['code', 'collected[*]']
+
+    def __init__(self, code, collected):
+        self.code = code
+        self.collected = collected
 
 
 class VLitStr(Val):
@@ -404,6 +445,38 @@ class KQuotLift(Cont):
     def __init__(self, fn_slot, args, next):
         self.fn_slot = fn_slot
         self.args = args
+        self.next = next
+
+
+class KEqRecA(Cont):
+    _attrs_ = ['rec_node', 'refl_slot', 'b_slot', 'major_slot', 'args', 'depth']
+    _immutable_fields_ = [
+        'rec_node', 'refl_slot', 'b_slot', 'major_slot', 'args', 'depth',
+    ]
+
+    def __init__(self, rec_node, refl_slot, b_slot, major_slot, args, depth, next):
+        self.rec_node = rec_node
+        self.refl_slot = refl_slot
+        self.b_slot = b_slot
+        self.major_slot = major_slot
+        self.args = args
+        self.depth = depth
+        self.next = next
+
+
+class KEqRecB(Cont):
+    _attrs_ = ['rec_node', 'v1', 'refl_slot', 'major_slot', 'args', 'depth']
+    _immutable_fields_ = [
+        'rec_node', 'v1', 'refl_slot', 'major_slot', 'args', 'depth',
+    ]
+
+    def __init__(self, rec_node, v1, refl_slot, major_slot, args, depth, next):
+        self.rec_node = rec_node
+        self.v1 = v1
+        self.refl_slot = refl_slot
+        self.major_slot = major_slot
+        self.args = args
+        self.depth = depth
         self.next = next
 
 
@@ -633,25 +706,26 @@ class CDef(CodeNode):
 
 class CRec(CodeNode):
     _attrs_ = [
-        'induct_id', 'skip', 'keep', 'is_nat_rec', 'is_simple_cidx',
-        'rules_rhs', 'rules_nfields', 'rules_ctor_ids', 'rules_is_rec',
-        'name_str',
+        'induct_id', 'skip', 'keep', 'is_nat_rec', 'is_eq_rec',
+        'is_simple_cidx', 'rules_rhs', 'rules_nfields', 'rules_ctor_ids',
+        'rules_is_rec', 'name_str',
     ]
     _immutable_fields_ = [
-        'induct_id', 'skip', 'keep', 'is_nat_rec', 'is_simple_cidx',
-        'rules_rhs[*]', 'rules_nfields[*]', 'rules_ctor_ids[*]',
-        'rules_is_rec[*]', 'name_str',
+        'induct_id', 'skip', 'keep', 'is_nat_rec', 'is_eq_rec',
+        'is_simple_cidx', 'rules_rhs[*]', 'rules_nfields[*]',
+        'rules_ctor_ids[*]', 'rules_is_rec[*]', 'name_str',
     ]
 
     def __init__(self, name_str, induct_id, skip, keep, is_nat_rec,
                  is_simple_cidx, rules_rhs, rules_nfields, rules_ctor_ids,
-                 rules_is_rec):
+                 rules_is_rec, is_eq_rec=False):
         self.tag = TAG_REC
         self._bvar_mask = 0
         self.induct_id = induct_id
         self.skip = skip
         self.keep = keep
         self.is_nat_rec = is_nat_rec
+        self.is_eq_rec = is_eq_rec
         self.is_simple_cidx = is_simple_cidx
         self.rules_rhs = rules_rhs
         self.rules_nfields = rules_nfields
@@ -674,6 +748,25 @@ class CRec(CodeNode):
                 return i
             i += 1
         return -1
+
+
+class CInduct(CodeNode):
+    """Rigid `Inductive` type constructor constant (unique per `(name, levels)`)."""
+
+    _attrs_ = ['name_str', 'zero_val']
+    _immutable_fields_ = ['name_str', 'zero_val']
+
+    def __init__(self, name_str):
+        self.tag = TAG_INDUCT
+        self._bvar_mask = 0
+        self.name_str = name_str
+        self.zero_val = VInduct0(self)
+
+    def get_singleton_val(self):
+        return self.zero_val
+
+    def as_closed_slot(self):
+        return self.zero_val
 
 
 class CQuotLift(CodeNode):

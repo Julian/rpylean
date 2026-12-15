@@ -35,6 +35,7 @@ from rpylean._scalar._nodes import (
     TAG_CTOR,
     TAG_DEF,
     TAG_FULL_CTOR,
+    TAG_INDUCT,
     TAG_LAM,
     TAG_LET,
     TAG_NAT_OP,
@@ -49,6 +50,7 @@ from rpylean._scalar._nodes import (
     CCtor,
     CDef,
     CFullCtor,
+    CInduct,
     CLam,
     CLet,
     CNatOp,
@@ -56,6 +58,8 @@ from rpylean._scalar._nodes import (
     CRec,
     CThunk,
     CVal,
+    KEqRecA,
+    KEqRecB,
     KNatOp1,
     KNatOp2,
     KNatSucc,
@@ -67,13 +71,17 @@ from rpylean._scalar._nodes import (
     Thunk,
     Val,
     VBigNat,
+    VClosedAtom,
     VClosure,
     VCtor,
     VCtor0,
     VCtor1,
     VCtor2,
     VCtorN,
+    VInduct0,
+    VInductN,
     VLitStr,
+    VPartialApp,
     VPartialCtor,
     VSmallNat,
     _add_small_int,
@@ -114,6 +122,8 @@ def _printable_location(rec_edge, code):
         return "nat_op"
     if tag == TAG_THUNK:
         return "thunk"
+    if tag == TAG_INDUCT:
+        return "induct"
     return "eval:%d" % tag
 
 
@@ -162,6 +172,145 @@ def _expand_litstr(val, cache, checker):
 # Pin stack checks onto the cold recursive entry helpers rather than letting
 # RPython's `break_cycles_v` insert a stack check into `eval_whnf` / `portal`.
 _expand_litstr.insert_stack_check_here = True
+
+
+def _force_slot_for_eq(slot, cache, checker):
+    if isinstance(slot, Val):
+        val = slot
+    else:
+        assert isinstance(slot, Thunk)
+        cached = slot.val
+        if cached is not None:
+            val = cached
+        else:
+            val = eval_whnf(CThunk(slot), cache, checker)
+    if isinstance(val, VCtor1) and val.ctor_node.tag_kind == CTOR_NAT_SUCC:
+        peeled = _force_nat_succs(val, cache, checker)
+        if peeled is not None:
+            return peeled
+    return val
+
+
+_EQ_REC_DEEP_BUDGET = 4096
+
+
+def _eq_rec_deep_eq_inner(v1, v2, cache, checker, depth, budget):
+    rem = budget[0] - 1
+    if rem < 0 or depth > 128:
+        return False
+    budget[0] = rem
+    if isinstance(v1, VClosedAtom):
+        return isinstance(v2, VClosedAtom) and v1 is v2
+    if isinstance(v1, VSmallNat):
+        if isinstance(v2, VSmallNat):
+            return v1.n == v2.n
+        if isinstance(v2, VBigNat):
+            return v2.big.eq(rbigint.fromint(v1.n))
+        return False
+    if isinstance(v1, VBigNat):
+        if isinstance(v2, VBigNat):
+            return v1.big.eq(v2.big)
+        if isinstance(v2, VSmallNat):
+            return v1.big.eq(rbigint.fromint(v2.n))
+        return False
+    if isinstance(v1, VLitStr):
+        return isinstance(v2, VLitStr) and v1.lit.val == v2.lit.val
+    if isinstance(v1, VInduct0):
+        return isinstance(v2, VInduct0) and v1.ind_node is v2.ind_node
+    if isinstance(v1, VInductN):
+        if not isinstance(v2, VInductN) or v1.ind_node is not v2.ind_node:
+            return False
+        a1 = v1.ind_args
+        a2 = v2.ind_args
+        n = len(a1)
+        if n != len(a2):
+            return False
+        i = 0
+        while i < n:
+            s1 = _force_slot_for_eq(a1[i], cache, checker)
+            s2 = _force_slot_for_eq(a2[i], cache, checker)
+            if not _eq_rec_deep_eq_inner(s1, s2, cache, checker, depth + 1, budget):
+                return False
+            i += 1
+        return True
+    if isinstance(v1, VCtor):
+        if not isinstance(v2, VCtor) or v1.ctor_node is not v2.ctor_node:
+            return False
+        if isinstance(v1, VCtor0):
+            return isinstance(v2, VCtor0)
+        pmask = v1.ctor_node.prop_field_mask
+        if isinstance(v1, VCtor1):
+            if not isinstance(v2, VCtor1):
+                return False
+            if (pmask & 1) != 0:
+                return True
+            s1 = _force_slot_for_eq(v1.f0, cache, checker)
+            s2 = _force_slot_for_eq(v2.f0, cache, checker)
+            return _eq_rec_deep_eq_inner(s1, s2, cache, checker, depth + 1, budget)
+        if isinstance(v1, VCtor2):
+            if not isinstance(v2, VCtor2):
+                return False
+            if (pmask & 1) == 0:
+                s1 = _force_slot_for_eq(v1.f0, cache, checker)
+                s2 = _force_slot_for_eq(v2.f0, cache, checker)
+                if not _eq_rec_deep_eq_inner(s1, s2, cache, checker, depth + 1, budget):
+                    return False
+            if (pmask & 2) == 0:
+                s1 = _force_slot_for_eq(v1.f1, cache, checker)
+                s2 = _force_slot_for_eq(v2.f1, cache, checker)
+                if not _eq_rec_deep_eq_inner(s1, s2, cache, checker, depth + 1, budget):
+                    return False
+            return True
+        if isinstance(v1, VCtorN):
+            if not isinstance(v2, VCtorN):
+                return False
+            f1 = v1.fields
+            f2 = v2.fields
+            n = len(f1)
+            if n != len(f2):
+                return False
+            i = 0
+            while i < n:
+                if i < 61 and (pmask & (1 << i)) != 0:
+                    i += 1
+                    continue
+                s1 = _force_slot_for_eq(f1[i], cache, checker)
+                s2 = _force_slot_for_eq(f2[i], cache, checker)
+                if not _eq_rec_deep_eq_inner(s1, s2, cache, checker, depth + 1, budget):
+                    return False
+                i += 1
+            return True
+    return False
+
+
+@dont_inline
+@jit.dont_look_inside
+def _eq_rec_deep_eq(v1, v2, cache, checker):
+    """Conservative structural equality for K-like `Eq.rec` indices. Returns
+    `True` only when `v1` and `v2` are provably definitionally equal concrete
+    values within `_EQ_REC_DEEP_BUDGET` node visits; catches `_EvalBail` and
+    returns `False` so the caller falls back to forcing the major premise."""
+    budget = [_EQ_REC_DEEP_BUDGET]
+    try:
+        return _eq_rec_deep_eq_inner(v1, v2, cache, checker, 0, budget)
+    except _EvalBail:
+        return False
+
+
+_eq_rec_deep_eq.insert_stack_check_here = True
+
+
+@always_inline
+def _eq_rec_is_concrete_head(val):
+    return (
+        isinstance(val, VSmallNat)
+        or isinstance(val, VClosedAtom)
+        or isinstance(val, VCtor)
+        or isinstance(val, VInduct0)
+        or isinstance(val, VInductN)
+        or isinstance(val, VBigNat)
+        or isinstance(val, VLitStr)
+    )
 
 
 @always_inline
@@ -372,30 +521,44 @@ def _eval_ctor_fields(fc, env):
 
 
 @jit.unroll_safe
-def _pop_prefix_keep(args, skip, keep):
-    prefix = [None] * keep
-    i = 0
-    while i < keep:
-        if args is None:
-            raise _EvalBail()
-        prefix[i] = args.slot
-        args = args.tail
-        i += 1
-    while i < skip:
-        if args is None:
-            raise _EvalBail()
-        args = args.tail
-        i += 1
-    return prefix, args
-
-
-@jit.unroll_safe
 def _push_ctor_fields(fields, count, args):
     i = count - 1
     while i >= 0:
         args = ArgNode(fields[i], args)
         i -= 1
     return args
+
+
+@jit.unroll_safe
+def _pop_rec_args(args, skip, keep):
+    """Pop either a saturated recursor prefix (`prefix[:keep]`, `major`, `rem`)
+    or, when fewer than `skip + 1` args are available, `(collected, None, None)`
+    for `VPartialApp` — allocating exactly one list on either path."""
+    n = 0
+    cur = args
+    need = skip + 1
+    while n < need and cur is not None:
+        n += 1
+        cur = cur.tail
+    if n < need:
+        collected = [None] * n
+        i = 0
+        while i < n:
+            collected[i] = args.slot
+            args = args.tail
+            i += 1
+        return collected, None, None
+    prefix = [None] * keep
+    i = 0
+    while i < keep:
+        prefix[i] = args.slot
+        args = args.tail
+        i += 1
+    while i < skip:
+        args = args.tail
+        i += 1
+    major = args.slot
+    return prefix, major, args.tail
 
 
 @jit.unroll_safe
@@ -437,6 +600,30 @@ def _mk_vctor_from_all_args(ctor_node, all_args):
             fields[i] = all_args[np + i]
         i += 1
     return VCtorN(ctor_node, fields)
+
+
+def _collect_args_list(args):
+    n = 0
+    cur = args
+    while cur is not None:
+        n += 1
+        cur = cur.tail
+    out = [None] * n
+    i = 0
+    while args is not None:
+        out[i] = args.slot
+        args = args.tail
+        i += 1
+    return out
+
+
+@jit.unroll_safe
+def _prepend_collected(collected, args):
+    i = len(collected) - 1
+    while i >= 0:
+        args = ArgNode(collected[i], args)
+        i -= 1
+    return args
 
 
 def _collect_partial_ctor(existing, args):
@@ -534,14 +721,32 @@ def eval_whnf(root_code, cache, checker):
                 skip = fn.skip
                 if len(cargs) > skip:
                     rec_edge = False
-                    prefix = _eval_prefix(cargs, fn.keep, env)
-                    major = _arg_to_slot(cargs[skip], env)
-                    if len(cargs) > skip + 1:
-                        args = _push_spine_from(cargs, skip + 1, env, args)
-                    cont = KRecMajor(fn, prefix, args, cont)
-                    args = None
-                    env = None
-                    slot = major
+                    if fn.is_eq_rec:
+                        a_slot = _arg_to_slot(cargs[1], env)
+                        refl_slot = _arg_to_slot(cargs[3], env)
+                        b_slot = _arg_to_slot(cargs[4], env)
+                        major_slot = _arg_to_slot(cargs[5], env)
+                        if len(cargs) > 6:
+                            args = _push_spine_from(cargs, 6, env, args)
+                        env = None
+                        if (isinstance(major_slot, VCtor0)
+                                and major_slot.ctor_node.ctor_id == fn.rules_ctor_ids[0]):
+                            slot = refl_slot
+                        else:
+                            cont = KEqRecA(
+                                fn, refl_slot, b_slot, major_slot, args, 0, cont,
+                            )
+                            args = None
+                            slot = a_slot
+                    else:
+                        prefix = _eval_prefix(cargs, fn.keep, env)
+                        major = _arg_to_slot(cargs[skip], env)
+                        if len(cargs) > skip + 1:
+                            args = _push_spine_from(cargs, skip + 1, env, args)
+                        cont = KRecMajor(fn, prefix, args, cont)
+                        args = None
+                        env = None
+                        slot = major
                 else:
                     args = _push_spine_from(cargs, 0, env, args)
                     code = fn
@@ -642,15 +847,39 @@ def eval_whnf(root_code, cache, checker):
         elif tag == TAG_REC:
             assert isinstance(code, CRec)
             rec_edge = False
-            prefix, rem = _pop_prefix_keep(args, code.skip, code.keep)
-            if rem is None:
-                raise _EvalBail()
-            major = rem.slot
-            trailing = rem.tail
-            cont = KRecMajor(code, prefix, trailing, cont)
-            args = None
-            env = None
-            slot = major
+            if code.is_eq_rec:
+                collected, rem = _pop_ctor_args(args, 6)
+                if len(collected) < 6:
+                    slot = VPartialApp(code, collected)
+                    args = None
+                    env = None
+                else:
+                    a_slot = collected[1]
+                    refl_slot = collected[3]
+                    b_slot = collected[4]
+                    major_slot = collected[5]
+                    env = None
+                    if (isinstance(major_slot, VCtor0)
+                            and major_slot.ctor_node.ctor_id == code.rules_ctor_ids[0]):
+                        args = rem
+                        slot = refl_slot
+                    else:
+                        cont = KEqRecA(
+                            code, refl_slot, b_slot, major_slot, rem, 0, cont,
+                        )
+                        args = None
+                        slot = a_slot
+            else:
+                prefix, major, rem = _pop_rec_args(args, code.skip, code.keep)
+                if major is None:
+                    slot = VPartialApp(code, prefix)
+                    args = None
+                    env = None
+                else:
+                    cont = KRecMajor(code, prefix, rem, cont)
+                    args = None
+                    env = None
+                    slot = major
 
         elif tag == TAG_CTOR:
             assert isinstance(code, CCtor)
@@ -684,13 +913,24 @@ def eval_whnf(root_code, cache, checker):
 
         elif tag == TAG_QUOT_LIFT:
             rec_edge = False
-            prefix, rem = _pop_prefix_keep(args, 6, 6)
-            fn_slot = prefix[3]
-            major = prefix[5]
-            cont = KQuotLift(fn_slot, rem, cont)
-            args = None
+            collected, rem = _pop_ctor_args(args, 6)
+            if len(collected) < 6:
+                slot = VPartialApp(code, collected)
+                args = None
+                env = None
+            else:
+                fn_slot = collected[3]
+                major = collected[5]
+                cont = KQuotLift(fn_slot, rem, cont)
+                args = None
+                env = None
+                slot = major
+
+        elif tag == TAG_INDUCT:
+            assert isinstance(code, CInduct)
+            rec_edge = False
+            slot = code.zero_val
             env = None
-            slot = major
 
         else:
             # TAG_OPAQUE or unknown
@@ -753,6 +993,23 @@ def eval_whnf(root_code, cache, checker):
                             val = _mk_vctor_from_all_args(ctor_node, new_args)
                         else:
                             val = VPartialCtor(ctor_node, new_args)
+                        args = None
+                        rec_edge = False
+                    elif isinstance(val, VPartialApp):
+                        args = _prepend_collected(val.collected, args)
+                        code = jit.promote(val.code)
+                        env = None
+                        rec_edge = False
+                        break
+                    elif isinstance(val, VInduct0):
+                        val = VInductN(val.ind_node, _collect_args_list(args))
+                        args = None
+                        rec_edge = False
+                    elif isinstance(val, VInductN):
+                        val = VInductN(
+                            val.ind_node,
+                            _collect_partial_ctor(val.ind_args, args),
+                        )
                         args = None
                         rec_edge = False
                     else:
@@ -934,6 +1191,117 @@ def eval_whnf(root_code, cache, checker):
                             cont = cont.next
                             continue
                     raise _EvalBail()
+
+                # K-like Eq.rec forces `a` and `b` directly in the JIT loop so
+                # hot `Fin.mk` / `VClosedAtom` casts stay virtualized (an opaque
+                # axiom inside `a`/`b` bails cleanly to `KernelChecker`).
+                if isinstance(cont, KEqRecA):
+                    if (isinstance(val, VCtor1)
+                            and val.ctor_node.tag_kind == CTOR_NAT_SUCC):
+                        slot = val.f0
+                        cont = KNatSucc(1, cont)
+                        continue
+                    if _eq_rec_is_concrete_head(val):
+                        slot = cont.b_slot
+                        cont = KEqRecB(
+                            cont.rec_node, val, cont.refl_slot,
+                            cont.major_slot, cont.args, cont.depth, cont.next,
+                        )
+                        continue
+                    prefix = [_V_ATOM, _V_ATOM, _V_ATOM, cont.refl_slot]
+                    slot = cont.major_slot
+                    cont = KRecMajor(cont.rec_node, prefix, cont.args, cont.next)
+                    args = None
+                    continue
+
+                if isinstance(cont, KEqRecB):
+                    if (isinstance(val, VCtor1)
+                            and val.ctor_node.tag_kind == CTOR_NAT_SUCC):
+                        slot = val.f0
+                        cont = KNatSucc(1, cont)
+                        continue
+                    v1 = cont.v1
+                    eq = False
+                    if isinstance(v1, VClosedAtom):
+                        eq = isinstance(val, VClosedAtom) and v1 is val
+                    elif isinstance(v1, VSmallNat):
+                        if isinstance(val, VSmallNat):
+                            eq = v1.n == val.n
+                        elif isinstance(val, VBigNat):
+                            eq = _eq_rec_deep_eq(v1, val, cache, checker)
+                    elif isinstance(v1, VInduct0):
+                        eq = isinstance(val, VInduct0) and v1.ind_node is val.ind_node
+                    elif isinstance(v1, VCtor0):
+                        eq = isinstance(val, VCtor0) and v1.ctor_node is val.ctor_node
+                    elif isinstance(v1, VCtor2):
+                        if isinstance(val, VCtor2) and v1.ctor_node is val.ctor_node:
+                            pmask = jit.promote(v1.ctor_node).prop_field_mask
+                            if pmask == 3:
+                                eq = True
+                            elif pmask == 2:
+                                f10 = v1.f0
+                                f20 = val.f0
+                                if (isinstance(f10, VSmallNat)
+                                        and isinstance(f20, VSmallNat)):
+                                    eq = f10.n == f20.n
+                                elif cont.depth < 16:
+                                    slot = f10
+                                    cont = KEqRecA(
+                                        cont.rec_node, cont.refl_slot, f20,
+                                        cont.major_slot, cont.args,
+                                        cont.depth + 1, cont.next,
+                                    )
+                                    args = None
+                                    continue
+                                else:
+                                    eq = _eq_rec_deep_eq(v1, val, cache, checker)
+                            elif pmask == 1:
+                                f11 = v1.f1
+                                f21 = val.f1
+                                if (isinstance(f11, VSmallNat)
+                                        and isinstance(f21, VSmallNat)):
+                                    eq = f11.n == f21.n
+                                elif cont.depth < 16:
+                                    slot = f11
+                                    cont = KEqRecA(
+                                        cont.rec_node, cont.refl_slot, f21,
+                                        cont.major_slot, cont.args,
+                                        cont.depth + 1, cont.next,
+                                    )
+                                    args = None
+                                    continue
+                                else:
+                                    eq = _eq_rec_deep_eq(v1, val, cache, checker)
+                            else:
+                                eq = _eq_rec_deep_eq(v1, val, cache, checker)
+                    elif isinstance(v1, VCtor1):
+                        if isinstance(val, VCtor1) and v1.ctor_node is val.ctor_node:
+                            pmask = jit.promote(v1.ctor_node).prop_field_mask
+                            if (pmask & 1) != 0:
+                                eq = True
+                            elif cont.depth < 16:
+                                slot = v1.f0
+                                cont = KEqRecA(
+                                    cont.rec_node, cont.refl_slot, val.f0,
+                                    cont.major_slot, cont.args,
+                                    cont.depth + 1, cont.next,
+                                )
+                                args = None
+                                continue
+                            else:
+                                eq = _eq_rec_deep_eq(v1, val, cache, checker)
+                    else:
+                        eq = _eq_rec_deep_eq(v1, val, cache, checker)
+                    if eq:
+                        slot = cont.refl_slot
+                        args = cont.args
+                        cont = cont.next
+                        continue
+                    prefix = [_V_ATOM, _V_ATOM, _V_ATOM, cont.refl_slot]
+                    slot = cont.major_slot
+                    cont = KRecMajor(cont.rec_node, prefix, cont.args, cont.next)
+                    args = None
+                    continue
 
                 raise _EvalBail()
 

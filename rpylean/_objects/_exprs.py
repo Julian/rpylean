@@ -799,6 +799,10 @@ _NAT_SUCC_NAME = NAT_SUCC.name
 _NAT_REC_NAME = _NAT_NAME.child("rec")
 _QUOT_LIFT_NAME = Name.from_str("Quot.lift")
 _QUOT_MK_NAME = Name.from_str("Quot.mk")
+_QUOT_REC_NAME = Name.from_str("Quot.rec")
+_EQ_NAME = Name.simple("Eq")
+_EQ_REC_NAME = _EQ_NAME.child("rec")
+_EQ_REFL_NAME = _EQ_NAME.child("refl")
 
 _BIG_ZERO = rbigint.fromint(0)
 _BIG_ONE = rbigint.fromint(1)
