@@ -378,7 +378,7 @@ class _SubstMixin(object):
 @always_inline
 def _oneshot_memo_get(arena, ri, h, tag, depth, gen):
     """Look up ``(h, depth)`` in per-call `call_slot` / `_call_memo` for
-    oneshot substitution and fvar-binding walkers; return 0 on miss."""
+    oneshot substitution walkers; return 0 on miss."""
     if tag != 0:
         entry = arena.call_slot[ri]
         if (entry >> 32) == tag:
@@ -798,16 +798,21 @@ def _install_bind_fvar_family(arena_cls):
             return self._bind_fvars_oneshot(x, fvars, n, depth, gen)
 
         @always_inline
-        def _bind_child(self, x, fvar, fvars, n, depth, gen, tag, bind_lo, bind_span):
+        def _bind_child(
+            self, x, fvar, fvars, n, depth, gen, tag, unchanged_tag,
+            bind_lo, bind_span,
+        ):
             if is_leaf(x):
                 return _leaf_bind(self, x, fvar, fvars, n, depth, bind_lo, bind_span)
             xri = rec_index(x)
             if (_s32(self.recs[xri << 2]) & 8) == 0:
                 return x
-            if tag != 0:
-                xentry = self.call_slot[xri]
-                if (xentry >> 32) == tag:
-                    return xentry & _TABLE_SLOT_MASK
+            xentry = self.call_slot[xri]
+            xhi = xentry >> 32
+            if xhi == unchanged_tag:
+                return x
+            if tag != 0 and xhi == tag:
+                return xentry & _TABLE_SLOT_MASK
             return _rec(self, x, fvar, fvars, n, depth, gen)
 
         @always_inline
@@ -823,10 +828,23 @@ def _install_bind_fvar_family(arena_cls):
                 if is_leaf(h):
                     return self.bvar(depth) if h == fvar else h
             ri = rec_index(h)
-            tag = ((gen << 8) | depth) if depth < 256 else 0
-            r = _oneshot_memo_get(self, ri, h, tag, depth, gen)
-            if r != 0:
-                return r
+            unchanged_tag = (gen << 8) | 0xFF
+            tag = ((gen << 8) | depth) if depth < 255 else 0
+            entry = self.call_slot[ri]
+            hi = entry >> 32
+            if hi == unchanged_tag:
+                return h
+            if tag != 0:
+                if hi == tag:
+                    return entry & _TABLE_SLOT_MASK
+                if (hi >> 8) == gen:
+                    r = self._call_memo.get((h << 16) | depth, 0)
+                    if r != 0:
+                        return r
+            elif depth < (1 << 16):
+                r = self._call_memo.get((h << 16) | depth, 0)
+                if r != 0:
+                    return r
             recs = self.recs
             base = ri << 2
             kind = _s32(recs[base]) & _KIND_MASK
@@ -836,13 +854,22 @@ def _install_bind_fvar_family(arena_cls):
             if kind == KIND_APP:
                 bind_lo = self._bind_lo if multi else 0
                 bind_span = self._bind_span if multi else r_uint(0)
-                na = _bind_child(self, a, fvar, fvars, n, depth, gen, tag, bind_lo, bind_span)
-                nb = _bind_child(self, b, fvar, fvars, n, depth, gen, tag, bind_lo, bind_span)
+                na = _bind_child(
+                    self, a, fvar, fvars, n, depth, gen, tag, unchanged_tag,
+                    bind_lo, bind_span,
+                )
+                nb = _bind_child(
+                    self, b, fvar, fvars, n, depth, gen, tag, unchanged_tag,
+                    bind_lo, bind_span,
+                )
                 r = h if (na == a and nb == b) else self.cons_app(na, nb)
             elif kind == KIND_APPS:
                 bind_lo = self._bind_lo if multi else 0
                 bind_span = self._bind_span if multi else r_uint(0)
-                na = _bind_child(self, a, fvar, fvars, n, depth, gen, tag, bind_lo, bind_span)
+                na = _bind_child(
+                    self, a, fvar, fvars, n, depth, gen, tag, unchanged_tag,
+                    bind_lo, bind_span,
+                )
                 arity = info & _INFO_MASK
                 smark = self._subst_top
                 while smark + arity > self._subst_cap:
@@ -853,7 +880,8 @@ def _install_bind_fvar_family(arena_cls):
                 while k < arity:
                     old_arg = _s32(self.app_args[b + k])
                     new_arg = _bind_child(
-                        self, old_arg, fvar, fvars, n, depth, gen, tag, bind_lo, bind_span,
+                        self, old_arg, fvar, fvars, n, depth, gen, tag,
+                        unchanged_tag, bind_lo, bind_span,
                     )
                     self._subst_stack[smark + k] = _u32(new_arg)
                     if new_arg != old_arg:
@@ -880,7 +908,10 @@ def _install_bind_fvar_family(arena_cls):
                 else:
                     pair = self.cons(KIND_PAIR, nv, nbody)
                     r = self.cons(KIND_LET, na, pair, info)
-            _oneshot_memo_set(self, ri, h, tag, depth, gen, r)
+            if r == h:
+                self.call_slot[ri] = (unchanged_tag << 32) | h
+            else:
+                _oneshot_memo_set(self, ri, h, tag, depth, gen, r)
             return r
 
         if not multi:

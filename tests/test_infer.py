@@ -85,6 +85,81 @@ class TestLambda(object):
         f = fun(X)(BVar(0))
         assert f.infer(env) == forall(X)(Empty.const())
 
+    def test_infer_lambda_skips_open_and_bind_on_unused_body(self):
+        y, z = names("y", "z")
+        nat_decl = NAT.name.inductive(type=TYPE)
+        P = Name.simple("P").axiom(type=arrow(NAT, TYPE))
+        mkP = Name.simple("mkP").axiom(
+            type=forall(x.binder(NAT))(P.const().app(b0)),
+        )
+        p0 = Name.simple("p0").axiom(type=P.const().app(LitNat.int(0)))
+        env = Environment.having([nat_decl, P, mkP, p0])
+
+        with env.checker() as m:
+            store = m.arena
+            # 1. Direct single unused lambda skips `_open_fvar` (no new fvar leaf
+            #    and no entry in `m._fvars`).
+            store.import_expr(TYPE)
+            lam_direct = fun(x.binder(NAT))(LitNat.int(0))
+            h_direct = store.import_expr(lam_direct)
+            nleaves_before = store.nleaves
+            fvars_before = m._fvars.size
+            ty_direct = m.infer(h_direct, True)
+            assert store.nleaves == nleaves_before
+            assert m._fvars.size == fvars_before
+            assert m.export_expr(ty_direct) == forall(x.binder(NAT))(NAT)
+
+            # 2. Single unused lambda separated from outer lambda by a `let`
+            #    (so the inner `fun y` genuinely takes the single-lambda fast
+            #    path with `loose_bvar_range(body) == 0` while its inferred
+            #    body type `P x` still mentions the outer fvar!).
+            lam_let_inner = fun(x.binder(NAT))(
+                z.let(
+                    type=NAT,
+                    value=LitNat.int(0),
+                    body=fun(y.binder(NAT))(mkP.const().app(BVar(2))),
+                ),
+            )
+            h_let_inner = store.import_expr(lam_let_inner)
+            ty_let_inner = m.infer(h_let_inner, True)
+            assert m.export_expr(ty_let_inner) == forall(x.binder(NAT))(
+                forall(y.binder(NAT))(P.const().app(BVar(1))),
+            )
+
+            # 3. Single unused lambda still checks that its domain is a Sort!
+            bad_single = fun(x.binder(LitNat.int(0)))(LitNat.int(1))
+            with pytest.raises(NotASort):
+                m.infer(store.import_expr(bad_single), True)
+
+            # 4. Multi-lambda telescope with dependent domain (`P x`) and closed body.
+            lam_multi = fun(x.binder(NAT), y.binder(P.const().app(b0)))(p0.const())
+            ty_multi = m.infer(store.import_expr(lam_multi), True)
+            assert m.export_expr(ty_multi) == forall(
+                x.binder(NAT), y.binder(P.const().app(b0)),
+            )(P.const().app(LitNat.int(0)))
+
+            # 5. Nested multi-lambda inside an outer lambda + `let`, where the
+            #    inner telescope body is closed w.r.t. its own 2 binders (`lbr == 0`)
+            #    but references the outer fvar (so its inferred type depends on `x`).
+            lam_nested_multi = fun(x.binder(NAT))(
+                z.let(
+                    type=NAT,
+                    value=LitNat.int(0),
+                    body=fun(y.binder(NAT), x.binder(NAT))(
+                        mkP.const().app(BVar(3)),
+                    ),
+                ),
+            )
+            ty_nested_multi = m.infer(store.import_expr(lam_nested_multi), True)
+            assert m.export_expr(ty_nested_multi) == forall(x.binder(NAT))(
+                forall(y.binder(NAT), x.binder(NAT))(P.const().app(BVar(2))),
+            )
+
+            # 6. Multi-lambda telescope with invalid dependent domain still fails!
+            bad_multi = fun(x.binder(NAT), y.binder(LitNat.int(0)))(LitNat.int(1))
+            with pytest.raises(NotASort):
+                m.infer(store.import_expr(bad_multi), True)
+
 
 class TestConst(object):
     def test_level_param_substitution(self):

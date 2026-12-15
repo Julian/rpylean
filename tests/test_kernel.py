@@ -4479,3 +4479,143 @@ class TestExportToDagAndIsolatedImport(object):
                 arena.clear_fvar_gens()
             finally:
                 dag.free()
+
+    def test_bind_fvar_unchanged_sentinel_and_depth_255_boundary(self):
+        from rpylean._kernel._ll import rec_index
+        from rpylean.objects import BVar
+
+        with ExprArena(capacity=256) as arena:
+            fv_outer = arena.import_expr(x.binder(NAT).fvar())
+            fv_target1 = arena.import_expr(y.binder(NAT).fvar())
+            fv_target2 = arena.import_expr(Name.simple("z").binder(NAT).fvar())
+            h_f = arena.import_expr(f.const())
+            h_g = arena.import_expr(g.const())
+            h_nat = arena.import_expr(NAT)
+
+            # `unch` contains `fv_outer` (so `has_fvar == True`) but NOT target!
+            h_unch = arena.cons_app(h_f, fv_outer)
+            # `chg` contains `fv_target1` (changes at every depth!).
+            h_chg = arena.cons_app(h_f, fv_target1)
+            # Build a nested binder term visiting BOTH `h_unch` and `h_chg` in
+            # argument positions (unflattened!) at depths 254, 255, and 256.
+            h_pair = arena.cons_app(arena.cons_app(h_g, h_unch), h_chg)
+            h_d2 = arena.lam(x.binder(NAT), h_nat, h_pair)  # visits at depth+1
+            h_d3 = arena.lam(x.binder(NAT), h_nat, h_d2)    # visits at depth+2
+            h_root = arena.cons_app(
+                arena.cons_app(h_g, h_pair),
+                arena.cons_app(arena.cons_app(h_g, h_d2), h_d3),
+            )
+
+            # 1. Single `bind_fvar` starting at depth=254 hits depths 254, 255, 256.
+            res1 = arena.bind_fvar(h_root, fv_target1, 254)
+            gen1 = arena._call_epoch
+            assert (arena.call_slot[rec_index(h_unch)] >> 32) == ((gen1 << 8) | 0xFF)
+            assert (arena.call_slot[rec_index(h_chg)] >> 32) == ((gen1 << 8) | 254)
+            outer_expr = arena.leaf(fv_outer)
+            u_e = f.const().app(outer_expr)
+            p254 = g.const().app(u_e, f.const().app(BVar(254)))
+            p255 = fun(x.binder(NAT))(g.const().app(u_e, f.const().app(BVar(255))))
+            p256 = fun(x.binder(NAT), x.binder(NAT))(
+                g.const().app(u_e, f.const().app(BVar(256))),
+            )
+            assert arena.export_expr(res1) == g.const().app(
+                p254, g.const().app(p255, p256),
+            )
+
+            # 2. Direct `bind_fvar` starting at depth=255 (exact sentinel byte!)
+            #    must NOT confuse `depth == 255` with `unchanged_tag` (`0xFF`)!
+            res_255 = arena.bind_fvar(h_chg, fv_target1, 255)
+            assert arena.export_expr(res_255) == f.const().app(BVar(255))
+            res_unch_255 = arena.bind_fvar(h_unch, fv_target1, 255)
+            assert res_unch_255 == h_unch
+            assert (arena.call_slot[rec_index(h_unch)] >> 32) == (
+                (arena._call_epoch << 8) | 0xFF
+            )
+
+            # 3. Multi `bind_fvars` at depth=254 across depths 254, 255, 256.
+            h_chg2 = arena.cons_app(h_chg, fv_target2)
+            h_mpair = arena.cons_app(arena.cons_app(h_g, h_unch), h_chg2)
+            h_md2 = arena.lam(x.binder(NAT), h_nat, h_mpair)
+            h_md3 = arena.lam(x.binder(NAT), h_nat, h_md2)
+            h_mroot = arena.cons_app(
+                arena.cons_app(h_g, h_mpair),
+                arena.cons_app(arena.cons_app(h_g, h_md2), h_md3),
+            )
+            res_m = arena.bind_fvars(h_mroot, [fv_target1, fv_target2], 254, 2)
+            gen_m = arena._call_epoch
+            assert (arena.call_slot[rec_index(h_unch)] >> 32) == ((gen_m << 8) | 0xFF)
+            mp254 = g.const().app(u_e, f.const().app(BVar(255), BVar(254)))
+            mp255 = fun(x.binder(NAT))(
+                g.const().app(u_e, f.const().app(BVar(256), BVar(255))),
+            )
+            mp256 = fun(x.binder(NAT), x.binder(NAT))(
+                g.const().app(u_e, f.const().app(BVar(257), BVar(256))),
+            )
+            assert arena.export_expr(res_m) == g.const().app(
+                mp254, g.const().app(mp255, mp256),
+            )
+
+            # 4. Direct `bind_fvars` at depth=255.
+            res_m255 = arena.bind_fvars(h_chg2, [fv_target1, fv_target2], 255, 2)
+            assert arena.export_expr(res_m255) == f.const().app(BVar(256)).app(BVar(255))
+
+            # 5. Populate `call_slot` at depth=254, then visit `h_chg` TWICE at
+            #    depth=255 (exercises `_call_memo` miss + hit when `tag == 0`).
+            h_dup255 = arena.lam(
+                x.binder(NAT),
+                h_nat,
+                arena.cons_app(arena.cons_app(h_g, h_chg), h_chg),
+            )
+            h_254_then_255x2 = arena.cons_app(
+                arena.cons_app(h_g, h_chg), h_dup255,
+            )
+            res_dup = arena.bind_fvar(h_254_then_255x2, fv_target1, 254)
+            assert arena.export_expr(res_dup) == g.const().app(
+                f.const().app(BVar(254)),
+                fun(x.binder(NAT))(
+                    g.const().app(
+                        f.const().app(BVar(255)), f.const().app(BVar(255)),
+                    ),
+                ),
+            )
+
+            # 6. `depth >= (1 << 16)` (bypasses both `call_slot` tag and `_call_memo`
+            #    for changing nodes, while still caching `unchanged_tag` for `h_unch`).
+            res_deep = arena.bind_fvar(h_pair, fv_target1, 65536)
+            assert (arena.call_slot[rec_index(h_unch)] >> 32) == (
+                (arena._call_epoch << 8) | 0xFF
+            )
+            assert arena.export_expr(res_deep) == g.const().app(
+                u_e, f.const().app(BVar(65536)),
+            )
+
+        # 7. Small-capacity arena triggering `_grow_records()` mid-`bind_fvar`
+        #    so `self.call_slot` reallocates safely during traversal.
+        with ExprArena(capacity=8) as small:
+            fv_o = small.import_expr(x.binder(NAT).fvar())
+            fv_t = small.import_expr(y.binder(NAT).fvar())
+            hf = small.import_expr(f.const())
+            hg = small.import_expr(g.const())
+            hnat = small.import_expr(NAT)
+            hu = small.cons_app(hf, fv_o)
+            hc = small.cons_app(hf, fv_t)
+            node = small.cons_app(small.cons_app(hg, hu), hc)
+            for _ in range(12):
+                node = small.lam(
+                    x.binder(NAT),
+                    hnat,
+                    small.cons_app(small.cons_app(hg, hu), node),
+                )
+            cap_before = small.cap
+            out = small.bind_fvar(node, fv_t, 0)
+            assert small.cap > cap_before
+            # Re-verify outer unchanged node kept sentinel and leaf bound to BVar(12).
+            assert (small.call_slot[rec_index(hu)] >> 32) == (
+                (small._call_epoch << 8) | 0xFF
+            )
+            exported = small.export_expr(out)
+            # Walk down 12 lambdas and verify inner changed leaf became BVar(12).
+            cur = exported
+            for _ in range(12):
+                cur = cur.body.arg
+            assert cur.arg == f.const().app(BVar(12))

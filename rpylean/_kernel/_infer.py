@@ -408,9 +408,11 @@ class _InferMixin(object):
             domain = arena.field_a(h)
             if check:
                 self._ensure_sort(domain, True)
+            if arena.loose_bvar_range(body) == 0:
+                r = self._cheap_beta(self.infer(body, check))
+                return arena.cons(KIND_FORALL, domain, r, arena.info(h))
             fvar = self._open_fvar(h, domain)
-            if arena.loose_bvar_range(body) > 0:
-                body = arena.instantiate(body, fvar, 0)
+            body = arena.instantiate(body, fvar, 0)
             r = self._cheap_beta(self.infer(body, check))
             self._close_fvar(fvar)
             r = arena.bind_fvar(r, fvar, 0)
@@ -427,13 +429,17 @@ class _InferMixin(object):
             fvars.append(fvar)
             e = arena.field_b(e)
         n = len(fvars)
-        body = arena.instantiate_multi_rev(e, fvars, n, 0)
-        r = self._cheap_beta(self.infer(body, check))
-        self._close_fvars(fvars)
-        # Close the telescope back up as a Pi: `fvars` cannot collide with
-        # active outer free variables (`_LF_FVAR_OPEN`), so each binder's
-        # original domain is already closed over earlier binders.
-        r = arena.bind_fvars(r, fvars, 0, n)
+        if arena.loose_bvar_range(e) == 0:
+            self._close_fvars(fvars)
+            r = self._cheap_beta(self.infer(e, check))
+        else:
+            body = arena.instantiate_multi_rev(e, fvars, n, 0)
+            r = self._cheap_beta(self.infer(body, check))
+            self._close_fvars(fvars)
+            # Close the telescope back up as a Pi: `fvars` cannot collide with
+            # active outer free variables (`_LF_FVAR_OPEN`), so each binder's
+            # original domain is already closed over earlier binders.
+            r = arena.bind_fvars(r, fvars, 0, n)
         i = n - 1
         while i >= 0:
             rec = records[i]
