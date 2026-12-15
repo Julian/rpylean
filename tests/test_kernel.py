@@ -4405,15 +4405,9 @@ class TestExportToDagAndIsolatedImport(object):
             d1 = 101
             d2 = 102
             e1 = 42
-            b1 = (
-                (intmask(e1 * 2654435761) ^ intmask(d1 * 2246822519))
-                >> _DAG_T_SHIFT
-            ) & _DAG_T_BASE_MASK
+            b1 = (intmask((e1 + (d1 << 13)) * 2654435761) >> _DAG_T_SHIFT) & _DAG_T_BASE_MASK
             e2 = 1
-            while (
-                (intmask(e2 * 2654435761) ^ intmask(d2 * 2246822519))
-                >> _DAG_T_SHIFT
-            ) & _DAG_T_BASE_MASK != b1:
+            while (intmask((e2 + (d2 << 13)) * 2654435761) >> _DAG_T_SHIFT) & _DAG_T_BASE_MASK != b1:
                 e2 += 1
             arena._dag_t_put(e1, d1, 111)
             arena._dag_t_put(e2, d2, 222)
@@ -4423,24 +4417,163 @@ class TestExportToDagAndIsolatedImport(object):
             arena._dag_t_base_gen = 200
             d3 = 201
             e3 = 1
-            while (
-                (intmask(e3 * 2654435761) ^ intmask(d3 * 2246822519))
-                >> _DAG_T_SHIFT
-            ) & _DAG_T_BASE_MASK != b1:
+            while (intmask((e3 + (d3 << 13)) * 2654435761) >> _DAG_T_SHIFT) & _DAG_T_BASE_MASK != b1:
                 e3 += 1
             arena._dag_t_put(e3, d3, 333)
             assert arena._dag_t_get(e3, d3) == 333
             assert arena._dag_t[b1] == ((d3 << 32) | e3)
 
-            # Exhausted `dgen <= 0` / `gen <= 0` is never stored (cannot alias on `-1`).
+            # Exhausted `dgen <= 0` is never stored (cannot alias on `-1`).
             arena._dag_t_put(42, -1, 999)
             arena._dag_t_put(42, 0, 999)
             assert arena._dag_t_get(42, -1) == 0
             assert arena._dag_t_get(42, 0) == 0
-            arena._dag_p_put(42, -1, 999)
-            arena._dag_p_put(42, 0, 999)
-            assert arena._dag_p_get(42, -1) == 0
-            assert arena._dag_p_get(42, 0) == 0
+
+            # End-to-end `_CACHE_GEN` exhaustion across ALL entry points
+            # (`import_dag`, `import_dag_levels`, `import_dag_isolated`,
+            # `import_dag_fvars_buf`, `import_const_dag_subst_buf`) + `reset()`
+            # leaf-cache isolation (`_leaf_gen` decoupled from `_arena_gen = 1/-1`).
+            from rpylean._kernel._ll import _CACHE_GEN, _CACHE_GEN_LIMIT
+            u = Name.simple("u")
+            c_old = Name.simple("c_old")
+            c_new = Name.simple("c_new")
+            c_poly = Name.simple("c_poly")
+            decl_poly = c_poly.definition(
+                levels=[u], type=PROP, value=PROP,
+            )
+            dag_ex = FlatDAG(16, [Name.ANONYMOUS, c_old, c_new, c_poly], [u.level(), LEVEL_ZERO])
+            saved_gen_count = _CACHE_GEN.count
+            try:
+                # Shared nodes (`DAG_SHARED_BIT` set!) so `_dag_p_put`/`_dag_p_get`
+                # are genuinely exercised on every import path.
+                dag_ex.set_sort(1, 0, True, DAG_SHARED_BIT)     # shared `Sort(u)`
+                dag_ex.set_const0(2, 1, DAG_SHARED_BIT)         # shared `c_old`
+                dag_ex.set_const0(3, 2, DAG_SHARED_BIT)         # shared `c_new`
+                dag_ex.set_bvar(4, 0, 0)                        # `BVar(0)`
+                dag_ex.set_app(5, 2, 4, DAG_SHARED_BIT)         # shared `c_old b0`
+                dag_ex.set_app(6, 1, 4, DAG_SHARED_BIT)         # shared `(Sort u) b0`
+
+                with ExprArena(capacity=64) as ex_arena:
+                    # Epoch 1 (`_leaf_gen == 1`): populate all 5 direct-mapped
+                    # leaf caches at leaf indices 0..N so any stale `_arena_gen = 1`
+                    # aliasing after `reset()` would return wrong handles!
+                    h_ep1_cnew = ex_arena.const0_for(c_new)
+                    h_ep1_cold = ex_arena.const0_for(c_old)
+                    h_ep1_sort = ex_arena.sort_for(LEVEL_ZERO)
+                    h_ep1_lit = ex_arena.lit_for(LitNat.int(7))
+                    h_ep1_c1 = ex_arena._const_leaf1(c_poly, LEVEL_ZERO)
+                    h_ep1_c2 = ex_arena._const_leaf2(c_poly, LEVEL_ZERO, LEVEL_ZERO)
+                    assert h_ep1_cnew != h_ep1_cold
+                    assert ex_arena.nleaves >= 6
+
+                    # Reset into epoch 2 (`_arena_gen > 0`, `_leaf_gen == 2`),
+                    # then exhaust `_CACHE_GEN` so `lgen <= 0` while `_arena_gen > 0`!
+                    ex_arena.reset()
+                    assert ex_arena._leaf_gen == 2
+                    _CACHE_GEN.count = _CACHE_GEN_LIMIT
+
+                    # `import_dag_levels` on shared `Sort(u)` with `lgen <= 0`:
+                    # must NOT alias `_dag_p` OR return stale epoch-1 `h_ep1_sort`!
+                    h_l0 = ex_arena.import_dag_levels(dag_ex, 1, [u], [LEVEL_ZERO])
+                    h_l1 = ex_arena.import_dag_levels(dag_ex, 1, [u], [LEVEL_ZERO.succ()])
+                    assert h_l0 != h_l1
+                    assert h_l0 != h_ep1_sort  # epoch-1 slot was 2, fresh slot is 0
+                    assert ex_arena.export_expr(h_l0) == LEVEL_ZERO.sort()
+                    assert ex_arena.export_expr(h_l1) == LEVEL_ZERO.succ().sort()
+
+                    # `import_const_dag_subst_buf` with `_arena_gen > 0` and `lgen <= 0`:
+                    ex_arena.spine_push(ex_arena.const0_for(c_new))
+                    h_cs0 = ex_arena.import_const_dag_subst_buf(
+                        c_poly.const([LEVEL_ZERO]), decl_poly, dag_ex, 6, 0, 1,
+                    )
+                    h_cs1 = ex_arena.import_const_dag_subst_buf(
+                        c_poly.const([LEVEL_ZERO.succ()]), decl_poly, dag_ex, 6, 0, 1,
+                    )
+                    ex_arena._spine_top = 0
+                    assert h_cs0 != h_cs1
+                    assert ex_arena.export_expr(h_cs0) == LEVEL_ZERO.sort().app(c_new.const())
+                    assert ex_arena.export_expr(h_cs1) == LEVEL_ZERO.succ().sort().app(c_new.const())
+
+                    # Now reset TWICE under exhaustion (`_arena_gen == -1` on both
+                    # epochs!) and verify every entry point + leaf caches stay sound.
+                    ex_arena.reset()
+                    assert ex_arena._arena_gen == -1
+                    h_ep3_cold = ex_arena.import_dag(dag_ex, 2)
+                    assert ex_arena.export_expr(h_ep3_cold) == c_old.const()
+                    # Re-check `import_dag_isolated` with `sgen=0` under exhaustion.
+                    h_ep3_iso = ex_arena.import_dag_isolated(dag_ex, 3, 0)
+                    assert ex_arena.export_expr(h_ep3_iso) == c_new.const()
+                    # Populate all 5 leaf caches in exhausted epoch 3.
+                    _ = ex_arena.sort_for(LEVEL_ZERO)
+                    _ = ex_arena.lit_for(LitNat.int(7))
+                    _ = ex_arena._const_leaf1(c_poly, LEVEL_ZERO)
+                    _ = ex_arena._const_leaf2(c_poly, LEVEL_ZERO, LEVEL_ZERO)
+
+                    # Reset into epoch 4 (STILL `_arena_gen == -1`, `_leaf_gen == 4`):
+                    # insert a dummy leaf first so all handles shift by +1; none
+                    # of the 5 leaf caches or `_dag_p` may return epoch 3 handles!
+                    ex_arena.reset()
+                    assert ex_arena._arena_gen == -1 and ex_arena._leaf_gen == 4
+                    _ = ex_arena.const0_for(Name.simple("shift_pad"))
+                    assert ex_arena.export_expr(ex_arena.import_dag(dag_ex, 2)) == c_old.const()
+                    assert ex_arena.export_expr(ex_arena.import_dag(dag_ex, 3)) == c_new.const()
+                    assert ex_arena.export_expr(ex_arena.sort_for(LEVEL_ZERO)) == LEVEL_ZERO.sort()
+                    assert ex_arena.export_expr(ex_arena.lit_for(LitNat.int(7))) == LitNat.int(7)
+                    assert ex_arena.export_expr(
+                        ex_arena._const_leaf1(c_poly, LEVEL_ZERO),
+                    ) == c_poly.const([LEVEL_ZERO])
+                    assert ex_arena.export_expr(
+                        ex_arena._const_leaf2(c_poly, LEVEL_ZERO, LEVEL_ZERO),
+                    ) == c_poly.const([LEVEL_ZERO, LEVEL_ZERO])
+                    # `import_dag_fvars_buf` with `_arena_gen == -1`:
+                    ex_arena._fvar_buf[0] = _u32(ex_arena.const0_for(c_new))
+                    h_fv = ex_arena.import_dag_fvars_buf(dag_ex, 5, 1)
+                    assert ex_arena.export_expr(h_fv) == c_old.const().app(c_new.const())
+                    # `import_const_dag_subst_buf` with `_arena_gen == -1` and `lgen <= 0`:
+                    ex_arena.spine_push(ex_arena.const0_for(c_new))
+                    h_cs2 = ex_arena.import_const_dag_subst_buf(
+                        c_poly.const([LEVEL_ZERO]), decl_poly, dag_ex, 6, 0, 1,
+                    )
+                    h_cs3 = ex_arena.import_const_dag_subst_buf(
+                        c_poly.const([LEVEL_ZERO.succ()]), decl_poly, dag_ex, 6, 0, 1,
+                    )
+                    ex_arena._spine_top = 0
+                    assert h_cs2 != h_cs3
+                    assert ex_arena.export_expr(h_cs2) == LEVEL_ZERO.sort().app(c_new.const())
+                    assert ex_arena.export_expr(h_cs3) == LEVEL_ZERO.succ().sort().app(c_new.const())
+
+                    # `_leaf_gen` wrap-around at `_CACHE_GEN_LIMIT` clears all 5
+                    # leaf caches and resets `_leaf_gen = 1` without stale hits
+                    # (including epoch-1 leaves stamped with `_leaf_gen == 1`!).
+                    ex_arena._leaf_gen = _CACHE_GEN_LIMIT
+                    ex_arena.reset()
+                    assert ex_arena._leaf_gen == 1
+                    from rpylean._kernel._leaves import (
+                        _C0_CACHE_SIZE,
+                        _C1_CACHE_SIZE,
+                        _C2_CACHE_SIZE,
+                        _LIT_CACHE_SIZE,
+                        _SORT_CACHE_SIZE,
+                    )
+                    assert all(ex_arena._sort_val[i] == 0 for i in range(_SORT_CACHE_SIZE))
+                    assert all(ex_arena._c0_val[i] == 0 for i in range(_C0_CACHE_SIZE))
+                    assert all(ex_arena._c1_val[i] == 0 for i in range(_C1_CACHE_SIZE))
+                    assert all(ex_arena._c2_val[i] == 0 for i in range(_C2_CACHE_SIZE))
+                    assert all(ex_arena._lit_val[i] == 0 for i in range(_LIT_CACHE_SIZE))
+                    _ = ex_arena.const0_for(Name.simple("wrap_pad"))
+                    assert ex_arena.export_expr(ex_arena.const0_for(c_new)) == c_new.const()
+                    assert ex_arena.export_expr(ex_arena.sort_for(LEVEL_ZERO)) == LEVEL_ZERO.sort()
+                    assert ex_arena.export_expr(ex_arena.lit_for(LitNat.int(7))) == LitNat.int(7)
+                    assert ex_arena.export_expr(
+                        ex_arena._const_leaf1(c_poly, LEVEL_ZERO),
+                    ) == c_poly.const([LEVEL_ZERO])
+                    assert ex_arena.export_expr(
+                        ex_arena._const_leaf2(c_poly, LEVEL_ZERO, LEVEL_ZERO),
+                    ) == c_poly.const([LEVEL_ZERO, LEVEL_ZERO])
+                    assert h_ep1_lit != 0 and h_ep1_c1 != 0 and h_ep1_c2 != 0
+            finally:
+                _CACHE_GEN.count = saved_gen_count
+                dag_ex.free()
 
             # 2. Same `eidx` across 3 different depths in `_dag_t` all survive
             # simultaneously (`dgen` mixed into set index).

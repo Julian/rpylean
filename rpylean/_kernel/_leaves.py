@@ -294,7 +294,7 @@ class _LeavesMixin(object):
             if isinstance(le, Sort) and le.level is nl:
                 idx = nl.hash() & _SORT_CACHE_MASK
                 self._sort_lvl[idx] = nl
-                self._sort_val[idx] = (self._arena_gen << 32) | cur
+                self._sort_val[idx] = (self._leaf_gen << 32) | cur
                 return cur
             cur = _s32(self.leaf_next[j])
         h = self._new_leaf(nl.sort())
@@ -302,7 +302,7 @@ class _LeavesMixin(object):
         self._content_head.set(key, h)
         idx = nl.hash() & _SORT_CACHE_MASK
         self._sort_lvl[idx] = nl
-        self._sort_val[idx] = (self._arena_gen << 32) | h
+        self._sort_val[idx] = (self._leaf_gen << 32) | h
         return h
 
     @always_inline
@@ -315,7 +315,7 @@ class _LeavesMixin(object):
         idx = nl.hash() & _SORT_CACHE_MASK
         if self._sort_lvl[idx] is nl:
             v = self._sort_val[idx]
-            if (v >> 32) == self._arena_gen:
+            if (v >> 32) == self._leaf_gen:
                 return v & _TABLE_SLOT_MASK
         return self._sort_leaf_miss(nl)
 
@@ -331,7 +331,7 @@ class _LeavesMixin(object):
             if isinstance(le, Const) and le.name is name and len(le.levels) == 0:
                 idx = name.hash() & _C0_CACHE_MASK
                 self._c0_name[idx] = name
-                self._c0_val[idx] = (self._arena_gen << 32) | cur
+                self._c0_val[idx] = (self._leaf_gen << 32) | cur
                 return cur
             cur = _s32(self.leaf_next[j])
         h = self._new_leaf(name.const_empty())
@@ -339,7 +339,7 @@ class _LeavesMixin(object):
         self._content_head.set(key, h)
         idx = name.hash() & _C0_CACHE_MASK
         self._c0_name[idx] = name
-        self._c0_val[idx] = (self._arena_gen << 32) | h
+        self._c0_val[idx] = (self._leaf_gen << 32) | h
         return h
 
     @always_inline
@@ -349,7 +349,7 @@ class _LeavesMixin(object):
         idx = name.hash() & _C0_CACHE_MASK
         if self._c0_name[idx] is name:
             v = self._c0_val[idx]
-            if (v >> 32) == self._arena_gen:
+            if (v >> 32) == self._leaf_gen:
                 return v & _TABLE_SLOT_MASK
         return self._const_leaf0_miss(name)
 
@@ -370,7 +370,7 @@ class _LeavesMixin(object):
         h = self._leaf_for_miss(lit)
         idx = lit.hash() & _LIT_CACHE_MASK
         self._lit_obj[idx] = lit
-        self._lit_val[idx] = (self._arena_gen << 32) | h
+        self._lit_val[idx] = (self._leaf_gen << 32) | h
         return h
 
     @always_inline
@@ -380,7 +380,7 @@ class _LeavesMixin(object):
         idx = lit.hash() & _LIT_CACHE_MASK
         if self._lit_obj[idx] is lit:
             v = self._lit_val[idx]
-            if (v >> 32) == self._arena_gen:
+            if (v >> 32) == self._leaf_gen:
                 return v & _TABLE_SLOT_MASK
         return self._lit_leaf_miss(lit)
 
@@ -588,7 +588,7 @@ def _install_const_leaf_probes(arena_cls):
             cur = self._leaf_for_miss(_mk_const1(name, nl0))
         self._c1_name[idx] = name
         self._c1_l0[idx] = nl0
-        self._c1_val[idx] = (self._arena_gen << 32) | cur
+        self._c1_val[idx] = (self._leaf_gen << 32) | cur
         return cur
 
     @dont_inline
@@ -599,7 +599,7 @@ def _install_const_leaf_probes(arena_cls):
         self._c2_name[idx] = name
         self._c2_l0[idx] = nl0
         self._c2_l1[idx] = nl1
-        self._c2_val[idx] = (self._arena_gen << 32) | cur
+        self._c2_val[idx] = (self._leaf_gen << 32) | cur
         return cur
 
     @always_inline
@@ -608,7 +608,7 @@ def _install_const_leaf_probes(arena_cls):
         idx = ((name.hash() * 1000003) ^ nl0.hash()) & _C1_CACHE_MASK
         if self._c1_name[idx] is name and self._c1_l0[idx] is nl0:
             v = self._c1_val[idx]
-            if (v >> 32) == self._arena_gen:
+            if (v >> 32) == self._leaf_gen:
                 return v & _TABLE_SLOT_MASK
         return self._const_leaf1_miss(name, nl0, idx)
 
@@ -621,7 +621,7 @@ def _install_const_leaf_probes(arena_cls):
                 and self._c2_l0[idx] is nl0
                 and self._c2_l1[idx] is nl1):
             v = self._c2_val[idx]
-            if (v >> 32) == self._arena_gen:
+            if (v >> 32) == self._leaf_gen:
                 return v & _TABLE_SLOT_MASK
         return self._const_leaf2_miss(name, nl0, nl1, idx)
 

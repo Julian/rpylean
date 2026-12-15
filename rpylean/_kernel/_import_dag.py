@@ -53,7 +53,7 @@ _DAG_P_WORDS = _DAG_P_SETS << 2
 _DAG_P_BASE_MASK = (_DAG_P_SETS - 1) << 2
 _DAG_P_SHIFT = 30 - _DAG_P_BITS
 
-_DAG_T_BITS = 14
+_DAG_T_BITS = 13
 _DAG_T_SETS = 1 << _DAG_T_BITS
 _DAG_T_WORDS = _DAG_T_SETS << 2
 _DAG_T_BASE_MASK = (_DAG_T_SETS - 1) << 2
@@ -290,8 +290,6 @@ class _ImportDagMixin(object):
 
     @always_inline
     def _dag_p_put(self, eidx, gen, h):
-        if gen <= 0:
-            return
         key = (gen << 32) | eidx
         base = (intmask(eidx * 2654435761) >> _DAG_P_SHIFT) & _DAG_P_BASE_MASK
         p = self._dag_p
@@ -314,8 +312,7 @@ class _ImportDagMixin(object):
     def _dag_t_get(self, eidx, dgen):
         key = (dgen << 32) | eidx
         base = (
-            (intmask(eidx * 2654435761) ^ intmask(dgen * 2246822519))
-            >> _DAG_T_SHIFT
+            intmask((eidx + (dgen << 13)) * 2654435761) >> _DAG_T_SHIFT
         ) & _DAG_T_BASE_MASK
         t = self._dag_t
         if t[base] == key:
@@ -330,8 +327,7 @@ class _ImportDagMixin(object):
             return
         key = (dgen << 32) | eidx
         base = (
-            (intmask(eidx * 2654435761) ^ intmask(dgen * 2246822519))
-            >> _DAG_T_SHIFT
+            intmask((eidx + (dgen << 13)) * 2654435761) >> _DAG_T_SHIFT
         ) & _DAG_T_BASE_MASK
         t = self._dag_t
         base_gen = self._dag_t_base_gen
@@ -393,6 +389,8 @@ class _ImportDagMixin(object):
         if not self._dag_p:
             self._ensure_dag_caches()
         sgen = self._arena_gen
+        if sgen <= 0:
+            return self.import_dag_isolated(dag, eidx, 0)
         mark = self._dag_spine_len
         try:
             return self._import_dag_rec(dag, eidx, sgen)
@@ -412,6 +410,8 @@ class _ImportDagMixin(object):
         if _is_identity_levels(params, clevels, n):
             return self.import_dag(dag, root_id)
         lgen = self._level_cache_gen(params, clevels)
+        if lgen <= 0 or self._arena_gen <= 0:
+            return self.import_dag_isolated(dag, root_id, 0, params, clevels, 0)
         mark = self._dag_spine_len
         try:
             return self._import_dag_with_levels(
@@ -489,6 +489,11 @@ class _ImportDagMixin(object):
         self._fvar_nf = nf
         if fgen <= 0:
             fgen = _next_cache_gen()
+        exhausted_p = self._arena_gen <= 0
+        saved_gen = self._arena_gen
+        if exhausted_p:
+            _zero_words(self._dag_p, _DAG_P_WORDS)
+            self._arena_gen = 1
         prev_base = self._dag_t_base_gen
         self._dag_t_base_gen = fgen
         mark = self._dag_spine_len
@@ -497,6 +502,9 @@ class _ImportDagMixin(object):
         finally:
             self._dag_spine_len = mark
             self._dag_t_base_gen = prev_base
+            if exhausted_p:
+                self._arena_gen = saved_gen
+                _zero_words(self._dag_p, _DAG_P_WORDS)
 
     @dont_inline
     def import_const_dag_subst_buf(self, const, decl, dag, root_id, arg_base, m):
@@ -524,6 +532,13 @@ class _ImportDagMixin(object):
             has_lp = True
             lgen = self._level_cache_gen(params, clevels)
         fgen = _next_cache_gen()
+        exhausted_p = self._arena_gen <= 0 or (has_lp and lgen <= 0)
+        saved_gen = self._arena_gen
+        if exhausted_p:
+            _zero_words(self._dag_p, _DAG_P_WORDS)
+            self._arena_gen = 1
+            if has_lp:
+                lgen = 2
         if has_lp:
             self._cs_params = params
             self._cs_clevels = clevels
@@ -538,6 +553,9 @@ class _ImportDagMixin(object):
             self._dag_spine_len = mark
             self._dag_t_base_gen = prev_base
             self._clear_cs_state()
+            if exhausted_p:
+                self._arena_gen = saved_gen
+                _zero_words(self._dag_p, _DAG_P_WORDS)
 
 
 def _install_import_dag_subst(arena_cls):

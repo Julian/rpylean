@@ -33,6 +33,7 @@ from rpylean._kernel._ll import (
     _APP_PACK_LIMIT,
     _ARENA_KEEP_CAP,
     _BVAR_ARR_LEN,
+    _CACHE_GEN_LIMIT,
     _HEAVY_ENC,
     _I32_ARRAY,
     _INFO_MASK,
@@ -113,7 +114,7 @@ class ExprArena(object):
         '_c1_name', '_c1_l0', '_c1_val',
         '_c2_name', '_c2_l0', '_c2_l1', '_c2_val',
         '_lit_obj', '_lit_val',
-        '_arena_gen', '_freed', 'initial_cap',
+        '_arena_gen', '_leaf_gen', '_freed', 'initial_cap',
         # Substitution & binder shifting (_SubstMixin)
         '_subst_stack', '_subst_cap', '_subst_top',
         '_inst_memo', '_shift_memo', '_bind_memo', '_multi_memo',
@@ -179,9 +180,13 @@ class ExprArena(object):
         self._fvar_uid = U32Map(1 << 8, keep_cap=1 << 12)
         #: `(e.hash() & 0x7FFFFFFF or 1) -> first canonical leaf handle`.
         self._content_head = U32Map(1 << 11, keep_cap=1 << 15)
-        #: Unique generation tag stamping arena-local leaf and `FlatDAG`
-        #: import caches for this arena epoch.
+        #: Unique generation tag stamping `FlatDAG` import caches for this
+        #: arena epoch.
         self._arena_gen = _next_cache_gen()
+        #: Monotonic per-arena epoch stamping the 5 direct-mapped leaf caches
+        #: (`_sort_val`, `_c0_val`, `_c1_val`, `_c2_val`, `_lit_val`),
+        #: decoupled from `_CACHE_GEN` and `import_dag_isolated`.
+        self._leaf_gen = 1
         self._fvar_buf_cap = 64
         self._fvar_buf = _alloc_u32_uninit(self._fvar_buf_cap)
         self._fvar_nf = 0
@@ -445,6 +450,15 @@ class ExprArena(object):
         self._fvar_uid.clear()
         self._content_head.clear()
         self._arena_gen = _next_cache_gen()
+        if self._leaf_gen >= _CACHE_GEN_LIMIT:
+            _zero_words(self._sort_val, _SORT_CACHE_SIZE)
+            _zero_words(self._c0_val, _C0_CACHE_SIZE)
+            _zero_words(self._c1_val, _C1_CACHE_SIZE)
+            _zero_words(self._c2_val, _C2_CACHE_SIZE)
+            _zero_words(self._lit_val, _LIT_CACHE_SIZE)
+            self._leaf_gen = 1
+        else:
+            self._leaf_gen += 1
         self.clear_fvar_gens()
         self._clear_cs_state()
         self._dag_t_base_gen = 0
