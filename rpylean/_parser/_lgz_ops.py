@@ -166,6 +166,10 @@ class _LgzWireMixin(object):
             raise LtarError("negative %s count %d" % (what, n))
         return n
 
+    @dont_inline
+    def _raise_bad_bref_op(self, op):
+        raise LtarError("unexpected LGZ backref opcode 0x%x" % op)
+
     @always_inline
     def _read_bref_idx(self, op):
         if (op & _OP_BREF_INLINE_MASK) == _OP_BREF_INLINE_BASE:
@@ -177,11 +181,13 @@ class _LgzWireMixin(object):
             return zr.read_u16_le()
         if op == _OP_BREF_U32:
             return intmask(zr.read_u32_le())
-        raise LtarError("unexpected LGZ backref opcode 0x%x" % op)
+        self._raise_bad_bref_op(op)
 
+    @always_inline
     def _read_bref_kv(self, op):
         idx = self._read_bref_idx(op)
-        return self.brefs.get_kind(idx), self.brefs.get_val(idx)
+        brefs = self.brefs
+        return brefs.get_kind(idx), brefs.get_val(idx)
 
     def _dec_bref_or_shared_kv(self, op):
         """Decode ``0xFF`` (storing its backref) or a backref opcode -> ``(k, v)``."""

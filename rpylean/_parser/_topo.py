@@ -11,17 +11,20 @@ warm-checker reuse.
 from __future__ import absolute_import
 
 from rpython.rlib.listsort import make_timsort_class
-from rpython.rlib.objectmodel import always_inline, try_inline
+from rpython.rlib.objectmodel import always_inline, dont_inline, try_inline
 from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean._objects._dag import (
     DAG_APP,
+    DAG_BVAR,
     DAG_CONST,
     DAG_FORALL,
     DAG_LAM,
     DAG_LET,
     DAG_LIT,
     DAG_PROJ,
+    DAG_SHARED_BIT,
+    DAG_SORT,
     DAG_TAG_MASK,
 )
 from rpylean._objects._decls import (
@@ -41,8 +44,12 @@ from rpylean._objects._names import (
     name_dict,
 )
 from rpylean._rlib.rraw import (
+    SIGNED_ARRAY as _SIGNED_ARRAY,
     alloc_u8_mmap as _alloc_u8_mmap,
+    alloc_words as _alloc_words,
     free_u8_mmap as _free_u8_mmap,
+    free_words as _free_words,
+    grow_words as _grow_words,
     s32 as _s32,
 )
 from rpylean.exceptions import CyclicDeclarations
@@ -209,6 +216,43 @@ def _name_in_list(target, names):
     return False
 
 
+class _TopoStack(object):
+    """Unmanaged 64-bit DFS frame stack for `_topo_dfs` (zero GC list churn)."""
+
+    _attrs_ = ['buf', 'top', 'cap']
+
+    def __init__(self, initial_cap=1 << 14):
+        if initial_cap < 16:
+            initial_cap = 16
+        self.buf = _alloc_words(initial_cap)
+        self.top = 0
+        self.cap = initial_cap
+
+    def free(self):
+        if self.buf:
+            _free_words(self.buf)
+            self.buf = lltype.nullptr(_SIGNED_ARRAY)
+            self.top = 0
+            self.cap = 0
+
+    @dont_inline
+    def grow(self, stop):
+        ncap = self.cap * 2
+        self.buf = _grow_words(self.buf, stop, ncap)
+        self.cap = ncap
+        return self.buf
+
+    @always_inline
+    def push(self, val):
+        stop = self.top
+        if stop == self.cap:
+            buf = self.grow(stop)
+        else:
+            buf = self.buf
+        buf[stop] = val
+        self.top = stop + 1
+
+
 @always_inline
 def _get_node_color(arr, nid):
     byte = rffi.cast(lltype.Signed, arr[nid >> 2])
@@ -227,6 +271,17 @@ def _set_node_color(arr, nid, color):
 @always_inline
 def _is_live(nid, num_nodes, node_color):
     return 0 <= nid < num_nodes and _get_node_color(node_color, nid) != _BLACK
+
+
+@always_inline
+def _child_is_live(cid, num_nodes, nodes, node_color):
+    if not (0 <= cid < num_nodes):
+        return False
+    chdr = _s32(nodes[cid * 3])
+    if (chdr & DAG_SHARED_BIT) != 0:
+        return _get_node_color(node_color, cid) != _BLACK
+    ctag = chdr & DAG_TAG_MASK
+    return ctag != DAG_BVAR and ctag != DAG_SORT
 
 
 @always_inline
@@ -320,7 +375,7 @@ def _raise_cycle(dep_g, cur_group_stack, group_rep_name):
 
 def _check_or_push_group(
     dep_g, active_gid, group_color, group_is_block,
-    cur_group_stack, group_rep_name, stack,
+    cur_group_stack, group_rep_name, stk,
 ):
     gc = group_color[dep_g]
     if gc == _BLACK:
@@ -329,7 +384,7 @@ def _check_or_push_group(
         if dep_g == active_gid and group_is_block[dep_g]:
             return
         _raise_cycle(dep_g, cur_group_stack, group_rep_name)
-    stack.append((dep_g << 2) | 2)  # ENTER group
+    stk.push((dep_g << 2) | 2)  # ENTER group
 
 
 def _valid_def_block(decl, all_names, decls, name_to_decl):
@@ -513,25 +568,29 @@ def order_declarations(decls, dag, num_nodes):
     str_di = name_to_decl.get(_STRING_NAME, -1)
     string_group = decl_to_group[str_di] if str_di >= 0 else -1
 
-    # 2-bit-per-node color table for FlatDAG nodes.
+    # 2-bit-per-node color table for shared FlatDAG nodes + raw DFS stack.
     color_bytes = (num_nodes >> 2) + 1
     if color_bytes < 16:
         color_bytes = 16
     node_color, color_mmap = _alloc_u8_mmap(color_bytes)
+    stk = None
     try:
+        stk = _TopoStack()
         res = _topo_dfs(
-            decls, dag, num_nodes, node_color, n_groups,
+            decls, dag, num_nodes, node_color, stk, n_groups,
             group_head, decl_next, name_to_decl, decl_to_group,
             group_is_block, group_rep_name, dag_name_to_group,
             nat_group, string_group,
         )
     finally:
+        if stk is not None:
+            stk.free()
         _free_u8_mmap(node_color, color_mmap)
     return res
 
 
 def _topo_dfs(
-    decls, dag, num_nodes, node_color, n_groups,
+    decls, dag, num_nodes, node_color, stk, n_groups,
     group_head, decl_next, name_to_decl, decl_to_group,
     group_is_block, group_rep_name, dag_name_to_group,
     nat_group, string_group,
@@ -543,7 +602,9 @@ def _topo_dfs(
     let_pairs = dag.let_pairs
     proj_pairs = dag.proj_pairs
     lits = dag.lits
-    stack = []
+    sbuf = stk.buf
+    stop = stk.top
+    scap = stk.cap
     cur_group_stack = []
     roots = []
     extra_names = []
@@ -556,9 +617,14 @@ def _topo_dfs(
     for start_g in range(n_groups):
         if group_color[start_g] != _WHITE:
             continue
-        stack.append((start_g << 2) | 2)
-        while stack:
-            frame = stack.pop()
+        if stop == scap:
+            sbuf = stk.grow(stop)
+            scap = stk.cap
+        sbuf[stop] = (start_g << 2) | 2
+        stop += 1
+        while stop > 0:
+            stop -= 1
+            frame = sbuf[stop]
             is_exit = frame & 1
             is_group = frame & 2
             ident = frame >> 2
@@ -595,117 +661,270 @@ def _topo_dfs(
                         _raise_cycle(g, cur_group_stack, group_rep_name)
                     group_color[g] = _GRAY
                     cur_group_stack.append(g)
-                    stack.append((g << 2) | 3)  # EXIT group
+                    if stop == scap:
+                        sbuf = stk.grow(stop)
+                        scap = stk.cap
+                    sbuf[stop] = (g << 2) | 3  # EXIT group
+                    stop += 1
                     del roots[:]
                     del extra_names[:]
                     d = group_head[g]
                     while d >= 0:
                         collector.collect(decls[d])
                         d = decl_next[d]
-                    for ename in extra_names:
-                        edi = name_to_decl.get(ename, -1)
-                        if edi >= 0:
-                            _check_or_push_group(
-                                decl_to_group[edi], g, group_color,
-                                group_is_block, cur_group_stack,
-                                group_rep_name, stack,
-                            )
+                    if extra_names:
+                        stk.top = stop
+                        for ename in extra_names:
+                            edi = name_to_decl.get(ename, -1)
+                            if edi >= 0:
+                                _check_or_push_group(
+                                    decl_to_group[edi], g, group_color,
+                                    group_is_block, cur_group_stack,
+                                    group_rep_name, stk,
+                                )
+                        sbuf = stk.buf
+                        stop = stk.top
+                        scap = stk.cap
                     if group_is_block[g]:
                         # Walk block DAG roots locally without mutating
                         # node_color so no node reaching `g` is marked
                         # BLACK while `g` is still GRAY.
+                        stk.top = stop
                         _walk_dag_local(
                             roots, g, dag, num_nodes, node_color,
                             dag_name_to_group, nat_group, string_group,
                             group_color, group_is_block, cur_group_stack,
-                            group_rep_name, stack,
+                            group_rep_name, stk,
                         )
+                        sbuf = stk.buf
+                        stop = stk.top
+                        scap = stk.cap
                     else:
                         for r_nid in roots:
-                            if _is_live(r_nid, num_nodes, node_color):
-                                stack.append(r_nid << 2)  # ENTER node
+                            if _child_is_live(r_nid, num_nodes, nodes, node_color):
+                                if stop == scap:
+                                    sbuf = stk.grow(stop)
+                                    scap = stk.cap
+                                sbuf[stop] = r_nid << 2  # ENTER node
+                                stop += 1
+            elif is_exit:
+                _set_node_color(node_color, ident, _BLACK)
             else:
                 nid = ident
-                if is_exit:
-                    _set_node_color(node_color, nid, _BLACK)
-                    continue
-                nc = _get_node_color(node_color, nid)
-                if nc == _BLACK:
-                    continue
-                if nc == _GRAY:
-                    _walk_dag_local(
-                        [nid], cur_group_stack[-1], dag, num_nodes,
-                        node_color, dag_name_to_group, nat_group,
-                        string_group, group_color, group_is_block,
-                        cur_group_stack, group_rep_name, stack,
-                    )
-                    continue
-                base = nid * 3
-                tag = _s32(nodes[base]) & DAG_TAG_MASK
-                if tag == DAG_APP or tag == DAG_LAM or tag == DAG_FORALL:
-                    a = _s32(nodes[base + 1])
-                    b = _s32(nodes[base + 2])
-                    a_live = _is_live(a, num_nodes, node_color)
-                    b_live = _is_live(b, num_nodes, node_color)
-                    if not a_live and not b_live:
-                        _set_node_color(node_color, nid, _BLACK)
-                    else:
-                        _set_node_color(node_color, nid, _GRAY)
-                        stack.append((nid << 2) | 1)  # EXIT node
-                        if b_live:
-                            stack.append(b << 2)
-                        if a_live:
-                            stack.append(a << 2)
-                elif tag == DAG_CONST or tag == DAG_LIT:
-                    dep_g = _leaf_dep_group(
-                        tag, _s32(nodes[base + 1]),
-                        dag_name_to_group, lits, nat_group, string_group,
-                    )
-                    if dep_g < 0 or group_color[dep_g] == _BLACK:
-                        _set_node_color(node_color, nid, _BLACK)
-                    elif group_color[dep_g] == _GRAY:
-                        _raise_cycle(dep_g, cur_group_stack, group_rep_name)
-                    else:
-                        _set_node_color(node_color, nid, _GRAY)
-                        stack.append((nid << 2) | 1)
-                        stack.append((dep_g << 2) | 2)
-                elif tag == DAG_LET:
-                    a = _s32(nodes[base + 1])
-                    pidx = _s32(nodes[base + 2])
-                    v = _s32(let_pairs[pidx << 1])
-                    b = _s32(let_pairs[(pidx << 1) + 1])
-                    a_live = _is_live(a, num_nodes, node_color)
-                    v_live = _is_live(v, num_nodes, node_color)
-                    b_live = _is_live(b, num_nodes, node_color)
-                    if not a_live and not v_live and not b_live:
-                        _set_node_color(node_color, nid, _BLACK)
-                    else:
-                        _set_node_color(node_color, nid, _GRAY)
-                        stack.append((nid << 2) | 1)
-                        if b_live:
-                            stack.append(b << 2)
-                        if v_live:
-                            stack.append(v << 2)
-                        if a_live:
-                            stack.append(a << 2)
-                elif tag == DAG_PROJ:
-                    sid = _s32(nodes[base + 1])
-                    pidx = _s32(nodes[base + 2])
-                    dep_g = dag_name_to_group[_s32(proj_pairs[pidx << 1])]
-                    s_live = _is_live(sid, num_nodes, node_color)
-                    g_live = dep_g >= 0 and group_color[dep_g] != _BLACK
-                    if g_live and group_color[dep_g] == _GRAY:
-                        _raise_cycle(dep_g, cur_group_stack, group_rep_name)
-                    if not s_live and not g_live:
-                        _set_node_color(node_color, nid, _BLACK)
-                    else:
-                        _set_node_color(node_color, nid, _GRAY)
-                        stack.append((nid << 2) | 1)
-                        if g_live:
-                            stack.append((dep_g << 2) | 2)
-                        if s_live:
-                            stack.append(sid << 2)
-                else:
-                    _set_node_color(node_color, nid, _BLACK)
+                while True:
+                    base = nid * 3
+                    hdr = _s32(nodes[base])
+                    tag = hdr & DAG_TAG_MASK
+                    if (hdr & DAG_SHARED_BIT) == 0:
+                        # Unshared FlatDAG node (in-degree 1): skip `node_color`
+                        # and EXIT frames; tail-iterate left spine `a` in place.
+                        if tag == DAG_APP or tag == DAG_LAM or tag == DAG_FORALL:
+                            a = _s32(nodes[base + 1])
+                            b = _s32(nodes[base + 2])
+                            if 0 <= b < num_nodes:
+                                bhdr = _s32(nodes[b * 3])
+                                if (bhdr & DAG_SHARED_BIT) != 0:
+                                    if _get_node_color(node_color, b) != _BLACK:
+                                        if stop == scap:
+                                            sbuf = stk.grow(stop)
+                                            scap = stk.cap
+                                        sbuf[stop] = b << 2
+                                        stop += 1
+                                else:
+                                    btag = bhdr & DAG_TAG_MASK
+                                    if btag == DAG_CONST:
+                                        dep_g = dag_name_to_group[
+                                            _s32(nodes[b * 3 + 1])
+                                        ]
+                                        if dep_g >= 0:
+                                            gc = group_color[dep_g]
+                                            if gc != _BLACK:
+                                                if gc == _GRAY:
+                                                    _raise_cycle(
+                                                        dep_g, cur_group_stack,
+                                                        group_rep_name,
+                                                    )
+                                                if stop == scap:
+                                                    sbuf = stk.grow(stop)
+                                                    scap = stk.cap
+                                                sbuf[stop] = (dep_g << 2) | 2
+                                                stop += 1
+                                    elif btag != DAG_BVAR and btag != DAG_SORT:
+                                        if stop == scap:
+                                            sbuf = stk.grow(stop)
+                                            scap = stk.cap
+                                        sbuf[stop] = b << 2
+                                        stop += 1
+                            if 0 <= a < num_nodes:
+                                nid = a
+                                continue
+                            break
+                        if tag == DAG_CONST or tag == DAG_LIT:
+                            dep_g = _leaf_dep_group(
+                                tag, _s32(nodes[base + 1]),
+                                dag_name_to_group, lits, nat_group, string_group,
+                            )
+                            if dep_g >= 0:
+                                gc = group_color[dep_g]
+                                if gc == _GRAY:
+                                    _raise_cycle(
+                                        dep_g, cur_group_stack, group_rep_name,
+                                    )
+                                if gc != _BLACK:
+                                    if stop == scap:
+                                        sbuf = stk.grow(stop)
+                                        scap = stk.cap
+                                    sbuf[stop] = (dep_g << 2) | 2
+                                    stop += 1
+                            break
+                        if tag == DAG_LET:
+                            a = _s32(nodes[base + 1])
+                            pidx = _s32(nodes[base + 2])
+                            v = _s32(let_pairs[pidx << 1])
+                            b = _s32(let_pairs[(pidx << 1) + 1])
+                            if _child_is_live(b, num_nodes, nodes, node_color):
+                                if stop == scap:
+                                    sbuf = stk.grow(stop)
+                                    scap = stk.cap
+                                sbuf[stop] = b << 2
+                                stop += 1
+                            if _child_is_live(v, num_nodes, nodes, node_color):
+                                if stop == scap:
+                                    sbuf = stk.grow(stop)
+                                    scap = stk.cap
+                                sbuf[stop] = v << 2
+                                stop += 1
+                            if 0 <= a < num_nodes:
+                                nid = a
+                                continue
+                            break
+                        if tag == DAG_PROJ:
+                            sid = _s32(nodes[base + 1])
+                            pidx = _s32(nodes[base + 2])
+                            dep_g = dag_name_to_group[_s32(proj_pairs[pidx << 1])]
+                            if dep_g >= 0:
+                                gc = group_color[dep_g]
+                                if gc == _GRAY:
+                                    _raise_cycle(
+                                        dep_g, cur_group_stack, group_rep_name,
+                                    )
+                                if gc != _BLACK:
+                                    if stop == scap:
+                                        sbuf = stk.grow(stop)
+                                        scap = stk.cap
+                                    sbuf[stop] = (dep_g << 2) | 2
+                                    stop += 1
+                            if 0 <= sid < num_nodes:
+                                nid = sid
+                                continue
+                            break
+                        break
 
+                    # Shared FlatDAG node: full 3-color cycle & memo tracking.
+                    nc = _get_node_color(node_color, nid)
+                    if nc == _BLACK:
+                        break
+                    if nc == _GRAY:
+                        stk.top = stop
+                        _walk_dag_local(
+                            [nid], cur_group_stack[-1], dag, num_nodes,
+                            node_color, dag_name_to_group, nat_group,
+                            string_group, group_color, group_is_block,
+                            cur_group_stack, group_rep_name, stk,
+                        )
+                        sbuf = stk.buf
+                        stop = stk.top
+                        scap = stk.cap
+                        break
+                    if tag == DAG_APP or tag == DAG_LAM or tag == DAG_FORALL:
+                        a = _s32(nodes[base + 1])
+                        b = _s32(nodes[base + 2])
+                        a_live = _child_is_live(a, num_nodes, nodes, node_color)
+                        b_live = _child_is_live(b, num_nodes, nodes, node_color)
+                        if not a_live and not b_live:
+                            _set_node_color(node_color, nid, _BLACK)
+                        else:
+                            _set_node_color(node_color, nid, _GRAY)
+                            if stop + 3 > scap:
+                                sbuf = stk.grow(stop)
+                                scap = stk.cap
+                            sbuf[stop] = (nid << 2) | 1  # EXIT node
+                            stop += 1
+                            if b_live:
+                                sbuf[stop] = b << 2
+                                stop += 1
+                            if a_live:
+                                sbuf[stop] = a << 2
+                                stop += 1
+                    elif tag == DAG_CONST or tag == DAG_LIT:
+                        dep_g = _leaf_dep_group(
+                            tag, _s32(nodes[base + 1]),
+                            dag_name_to_group, lits, nat_group, string_group,
+                        )
+                        if dep_g < 0 or group_color[dep_g] == _BLACK:
+                            _set_node_color(node_color, nid, _BLACK)
+                        elif group_color[dep_g] == _GRAY:
+                            _raise_cycle(dep_g, cur_group_stack, group_rep_name)
+                        else:
+                            _set_node_color(node_color, nid, _GRAY)
+                            if stop + 2 > scap:
+                                sbuf = stk.grow(stop)
+                                scap = stk.cap
+                            sbuf[stop] = (nid << 2) | 1
+                            sbuf[stop + 1] = (dep_g << 2) | 2
+                            stop += 2
+                    elif tag == DAG_LET:
+                        a = _s32(nodes[base + 1])
+                        pidx = _s32(nodes[base + 2])
+                        v = _s32(let_pairs[pidx << 1])
+                        b = _s32(let_pairs[(pidx << 1) + 1])
+                        a_live = _child_is_live(a, num_nodes, nodes, node_color)
+                        v_live = _child_is_live(v, num_nodes, nodes, node_color)
+                        b_live = _child_is_live(b, num_nodes, nodes, node_color)
+                        if not a_live and not v_live and not b_live:
+                            _set_node_color(node_color, nid, _BLACK)
+                        else:
+                            _set_node_color(node_color, nid, _GRAY)
+                            if stop + 4 > scap:
+                                sbuf = stk.grow(stop)
+                                scap = stk.cap
+                            sbuf[stop] = (nid << 2) | 1
+                            stop += 1
+                            if b_live:
+                                sbuf[stop] = b << 2
+                                stop += 1
+                            if v_live:
+                                sbuf[stop] = v << 2
+                                stop += 1
+                            if a_live:
+                                sbuf[stop] = a << 2
+                                stop += 1
+                    elif tag == DAG_PROJ:
+                        sid = _s32(nodes[base + 1])
+                        pidx = _s32(nodes[base + 2])
+                        dep_g = dag_name_to_group[_s32(proj_pairs[pidx << 1])]
+                        s_live = _child_is_live(sid, num_nodes, nodes, node_color)
+                        g_live = dep_g >= 0 and group_color[dep_g] != _BLACK
+                        if g_live and group_color[dep_g] == _GRAY:
+                            _raise_cycle(dep_g, cur_group_stack, group_rep_name)
+                        if not s_live and not g_live:
+                            _set_node_color(node_color, nid, _BLACK)
+                        else:
+                            _set_node_color(node_color, nid, _GRAY)
+                            if stop + 3 > scap:
+                                sbuf = stk.grow(stop)
+                                scap = stk.cap
+                            sbuf[stop] = (nid << 2) | 1
+                            stop += 1
+                            if g_live:
+                                sbuf[stop] = (dep_g << 2) | 2
+                                stop += 1
+                            if s_live:
+                                sbuf[stop] = sid << 2
+                                stop += 1
+                    else:
+                        _set_node_color(node_color, nid, _BLACK)
+                    break
+
+    stk.top = stop
     return ordered_decls, decl_groups

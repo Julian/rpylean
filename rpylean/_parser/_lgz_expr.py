@@ -10,7 +10,7 @@ from __future__ import absolute_import
 
 from rpython.rlib.objectmodel import always_inline, dont_inline, newlist_hint
 
-from rpylean._objects._dag import DAG_FORALL, DAG_LAM
+from rpylean._objects._dag import DAG_FORALL, DAG_LAM, DAG_SHARED_BIT
 from rpylean._objects._exprs import _LOOSE_MASK, _mk_litnat, _mk_litstr
 from rpylean._objects._lean_abi import (
     BINDER_STYLES,
@@ -76,6 +76,8 @@ from rpylean._parser._lgz_wire import (
     _OP_SHARE,
     _unbox_scalar_nat,
 )
+from rpylean._rlib.rraw import s32 as _s32
+from rpylean._rlib.rrawmap import PairMap, U32Map
 from rpylean.exceptions import LtarError
 
 
@@ -431,14 +433,81 @@ class _LgzExprMixin(object):
 
     def _emit_const(self, cnidx, lidxs, has_lp):
         dag = self.dag
-        nid = self._alloc_nid()
         nl = len(lidxs)
         if nl == 0:
+            m0 = self._const0_nids
+            if m0 is None:
+                m0 = self._const0_nids = U32Map(1 << 10, keep_cap=1 << 16)
+            key = cnidx + 1
+            nid = m0.get(key, 0)
+            if nid != 0:
+                if (_s32(dag.nodes[nid * 3]) & DAG_SHARED_BIT) == 0:
+                    self._mark_dag_shared(nid)
+                return nid
+            nid = self._alloc_nid()
             dag.set_const0(nid, cnidx, 0)
-        elif nl == 1:
-            dag.set_const1(nid, cnidx, lidxs[0], has_lp, 0)
-        else:
-            dag.set_const_many(nid, cnidx, lidxs, has_lp, 0)
+            m0.set(key, nid)
+            return nid
+        if nl == 1:
+            l0 = lidxs[0]
+            m1 = self._const1_nids
+            if m1 is None:
+                m1 = self._const1_nids = PairMap(1 << 10, keep_cap=1 << 16)
+            key = cnidx + 1
+            nid = m1.get(key, l0, 0)
+            if nid != 0:
+                if (_s32(dag.nodes[nid * 3]) & DAG_SHARED_BIT) == 0:
+                    self._mark_dag_shared(nid)
+                return nid
+            nid = self._alloc_nid()
+            dag.set_const1(nid, cnidx, l0, has_lp, 0)
+            m1.set(key, l0, nid)
+            return nid
+        if nl == 2:
+            l0 = lidxs[0]
+            l1 = lidxs[1]
+            if 0 <= l0 < (1 << 31) and 0 <= l1 < (1 << 31):
+                m2 = self._const2_nids
+                if m2 is None:
+                    m2 = self._const2_nids = PairMap(1 << 8, keep_cap=1 << 14)
+                k1 = cnidx + 1
+                k2 = (l0 << 32) | l1
+                nid = m2.get(k1, k2, 0)
+                if nid != 0:
+                    if (_s32(dag.nodes[nid * 3]) & DAG_SHARED_BIT) == 0:
+                        self._mark_dag_shared(nid)
+                    return nid
+                nid = self._alloc_nid()
+                dag.set_const2(nid, cnidx, l0, l1, has_lp, 0)
+                m2.set(k1, k2, nid)
+                return nid
+            nid = self._alloc_nid()
+            dag.set_const2(nid, cnidx, l0, l1, has_lp, 0)
+            return nid
+        if nl == 3:
+            l0 = lidxs[0]
+            l1 = lidxs[1]
+            l2 = lidxs[2]
+            if (0 <= cnidx < (1 << 41) - 1
+                    and 0 <= l0 < (1 << 21)
+                    and 0 <= l1 < (1 << 31)
+                    and 0 <= l2 < (1 << 31)):
+                m3 = self._const3_nids
+                if m3 is None:
+                    m3 = self._const3_nids = PairMap(1 << 8, keep_cap=1 << 14)
+                k1 = ((cnidx + 1) << 21) | l0
+                k2 = (l1 << 32) | l2
+                nid = m3.get(k1, k2, 0)
+                if nid != 0:
+                    if (_s32(dag.nodes[nid * 3]) & DAG_SHARED_BIT) == 0:
+                        self._mark_dag_shared(nid)
+                    return nid
+                nid = self._alloc_nid()
+                dag.set_const_many(nid, cnidx, lidxs, has_lp, 0)
+                m3.set(k1, k2, nid)
+                return nid
+        nid = self._alloc_nid()
+        dag.set_const_many(nid, cnidx, lidxs, has_lp, 0)
         return nid
 
     @always_inline
@@ -570,17 +639,24 @@ class _LgzExprMixin(object):
         self._leave_depth()
         return nid
 
-    def _dec_exprish(self):
+    @always_inline
+    def _dec_exprish_fast(self):
         op = self.zr.read_u8()
+        if self._is_backref_op(op):
+            k, v = self._read_bref_kv(op)
+            if k == _BK_EXPR:
+                return v
+            return self._expr_from_kv_slow(k, v)
+        return self._dec_exprish_non_bref(op)
+
+    @dont_inline
+    def _dec_exprish_non_bref(self, op):
         if op == _OP_SHARE:
             self._enter_depth()
-            nid = self._dec_exprish()
+            nid = self._dec_exprish_fast()
             self._leave_depth()
             self._push_bref(_BK_EXPR, nid)
             return nid
-        if self._is_backref_op(op):
-            k, v = self._read_bref_kv(op)
-            return self._expr_from_kv(k, v)
         if op == _EOP_OBJ_ESCAPE:
             self._enter_depth()
             nid = self._dec_expr_obj()
@@ -588,12 +664,15 @@ class _LgzExprMixin(object):
             return nid
         return self._dec_exprish_op(op)
 
+    def _dec_exprish(self):
+        return self._dec_exprish_fast()
+
     def _dec_exprish_op(self, op):
         self._enter_depth()
         dag = self.dag
         if _EOP_APP_MIN <= op <= _EOP_CONST_APP_MAX:
             if op <= _EOP_APP_MAX:
-                fn_id = self._dec_exprish()
+                fn_id = self._dec_exprish_fast()
             else:
                 cnidx = self._dec_dag_name_exprish()
                 lidxs, has_lp = self._dec_level_list_obj()
@@ -601,7 +680,7 @@ class _LgzExprMixin(object):
             n = op & _EOP_APP_ARITY_MASK
             i = 0
             while i < n:
-                arg_id = self._dec_exprish()
+                arg_id = self._dec_exprish_fast()
                 if fn_id < 0 or arg_id < 0:
                     fn_id = -1
                 else:

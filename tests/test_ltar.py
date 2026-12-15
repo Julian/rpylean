@@ -1962,3 +1962,225 @@ class TestLtarSoundnessAndSafety(object):
             f.write(_pack_ltar([{"name": "B.olean", "kind": 1, "payload": w_bad.build_lgz2()}]))
         with pytest.raises(LtarError):
             _ltar.load_ltar_path(p_bad)
+
+    def test_topo_unshared_fast_path_stack_growth_and_cycles(self):
+        from rpylean._objects._dag import DAG_FORALL, DAG_LAM, DAG_SHARED_BIT, FlatDAG
+        from rpylean.objects import LitNat
+
+        a = Name.simple("A")
+        b = Name.simple("B")
+        c = Name.simple("C")
+        s = Name.simple("S")
+        nat = Name.simple("Nat")
+
+        def _mk_ax(nm, tid):
+            d = nm.axiom(PROP)
+            d.type_id = tid
+            return d
+
+        def _mk_thm(nm, tid, vid):
+            d = nm.theorem(PROP, PROP)
+            d.type_id = tid
+            d.kind.value_id = vid
+            return d
+
+        # 1. Deep unshared App chain (> _TopoStack initial cap 16384 via
+        #    right-child pushes) + Let/Proj/Lam/ForAll/Lit/Const dependencies.
+        depth = 17000
+        dag = FlatDAG(depth * 2 + 64, [Name.ANONYMOUS, a, b, c, s, nat], [LEVEL_ZERO])
+        try:
+            dag.set_sort(1, 0, False, 0)
+            dag.set_bvar(2, 0, 0)
+            dag.set_const0(3, 1, 0)  # A (unshared)
+            dag.set_const0(4, 2, 0)  # B (unshared)
+            dag.set_const0(5, 3, 0)  # C (unshared)
+            dag.set_lit(6, LitNat.int(1), 0)  # LitNat -> depends on Nat
+            dag.set_proj(7, 4, 0, 6, 0)  # Proj(S, 0, 1) -> depends on S and Nat
+            dag.set_let(8, 0, 1, 3, 7, 0)  # let _ : Prop := A in Proj(S, 0, 1)
+            dag.set_binder(9, DAG_LAM, 0, 0, 1, 8, 0)
+            dag.set_binder(10, DAG_FORALL, 0, 0, 1, 9, 0)
+            cur = 10
+            nid = 11
+            for _ in range(depth):
+                dag.set_app(nid, cur, 5, 0)  # b = C (inline unshared Const)
+                cur = nid
+                nid += 1
+            cur2 = cur
+            for _ in range(depth):
+                dag.set_app(nid, cur2, 9, 0)  # b = 9 (unshared Lam) -> forces stack grow!
+                cur2 = nid
+                nid += 1
+            root_id = cur2
+
+            d_nat = _mk_ax(nat, 1)
+            d_s = _mk_ax(s, 1)
+            d_a = _mk_ax(a, 1)
+            d_c = _mk_ax(c, 1)
+            d_b = _mk_thm(b, 1, root_id)
+            ordered, _ = _topo.order_declarations(
+                [d_b, d_c, d_a, d_s, d_nat], dag, nid,
+            )
+            names = [d.name for d in ordered]
+            b_pos = names.index(b)
+            assert names.index(a) < b_pos
+            assert names.index(c) < b_pos
+            assert names.index(s) < b_pos
+            assert names.index(nat) < b_pos
+            assert b_pos == len(names) - 1
+        finally:
+            dag.free()
+
+        # 2. Cycle through unshared `b`-child `DAG_CONST` in `DAG_APP` and
+        #    through unshared `DAG_PROJ` must still raise `CyclicDeclarations`.
+        dag2 = FlatDAG(16, [Name.ANONYMOUS, a, b], [LEVEL_ZERO])
+        try:
+            dag2.set_sort(1, 0, False, 0)
+            dag2.set_const0(2, 1, 0)  # A (unshared)
+            dag2.set_const0(3, 2, 0)  # B (unshared)
+            dag2.set_app(4, 1, 3, 0)  # App(Prop, B) -> unshared b-child Const cycle!
+            dag2.set_proj(5, 1, 0, 1, 0)  # Proj(A, 0, Prop) -> unshared Proj cycle!
+            da = _mk_thm(a, 1, 4)
+            db = _mk_thm(b, 1, 5)
+            with pytest.raises(CyclicDeclarations):
+                _topo.order_declarations([da, db], dag2, 6)
+        finally:
+            dag2.free()
+
+        # 3. Even if a node referenced by two decls lacks `DAG_SHARED_BIT`,
+        #    cycle detection still catches A -> B -> A soundly!
+        dag3 = FlatDAG(16, [Name.ANONYMOUS, a, b], [LEVEL_ZERO])
+        try:
+            dag3.set_sort(1, 0, False, 0)
+            dag3.set_const0(2, 1, 0)  # A (sbit=0)
+            dag3.set_const0(3, 2, 0)  # B (sbit=0)
+            dag3.set_app(4, 2, 3, 0)  # shared by both decls with sbit=0!
+            da = _mk_thm(a, 1, 4)
+            db = _mk_thm(b, 1, 4)
+            with pytest.raises(CyclicDeclarations):
+                _topo.order_declarations([da, db], dag3, 5)
+            # And with `DAG_SHARED_BIT` set properly, same cycle is caught too.
+            dag3.set_app(4, 2, 3, DAG_SHARED_BIT)
+            with pytest.raises(CyclicDeclarations):
+                _topo.order_declarations([da, db], dag3, 5)
+        finally:
+            dag3.free()
+
+    def test_lgz_emit_const_interns_arities_0_to_3_and_preserves_distinct_levels(self, tmpdir):
+        w = _LgzWriter()
+        b = {}
+
+        def _cn_f():
+            b["F"] = w.share(lambda: (w.exprish(), w.name_str_e(lambda: w.i64(0), "F")))
+
+        def _cn_g():
+            b["G"] = w.share(lambda: (w.exprish(), w.name_str_e(lambda: w.i64(0), "G")))
+
+        def _cn_u():
+            b["u"] = w.share(lambda: (w.exprish(), w.name_str_e(lambda: w.i64(0), "u")))
+
+        def _cn_v():
+            b["v"] = w.share(lambda: (w.exprish(), w.name_str_e(lambda: w.i64(0), "v")))
+
+        def _lvl0():
+            w.exprish(); w.i64(0)
+
+        def _lvl_param(nm_key):
+            w.exprish(); w.u8(0x05); w.bref(b[nm_key])  # Level.param
+
+        def _lvl_list(fns):
+            for fn in fns:
+                w.ctor_hdr(1, 2, 0)  # List.cons
+                fn()
+            w.i64(0)  # List.nil
+
+        def _const_app0(nm_key, lvl_fns):
+            # _EOP_CONST_APP_BASE (0x40) | 0 = 0-arg Const in exprish
+            w.u8(0x40)
+            w.bref(b[nm_key])
+            _lvl_list(lvl_fns)
+
+        def _ci_f():
+            # Axiom F.{u, v} : Prop
+            w.ctor_hdr(0, 1, 0)
+            w.ctor_hdr(0, 1, 1)
+            w.ctor_hdr(0, 3, 0); w.bref(b["F"])
+            w.ctor_hdr(1, 2, 0); w.bref(b["u"])
+            w.ctor_hdr(1, 2, 0); w.bref(b["v"])
+            w.i64(0)
+            w.exprish(); w.u8(0x0A); w.i64(0)
+            w.emit("\x00" * 8)
+
+        def _ci_g():
+            # Axiom G.{u, v} :
+            #   App(F.[], F.[]) applied to duplicate arity 1, 2, 3, 4 consts
+            #   AND distinct level list F.[v] vs F.[u].
+            w.ctor_hdr(0, 1, 0)
+            w.ctor_hdr(0, 1, 1)
+            w.ctor_hdr(0, 3, 0); w.bref(b["G"])
+            w.ctor_hdr(1, 2, 0); w.bref(b["u"])
+            w.ctor_hdr(1, 2, 0); w.bref(b["v"])
+            w.i64(0)
+            w.exprish()
+            # 12-arg app: F.[] applied to 12 args
+            # 0: F.[] (dup of head!)
+            # 1: F.[u], 2: F.[u] (dup arity 1)
+            # 3: F.[v] (distinct arity 1)
+            # 4: F.[u, v], 5: F.[u, v] (dup arity 2)
+            # 6: F.[v, u] (reversed arity 2 -> distinct!)
+            # 7: F.[0] (LEVEL_ZERO arity 1 -> k2 == 0 in PairMap)
+            # 8: F.[u, v, 0], 9: F.[u, v, 0] (dup arity 3)
+            # 10: F.[u, v, 0, 0], 11: F.[u, v, 0, 0] (arity 4 fallback)
+            w.u8(0x40 | 12)  # _EOP_CONST_APP with n=12
+            w.bref(b["F"]); _lvl_list([])
+            _const_app0("F", [])
+            _const_app0("F", [lambda: _lvl_param("u")])
+            _const_app0("F", [lambda: _lvl_param("u")])
+            _const_app0("F", [lambda: _lvl_param("v")])
+            _const_app0("F", [lambda: _lvl_param("u"), lambda: _lvl_param("v")])
+            _const_app0("F", [lambda: _lvl_param("u"), lambda: _lvl_param("v")])
+            _const_app0("F", [lambda: _lvl_param("v"), lambda: _lvl_param("u")])
+            _const_app0("F", [_lvl0])
+            _const_app0("F", [lambda: _lvl_param("u"), lambda: _lvl_param("v"), _lvl0])
+            _const_app0("F", [lambda: _lvl_param("u"), lambda: _lvl_param("v"), _lvl0])
+            _const_app0("F", [lambda: _lvl_param("u"), lambda: _lvl_param("v"), _lvl0, _lvl0])
+            _const_app0("F", [lambda: _lvl_param("u"), lambda: _lvl_param("v"), _lvl0, _lvl0])
+            w.emit("\x00" * 8)
+
+        _write_simple_module(w, [_cn_f, _cn_g, _cn_u, _cn_v], [_ci_f, _ci_g])
+        p = str(tmpdir.join("const_intern.ltar"))
+        with open(p, "wb") as f:
+            f.write(_pack_ltar([{"name": "CI.olean", "kind": 1, "payload": w.build_lgz2()}]))
+        res = _ltar.load_ltar_path(p)
+        try:
+            dag = res.dag
+            g_decl = [d for d in res.declarations if d.name == Name.simple("G")][0]
+            # Unwind the 12-arg App spine to inspect the raw `FlatDAG` node IDs!
+            args = []
+            cur = g_decl.type_id
+            for _ in range(12):
+                args.append(dag.node_b(cur))
+                cur = dag.node_a(cur)
+            args.reverse()
+            head_id = cur
+            # Arity 0: head and arg 0 share exact same `nid` with `DAG_SHARED_BIT`!
+            assert args[0] == head_id
+            assert dag.is_shared(head_id)
+            # Arity 1: arg 1 == arg 2 (shared), distinct from arg 3 & arg 7 (LEVEL_ZERO)!
+            assert args[1] == args[2]
+            assert dag.is_shared(args[1])
+            assert args[3] != args[1]
+            assert not dag.is_shared(args[3])
+            assert args[7] != args[1] and args[7] != args[3]
+            # Arity 2: arg 4 == arg 5 (shared), reversed arg 6 distinct!
+            assert args[4] == args[5]
+            assert dag.is_shared(args[4])
+            assert args[6] != args[4]
+            assert not dag.is_shared(args[6])
+            # Arity 3: arg 8 == arg 9 (shared)!
+            assert args[8] == args[9]
+            assert dag.is_shared(args[8])
+            # Arity 4: both materialize identically with all 4 levels intact.
+            assert dag.materialize(args[10]) == dag.materialize(args[11])
+            assert len(dag.materialize(args[10]).levels) == 4
+        finally:
+            dag.free()

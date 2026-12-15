@@ -228,12 +228,16 @@ class _BackrefTable(object):
         self.vals[idx] = _u32(val)
         self.length = idx + 1
 
+    @dont_inline
+    def _raise_bref_oob(self, idx):
+        raise LtarError(
+            "LGZ backref index %d out of range (%d)" % (idx, self.length)
+        )
+
     @always_inline
     def get_kind(self, idx):
         if r_uint(idx) >= r_uint(self.length):
-            raise LtarError(
-                "LGZ backref index %d out of range (%d)" % (idx, self.length)
-            )
+            self._raise_bref_oob(idx)
         return rffi.cast(lltype.Signed, self.kinds[idx])
 
     @always_inline

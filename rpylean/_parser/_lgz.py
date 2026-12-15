@@ -66,6 +66,7 @@ class _LgzDecoder(object):
     _attrs_ = [
         'zr', 'dag', 'next_nid', 'keep_binder_names',
         'brefs', 'name_pool',
+        '_const0_nids', '_const1_nids', '_const2_nids', '_const3_nids',
         'scalars', 'strings', 'bigints', 'shared_objs', 'shared_cvals',
         'decls', 'decl_by_name', 'decl_part', 'entry_decl_start', 'cur_part',
         'in_nonkernel', 'depth',
@@ -84,6 +85,10 @@ class _LgzDecoder(object):
         self.keep_binder_names = keep_binder_names
         self.brefs = None
         self.name_pool = None
+        self._const0_nids = None
+        self._const1_nids = None
+        self._const2_nids = None
+        self._const3_nids = None
         self.scalars = []
         self.strings = []
         self.bigints = []
@@ -130,6 +135,18 @@ class _LgzDecoder(object):
         if self.name_pool is not None:
             self.name_pool.free()
             self.name_pool = None
+        if self._const0_nids is not None:
+            self._const0_nids.free()
+            self._const0_nids = None
+        if self._const1_nids is not None:
+            self._const1_nids.free()
+            self._const1_nids = None
+        if self._const2_nids is not None:
+            self._const2_nids.free()
+            self._const2_nids = None
+        if self._const3_nids is not None:
+            self._const3_nids.free()
+            self._const3_nids = None
 
     # ---- Typed decoders: List Name, ReducibilityHints ---------------------
 
@@ -221,6 +238,7 @@ class _LgzDecoder(object):
                     self._expr_from_kv(obj.field_kinds[2], obj.field_vals[2]),
                     "ConstantVal.type",
                 )
+                self._mark_dag_shared(type_id)
                 return nm, _freeze_level_names(lvls_out), type_id
             raise LtarError("unexpected ConstantVal backref kind %d" % k)
         tag, num_objs, sc_words = self._parse_ctor_header(op)
@@ -234,6 +252,7 @@ class _LgzDecoder(object):
         if sc_words > 0:
             self.zr.skip(sc_words << 3)
         if shared:
+            self._mark_dag_shared(type_id)
             self.brefs.push(
                 _BK_CVAL,
                 _append_idx(self.shared_cvals, _LgzCVal(name, levels, type_id)),
@@ -251,6 +270,7 @@ class _LgzDecoder(object):
             self._expr_from_kv(obj.field_kinds[2], obj.field_vals[2]),
             "RecursorRule.rhs",
         )
+        self._mark_dag_shared(rhs_id)
         return RecRule(ctor_name, nfields, None, rhs_id)
 
     def _dec_rec_rule_obj(self):
