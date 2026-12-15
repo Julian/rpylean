@@ -39,6 +39,7 @@ from rpylean._objects._exprs import (
 from rpylean._objects._ir import (
     KIND_APP,
     KIND_APPS,
+    KIND_FORALL,
     KIND_LAMBDA,
     KIND_LET,
     KIND_PROJ,
@@ -269,7 +270,7 @@ def _rewrite_bvars(root, is_swap):
             if tag == TAG_LAM:
                 assert isinstance(n, CLam)
                 nb = memos[d + 1][n.body]
-                memo[n] = n if nb is n.body else CLam(nb)
+                memo[n] = n if nb is n.body else CLam(nb, n.memo_eligible)
             elif tag == TAG_APP:
                 assert isinstance(n, CApp)
                 nfn = memo[n.fn]
@@ -300,9 +301,9 @@ def _rewrite_bvars(root, is_swap):
     return memos[0][root]
 
 
-def _mk_lam(body):
-    """Construct `CLam(body)`, floating non-trivial `CLet` bindings that do
-    not depend on `BVar(0)` outside the lambda (full laziness)."""
+def _mk_lam(body, may_be_fin=False):
+    """Construct `CLam(body, may_be_fin)`, floating non-trivial `CLet` bindings
+    that do not depend on `BVar(0)` outside the lambda (full laziness)."""
     floated = None
     cur = body
     while isinstance(cur, CLet) and cur.uses_val:
@@ -316,7 +317,7 @@ def _mk_lam(body):
             cur = _rewrite_bvars(cur.body, True)
         else:
             break
-    res = CLam(cur)
+    res = CLam(cur, may_be_fin)
     if floated is not None:
         i = len(floated) - 1
         while i >= 0:
@@ -840,7 +841,7 @@ class CodeCache(object):
 
     _attrs_ = [
         'store', 'declarations', 'prop_masks', '_consts', '_induct_ids', '_ctor_ids', '_str_vals',
-        'v_true', 'v_false',
+        '_type_fin_memo', 'v_true', 'v_false',
         '_ch_stack_h', '_ch_stack_st', '_ch_memo',
         '_rec_compiling_depth', '_rec_inserted', '_const_compiler',
     ]
@@ -856,6 +857,7 @@ class CodeCache(object):
         self._induct_ids = name_dict()
         self._ctor_ids = name_dict()
         self._str_vals = {}
+        self._type_fin_memo = name_dict()
         self.v_true = None
         self.v_false = None
         self._ch_stack_h = []
@@ -889,6 +891,82 @@ class CodeCache(object):
         idx = len(table)
         table[name] = idx
         return idx
+
+    def _const_type_may_be_fin(self, name):
+        """Return `False` only when `name` is a rigid `Inductive` whose
+        constructors can never produce a `Fin`-like `VCtor2` (`prop_field_mask == 2`)."""
+        cached = self._type_fin_memo.get(name, -1)
+        if cached >= 0:
+            return cached != 0
+        decl = find_decl(self.declarations, name)
+        if decl is None:
+            return True
+        kind = decl.kind
+        if isinstance(kind, Inductive):
+            m, rlvl = _pm_decl_ret_sort(decl, self.store.dag)
+            if m >= 0 and rlvl is not None and not rlvl.has_param and not rlvl.is_not_zero():
+                # `Prop`-valued inductives (e.g. `Exists`) always have `prop_field_mask == 0`.
+                self._type_fin_memo[name] = 0
+                return False
+            res = False
+            for cname in kind.ctor_names:
+                cdecl = find_decl(self.declarations, cname)
+                if cdecl is None:
+                    return True
+                ckind = cdecl.kind
+                if not isinstance(ckind, Constructor):
+                    return True
+                if ckind.num_fields == 2:
+                    dm = cdecl._prop_mask
+                    if dm == 0:
+                        if self.prop_masks is None:
+                            res = True
+                            break
+                        dm = init_prop_mask(cdecl, self.store)
+                    if dm > 0:
+                        np = ckind.num_params
+                        pos1 = np + 1
+                        if pos1 < 62 and (dm & (1 << pos1)) != 0 and (dm & (1 << np)) == 0:
+                            res = True
+                            break
+                    elif dm == -1 and cdecl._prop_mask == 0:
+                        # Transient (`store.dag is None` or `type_id < 0`): don't cache.
+                        return True
+                    else:
+                        # Unclassified (`dm == -1`, may be upgraded by WHNF `_compute_prop_mask`)
+                        # or level-dependent (`dm <= -2`, e.g. `PSigma`): conservative.
+                        res = True
+                        break
+            self._type_fin_memo[name] = 1 if res else 0
+            return res
+        # Definition (type alias), Quotient (`Quot.lift` eliminates into types), etc.
+        self._type_fin_memo[name] = 1
+        return True
+
+    @specialize.arg(1)
+    def _type_may_be_fin(self, from_dag, dag, arena, tid):
+        """Conservative static check whether lambda binder type `tid` may be
+        inhabited by a `Fin`-like `VCtor2` (`prop_field_mask == 2`)."""
+        if from_dag:
+            while dag.tag(tid) == DAG_APP:
+                tid = dag.node_a(tid)
+            t = dag.tag(tid)
+            if t == DAG_SORT or t == DAG_FORALL:
+                return False
+            if t == DAG_CONST:
+                return self._const_type_may_be_fin(dag.node_const_name(tid))
+            return True
+        tid = arena.head(tid)
+        if is_leaf(tid):
+            leaf = arena.leaf(tid)
+            cls = leaf.__class__
+            if cls is Sort:
+                return False
+            if cls is Const:
+                assert isinstance(leaf, Const)
+                return self._const_type_may_be_fin(leaf.name)
+            return True
+        return arena.kind(tid) != KIND_FORALL
 
     def _ctor_prop_field_mask(self, decl, kind, const):
         """Bitmask of `Prop`-typed fields on a constructor of a non-`Prop`
@@ -1156,7 +1234,9 @@ class CodeCache(object):
                 if st == 0:
                     _push_unseen(stack_id, stack_st, memo, bid)
                 else:
-                    memo[nid] = _mk_lam(memo[bid])
+                    tid = dag.node_a(nid) if from_dag else arena.field_a(nid)
+                    may_be_fin = self._type_may_be_fin(from_dag, dag, arena, tid)
+                    memo[nid] = _mk_lam(memo[bid], may_be_fin)
             elif ck == _CK_LET:
                 if from_dag:
                     vid = dag.node_let_value(nid)

@@ -28,6 +28,9 @@ from rpylean._objects._exprs import (
 from rpylean._scalar._code import CodeCache
 from rpylean._scalar._nodes import (
     _V_ATOM,
+    _VCLOSURE_NOMEMO,
+    _VCLOSURE_SEEN,
+    _VCLOSURE_SEEN2,
     CTOR_NAT_SUCC,
     CTOR_QUOT_MK,
     TAG_APP,
@@ -60,6 +63,7 @@ from rpylean._scalar._nodes import (
     CVal,
     KEqRecA,
     KEqRecB,
+    KMemoUpdate,
     KNatOp1,
     KNatOp2,
     KNatSucc,
@@ -73,6 +77,7 @@ from rpylean._scalar._nodes import (
     VBigNat,
     VClosedAtom,
     VClosure,
+    VClosureMemo,
     VCtor,
     VCtor0,
     VCtor1,
@@ -311,6 +316,177 @@ def _eq_rec_is_concrete_head(val):
         or isinstance(val, VBigNat)
         or isinstance(val, VLitStr)
     )
+
+
+_CLOSURE_MEMO_LIMIT = 16
+
+
+def _peek_eval_slot(arg_code, env):
+    """Zero-allocation peek at an already-evaluated argument slot, or `None`."""
+    tag = arg_code.tag
+    if tag == TAG_BVAR:
+        if env is None:
+            return None
+        assert isinstance(arg_code, CBVar)
+        return lookup_env(env, arg_code.idx)
+    if tag == TAG_VAL:
+        assert isinstance(arg_code, CVal)
+        return arg_code.val
+    if tag == TAG_THUNK:
+        assert isinstance(arg_code, CThunk)
+        return arg_code.thunk.val
+    if tag == TAG_DEF:
+        assert isinstance(arg_code, CDef)
+        return arg_code.self_thunk.val
+    return None
+
+
+def _fin_full_ctor_key(cfull, env):
+    """If `cfull` is a `Fin`-like `CFullCtor` (`prop_field_mask == 2`, 2 fields)
+    whose field 0 is already a `VSmallNat` in `0..15`, return `(cnode, k, f0)`;
+    else `(None, -1, None)`."""
+    cnode = cfull.ctor_node
+    if cnode.prop_field_mask == 2 and len(cfull.field_codes) == 2:
+        f0 = _peek_eval_slot(cfull.field_codes[0], env)
+        if f0 is not None:
+            if isinstance(f0, Thunk):
+                f0 = f0.val
+            if isinstance(f0, VSmallNat):
+                k = f0.n
+                if 0 <= k < _CLOSURE_MEMO_LIMIT:
+                    return cnode, k, f0
+    return None, -1, None
+
+
+@dont_inline
+def _fin_memo_key(slot):
+    """If `slot` is a `Fin`-like `VCtor2` (directly, via a forced `Thunk`, or
+    via an unforced `Thunk(CFullCtor)` whose field 0 is a `VSmallNat` in
+    `0..15`), return `(ctor_node, k, bind_slot)` with any forced `Thunk`
+    unwrapped; else `(None, -1, slot)`. Because `prop_field_mask == 2` erases
+    field 1 to `_V_ATOM`, `(ctor_node, k)` uniquely identifies the value."""
+    if isinstance(slot, Thunk):
+        val = slot.val
+        if val is not None:
+            slot = val
+        elif slot.code.tag == TAG_FULL_CTOR:
+            cfull = jit.promote(slot.code)
+            assert isinstance(cfull, CFullCtor)
+            cnode, k, _ = _fin_full_ctor_key(cfull, slot.env)
+            if cnode is not None:
+                return cnode, k, slot
+            return None, -1, slot
+        else:
+            return None, -1, slot
+    if isinstance(slot, VCtor2):
+        cnode = slot.ctor_node
+        if cnode.prop_field_mask == 2:
+            f0 = slot.f0
+            if isinstance(f0, Thunk):
+                f0 = f0.val
+            if isinstance(f0, VSmallNat):
+                k = f0.n
+                if 0 <= k < _CLOSURE_MEMO_LIMIT:
+                    return cnode, k, slot
+    return None, -1, slot
+
+
+@dont_inline
+def _peek_fin_code(arg_code, env):
+    """Zero-allocation peek at `cargs[0]` in `TAG_APP`. Returns
+    `(cnode, k, bind_slot, f0_val)` where `bind_slot` is `None` and `f0_val` is
+    the `VSmallNat` for `CFullCtor` (so cache hits allocate nothing and misses
+    materialize `VCtor2(cnode, f0_val, _V_ATOM)` without a `Thunk`)."""
+    if arg_code.tag == TAG_FULL_CTOR:
+        assert isinstance(arg_code, CFullCtor)
+        cnode, k, f0 = _fin_full_ctor_key(arg_code, env)
+        if cnode is not None:
+            return cnode, k, None, f0
+        return None, -1, None, None
+    peek0 = _peek_eval_slot(arg_code, env)
+    if peek0 is not None:
+        cnode, k, bslot = _fin_memo_key(peek0)
+        if cnode is not None:
+            return cnode, k, bslot, None
+    return None, -1, None, None
+
+
+def _is_unforced_fin_slot(slot):
+    """Cold classifier for `_probe_fin_memo_*`: returns `True` when `slot` is
+    still unforced (or a lazy `Fin`-like `VCtor2` with unforced `f0`) and could
+    still evaluate to a `Fin 0..15` value on a subsequent call."""
+    if isinstance(slot, Thunk):
+        val = slot.val
+        if val is None:
+            if slot.code.tag == TAG_FULL_CTOR:
+                cfull = slot.code
+                assert isinstance(cfull, CFullCtor)
+                cnode = cfull.ctor_node
+                if cnode.prop_field_mask != 2 or len(cfull.field_codes) != 2:
+                    return False
+                f0 = _peek_eval_slot(cfull.field_codes[0], slot.env)
+                return f0 is None or (isinstance(f0, Thunk) and f0.val is None)
+            return True
+        slot = val
+    if isinstance(slot, VCtor2) and slot.ctor_node.prop_field_mask == 2:
+        f0 = slot.f0
+        return isinstance(f0, Thunk) and f0.val is None
+    return False
+
+
+@dont_inline
+@jit.dont_look_inside
+def _probe_fin_memo_slot(clos, arg0):
+    """Cold 2nd-call probe for a reused `memo_eligible` `VClosure` (inner apply).
+    Invisible to the JIT so polymorphic non-`Fin` closures never emit `VCtor2`
+    guards or bridges on `List.cons`/`List.nil`."""
+    cnode, k, bslot = _fin_memo_key(arg0)
+    if cnode is not None:
+        memo_obj = VClosureMemo(cnode, [None] * _CLOSURE_MEMO_LIMIT)
+        clos.memo = memo_obj
+        return memo_obj, k, bslot
+    if _is_unforced_fin_slot(arg0):
+        clos.memo = (
+            _VCLOSURE_SEEN2 if clos.memo is _VCLOSURE_SEEN else _VCLOSURE_NOMEMO
+        )
+    else:
+        clos.memo = _VCLOSURE_NOMEMO
+    return None, -1, arg0
+
+
+@dont_inline
+@jit.dont_look_inside
+def _probe_fin_memo_code(clos, arg_code, env):
+    """Cold 2nd-call probe for a reused `memo_eligible` `VClosure` (`TAG_APP`)."""
+    cnode, k, bslot, f0 = _peek_fin_code(arg_code, env)
+    if cnode is not None:
+        memo_obj = VClosureMemo(cnode, [None] * _CLOSURE_MEMO_LIMIT)
+        clos.memo = memo_obj
+        if bslot is None:
+            assert f0 is not None
+            bslot = VCtor2(cnode, f0, _V_ATOM)
+        return memo_obj, k, bslot
+    if arg_code.tag == TAG_FULL_CTOR:
+        assert isinstance(arg_code, CFullCtor)
+        fc_cnode = arg_code.ctor_node
+        if fc_cnode.prop_field_mask == 2 and len(arg_code.field_codes) == 2:
+            f0_peek = _peek_eval_slot(arg_code.field_codes[0], env)
+            is_unforced = (
+                f0_peek is None
+                or (isinstance(f0_peek, Thunk) and f0_peek.val is None)
+            )
+        else:
+            is_unforced = False
+    else:
+        peek0 = _peek_eval_slot(arg_code, env)
+        is_unforced = True if peek0 is None else _is_unforced_fin_slot(peek0)
+    if is_unforced:
+        clos.memo = (
+            _VCLOSURE_SEEN2 if clos.memo is _VCLOSURE_SEEN else _VCLOSURE_NOMEMO
+        )
+    else:
+        clos.memo = _VCLOSURE_NOMEMO
+    return None, -1, None
 
 
 @always_inline
@@ -708,14 +884,63 @@ def eval_whnf(root_code, cache, checker):
                 fslot = lookup_env(env, fn.idx)
                 if isinstance(fslot, VClosure):
                     lam = jit.promote(fslot.lam_node)
-                    code, env, args = _apply_cargs_to_lam(
-                        lam, cargs, env, fslot.env, args,
-                    )
-                    continue
-                args = _push_spine_from(cargs, 0, env, args)
-                rec_edge = False
-                env = None
-                slot = fslot
+                    if lam.memo_eligible and fslot.env is not None and len(cargs) >= 1:
+                        memo = fslot.memo
+                        if memo is None:
+                            fslot.memo = _VCLOSURE_SEEN
+                        elif memo is not _VCLOSURE_NOMEMO:
+                            miss_memo = None
+                            miss_k = -1
+                            miss_bslot = None
+                            if isinstance(memo, VClosureMemo):
+                                cnode, k, bslot, f0 = _peek_fin_code(cargs[0], env)
+                                if cnode is not None and memo.ctor_node is cnode:
+                                    assert k >= 0
+                                    hit = memo.vals[k]
+                                    if hit is not None:
+                                        if len(cargs) > 1:
+                                            args = _push_spine_from(
+                                                cargs, 1, env, args,
+                                            )
+                                        env = None
+                                        slot = hit
+                                    else:
+                                        miss_memo = memo
+                                        miss_k = k
+                                        if bslot is not None:
+                                            miss_bslot = bslot
+                                        else:
+                                            assert f0 is not None
+                                            miss_bslot = VCtor2(cnode, f0, _V_ATOM)
+                            else:
+                                miss_memo, miss_k, miss_bslot = _probe_fin_memo_code(
+                                    fslot, cargs[0], env,
+                                )
+                            if miss_memo is not None:
+                                assert miss_k >= 0
+                                assert miss_bslot is not None
+                                if len(cargs) > 1:
+                                    args = _push_spine_from(cargs, 1, env, args)
+                                cont = KMemoUpdate(miss_memo, miss_k, args, cont)
+                                args = None
+                                env = _bind_lam_slot(lam, fslot.env, miss_bslot)
+                                code = lam.body
+                                continue
+                        if slot is None:
+                            code, env, args = _apply_cargs_to_lam(
+                                lam, cargs, env, fslot.env, args,
+                            )
+                            continue
+                    else:
+                        code, env, args = _apply_cargs_to_lam(
+                            lam, cargs, env, fslot.env, args,
+                        )
+                        continue
+                else:
+                    args = _push_spine_from(cargs, 0, env, args)
+                    rec_edge = False
+                    env = None
+                    slot = fslot
             elif fn_tag == TAG_REC:
                 assert isinstance(fn, CRec)
                 skip = fn.skip
@@ -977,7 +1202,46 @@ def eval_whnf(root_code, cache, checker):
                     if isinstance(val, VClosure):
                         steps = _tick_limits(steps, checker)
                         lam = jit.promote(val.lam_node)
-                        env = _bind_lam_slot(lam, val.env, args.slot)
+                        arg0 = args.slot
+                        if lam.memo_eligible and val.env is not None:
+                            memo = val.memo
+                            if memo is None:
+                                val.memo = _VCLOSURE_SEEN
+                            elif memo is not _VCLOSURE_NOMEMO:
+                                miss_memo = None
+                                miss_k = -1
+                                miss_bslot = arg0
+                                if isinstance(memo, VClosureMemo):
+                                    cnode, k, bslot = _fin_memo_key(arg0)
+                                    if cnode is not None and memo.ctor_node is cnode:
+                                        assert k >= 0
+                                        hit = memo.vals[k]
+                                        if hit is not None:
+                                            args = args.tail
+                                            slot = hit
+                                            if args is None:
+                                                rec_edge = False
+                                            continue
+                                        miss_memo = memo
+                                        miss_k = k
+                                        miss_bslot = bslot
+                                else:
+                                    miss_memo, miss_k, miss_bslot = _probe_fin_memo_slot(
+                                        val, arg0,
+                                    )
+                                if miss_memo is not None:
+                                    assert miss_k >= 0
+                                    cont = KMemoUpdate(
+                                        miss_memo, miss_k, args.tail, cont,
+                                    )
+                                    args = None
+                                    env = _bind_lam_slot(lam, val.env, miss_bslot)
+                                    code = lam.body
+                                    if rec_edge:
+                                        rec_edge = False
+                                        is_backedge = True
+                                    break
+                        env = _bind_lam_slot(lam, val.env, arg0)
                         args = args.tail
                         code = lam.body
                         if rec_edge:
@@ -1019,7 +1283,9 @@ def eval_whnf(root_code, cache, checker):
                     return val
 
                 if isinstance(cont, KUpdate):
-                    cont.thunk.val = val
+                    th = cont.thunk
+                    th.val = val
+                    th.env = None
                     args = cont.args
                     cont = cont.next
                     slot = val
@@ -1191,6 +1457,13 @@ def eval_whnf(root_code, cache, checker):
                             cont = cont.next
                             continue
                     raise _EvalBail()
+
+                if isinstance(cont, KMemoUpdate):
+                    cont.memo.vals[cont.key] = val
+                    args = cont.args
+                    cont = cont.next
+                    slot = val
+                    continue
 
                 # K-like Eq.rec forces `a` and `b` directly in the JIT loop so
                 # hot `Fin.mk` / `VClosedAtom` casts stay virtualized (an opaque

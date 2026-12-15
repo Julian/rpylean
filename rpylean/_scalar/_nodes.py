@@ -208,15 +208,43 @@ class VPartialCtor(Val):
         self.collected = collected
 
 
+class _ClosureMemoState(object):
+    """Base for `VClosure.memo`: `None` (uncalled; 1-shot & tail-recursive
+    closures stay zero-allocation and TCO-safe), `_VCLOSURE_SEEN` (called once;
+    2nd call probes via cold `_probe_fin_memo_*`), `_VCLOSURE_SEEN2` (2nd call
+    saw an unforced thunk; one retry before giving up), `_VCLOSURE_NOMEMO`
+    (reused non-`Fin` closure; bypasses probing), or `VClosureMemo` (reused
+    `Fin`-indexed closure with a 16-slot cache table)."""
+
+    _attrs_ = []
+
+
+_VCLOSURE_SEEN = _ClosureMemoState()
+_VCLOSURE_SEEN2 = _ClosureMemoState()
+_VCLOSURE_NOMEMO = _ClosureMemoState()
+
+
+class VClosureMemo(_ClosureMemoState):
+    """Lazy 16-slot memo table attached to a reused `Fin`-indexed `VClosure`."""
+
+    _attrs_ = ['ctor_node', 'vals']
+    _immutable_fields_ = ['ctor_node', 'vals']
+
+    def __init__(self, ctor_node, vals):
+        self.ctor_node = ctor_node
+        self.vals = vals
+
+
 class VClosure(Val):
     """An unapplied lambda closed over its environment."""
 
-    _attrs_ = ['lam_node', 'env']
+    _attrs_ = ['lam_node', 'env', 'memo']
     _immutable_fields_ = ['lam_node', 'env']
 
     def __init__(self, lam_node, env):
         self.lam_node = lam_node
         self.env = env
+        self.memo = None
 
 
 class VAtom(Val):
@@ -284,7 +312,7 @@ class Thunk(Slot):
     """A call-by-need suspension, updated in place when first forced."""
 
     _attrs_ = ['val', 'code', 'env']
-    _immutable_fields_ = ['code', 'env']
+    _immutable_fields_ = ['code']
 
     def __init__(self, code, env):
         self.val = None
@@ -381,6 +409,17 @@ class KUpdate(Cont):
 
     def __init__(self, thunk, args, next):
         self.thunk = thunk
+        self.args = args
+        self.next = next
+
+
+class KMemoUpdate(Cont):
+    _attrs_ = ['memo', 'key', 'args']
+    _immutable_fields_ = ['memo', 'key', 'args']
+
+    def __init__(self, memo, key, args, next):
+        self.memo = memo
+        self.key = key
         self.args = args
         self.next = next
 
@@ -547,14 +586,16 @@ class CBVar(CodeNode):
 
 
 class CLam(CodeNode):
-    _attrs_ = ['body', 'closed_val', 'uses_arg']
-    _immutable_fields_ = ['body', 'closed_val', 'uses_arg']
+    _attrs_ = ['body', 'closed_val', 'uses_arg', 'memo_eligible']
+    _immutable_fields_ = ['body', 'closed_val', 'uses_arg', 'memo_eligible']
 
-    def __init__(self, body):
+    def __init__(self, body, may_be_fin=False):
         self.tag = TAG_LAM
         self.body = body
         bm = body._bvar_mask
-        self.uses_arg = _bvar_uses_zero(bm)
+        uses = _bvar_uses_zero(bm)
+        self.uses_arg = uses
+        self.memo_eligible = uses and may_be_fin
         out_mask = _shift_bvar_mask(bm)
         self._bvar_mask = out_mask
         self.closed_val = VClosure(self, None) if out_mask == 0 else None

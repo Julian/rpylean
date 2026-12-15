@@ -831,6 +831,7 @@ def test_compile_dag_and_compile_expr_id_parity():
                 _assert_code_eq(aa, ab)
         elif isinstance(ca, CLam):
             assert ca.uses_arg == cb.uses_arg
+            assert ca.memo_eligible == cb.memo_eligible
             assert (ca.closed_val is None) == (cb.closed_val is None)
             _assert_code_eq(ca.body, cb.body)
         elif isinstance(ca, CLet):
@@ -887,6 +888,12 @@ def test_compile_dag_and_compile_expr_id_parity():
             NAT_ADD.app(BVar(0), BVar(1)),
         ),
     )
+    lam_fin_box = fun(x.binder(box_name.const().app(P_ax.const())))(
+        box_name.proj(0, BVar(0)),
+    )
+    lam_sort_arg = fun(x.binder(TYPE))(BVar(0))
+    lam_forall_arg = fun(x.binder(arrow(NAT, NAT)))(BVar(0).app(LitNat.int(0)))
+    lam_poly_arg = fun(a.binder(TYPE), x.binder(BVar(0)))(BVar(0))
     let_closed_val = Let(
         x, NAT, NAT_ADD.app(LitNat.int(10), LitNat.int(11)),
         NAT_ADD.app(BVar(0), BVar(0)),
@@ -905,6 +912,10 @@ def test_compile_dag_and_compile_expr_id_parity():
         (lam_dec_erased, False, None),
         (lam_box_open, False, None),
         (lam_let_float, False, None),
+        (lam_fin_box, False, None),
+        (lam_sort_arg, False, None),
+        (lam_forall_arg, False, None),
+        (lam_poly_arg, False, None),
         (lam_let_float.app(LitNat.int(10), LitNat.int(31)), True, 42),
         (let_closed_val, True, 42),
         (proj_val, True, 42),
@@ -955,6 +966,13 @@ def test_compile_dag_and_compile_expr_id_parity():
                 assert isinstance(eid_code, CLam)
                 assert isinstance(eid_code.body, CLet)
                 assert isinstance(eid_code.body.body, CLam)
+            elif expr is lam_fin_box:
+                assert isinstance(eid_code, CLam) and eid_code.memo_eligible is True
+            elif expr is lam_sort_arg or expr is lam_forall_arg:
+                assert isinstance(eid_code, CLam) and eid_code.memo_eligible is False
+            elif expr is lam_poly_arg:
+                assert isinstance(eid_code, CLam) and eid_code.memo_eligible is False
+                assert isinstance(eid_code.body, CLam) and eid_code.body.memo_eligible is True
 
             # Evaluate non-lambda expressions through both compiled CodeNodes.
             if not isinstance(eid_code, CLam):
@@ -2170,3 +2188,689 @@ def test_eq_rec_deep_budget_checker_and_edge_branches():
     assert CodeCache(_bool_nat_env(extra=[unsafe_ind, rec_good]).store).const_node(
         rec_good.const([LEVEL_ONE, LEVEL_ONE]),
     ).is_eq_rec is False
+
+
+def test_fin_closure_memoization_and_thunk_env_clearing():
+    """`Fin`-indexed `VClosure` calls statically skip non-`Fin` concrete
+    lambdas (`CLam.memo_eligible`), memoize reused closures on `0..15`
+    (including `Fin.foldl`-style `CFullCtor`/`Thunk(CFullCtor)` and `TAG_DEF`),
+    preserve TCO on 1-shot closures and `rec_edge` on `List (Fin n)` hits,
+    isolate distinct `ctor_node`s, handle bail/boundary cases cleanly, and
+    `KUpdate` clears `thunk.env` only after forcing succeeds."""
+    from rpylean._scalar._code import CodeCache
+    from rpylean._scalar._nodes import (
+        _VCLOSURE_NOMEMO,
+        _VCLOSURE_SEEN,
+        _VCLOSURE_SEEN2,
+        CApp,
+        CLam,
+        CThunk,
+        CVal,
+        Thunk,
+        VClosure,
+        VClosureMemo,
+        _EvalBail,
+    )
+    from rpylean._scalar._vm import eval_whnf
+    from rpylean.objects import PROP, Let
+
+    a, b, n, x, y, z, h, f, g, ih, ty, hd, tl = names(
+        "a", "b", "n", "x", "y", "z", "h", "f", "g", "ih", "ty", "hd", "tl",
+    )
+    P_ax = Name.simple("P").axiom(type=PROP)
+    hp = Name.simple("hp").axiom(type=P_ax.const())
+    opaque_nat = Name.simple("opaqueNat").axiom(type=NAT)
+
+    fin_a = Name.simple("FinA")
+    fin_a_mk = fin_a.child("mk").constructor(
+        type=forall(n.binder(NAT), x.binder(NAT), h.binder(P_ax.const()))(
+            fin_a.const().app(BVar(2)),
+        ),
+        num_params=1, cidx=0,
+    )
+    fin_a_ind = fin_a.structure(type=arrow(NAT, TYPE), constructor=fin_a_mk, num_params=1)
+
+    fin_b = Name.simple("FinB")
+    fin_b_mk = fin_b.child("mk").constructor(
+        type=forall(n.binder(NAT), x.binder(NAT), h.binder(P_ax.const()))(
+            fin_b.const().app(BVar(2)),
+        ),
+        num_params=1, cidx=0,
+    )
+    fin_b_ind = fin_b.structure(type=arrow(NAT, TYPE), constructor=fin_b_mk, num_params=1)
+
+    # Type alias `FinAlias := FinA 2` (must be conservatively `memo_eligible = True`).
+    fin_alias = Name.simple("FinAlias").definition(
+        type=TYPE, value=fin_a.const().app(LitNat.int(2)),
+    )
+
+    # Top-level `def twoFin : FinA 4` (exercises `TAG_DEF` with distinct key 2).
+    two_fin_def = Name.simple("twoFin").definition(
+        type=fin_a.const().app(LitNat.int(4)),
+        value=fin_a_mk.app(LitNat.int(4), LitNat.int(2), hp.const()),
+    )
+
+    # `Prop`-valued 2-field inductive (`MyExists`) — must classify `memo_eligible = False`.
+    ex_n = Name.simple("MyExists")
+    ex_intro = ex_n.child("intro").constructor(
+        type=forall(x.binder(NAT), h.binder(P_ax.const()))(ex_n.const()),
+        cidx=0,
+    )
+    ex_ind = ex_n.inductive(type=PROP, constructors=[ex_intro])
+
+    # Non-Fin VCtor2 constructors covering prop_field_mask in {0, 1, 3}.
+    pair_n = Name.simple("Pair2")
+    pair_mk = pair_n.child("mk").constructor(
+        type=forall(a.binder(TYPE), b.binder(TYPE), x.binder(BVar(1)), y.binder(BVar(1)))(
+            pair_n.const().app(BVar(3), BVar(2)),
+        ),
+        num_params=2, cidx=0,
+    )
+    pair_ind = pair_n.structure(
+        type=arrow(TYPE, TYPE, TYPE), constructor=pair_mk, num_params=2,
+    )
+
+    rev_n = Name.simple("RevFin")
+    rev_mk = rev_n.child("mk").constructor(
+        type=forall(h.binder(P_ax.const()), x.binder(NAT))(rev_n.const()),
+        cidx=0,
+    )
+    rev_ind = rev_n.structure(type=TYPE, constructor=rev_mk)
+
+    bothp_n = Name.simple("BothProp")
+    bothp_mk = bothp_n.child("mk").constructor(
+        type=forall(h.binder(P_ax.const()), x.binder(P_ax.const()))(bothp_n.const()),
+        cidx=0,
+    )
+    bothp_ind = bothp_n.structure(type=TYPE, constructor=bothp_mk)
+
+    box_n = Name.simple("BoxT")
+    box_mk = box_n.child("mk").constructor(type=arrow(NAT, box_n.const()), cidx=0)
+    box_ind = box_n.structure(type=TYPE, constructor=box_mk)
+
+    # `List` for `List (FinA 2)` `rec_edge` regression test.
+    list_n = Name.simple("MyList")
+    list_nil = list_n.child("nil").constructor(
+        type=forall(a.binder(TYPE))(list_n.const().app(BVar(0))),
+        num_params=1, cidx=0,
+    )
+    list_cons = list_n.child("cons").constructor(
+        type=forall(a.binder(TYPE), hd.binder(BVar(0)), tl.binder(list_n.const().app(BVar(1))))(
+            list_n.const().app(BVar(2)),
+        ),
+        num_params=1, cidx=1,
+    )
+    list_ind = list_n.inductive(
+        type=arrow(TYPE, TYPE), constructors=[list_nil, list_cons],
+        num_params=1, is_recursive=True,
+    )
+
+    env = _bool_nat_env(
+        extra=[
+            P_ax, hp, opaque_nat, fin_a_ind, fin_b_ind, fin_alias, two_fin_def,
+            ex_ind, pair_ind, rev_ind, bothp_ind, box_ind, list_ind,
+        ],
+    )
+    env.add_recursors(fin_a_ind)
+    env.add_recursors(fin_b_ind)
+    env.add_recursors(list_ind)
+
+    fin2 = fin_a.const().app(LitNat.int(2))
+    i0 = fin_a_mk.app(LitNat.int(2), LitNat.int(0), hp.const())
+    i1 = fin_a_mk.app(LitNat.int(2), LitNat.int(1), hp.const())
+    b0 = fin_b_mk.app(LitNat.int(2), LitNat.int(0), hp.const())
+    nat_rec = NAT.name.child("rec").const([LEVEL_ONE])
+
+    # 1. Exponential depth-25 `FinA 2 -> Nat` chain via `Nat.rec` (`RecNatThunk`
+    #    forces closures through the inner `VClosure` apply path):
+    #    f_0 i = i.val + 1;  f_{k+1} i = (f_k 0 + f_k 1) + i.val  =>  f_25 0 = 2^26 - 1.
+    chain_fn = nat_rec.app(
+        fun(n.binder(NAT))(arrow(fin2, NAT)),
+        fun(x.binder(fin2))(NAT_ADD.app(fin_a.proj(0, BVar(0)), LitNat.int(1))),
+        fun(n.binder(NAT), ih.binder(arrow(fin2, NAT)), x.binder(fin2))(
+            NAT_ADD.app(
+                NAT_ADD.app(BVar(1).app(i0), BVar(1).app(i1)),
+                fin_a.proj(0, BVar(0)),
+            ),
+        ),
+        LitNat.int(25),
+    )
+    assert syntactic_eq(env.eval_scalar(chain_fn.app(i0)), LitNat.int((1 << 26) - 1))
+
+    # 2. Direct `TAG_APP` (`fn_tag == TAG_BVAR`) state transitions, static
+    #    `CLam.memo_eligible` filtering, and every `_peek_fin_code` / `_fin_memo_key`
+    #    argument shape (`CVal`, `CBVar`, true `CThunk`, `TAG_DEF`, `CFullCtor`,
+    #    unforced `Thunk(CFullCtor)`, open `CApp` non-peekable).
+    def _wrap_open_fin_fn(body_with_f_at_0, domain=fin2):
+        # `a = 10` is captured by `f`, so `f` is a genuine open `VClosure`.
+        return Let(
+            a, NAT, LitNat.int(10),
+            Let(
+                f, arrow(domain, NAT),
+                fun(x.binder(domain))(NAT_ADD.app(fin_a.proj(0, BVar(0)), BVar(1))),
+                body_with_f_at_0,
+            ),
+        )
+
+    cache = CodeCache(env.store)
+    with env.checker() as tc:
+        # 2a. Static `CLam.memo_eligible` classification.
+        assert cache.compile_expr(fun(x.binder(NAT))(BVar(0)), None).memo_eligible is False
+        assert cache.compile_expr(fun(x.binder(BOOL))(BVar(0)), None).memo_eligible is False
+        assert cache.compile_expr(fun(x.binder(TYPE))(BVar(0)), None).memo_eligible is False
+        assert cache.compile_expr(fun(x.binder(arrow(NAT, NAT)))(BVar(0)), None).memo_eligible is False
+        assert cache.compile_expr(fun(x.binder(list_n.const().app(NAT)))(BVar(0)), None).memo_eligible is False
+        assert cache.compile_expr(fun(x.binder(pair_n.const().app(NAT, NAT)))(BVar(0)), None).memo_eligible is False
+        assert cache.compile_expr(fun(x.binder(rev_n.const()))(BVar(0)), None).memo_eligible is False
+        assert cache.compile_expr(fun(x.binder(bothp_n.const()))(BVar(0)), None).memo_eligible is False
+        assert cache.compile_expr(fun(x.binder(ex_n.const()))(BVar(0)), None).memo_eligible is False
+        assert cache.compile_expr(fun(x.binder(fin2))(BVar(0)), None).memo_eligible is True
+        assert cache.compile_expr(fun(x.binder(fin_alias.const()))(BVar(0)), None).memo_eligible is True
+        # Undeclared type name is conservatively True and NOT cached in `_type_fin_memo`.
+        ghost = Name.simple("GhostType")
+        assert cache.compile_expr(fun(x.binder(ghost.const()))(BVar(0)), None).memo_eligible is True
+        assert ghost not in cache._type_fin_memo
+        # `_rewrite_bvars` (full-laziness hoisting) preserves `memo_eligible` on inner `CLam`.
+        hoist_lam = cache.compile_expr(
+            fun(b.binder(NAT), n.binder(NAT))(
+                Let(
+                    a, NAT, NAT_ADD.app(BVar(1), LitNat.int(2)),
+                    fun(x.binder(fin2))(
+                        NAT_ADD.app(NAT_ADD.app(fin_a.proj(0, BVar(0)), BVar(1)), BVar(2)),
+                    ),
+                ),
+            ),
+            None,
+        )
+        # `Let a := b + 2` floated above `fun n => ...`, rewriting inner `fun x : FinA 2 => ...`!
+        assert isinstance(hoist_lam.body.body, CLam)
+        assert isinstance(hoist_lam.body.body.body, CLam)
+        assert hoist_lam.body.body.body.memo_eligible is True
+        poly_id_code = cache.compile_expr(fun(ty.binder(TYPE), x.binder(BVar(0)))(BVar(0)), None)
+        assert poly_id_code.memo_eligible is False  # `ty : Type`
+        assert poly_id_code.body.memo_eligible is True  # `x : ty` (`BVar`)
+
+        # 2b. 1 call vs 2 calls: `None -> _VCLOSURE_SEEN -> VClosureMemo`.
+        e_1call = _wrap_open_fin_fn(
+            pair_mk.app(arrow(fin2, NAT), NAT, BVar(0), BVar(0).app(i0)),
+        )
+        v_1call = eval_whnf(cache.compile_expr(e_1call, None), cache, tc)
+        clos1 = v_1call.f0
+        assert isinstance(clos1, VClosure) and clos1.env is not None
+        assert clos1.lam_node.memo_eligible is True
+        assert clos1.memo is None
+        assert eval_whnf(CThunk(v_1call.f1), cache, tc).n == 10
+        assert clos1.memo is _VCLOSURE_SEEN
+
+        e_2call = _wrap_open_fin_fn(
+            pair_mk.app(
+                arrow(fin2, NAT), NAT, BVar(0),
+                NAT_ADD.app(BVar(0).app(i0), BVar(0).app(i1)),
+            ),
+        )
+        v_2call = eval_whnf(cache.compile_expr(e_2call, None), cache, tc)
+        clos2 = v_2call.f0
+        assert eval_whnf(CThunk(v_2call.f1), cache, tc).n == 21
+        assert isinstance(clos2, VClosure) and isinstance(clos2.memo, VClosureMemo)
+        assert clos2.memo.vals[0] is None
+        assert clos2.memo.vals[1].n == 11
+
+        # 2c. Exercise ALL `_peek_fin_code` / `_fin_memo_key` shapes genuinely:
+        #     - `CVal` (`i0`, key 0)
+        #     - `CBVar` -> direct `VCtor2` (`y = i0`, key 0)
+        #     - direct `TAG_THUNK` (`true_cthunk_i1`, key 1, unforced then forced!)
+        #     - `TAG_DEF` (`twoFin` def, distinct key 2 -> populates `vals[2]`)
+        #     - `CFullCtor` (`FinA.mk 4 n hp`, distinct key 3 -> miss & hit on `vals[3]`)
+        #     - open `CApp` (`id_fin y`, genuinely hits `_peek_eval_slot`'s `return None`)
+        id_fin = fun(z.binder(fin2))(BVar(0))
+        true_cthunk_i1 = id_fin.app(i1)
+        assert isinstance(cache.compile_expr(true_cthunk_i1, None), CThunk)
+        e_shapes = _wrap_open_fin_fn(
+            Let(
+                y, fin2, i0,  # BVar(1) = y (`VCtor2`, key 0)
+                Let(
+                    n, NAT, LitNat.int(3),  # BVar(0) = n (`VSmallNat(3)`)
+                    pair_mk.app(
+                        arrow(fin2, NAT), NAT, BVar(2),
+                        NAT_ADD.app(
+                            NAT_ADD.app(
+                                # key 0 (`CVal`, `CBVar`) + key 1 (direct `TAG_THUNK` x2)
+                                NAT_ADD.app(BVar(2).app(i0), BVar(2).app(BVar(1))),
+                                NAT_ADD.app(BVar(2).app(true_cthunk_i1), BVar(2).app(true_cthunk_i1)),
+                            ),
+                            NAT_ADD.app(
+                                # key 2 (`TAG_DEF` x2: miss then hit)
+                                NAT_ADD.app(
+                                    BVar(2).app(two_fin_def.const()),
+                                    BVar(2).app(two_fin_def.const()),
+                                ),
+                                # key 3 (`CFullCtor` x2: miss then hit) + open `CApp`
+                                NAT_ADD.app(
+                                    NAT_ADD.app(
+                                        BVar(2).app(fin_a_mk.app(LitNat.int(4), BVar(0), hp.const())),
+                                        BVar(2).app(fin_a_mk.app(LitNat.int(4), BVar(0), hp.const())),
+                                    ),
+                                    BVar(2).app(id_fin.app(BVar(1))),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        v_shapes = eval_whnf(cache.compile_expr(e_shapes, None), cache, tc)
+        clos_s = v_shapes.f0
+        # 10+10 + 11+11 + 12+12 + 13+13 + 10 = 102
+        assert eval_whnf(CThunk(v_shapes.f1), cache, tc).n == 102
+        assert isinstance(clos_s.memo, VClosureMemo)
+        assert clos_s.memo.vals[0].n == 10
+        assert clos_s.memo.vals[1].n == 11
+        assert clos_s.memo.vals[2].n == 12
+        assert clos_s.memo.vals[3].n == 13
+
+        # 2d. Multi-arg `len(cargs) > 1` WITH a genuine non-None outer `args` spine
+        #     (`Let(h, ..., g i0 5).app(6)` pushes `[6]` onto `args` BEFORE entering
+        #     `TAG_APP(TAG_BVAR)`!) for BOTH cache miss and cache hit, plus direct
+        #     pointer-identity check that cache hit returns the exact cached closure!
+        e_multi = Let(
+            a, NAT, LitNat.int(10),
+            Let(
+                g, arrow(fin2, NAT, NAT, NAT),
+                fun(x.binder(fin2), y.binder(NAT), z.binder(NAT))(
+                    NAT_ADD.app(
+                        NAT_ADD.app(fin_a.proj(0, BVar(2)), BVar(1)),
+                        NAT_ADD.app(BVar(0), BVar(3)),
+                    ),
+                ),
+                pair_mk.app(
+                    arrow(fin2, NAT, NAT, NAT), NAT, BVar(0),
+                    NAT_ADD.app(
+                        NAT_ADD.app(
+                            # Call 1 (None -> _VCLOSURE_SEEN): 0+1+2+10 = 13
+                            BVar(0).app(i0, LitNat.int(1), LitNat.int(2)),
+                            # Call 2 (MISS with live outer `args = [4]`): 0+3+4+10 = 17
+                            Let(h, NAT, LitNat.int(0), BVar(1).app(i0, LitNat.int(3))).app(LitNat.int(4)),
+                        ),
+                        # Call 3 (HIT with live outer `args = [6]`): 0+5+6+10 = 21
+                        Let(h, NAT, LitNat.int(0), BVar(1).app(i0, LitNat.int(5))).app(LitNat.int(6)),
+                    ),
+                ),
+            ),
+        )
+        v_multi = eval_whnf(cache.compile_expr(e_multi, None), cache, tc)
+        clos_m = v_multi.f0
+        assert eval_whnf(CThunk(v_multi.f1), cache, tc).n == 51
+        assert isinstance(clos_m.memo, VClosureMemo)
+        cached_row0 = clos_m.memo.vals[0]
+        assert isinstance(cached_row0, VClosure)
+        # Re-calling `clos_m` on `i0` returns the EXACT cached `VClosure` object!
+        i0_val = eval_whnf(cache.compile_expr(i0, None), cache, tc)
+        i1_val = eval_whnf(cache.compile_expr(i1, None), cache, tc)
+        assert eval_whnf(CApp(CVal(clos_m), [CVal(i0_val)]), cache, tc) is cached_row0
+
+        # 2e. `Fin.foldl`-style unforced `Thunk(CFullCtor)` through the **inner
+        #     `VClosure` apply path**: wrap `f` inside a thunk (`id_fn (fun x => ...)`)
+        #     and dispatch through a `Nat`-taking helper `h` (`memo_eligible = False`)
+        #     so calls 1 (SEEN), 2 (probe -> VClosureMemo), and 3 (HIT!) all run
+        #     through inner `VClosure` apply on `Thunk(CFullCtor)`.
+        id_fn_ty = arrow(fin2, NAT)
+        id_fn = fun(z.binder(id_fn_ty))(BVar(0))
+        e_fold_ctor = Let(
+            a, NAT, LitNat.int(10),
+            Let(
+                f, id_fn_ty,
+                id_fn.app(fun(x.binder(fin2))(NAT_ADD.app(fin_a.proj(0, BVar(0)), BVar(1)))),
+                Let(
+                    h, arrow(NAT, NAT),
+                    fun(n.binder(NAT))(
+                        BVar(1).app(fin_a_mk.app(LitNat.int(2), BVar(0), hp.const())),
+                    ),
+                    pair_mk.app(
+                        id_fn_ty, NAT, BVar(1),
+                        NAT_ADD.app(
+                            NAT_ADD.app(
+                                BVar(0).app(LitNat.int(1)),
+                                BVar(0).app(LitNat.int(1)),
+                            ),
+                            BVar(0).app(LitNat.int(1)),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        v_fold_ctor = eval_whnf(cache.compile_expr(e_fold_ctor, None), cache, tc)
+        assert eval_whnf(CThunk(v_fold_ctor.f1), cache, tc).n == 33
+        clos_fc = eval_whnf(CThunk(v_fold_ctor.f0), cache, tc)
+        assert isinstance(clos_fc, VClosure) and isinstance(clos_fc.memo, VClosureMemo)
+        assert clos_fc.memo.vals[1].n == 11
+
+        # 3. TCO preservation on 1-shot `Fin`-passing tail recursion (depth 500):
+        #    every intermediate closure is called once -> stays `_VCLOSURE_SEEN`,
+        #    never allocates `VClosureMemo`.
+        tco_step_lam = fun(n.binder(NAT), ih.binder(arrow(fin2, NAT)), x.binder(fin2))(
+            BVar(1).app(BVar(0)),
+        )
+        tco_fn = nat_rec.app(
+            fun(n.binder(NAT))(arrow(fin2, NAT)),
+            fun(x.binder(fin2))(NAT_ADD.app(fin_a.proj(0, BVar(0)), LitNat.int(1))),
+            tco_step_lam,
+            LitNat.int(500),
+        )
+        tco_code = cache.compile_expr(tco_fn.app(i0), None)
+        assert eval_whnf(tco_code, cache, tc).n == 1
+        tco_app = tco_code.thunk.code if isinstance(tco_code, CThunk) else tco_code
+        step_inner_lam = tco_app.args[2].body.body
+        assert isinstance(step_inner_lam, CLam) and step_inner_lam.memo_eligible is True
+
+        # 4. Genuine polymorphic open-closure `ctor_node` isolation (`FinA.mk 0 _`
+        #    vs `FinB.mk 0 _`): `x : ty` (`BVar`) makes `memo_eligible = True` and
+        #    `f` captures `a = 10`. Call `f` 2x on `FinA` (allocating `VClosureMemo`
+        #    locked to `FinA.mk`), 2x on `FinB` (projecting as `FinB` — would bail
+        #    on struct mismatch if `FinA` hit), then 1x on `FinA` (still hits!).
+        #    Test BOTH `TAG_APP` (`fn_tag == TAG_BVAR`) AND inner `VClosure` apply!
+        e_distinct = Let(
+            a, NAT, LitNat.int(10),
+            Let(
+                ty, TYPE, TYPE,
+                Let(
+                    f, arrow(BVar(0), pair_n.const().app(BVar(0), NAT)),
+                    fun(x.binder(BVar(0)))(pair_mk.app(TYPE, NAT, BVar(0), BVar(2))),
+                    pair_mk.app(
+                        arrow(TYPE, pair_n.const().app(TYPE, NAT)), NAT, BVar(0),
+                        NAT_ADD.app(
+                            NAT_ADD.app(
+                                fin_a.proj(0, pair_n.proj(0, BVar(0).app(i0))),
+                                fin_a.proj(0, pair_n.proj(0, BVar(0).app(i0))),
+                            ),
+                            NAT_ADD.app(
+                                NAT_ADD.app(
+                                    fin_b.proj(0, pair_n.proj(0, BVar(0).app(b0))),
+                                    pair_n.proj(1, BVar(0).app(b0)),
+                                ),
+                                pair_n.proj(1, BVar(0).app(i0)),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        v_distinct = eval_whnf(cache.compile_expr(e_distinct, None), cache, tc)
+        clos_d = v_distinct.f0
+        assert eval_whnf(CThunk(v_distinct.f1), cache, tc).n == 20
+        assert isinstance(clos_d.memo, VClosureMemo)
+        fin_a_cnode = cache.const_node(fin_a_mk.const())
+        assert clos_d.memo.ctor_node is fin_a_cnode
+        assert clos_d.memo.vals[0] is not None
+        # Also test inner `VClosure` apply path (`CApp(CVal(clos_d), [CVal(b0)])`).
+        b0_val = eval_whnf(cache.compile_expr(b0, None), cache, tc)
+        inner_b = eval_whnf(CApp(CVal(clos_d), [CVal(b0_val)]), cache, tc)
+        assert inner_b.f0.ctor_node is cache.const_node(fin_b_mk.const())
+        assert clos_d.memo.ctor_node is fin_a_cnode
+
+        # 5. Genuine open-closure boundary `k = 15` (memoized) vs `k = 16` (bypassed).
+        i15 = fin_a_mk.app(LitNat.int(30), LitNat.int(15), hp.const())
+        i16 = fin_a_mk.app(LitNat.int(30), LitNat.int(16), hp.const())
+        e_bound = _wrap_open_fin_fn(
+            pair_mk.app(
+                arrow(fin2, NAT), NAT, BVar(0),
+                NAT_ADD.app(
+                    NAT_ADD.app(BVar(0).app(i15), BVar(0).app(i15)),
+                    NAT_ADD.app(BVar(0).app(i16), BVar(0).app(i15)),
+                ),
+            ),
+        )
+        v_bound = eval_whnf(cache.compile_expr(e_bound, None), cache, tc)
+        clos_b = v_bound.f0
+        assert eval_whnf(CThunk(v_bound.f1), cache, tc).n == 101
+        assert isinstance(clos_b.memo, VClosureMemo)
+        assert clos_b.memo.vals[15].n == 25
+
+        e_only16 = _wrap_open_fin_fn(
+            pair_mk.app(
+                arrow(fin2, NAT), NAT, BVar(0),
+                NAT_ADD.app(BVar(0).app(i16), BVar(0).app(i16)),
+            ),
+        )
+        v_only16 = eval_whnf(cache.compile_expr(e_only16, None), cache, tc)
+        assert eval_whnf(CThunk(v_only16.f1), cache, tc).n == 52
+        assert v_only16.f0.memo is _VCLOSURE_NOMEMO
+
+        # 6. Negative, `_VCLOSURE_SEEN2`/`_VCLOSURE_NOMEMO`, & bail edge cases:
+        # 6a. Closed `CLam.closed_val` (`env is None`) never memoizes (`memo is None`).
+        e_closed = Let(
+            f, arrow(fin2, NAT),
+            fun(x.binder(fin2))(NAT_ADD.app(fin_a.proj(0, BVar(0)), LitNat.int(1))),
+            pair_mk.app(
+                arrow(fin2, NAT), NAT, BVar(0),
+                NAT_ADD.app(BVar(0).app(i0), BVar(0).app(i0)),
+            ),
+        )
+        v_closed = eval_whnf(cache.compile_expr(e_closed, None), cache, tc)
+        assert eval_whnf(CThunk(v_closed.f1), cache, tc).n == 2
+        assert v_closed.f0.env is None and v_closed.f0.memo is None
+
+        # 6b. Open `VClosure` with `uses_arg == False` has `memo_eligible == False`.
+        e_unused = Let(
+            a, NAT, LitNat.int(7),
+            Let(
+                f, arrow(fin2, NAT),
+                fun(x.binder(fin2))(BVar(1)),
+                pair_mk.app(
+                    arrow(fin2, NAT), NAT, BVar(0),
+                    NAT_ADD.app(BVar(0).app(i0), BVar(0).app(i0)),
+                ),
+            ),
+        )
+        v_unused = eval_whnf(cache.compile_expr(e_unused, None), cache, tc)
+        assert eval_whnf(CThunk(v_unused.f1), cache, tc).n == 14
+        assert v_unused.f0.lam_node.memo_eligible is False and v_unused.f0.memo is None
+
+        # 6c. `VBigNat` field 0 (`1 << 80`) transitions to `_VCLOSURE_NOMEMO`.
+        big_val = LitNat.long(1 << 80)
+        i_big = fin_a_mk.app(big_val, big_val, hp.const())
+        e_big = _wrap_open_fin_fn(
+            pair_mk.app(
+                arrow(fin2, NAT), NAT, BVar(0),
+                NAT_ADD.app(BVar(0).app(i_big), BVar(0).app(i_big)),
+            ),
+        )
+        v_big = eval_whnf(cache.compile_expr(e_big, None), cache, tc)
+        assert eval_whnf(CThunk(v_big.f1), cache, tc).big.eq(
+            (LitNat.long((1 << 81) + 20)).val,
+        )
+        assert v_big.f0.memo is _VCLOSURE_NOMEMO
+
+        # 6d. Polymorphic (`x : ty`, `memo_eligible = True`) closure called on
+        #     non-`pmask == 2` `VCtor2` (`pmask == 0`, `1`, `3`) transitions
+        #     `None -> _VCLOSURE_SEEN -> _VCLOSURE_NOMEMO`.
+        p0_val = pair_mk.app(NAT, NAT, LitNat.int(0), LitNat.int(1))
+        r1_val = rev_mk.app(hp.const(), LitNat.int(0))
+        bp3_val = bothp_mk.app(hp.const(), hp.const())
+        assert cache.const_node(pair_mk.const()).prop_field_mask == 0
+        assert cache.const_node(rev_mk.const()).prop_field_mask == 1
+        assert cache.const_node(bothp_mk.const()).prop_field_mask == 3
+        for ctor_arg in (p0_val, r1_val, bp3_val):
+            e_pm = Let(
+                a, NAT, LitNat.int(5),
+                Let(
+                    ty, TYPE, TYPE,
+                    Let(
+                        f, arrow(BVar(0), pair_n.const().app(BVar(0), NAT)),
+                        fun(x.binder(BVar(0)))(pair_mk.app(TYPE, NAT, BVar(0), BVar(2))),
+                        pair_mk.app(
+                            arrow(TYPE, pair_n.const().app(TYPE, NAT)), NAT, BVar(0),
+                            NAT_ADD.app(
+                                pair_n.proj(1, BVar(0).app(ctor_arg)),
+                                pair_n.proj(1, BVar(0).app(ctor_arg)),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            v_pm = eval_whnf(cache.compile_expr(e_pm, None), cache, tc)
+            assert eval_whnf(CThunk(v_pm.f1), cache, tc).n == 10
+            assert v_pm.f0.lam_node.memo_eligible is True
+            assert v_pm.f0.memo is _VCLOSURE_NOMEMO
+
+        # 6e. Unforced retry state transitions:
+        #     - Generic unforced thunk: `None -> _VCLOSURE_SEEN -> _VCLOSURE_SEEN2 -> _VCLOSURE_NOMEMO`.
+        #     - Lazy `Fin` (`VCtor2` with unforced `f0` thunk, e.g. `Fin.succ`/`Fin.add`)
+        #       transitions `_VCLOSURE_SEEN -> _VCLOSURE_SEEN2`, then recovers to
+        #       `VClosureMemo` on Call 3 once passed a forced `Fin`!
+        #     - Same recovery via `TAG_APP` when Call 2 passes `CFullCtor(Fin.mk, [CApp(...), _])`!
+        e_unforced_retry = Let(
+            a, NAT, LitNat.int(5),
+            Let(
+                ty, TYPE, TYPE,
+                fun(x.binder(BVar(0)))(pair_mk.app(TYPE, NAT, BVar(0), BVar(2))),
+            ),
+        )
+        clos_u = eval_whnf(cache.compile_expr(e_unforced_retry, None), cache, tc)
+        assert clos_u.memo is None
+        th_c = cache.compile_expr(NAT_ADD.app(LitNat.int(1), LitNat.int(2)), None)
+        assert isinstance(th_c, CThunk)
+        for expected_state in (_VCLOSURE_SEEN, _VCLOSURE_SEEN2, _VCLOSURE_NOMEMO):
+            fresh_th = CThunk(Thunk(th_c.thunk.code, None))
+            res_u = eval_whnf(CApp(CVal(clos_u), [fresh_th]), cache, tc)
+            assert res_u.f1.n == 5
+            assert clos_u.memo is expected_state
+
+        # Lazy `VCtor2(FinA.mk, Thunk(0+1), _V_ATOM)` -> `_VCLOSURE_SEEN2`, then
+        # recovers to `VClosureMemo` on Call 3 with `i0_val`!
+        clos_recov = eval_whnf(cache.compile_expr(e_unforced_retry, None), cache, tc)
+        lazy_fin_expr = fin_a_mk.app(
+            LitNat.int(2), NAT_ADD.app(LitNat.int(0), LitNat.int(1)), hp.const(),
+        )
+        lazy_fin_val = eval_whnf(cache.compile_expr(lazy_fin_expr, None), cache, tc)
+        assert isinstance(lazy_fin_val.f0, Thunk) and lazy_fin_val.f0.val is None
+        assert eval_whnf(CApp(CVal(clos_recov), [CVal(i0_val)]), cache, tc).f1.n == 5
+        assert clos_recov.memo is _VCLOSURE_SEEN
+        assert eval_whnf(CApp(CVal(clos_recov), [CVal(lazy_fin_val)]), cache, tc).f1.n == 5
+        assert clos_recov.memo is _VCLOSURE_SEEN2
+        assert eval_whnf(CApp(CVal(clos_recov), [CVal(i0_val)]), cache, tc).f1.n == 5
+        assert isinstance(clos_recov.memo, VClosureMemo)
+
+        # `TAG_APP` with `CFullCtor(FinA.mk, [CApp(...), _])` on Call 2 -> `_VCLOSURE_SEEN2`,
+        # then recovers to `VClosureMemo` on Call 3 with `i0`!
+        e_tagapp_recov = _wrap_open_fin_fn(
+            Let(
+                n, NAT, LitNat.int(0),
+                pair_mk.app(
+                    arrow(fin2, NAT), NAT, BVar(1),
+                    NAT_ADD.app(
+                        NAT_ADD.app(
+                            BVar(1).app(i0),
+                            BVar(1).app(
+                                fin_a_mk.app(
+                                    LitNat.int(2),
+                                    NAT_ADD.app(BVar(0), LitNat.int(1)),
+                                    hp.const(),
+                                ),
+                            ),
+                        ),
+                        BVar(1).app(i0),
+                    ),
+                ),
+            ),
+        )
+        v_tr = eval_whnf(cache.compile_expr(e_tagapp_recov, None), cache, tc)
+        assert eval_whnf(CThunk(v_tr.f1), cache, tc).n == 31
+        assert isinstance(v_tr.f0.memo, VClosureMemo)
+        assert v_tr.f0.memo.vals[0].n == 10
+
+        # 6f. `_EvalBail` inside a memoized body leaves `memo.vals[k]` as `None`.
+        e_bail_setup = Let(
+            a, NAT, LitNat.int(1),
+            fun(x.binder(fin2))(
+                nat_rec.app(
+                    fun(n.binder(NAT))(NAT),
+                    BVar(1),  # x.val == 0 -> returns 1
+                    fun(n.binder(NAT), ih.binder(NAT))(opaque_nat.const()),
+                    fin_a.proj(0, BVar(0)),
+                ),
+            ),
+        )
+        clos_bail = eval_whnf(cache.compile_expr(e_bail_setup, None), cache, tc)
+        assert isinstance(clos_bail, VClosure) and clos_bail.env is not None
+        assert eval_whnf(CApp(CVal(clos_bail), [CVal(i0_val)]), cache, tc).n == 1
+        assert eval_whnf(CApp(CVal(clos_bail), [CVal(i0_val)]), cache, tc).n == 1
+        assert isinstance(clos_bail.memo, VClosureMemo)
+        assert clos_bail.memo.vals[0].n == 1
+        assert clos_bail.memo.vals[1] is None
+        with pytest.raises(_EvalBail):
+            eval_whnf(CApp(CVal(clos_bail), [CVal(i1_val)]), cache, tc)
+        assert clos_bail.memo.vals[1] is None
+
+        # 7. `KUpdate` clears `thunk.env = None` on success, preserves `env` on bail.
+        mk_th = fun(n.binder(NAT))(
+            box_mk.app(NAT_ADD.app(BVar(0), LitNat.int(22))),
+        ).app(LitNat.int(20))
+        v_box = eval_whnf(cache.compile_expr(mk_th, None), cache, tc)
+        th = v_box.f0
+        assert isinstance(th, Thunk) and th.val is None and th.env is not None
+        assert eval_whnf(CThunk(th), cache, tc).n == 42
+        assert th.val is not None and th.env is None
+
+        mk_bail_th = fun(n.binder(NAT))(
+            box_mk.app(NAT_ADD.app(opaque_nat.const(), BVar(0))),
+        ).app(LitNat.int(20))
+        v_bail_box = eval_whnf(cache.compile_expr(mk_bail_th, None), cache, tc)
+        th_bail = v_bail_box.f0
+        assert isinstance(th_bail, Thunk) and th_bail.val is None and th_bail.env is not None
+        with pytest.raises(_EvalBail):
+            eval_whnf(CThunk(th_bail), cache, tc)
+        assert th_bail.val is None and th_bail.env is not None
+
+        # 8. `List.rec` over `List (FinA 2)` (length 3050) with an open reused
+        #    `cons_case` closure preserves `rec_edge = True` on cache hits so
+        #    `steps` crosses `_JIT_MIN_CALL_STEPS = 3000` and promotes `jit_hot`!
+        list_fin2 = list_n.const().app(fin2)
+        mk_list_3050 = nat_rec.app(
+            fun(n.binder(NAT))(list_fin2),
+            list_nil.app(fin2),
+            fun(n.binder(NAT), ih.binder(list_fin2))(list_cons.app(fin2, i1, BVar(0))),
+            LitNat.int(3050),
+        )
+        list_rec = list_n.child("rec").const([LEVEL_ONE])
+        sum_list_expr = Let(
+            a, NAT, LitNat.int(1),  # forces `cons_case` to be an open `VClosure`
+            list_rec.app(
+                fin2,
+                fun(x.binder(list_fin2))(NAT),
+                LitNat.int(0),
+                fun(hd.binder(fin2), tl.binder(list_fin2), ih.binder(NAT))(
+                    NAT_ADD.app(NAT_ADD.app(fin_a.proj(0, BVar(2)), BVar(3)), BVar(0)),
+                ),
+                mk_list_3050,
+            ),
+        )
+        sum_list_code = cache.compile_expr(sum_list_expr, None)
+        assert eval_whnf(sum_list_code, cache, tc).n == 6100
+        # Verify the inner `fun tl ih => ...` body became `jit_hot`!
+        let_node = sum_list_code.thunk.code if isinstance(sum_list_code, CThunk) else sum_list_code
+        cons_lam = let_node.body.args[3]
+        assert isinstance(cons_lam, CLam) and cons_lam.memo_eligible is True
+        assert cons_lam.body.body.jit_hot is True
+
+        # 9. Curried 2D `FinA 2 -> FinA 2 -> Nat` (matrix power chain of depth 18):
+        #    M_0 i j = i.val + j.val + 1;
+        #    M_{k+1} i j = M_k i 0 + M_k i 1 + M_k 0 j + M_k 1 j  =>  exponential without 2D memo!
+        mat_ty = arrow(fin2, fin2, NAT)
+        mat_chain = nat_rec.app(
+            fun(n.binder(NAT))(mat_ty),
+            fun(x.binder(fin2), y.binder(fin2))(
+                NAT_ADD.app(NAT_ADD.app(fin_a.proj(0, BVar(1)), fin_a.proj(0, BVar(0))), LitNat.int(1)),
+            ),
+            fun(n.binder(NAT), ih.binder(mat_ty), x.binder(fin2), y.binder(fin2))(
+                NAT_ADD.app(
+                    NAT_ADD.app(BVar(2).app(BVar(1), i0), BVar(2).app(BVar(1), i1)),
+                    NAT_ADD.app(BVar(2).app(i0, BVar(0)), BVar(2).app(i1, BVar(0))),
+                ),
+            ),
+            LitNat.int(18),
+        )
+        # Reference recurrence in Python:
+        m = [[1, 2], [2, 3]]
+        for _ in range(18):
+            m = [[m[i][0] + m[i][1] + m[0][j] + m[1][j] for j in range(2)] for i in range(2)]
+        assert eval_whnf(cache.compile_expr(mat_chain.app(i0, i1), None), cache, tc).n == m[0][1]
