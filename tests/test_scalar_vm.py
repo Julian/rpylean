@@ -2874,3 +2874,60 @@ def test_fin_closure_memoization_and_thunk_env_clearing():
         for _ in range(18):
             m = [[m[i][0] + m[i][1] + m[0][j] + m[1][j] for j in range(2)] for i in range(2)]
         assert eval_whnf(cache.compile_expr(mat_chain.app(i0, i1), None), cache, tc).n == m[0][1]
+
+
+def test_nested_recursor_rollback_under_quot_rec_bail():
+    """If compiling an outer recursor `R1` references a custom `Quot.rec` whose
+    body triggers a nested recursor `R2` that raises `_EvalBail`, `Quot.rec`
+    swallowing `_EvalBail` must NOT leave a half-built `CRec` for `R2` in
+    `CodeCache._consts`."""
+    from rpylean._scalar._code import CodeCache
+    from rpylean._scalar._nodes import CDef, CRec, _EvalBail
+    from rpylean.objects import RecRule
+
+    u, v = names("u", "v")
+    # Failing recursor `R2`: its rule RHS has a negative projection index,
+    # causing `compile_dag` to raise `_EvalBail` mid-compilation.
+    r2_n = Name.simple("FailRecInd")
+    r2_mk = r2_n.child("mk").constructor(type=r2_n.const(), cidx=0)
+    r2_ind = r2_n.inductive(type=TYPE, constructors=[r2_mk])
+    bad_rhs = r2_n.proj(-1, r2_mk.const())
+    r2_rec = r2_n.child("rec").recursor(
+        type=TYPE, all=[r2_n],
+        num_params=0, num_motives=1, num_minors=1, num_indices=0,
+        rules=[RecRule(ctor_name=r2_mk.name, num_fields=0, rhs=bad_rhs)],
+    )
+
+    # Custom 2-level `Quot.rec` whose value references `R2.rec`, so
+    # `visit_definition` catches `_EvalBail` when probing `_is_standard_quot_rec_body`.
+    quot_rec = Name.simple("Quot").child("rec").definition(
+        levels=[u, v], type=TYPE, value=r2_rec.const(),
+    )
+
+    # Outer recursor `R1` whose rule RHS references `Quot.rec.{0, 0}`.
+    r1_n = Name.simple("OuterRecInd")
+    r1_mk = r1_n.child("mk").constructor(type=r1_n.const(), cidx=0)
+    r1_ind = r1_n.inductive(type=TYPE, constructors=[r1_mk])
+    r1_rec = r1_n.child("rec").recursor(
+        type=TYPE, all=[r1_n],
+        num_params=0, num_motives=1, num_minors=1, num_indices=0,
+        rules=[RecRule(
+            ctor_name=r1_mk.name, num_fields=0,
+            rhs=quot_rec.const([LEVEL_ZERO, LEVEL_ZERO]),
+        )],
+    )
+
+    env = _bool_nat_env(extra=[r2_ind, r2_rec, quot_rec, r1_ind, r1_rec])
+    cache = CodeCache(env.store)
+
+    r1_node = cache.const_node(r1_rec.const())
+    assert isinstance(r1_node, CRec)
+    assert isinstance(r1_node.rules_rhs[0], CDef)
+    # Critical invariant: `R2.rec` must NOT be poisoned in `cache._consts`!
+    assert r2_rec.const() not in cache._consts
+    assert cache._rec_compiling_depth == 0
+    assert cache._rec_inserted == []
+    # Re-requesting `R2.rec` must still raise `_EvalBail` cleanly (not return a half-built CRec).
+    with pytest.raises(_EvalBail):
+        cache.const_node(r2_rec.const())
+    assert r2_rec.const() not in cache._consts

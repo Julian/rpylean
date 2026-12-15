@@ -290,6 +290,8 @@ class _ImportDagMixin(object):
 
     @always_inline
     def _dag_p_put(self, eidx, gen, h):
+        if gen <= 0:
+            return
         key = (gen << 32) | eidx
         base = (intmask(eidx * 2654435761) >> _DAG_P_SHIFT) & _DAG_P_BASE_MASK
         p = self._dag_p

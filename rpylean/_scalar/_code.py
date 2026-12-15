@@ -761,6 +761,9 @@ class _ConstCompiler(DeclKindWalker):
                 ikind = ind_decl.kind
                 rkind = refl_decl.kind
                 if (isinstance(ikind, Inductive)
+                        and ikind.num_params == 2
+                        and ikind.num_indices == 1
+                        and not ikind.is_reflexive
                         and len(ikind.ctor_names) == 1
                         and ikind.ctor_names[0].syntactic_eq(_EQ_REFL_NAME)
                         and isinstance(rkind, Constructor)
@@ -785,9 +788,11 @@ class _ConstCompiler(DeclKindWalker):
         )
         # Register before compiling rule RHSs because recursive recursors
         # (Nat.rec, List.rec, ...) reference themselves inside their rules.
-        # Track all recursors inserted during this top-level compile so an
-        # abort rolls back any mutually-referencing half-built nodes too.
+        # Save `rec_mark` so an abort rolls back this recursor and any nested
+        # recursors it inserted — even if an outer caller (such as `Quot.rec`
+        # probing in `visit_definition`) swallows `_EvalBail`.
         is_root = cache._rec_compiling_depth == 0
+        rec_mark = len(cache._rec_inserted)
         cache._rec_compiling_depth += 1
         cache._consts[const] = node
         cache._rec_inserted.append(const)
@@ -802,11 +807,13 @@ class _ConstCompiler(DeclKindWalker):
                 rules_is_rec[i] = _code_has_rec(rhs_node)
         except:
             cache._rec_compiling_depth -= 1
-            if is_root:
-                for key in cache._rec_inserted:
-                    if key in cache._consts:
-                        del cache._consts[key]
-                del cache._rec_inserted[:]
+            j = len(cache._rec_inserted) - 1
+            while j >= rec_mark:
+                key = cache._rec_inserted[j]
+                if key in cache._consts:
+                    del cache._consts[key]
+                j -= 1
+            del cache._rec_inserted[rec_mark:]
             raise
         cache._rec_compiling_depth -= 1
         if is_root:

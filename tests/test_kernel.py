@@ -4432,11 +4432,15 @@ class TestExportToDagAndIsolatedImport(object):
             assert arena._dag_t_get(e3, d3) == 333
             assert arena._dag_t[b1] == ((d3 << 32) | e3)
 
-            # Exhausted `dgen <= 0` is never stored (cannot alias on `-1`).
+            # Exhausted `dgen <= 0` / `gen <= 0` is never stored (cannot alias on `-1`).
             arena._dag_t_put(42, -1, 999)
             arena._dag_t_put(42, 0, 999)
             assert arena._dag_t_get(42, -1) == 0
             assert arena._dag_t_get(42, 0) == 0
+            arena._dag_p_put(42, -1, 999)
+            arena._dag_p_put(42, 0, 999)
+            assert arena._dag_p_get(42, -1) == 0
+            assert arena._dag_p_get(42, 0) == 0
 
             # 2. Same `eidx` across 3 different depths in `_dag_t` all survive
             # simultaneously (`dgen` mixed into set index).
