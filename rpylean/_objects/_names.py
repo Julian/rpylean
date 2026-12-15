@@ -87,10 +87,6 @@ class _Item(object):
             " ".join(parts),
         )
 
-    def is_named(self, name):
-        """Whether this item is a leaf (constant, level parameter) with the given name."""
-        return False
-
 
 @always_inline
 def name_eq(name, other):
@@ -610,9 +606,6 @@ class NumName(Name):
     def idx_str(self):
         return str(self._small_idx)
 
-    def idx_int(self):
-        return self._small_idx
-
     def small_idx(self):
         """Machine-word index if non-negative, or -1 for `_BigNumName`."""
         return self._small_idx
@@ -633,9 +626,6 @@ class _BigNumName(NumName):
 
     def idx_str(self):
         return self._big_idx.str()
-
-    def idx_int(self):
-        return self._big_idx.toint()
 
 
 def names(*many):

@@ -72,6 +72,14 @@ def _alloc_compacting_buffers(n_exprs, scratch_threshold):
     )
 
 
+@always_inline
+def _resolve_fwd(x, s_base, fwd):
+    if x >= s_base:
+        x = _s32(fwd[x - s_base]) - 1
+        assert x >= 0
+    return x
+
+
 class _FlatDAGScratchMixin(object):
     """Compacting two-slab (live + resettable scratch) methods for `FlatDAG`."""
 
@@ -175,6 +183,35 @@ class _FlatDAGScratchMixin(object):
             return fwd - 1
         return self._promote_scratch(root_nid)
 
+    @always_inline
+    def _emit_live_node(self, s_base, nodes, fwd, nid, off, base, w1, w2):
+        lnid = self.live_len
+        assert lnid < s_base
+        self.live_len = lnid + 1
+        lbase = lnid * 3
+        nodes[lbase] = nodes[base]
+        nodes[lbase + 1] = w1
+        nodes[lbase + 2] = w2
+        if self.binder_names:
+            self.binder_names[lnid] = self.binder_names[nid]
+        fwd[off] = _u32(lnid + 1)
+
+    def _release_scratch_range(self, nodes, fwd, s_base, start_off, count):
+        align = _DAG_PAGE_ALIGN_NODES
+        aligned = ((count + align - 1) // align) * align
+        max_nodes = self.cap - (s_base + start_off)
+        if aligned > max_nodes:
+            aligned = max_nodes
+        if aligned > 0:
+            rposix.release_anon_pages(
+                rffi.ptradd(nodes, (s_base + start_off) * 3),
+                aligned * 3 * rffi.sizeof(rffi.UINT),
+            )
+            rposix.release_anon_pages(
+                rffi.ptradd(fwd, start_off),
+                aligned * rffi.sizeof(rffi.UINT),
+            )
+
     @dont_inline
     def _promote_scratch(self, root_nid):
         s_base = self.scratch_base
@@ -222,16 +259,10 @@ class _FlatDAGScratchMixin(object):
                         else:
                             b_need = True
                     if not a_need and not b_need:
-                        lnid = self.live_len
-                        assert lnid < s_base
-                        self.live_len = lnid + 1
-                        lbase = lnid * 3
-                        nodes[lbase] = nodes[base]
-                        if self.binder_names:
-                            self.binder_names[lnid] = self.binder_names[nid]
-                        nodes[lbase + 1] = _u32(a)
-                        nodes[lbase + 2] = _u32(b)
-                        fwd[off] = _u32(lnid + 1)
+                        self._emit_live_node(
+                            s_base, nodes, fwd, nid, off, base,
+                            _u32(a), _u32(b),
+                        )
                     else:
                         stack.append((nid << 1) | 1)
                         if b_need:
@@ -248,14 +279,10 @@ class _FlatDAGScratchMixin(object):
                             stack.append((nid << 1) | 1)
                             stack.append(a << 1)
                             continue
-                    lnid = self.live_len
-                    assert lnid < s_base
-                    self.live_len = lnid + 1
-                    lbase = lnid * 3
-                    nodes[lbase] = nodes[base]
-                    nodes[lbase + 1] = _u32(a)
-                    nodes[lbase + 2] = nodes[base + 2]
-                    fwd[off] = _u32(lnid + 1)
+                    self._emit_live_node(
+                        s_base, nodes, fwd, nid, off, base,
+                        _u32(a), nodes[base + 2],
+                    )
                 elif tag == tag_let:
                     a = _s32(nodes[base + 1])
                     pidx = _s32(nodes[base + 2])
@@ -271,56 +298,26 @@ class _FlatDAGScratchMixin(object):
                         stack.append(a << 1)
                 else:
                     # Leaf node (BVAR, SORT, CONST, LIT): copy verbatim.
-                    lnid = self.live_len
-                    assert lnid < s_base
-                    self.live_len = lnid + 1
-                    lbase = lnid * 3
-                    nodes[lbase] = nodes[base]
-                    nodes[lbase + 1] = nodes[base + 1]
-                    nodes[lbase + 2] = nodes[base + 2]
-                    fwd[off] = _u32(lnid + 1)
+                    self._emit_live_node(
+                        s_base, nodes, fwd, nid, off, base,
+                        nodes[base + 1], nodes[base + 2],
+                    )
             else:
-                lnid = self.live_len
-                assert lnid < s_base
-                self.live_len = lnid + 1
-                lbase = lnid * 3
-                nodes[lbase] = nodes[base]
-                if self.binder_names:
-                    self.binder_names[lnid] = self.binder_names[nid]
                 if tag == tag_app or tag == tag_lam or tag == tag_forall:
-                    a = _s32(nodes[base + 1])
-                    b = _s32(nodes[base + 2])
-                    if a >= s_base:
-                        a = _s32(fwd[a - s_base]) - 1
-                        assert a >= 0
-                    if b >= s_base:
-                        b = _s32(fwd[b - s_base]) - 1
-                        assert b >= 0
-                    nodes[lbase + 1] = _u32(a)
-                    nodes[lbase + 2] = _u32(b)
+                    w1 = _u32(_resolve_fwd(_s32(nodes[base + 1]), s_base, fwd))
+                    w2 = _u32(_resolve_fwd(_s32(nodes[base + 2]), s_base, fwd))
                 elif tag == tag_proj:
-                    a = _s32(nodes[base + 1])
-                    if a >= s_base:
-                        a = _s32(fwd[a - s_base]) - 1
-                        assert a >= 0
-                    nodes[lbase + 1] = _u32(a)
-                    nodes[lbase + 2] = nodes[base + 2]
+                    w1 = _u32(_resolve_fwd(_s32(nodes[base + 1]), s_base, fwd))
+                    w2 = nodes[base + 2]
                 else:
                     # DAG_LET
-                    a = _s32(nodes[base + 1])
+                    a = _resolve_fwd(_s32(nodes[base + 1]), s_base, fwd)
                     pidx = _s32(nodes[base + 2])
                     lpairs = self.let_pairs
-                    val_id = _s32(lpairs[pidx << 1])
-                    body_id = _s32(lpairs[(pidx << 1) + 1])
-                    if a >= s_base:
-                        a = _s32(fwd[a - s_base]) - 1
-                        assert a >= 0
-                    if val_id >= s_base:
-                        val_id = _s32(fwd[val_id - s_base]) - 1
-                        assert val_id >= 0
-                    if body_id >= s_base:
-                        body_id = _s32(fwd[body_id - s_base]) - 1
-                        assert body_id >= 0
+                    val_id = _resolve_fwd(_s32(lpairs[pidx << 1]), s_base, fwd)
+                    body_id = _resolve_fwd(
+                        _s32(lpairs[(pidx << 1) + 1]), s_base, fwd,
+                    )
                     new_pidx = self.let_len
                     if new_pidx == self.let_cap:
                         self._grow_let_pairs()
@@ -328,9 +325,9 @@ class _FlatDAGScratchMixin(object):
                     lpairs[new_pidx << 1] = _u32(val_id)
                     lpairs[(new_pidx << 1) + 1] = _u32(body_id)
                     self.let_len = new_pidx + 1
-                    nodes[lbase + 1] = _u32(a)
-                    nodes[lbase + 2] = _u32(new_pidx)
-                fwd[off] = _u32(lnid + 1)
+                    w1 = _u32(a)
+                    w2 = _u32(new_pidx)
+                self._emit_live_node(s_base, nodes, fwd, nid, off, base, w1, w2)
         res = _s32(fwd[root_off]) - 1
         assert res >= 0
         return res
@@ -371,35 +368,15 @@ class _FlatDAGScratchMixin(object):
         keep = self.scratch_threshold
         align = _DAG_PAGE_ALIGN_NODES
         if release_all and used > 0:
-            aligned_used = ((used + align - 1) // align) * align
-            if s_base + aligned_used > self.cap:
-                aligned_used = self.cap - s_base
-            if aligned_used > 0:
-                rposix.release_anon_pages(
-                    rffi.ptradd(nodes, s_base * 3),
-                    aligned_used * 3 * rffi.sizeof(rffi.UINT),
-                )
-                rposix.release_anon_pages(
-                    fwd,
-                    aligned_used * rffi.sizeof(rffi.UINT),
-                )
+            self._release_scratch_range(nodes, fwd, s_base, 0, used)
         else:
             aligned_keep = ((keep + align - 1) // align) * align
             if used > aligned_keep:
                 _zero_u32(rffi.ptradd(nodes, s_base * 3), aligned_keep * 3)
                 _zero_u32(fwd, aligned_keep)
-                excess_nodes = ((used - aligned_keep + align - 1) // align) * align
-                if s_base + aligned_keep + excess_nodes > self.cap:
-                    excess_nodes = self.cap - (s_base + aligned_keep)
-                if excess_nodes > 0:
-                    rposix.release_anon_pages(
-                        rffi.ptradd(nodes, (s_base + aligned_keep) * 3),
-                        excess_nodes * 3 * rffi.sizeof(rffi.UINT),
-                    )
-                    rposix.release_anon_pages(
-                        rffi.ptradd(fwd, aligned_keep),
-                        excess_nodes * rffi.sizeof(rffi.UINT),
-                    )
+                self._release_scratch_range(
+                    nodes, fwd, s_base, aligned_keep, used - aligned_keep,
+                )
             else:
                 _zero_u32(rffi.ptradd(nodes, s_base * 3), used * 3)
                 _zero_u32(fwd, used)

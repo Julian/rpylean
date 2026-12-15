@@ -37,9 +37,9 @@ _propagate_dag_eci = ExternalCompilationInfo(
  *   i         : DAG_CONST at i needs name materialization/validation
  *               (rc_data[i] is left untouched so resume reads original rc)
  *   -1        : OutOfOrderDAG
- *   -2 - i    : DAG_DEAD node at i has non-zero rc_data[i] (out-of-order
- *               definition; caller disables in-place rc_data reuse and
- *               finishes [i .. limit] in RPython)
+ *   -2 - i    : DAG_DEAD node at i has non-zero rc_data[i], or i == rc_len <= limit
+ *               (caller disables in-place rc_data reuse and finishes [i .. limit]
+ *               in RPython)
  */
 RPY_EXTERN intptr_t rpylean_propagate_dag_run(
     uint32_t *nodes,
@@ -61,50 +61,23 @@ RPY_EXTERN intptr_t rpylean_propagate_dag_run(
             continue;
         }
         uint32_t sbit = (rc_data[i] != 1u) ? 32u : 0u;
-        if (tag == 4u) {
+        if (tag >= 4u && tag <= 6u) {
             uint32_t a = cur[1];
             uint32_t b = cur[2];
             if ((uint64_t)a >= (uint64_t)i || (uint64_t)b >= (uint64_t)i) {
                 return -1;
             }
+            uint32_t keep = (tag == 4u) ? 4u : (w0 & 0xCFu);
             uint8_t ma = rc_data[a];
             uint8_t mb = rc_data[b];
             uint32_t ma7 = ma & 0x7Fu;
             uint32_t mb7 = mb & 0x7Fu;
             if (__builtin_expect(ma != 0u && mb != 0u && ma7 < 127u && mb7 < 127u, 1)) {
-                uint32_t m7 = ma7 >= mb7 ? ma7 : mb7;
+                uint32_t lb = mb7 - (uint32_t)((tag != 4u) & (mb7 > 1u));
+                uint32_t m7 = ma7 >= lb ? ma7 : lb;
                 uint32_t lp8 = (ma | mb) & 0x80u;
                 rc_data[i] = (uint8_t)(lp8 | m7);
-                cur[0] = 4u | (lp8 >> 3) | sbit | ((m7 - 1u) << 8);
-            } else {
-                uint32_t ha = nodes[(size_t)a * 3];
-                uint32_t hb = nodes[(size_t)b * 3];
-                if ((ha & 0xFu) == 0u || (hb & 0xFu) == 0u) {
-                    return -1;
-                }
-                uint32_t lbr_a = ha >> 8;
-                uint32_t lbr_b = hb >> 8;
-                uint32_t lbr = lbr_a >= lbr_b ? lbr_a : lbr_b;
-                uint32_t lp = (ha | hb) & 16u;
-                rc_data[i] = (uint8_t)((lp << 3) | (lbr < 126u ? (lbr + 1u) : 127u));
-                cur[0] = 4u | lp | sbit | (lbr << 8);
-            }
-        } else if (tag == 5u || tag == 6u) {
-            uint32_t a = cur[1];
-            uint32_t b = cur[2];
-            if ((uint64_t)a >= (uint64_t)i || (uint64_t)b >= (uint64_t)i) {
-                return -1;
-            }
-            uint8_t ma = rc_data[a];
-            uint8_t mb = rc_data[b];
-            uint32_t ma7 = ma & 0x7Fu;
-            uint32_t mb7 = mb & 0x7Fu;
-            if (__builtin_expect(ma != 0u && mb != 0u && ma7 < 127u && mb7 < 127u, 1)) {
-                uint32_t lb1 = mb7 > 1u ? (mb7 - 1u) : 1u;
-                uint32_t m7 = ma7 >= lb1 ? ma7 : lb1;
-                uint32_t lp8 = (ma | mb) & 0x80u;
-                rc_data[i] = (uint8_t)(lp8 | m7);
-                cur[0] = (w0 & 0xCFu) | (lp8 >> 3) | sbit | ((m7 - 1u) << 8);
+                cur[0] = keep | (lp8 >> 3) | sbit | ((m7 - 1u) << 8);
             } else {
                 uint32_t ha = nodes[(size_t)a * 3];
                 uint32_t hb = nodes[(size_t)b * 3];
@@ -112,11 +85,11 @@ RPY_EXTERN intptr_t rpylean_propagate_dag_run(
                     return -1;
                 }
                 int32_t lbr_a = (int32_t)(ha >> 8);
-                int32_t lbr_b = (int32_t)(hb >> 8) - 1;
+                int32_t lbr_b = (int32_t)(hb >> 8) - (int32_t)(tag != 4u);
                 uint32_t lbr = (uint32_t)(lbr_a >= lbr_b ? lbr_a : lbr_b);
                 uint32_t lp = (ha | hb) & 16u;
                 rc_data[i] = (uint8_t)((lp << 3) | (lbr < 126u ? (lbr + 1u) : 127u));
-                cur[0] = (w0 & 0xCFu) | lp | sbit | (lbr << 8);
+                cur[0] = keep | lp | sbit | (lbr << 8);
             }
         } else if (tag == 3u) {
             uint32_t sub = (w0 >> 6) & 3u;
@@ -160,78 +133,7 @@ RPY_EXTERN intptr_t rpylean_propagate_dag_run(
             rc_data[i] = (uint8_t)(((w0 & 16u) << 3) | (lbr < 126u ? (lbr + 1u) : 127u));
         }
     }
-    for (; i <= limit; i++, cur += 3) {
-        uint32_t w0 = cur[0];
-        uint32_t tag = w0 & 0xFu;
-        if (tag == 0u) {
-            continue;
-        }
-        if (tag == 4u) {
-            uint32_t a = cur[1];
-            uint32_t b = cur[2];
-            if ((uint64_t)a >= (uint64_t)i || (uint64_t)b >= (uint64_t)i) {
-                return -1;
-            }
-            uint32_t ha = nodes[(size_t)a * 3];
-            uint32_t hb = nodes[(size_t)b * 3];
-            if ((ha & 0xFu) == 0u || (hb & 0xFu) == 0u) {
-                return -1;
-            }
-            uint32_t lbr_a = ha >> 8;
-            uint32_t lbr_b = hb >> 8;
-            uint32_t lbr = lbr_a >= lbr_b ? lbr_a : lbr_b;
-            uint32_t lp = (ha | hb) & 16u;
-            cur[0] = 4u | lp | (lbr << 8);
-        } else if (tag == 5u || tag == 6u) {
-            uint32_t a = cur[1];
-            uint32_t b = cur[2];
-            if ((uint64_t)a >= (uint64_t)i || (uint64_t)b >= (uint64_t)i) {
-                return -1;
-            }
-            uint32_t ha = nodes[(size_t)a * 3];
-            uint32_t hb = nodes[(size_t)b * 3];
-            if ((ha & 0xFu) == 0u || (hb & 0xFu) == 0u) {
-                return -1;
-            }
-            int32_t lbr_a = (int32_t)(ha >> 8);
-            int32_t lbr_b = (int32_t)(hb >> 8) - 1;
-            uint32_t lbr = (uint32_t)(lbr_a >= lbr_b ? lbr_a : lbr_b);
-            uint32_t lp = (ha | hb) & 16u;
-            cur[0] = (w0 & 0xCFu) | lp | (lbr << 8);
-        } else if (tag == 3u) {
-            uint32_t sub = (w0 >> 6) & 3u;
-            if (sub <= 1u) {
-                uint32_t nidx = cur[1];
-                if (nidx != 0u) {
-                    if ((uint64_t)nidx >= (uint64_t)name_ok_len || name_ok[nidx] == 0u) {
-                        return i;
-                    }
-                }
-                if (sub == 0u) {
-                    cur[0] = 3u;
-                } else {
-                    uint32_t l0 = cur[2];
-                    if ((uint64_t)l0 >= (uint64_t)levels_len) {
-                        return -1;
-                    }
-                    uint32_t lp = level_lp[l0] ? 16u : 0u;
-                    cur[0] = 3u | 64u | lp;
-                }
-            }
-        } else if (tag == 1u) {
-            uint32_t bid = cur[1];
-            uint32_t lbr = (bid >= 0xFFFFFFu) ? 0xFFFFFFu : (bid + 1u);
-            cur[0] = 1u | (lbr << 8);
-        } else if (tag == 2u) {
-            uint32_t lidx = cur[1];
-            if ((uint64_t)lidx >= (uint64_t)levels_len) {
-                return -1;
-            }
-            uint32_t lp = level_lp[lidx] ? 16u : 0u;
-            cur[0] = 2u | lp;
-        }
-    }
-    return limit + 1;
+    return (i <= limit) ? (-2 - i) : (limit + 1);
 }
 """],
 )
@@ -263,8 +165,9 @@ def propagate_dag_run(
         name materialization/validation;
       - ``-1`` on an out-of-order or missing child/level reference;
       - ``-2 - i`` (``< -1``) when a ``DAG_DEAD`` node at ``i`` has non-zero
-        ``rc_data[i]``, signaling the caller to disable in-place ``rc_data``
-        reuse and finish ``[i .. limit]`` in RPython.
+        ``rc_data[i]`` or ``i == rc_len <= limit``, signaling the caller to
+        disable in-place ``rc_data`` reuse and finish ``[i .. limit]`` in
+        RPython.
     """
     return _c_propagate_dag_run(
         rffi.cast(rffi.UINTP, nodes),

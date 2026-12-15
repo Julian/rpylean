@@ -1020,7 +1020,7 @@ def test_compile_dag_level_substitution_poly_consts():
     try:
         nid = dag.intern_expr(body_expr)
         assert nid > 0
-        code = cache.compile_dag(dag, nid, {u: LEVEL_ZERO, v: LEVEL_ONE})
+        code = cache.compile_dag(dag, nid, [u, v], [LEVEL_ZERO, LEVEL_ONE])
         with env.checker() as tc:
             val = eval_whnf(code, cache, tc)
             assert val.n == 42

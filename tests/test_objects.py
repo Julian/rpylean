@@ -712,9 +712,9 @@ class TestLitNat(object):
 
 
 class TestLitStr(object):
-    def test_subst_levels(self):
+    def test_has_no_level_param(self):
         lit = LitStr("hi")
-        assert lit.subst_levels({Name.simple("u"): LEVEL_ZERO}) is lit
+        assert not lit.has_level_param()
 
     def test_incr_free_bvars(self):
         lit = LitStr("hi")
@@ -1002,7 +1002,7 @@ class TestNameInterning(object):
             a = base.num_child_int(n)
             b = base.num_child(rbigint.fromint(n))
             assert a is b
-            assert a.idx_int() == n
+            assert a.small_idx() == n
             assert a.idx_str() == str(n)
             assert a.str() == "TestNumIntern.%d" % n
 

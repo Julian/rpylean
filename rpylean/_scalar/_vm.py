@@ -88,7 +88,6 @@ from rpylean._scalar._nodes import (
     VInductN,
     VLitStr,
     VPartialApp,
-    VPartialCtor,
     VSmallNat,
     _add_small_int,
     _eval_nat_op,
@@ -102,6 +101,12 @@ from rpylean.objects import NAT_OP_NONE as OP_NONE
 
 # ---- The meta-traced call-by-need abstract machine -----------------------
 
+_TAG_NAMES = [
+    None, "bvar", "lam", "app", "let", "proj", "ctor",
+    None, None, None, None, "nat_op", "full_ctor", "thunk", "induct",
+]
+
+
 def _printable_location(rec_edge, code):
     tag = code.tag
     if tag == TAG_DEF:
@@ -110,26 +115,10 @@ def _printable_location(rec_edge, code):
     if tag == TAG_REC:
         assert isinstance(code, CRec)
         return "rec:%s" % code.name_str
-    if tag == TAG_LAM:
-        return "lam"
-    if tag == TAG_APP:
-        return "app"
-    if tag == TAG_BVAR:
-        return "bvar"
-    if tag == TAG_PROJ:
-        return "proj"
-    if tag == TAG_LET:
-        return "let"
-    if tag == TAG_CTOR:
-        return "ctor"
-    if tag == TAG_FULL_CTOR:
-        return "full_ctor"
-    if tag == TAG_NAT_OP:
-        return "nat_op"
-    if tag == TAG_THUNK:
-        return "thunk"
-    if tag == TAG_INDUCT:
-        return "induct"
+    if 0 <= tag < len(_TAG_NAMES):
+        name = _TAG_NAMES[tag]
+        if name is not None:
+            return name
     return "eval:%d" % tag
 
 
@@ -342,6 +331,20 @@ def _peek_eval_slot(arg_code, env):
     return None
 
 
+@always_inline
+def _fin_nat_key(f0):
+    if isinstance(f0, Thunk):
+        f0 = f0.val
+    if isinstance(f0, VSmallNat):
+        k = f0.n
+        if 0 <= k < _CLOSURE_MEMO_LIMIT:
+            return k, f0
+        return -2, None
+    if isinstance(f0, VBigNat):
+        return -2, None
+    return -1, None
+
+
 def _fin_full_ctor_key(cfull, env):
     """If `cfull` is a `Fin`-like `CFullCtor` (`prop_field_mask == 2`, 2 fields)
     whose field 0 is already a `VSmallNat` in `0..15`, return `(cnode, k, f0)`;
@@ -351,15 +354,10 @@ def _fin_full_ctor_key(cfull, env):
     if cnode.prop_field_mask == 2 and len(cfull.field_codes) == 2:
         f0 = _peek_eval_slot(cfull.field_codes[0], env)
         if f0 is not None:
-            if isinstance(f0, Thunk):
-                f0 = f0.val
-            if isinstance(f0, VSmallNat):
-                k = f0.n
-                if 0 <= k < _CLOSURE_MEMO_LIMIT:
-                    return cnode, k, f0
-                return None, -2, None
-            if isinstance(f0, VBigNat):
-                return None, -2, None
+            k, f0_val = _fin_nat_key(f0)
+            if k >= 0:
+                return cnode, k, f0_val
+            return None, k, None
     return None, -1, None
 
 
@@ -379,24 +377,14 @@ def _fin_memo_key(slot):
             cfull = jit.promote(slot.code)
             assert isinstance(cfull, CFullCtor)
             cnode, k, _ = _fin_full_ctor_key(cfull, slot.env)
-            if cnode is not None:
-                return cnode, k, slot
-            return None, k, slot
+            return cnode, k, slot
         else:
             return None, -1, slot
     if isinstance(slot, VCtor2):
         cnode = slot.ctor_node
         if cnode.prop_field_mask == 2:
-            f0 = slot.f0
-            if isinstance(f0, Thunk):
-                f0 = f0.val
-            if isinstance(f0, VSmallNat):
-                k = f0.n
-                if 0 <= k < _CLOSURE_MEMO_LIMIT:
-                    return cnode, k, slot
-                return None, -2, slot
-            if isinstance(f0, VBigNat):
-                return None, -2, slot
+            k, _ = _fin_nat_key(slot.f0)
+            return (cnode if k >= 0 else None), k, slot
     return None, -1, slot
 
 
@@ -422,6 +410,14 @@ def _peek_fin_code(arg_code, env):
     return None, -1, None, None
 
 
+def _is_unforced_fin_full_ctor(cfull, env):
+    cnode = cfull.ctor_node
+    if cnode.prop_field_mask != 2 or len(cfull.field_codes) != 2:
+        return False
+    f0 = _peek_eval_slot(cfull.field_codes[0], env)
+    return f0 is None or (isinstance(f0, Thunk) and f0.val is None)
+
+
 def _is_unforced_fin_slot(slot):
     """Cold classifier for `_probe_fin_memo_*`: returns `True` when `slot` is
     still unforced (or a lazy `Fin`-like `VCtor2` with unforced `f0`) and could
@@ -432,17 +428,20 @@ def _is_unforced_fin_slot(slot):
             if slot.code.tag == TAG_FULL_CTOR:
                 cfull = slot.code
                 assert isinstance(cfull, CFullCtor)
-                cnode = cfull.ctor_node
-                if cnode.prop_field_mask != 2 or len(cfull.field_codes) != 2:
-                    return False
-                f0 = _peek_eval_slot(cfull.field_codes[0], slot.env)
-                return f0 is None or (isinstance(f0, Thunk) and f0.val is None)
+                return _is_unforced_fin_full_ctor(cfull, slot.env)
             return True
         slot = val
     if isinstance(slot, VCtor2) and slot.ctor_node.prop_field_mask == 2:
         f0 = slot.f0
         return isinstance(f0, Thunk) and f0.val is None
     return False
+
+
+def _retire_or_retry_memo(clos, is_unforced):
+    if is_unforced and clos.memo is _VCLOSURE_SEEN:
+        clos.memo = _VCLOSURE_SEEN2
+    else:
+        clos.memo = _VCLOSURE_NOMEMO
 
 
 @dont_inline
@@ -455,12 +454,7 @@ def _probe_fin_memo_slot(clos, arg0):
         memo_obj = VClosureMemo(cnode, [None] * _CLOSURE_MEMO_LIMIT)
         clos.memo = memo_obj
         return memo_obj, k, bslot
-    if _is_unforced_fin_slot(arg0):
-        clos.memo = (
-            _VCLOSURE_SEEN2 if clos.memo is _VCLOSURE_SEEN else _VCLOSURE_NOMEMO
-        )
-    else:
-        clos.memo = _VCLOSURE_NOMEMO
+    _retire_or_retry_memo(clos, _is_unforced_fin_slot(arg0))
     return None, -1, arg0
 
 
@@ -478,24 +472,11 @@ def _probe_fin_memo_code(clos, arg_code, env):
         return memo_obj, k, bslot
     if arg_code.tag == TAG_FULL_CTOR:
         assert isinstance(arg_code, CFullCtor)
-        fc_cnode = arg_code.ctor_node
-        if fc_cnode.prop_field_mask == 2 and len(arg_code.field_codes) == 2:
-            f0_peek = _peek_eval_slot(arg_code.field_codes[0], env)
-            is_unforced = (
-                f0_peek is None
-                or (isinstance(f0_peek, Thunk) and f0_peek.val is None)
-            )
-        else:
-            is_unforced = False
+        is_unforced = _is_unforced_fin_full_ctor(arg_code, env)
     else:
         peek0 = _peek_eval_slot(arg_code, env)
         is_unforced = True if peek0 is None else _is_unforced_fin_slot(peek0)
-    if is_unforced:
-        clos.memo = (
-            _VCLOSURE_SEEN2 if clos.memo is _VCLOSURE_SEEN else _VCLOSURE_NOMEMO
-        )
-    else:
-        clos.memo = _VCLOSURE_NOMEMO
+    _retire_or_retry_memo(clos, is_unforced)
     return None, -1, None
 
 
@@ -665,7 +646,7 @@ def _bind_rec_rule(rhs, prefix, keep, val, nfields, trailing):
         elif isinstance(val, VCtorN):
             if nfields != len(val.fields):
                 raise _EvalBail()
-            new_args = _push_ctor_fields(val.fields, nfields, new_args)
+            new_args = _prepend_collected(val.fields, new_args)
         else:
             raise _EvalBail()
         j = keep - 1
@@ -727,15 +708,6 @@ def _eval_ctor_fields(fc, env):
         out[i] = _arg_to_slot(fc[i], env)
         i += 1
     return out
-
-
-@jit.unroll_safe
-def _push_ctor_fields(fields, count, args):
-    i = count - 1
-    while i >= 0:
-        args = ArgNode(fields[i], args)
-        i -= 1
-    return args
 
 
 @jit.unroll_safe
@@ -811,21 +783,6 @@ def _mk_vctor_from_all_args(ctor_node, all_args):
     return VCtorN(ctor_node, fields)
 
 
-def _collect_args_list(args):
-    n = 0
-    cur = args
-    while cur is not None:
-        n += 1
-        cur = cur.tail
-    out = [None] * n
-    i = 0
-    while args is not None:
-        out[i] = args.slot
-        args = args.tail
-        i += 1
-    return out
-
-
 @jit.unroll_safe
 def _prepend_collected(collected, args):
     i = len(collected) - 1
@@ -835,7 +792,7 @@ def _prepend_collected(collected, args):
     return args
 
 
-def _collect_partial_ctor(existing, args):
+def _collect_args_onto(existing, args):
     extra = 0
     cur = args
     while cur is not None:
@@ -1160,7 +1117,7 @@ def eval_whnf(root_code, cache, checker):
             if len(collected) == code.total_arity:
                 slot = _mk_vctor_from_all_args(code, collected)
             else:
-                slot = VPartialCtor(code, collected)
+                slot = VPartialApp(code, collected)
             args = None
             env = None
 
@@ -1300,31 +1257,20 @@ def eval_whnf(root_code, cache, checker):
                             rec_edge = False
                             is_backedge = True
                         break
-                    if isinstance(val, VPartialCtor):
-                        ctor_node = jit.promote(val.ctor_node)
-                        new_args = _collect_partial_ctor(val.collected, args)
-                        if len(new_args) > ctor_node.total_arity:
-                            raise _EvalBail()
-                        if len(new_args) == ctor_node.total_arity:
-                            val = _mk_vctor_from_all_args(ctor_node, new_args)
-                        else:
-                            val = VPartialCtor(ctor_node, new_args)
-                        args = None
-                        rec_edge = False
-                    elif isinstance(val, VPartialApp):
+                    if isinstance(val, VPartialApp):
                         args = _prepend_collected(val.collected, args)
                         code = jit.promote(val.code)
                         env = None
                         rec_edge = False
                         break
                     elif isinstance(val, VInduct0):
-                        val = VInductN(val.ind_node, _collect_args_list(args))
+                        val = VInductN(val.ind_node, _collect_args_onto([], args))
                         args = None
                         rec_edge = False
                     elif isinstance(val, VInductN):
                         val = VInductN(
                             val.ind_node,
-                            _collect_partial_ctor(val.ind_args, args),
+                            _collect_args_onto(val.ind_args, args),
                         )
                         args = None
                         rec_edge = False
@@ -1547,6 +1493,8 @@ def eval_whnf(root_code, cache, checker):
                         continue
                     v1 = cont.v1
                     eq = False
+                    f1 = None
+                    f2 = None
                     if isinstance(v1, VClosedAtom):
                         eq = isinstance(val, VClosedAtom) and v1 is val
                     elif isinstance(v1, VSmallNat):
@@ -1564,39 +1512,9 @@ def eval_whnf(root_code, cache, checker):
                             if pmask == 3:
                                 eq = True
                             elif pmask == 2:
-                                f10 = v1.f0
-                                f20 = val.f0
-                                if (isinstance(f10, VSmallNat)
-                                        and isinstance(f20, VSmallNat)):
-                                    eq = f10.n == f20.n
-                                elif cont.depth < 16:
-                                    slot = f10
-                                    cont = KEqRecA(
-                                        cont.rec_node, cont.refl_slot, f20,
-                                        cont.major_slot, cont.args,
-                                        cont.depth + 1, cont.next,
-                                    )
-                                    args = None
-                                    continue
-                                else:
-                                    eq = _eq_rec_deep_eq(v1, val, cache, checker)
+                                f1, f2 = v1.f0, val.f0
                             elif pmask == 1:
-                                f11 = v1.f1
-                                f21 = val.f1
-                                if (isinstance(f11, VSmallNat)
-                                        and isinstance(f21, VSmallNat)):
-                                    eq = f11.n == f21.n
-                                elif cont.depth < 16:
-                                    slot = f11
-                                    cont = KEqRecA(
-                                        cont.rec_node, cont.refl_slot, f21,
-                                        cont.major_slot, cont.args,
-                                        cont.depth + 1, cont.next,
-                                    )
-                                    args = None
-                                    continue
-                                else:
-                                    eq = _eq_rec_deep_eq(v1, val, cache, checker)
+                                f1, f2 = v1.f1, val.f1
                             else:
                                 eq = _eq_rec_deep_eq(v1, val, cache, checker)
                     elif isinstance(v1, VCtor1):
@@ -1604,19 +1522,25 @@ def eval_whnf(root_code, cache, checker):
                             pmask = jit.promote(v1.ctor_node).prop_field_mask
                             if (pmask & 1) != 0:
                                 eq = True
-                            elif cont.depth < 16:
-                                slot = v1.f0
-                                cont = KEqRecA(
-                                    cont.rec_node, cont.refl_slot, val.f0,
-                                    cont.major_slot, cont.args,
-                                    cont.depth + 1, cont.next,
-                                )
-                                args = None
-                                continue
                             else:
-                                eq = _eq_rec_deep_eq(v1, val, cache, checker)
+                                f1, f2 = v1.f0, val.f0
                     else:
                         eq = _eq_rec_deep_eq(v1, val, cache, checker)
+                    if f1 is not None:
+                        assert f2 is not None
+                        if isinstance(f1, VSmallNat) and isinstance(f2, VSmallNat):
+                            eq = f1.n == f2.n
+                        elif cont.depth < 16:
+                            slot = f1
+                            cont = KEqRecA(
+                                cont.rec_node, cont.refl_slot, f2,
+                                cont.major_slot, cont.args,
+                                cont.depth + 1, cont.next,
+                            )
+                            args = None
+                            continue
+                        else:
+                            eq = _eq_rec_deep_eq(v1, val, cache, checker)
                     if eq:
                         slot = cont.refl_slot
                         args = cont.args

@@ -90,8 +90,8 @@ from rpylean._scalar._nodes import (
     _bvar_uses_zero,
     _EvalBail,
     _mk_bvar,
-    mk_const_nat_from_bigint,
-    mk_const_small_nat,
+    mk_nat_from_bigint,
+    mk_small_nat,
 )
 from rpylean.objects import (
     BOOL_FALSE,
@@ -100,15 +100,12 @@ from rpylean.objects import (
     NAT_OP_NONE as OP_NONE,
     NAT_ZERO,
     SAFETY_SAFE,
-    App,
     BVar,
     Const,
     Constructor,
     DeclKindWalker,
     Definition,
-    ForAll,
     Inductive,
-    Lambda,
     LevelParam,
     LitNat,
     LitStr,
@@ -354,7 +351,7 @@ def _compile_full_ctor(fn_node, cargs, fields_closed):
             if isinstance(fc0, CVal):
                 v0 = fc0.val
                 if isinstance(v0, VSmallNat) and v0.n < (1 << (LONG_BIT - 4)):
-                    return CVal(mk_const_small_nat(v0.n + 1))
+                    return CVal(mk_small_nat(v0.n + 1))
         slots = [None] * nf
         for i in range(nf):
             slots[i] = field_codes[i].as_closed_slot()
@@ -392,15 +389,12 @@ _KIND_TO_CK[KIND_LET] = _CK_LET
 _KIND_TO_CK[KIND_PROJ] = _CK_PROJ
 
 
-def _build_level_subst(decl, const):
+def _level_subst_lists(decl, const):
     if not decl.levels:
-        return None
+        return None, None
     if len(decl.levels) != len(const.levels):
         raise _EvalBail()
-    level_subst = {}
-    for i in range(len(decl.levels)):
-        level_subst[decl.levels[i]] = const.levels[i]
-    return level_subst
+    return decl.levels, const.levels
 
 
 @always_inline
@@ -410,97 +404,78 @@ def _push_unseen(stack_id, stack_st, memo, nid):
         stack_st.append(0)
 
 
+def _is_eq_refl_type_dag(dag, n0, lvl_name):
+    if dag.tag(n0) != DAG_FORALL:
+        return False
+    d0 = dag.node_a(n0)
+    if dag.tag(d0) != DAG_SORT:
+        return False
+    s0 = dag.node_sort_level(d0)
+    if not (isinstance(s0, LevelParam) and s0.name.syntactic_eq(lvl_name)):
+        return False
+    n1 = dag.node_b(n0)
+    if dag.tag(n1) != DAG_FORALL:
+        return False
+    d1 = dag.node_a(n1)
+    if not (dag.tag(d1) == DAG_BVAR and dag.node_a(d1) == 0):
+        return False
+    n2 = dag.node_b(n1)
+    head_id, rev_args = dag.unapp_ids(n2)
+    if len(rev_args) != 3 or dag.tag(head_id) != DAG_CONST:
+        return False
+    if not dag.node_const_name(head_id).syntactic_eq(_EQ_NAME):
+        return False
+    lvls = dag.node_const_levels(head_id)
+    if len(lvls) != 1:
+        return False
+    lv0 = lvls[0]
+    if not (isinstance(lv0, LevelParam) and lv0.name.syntactic_eq(lvl_name)):
+        return False
+    return (
+        dag.tag(rev_args[2]) == DAG_BVAR and dag.node_a(rev_args[2]) == 1
+        and dag.tag(rev_args[1]) == DAG_BVAR and dag.node_a(rev_args[1]) == 0
+        and dag.tag(rev_args[0]) == DAG_BVAR and dag.node_a(rev_args[0]) == 0
+    )
+
+
 def _is_eq_refl_type(dag, cdecl):
     """Verify `Eq.refl` has exact type `∀ {α : Sort u} (a : α), Eq.{u} α a a`."""
     if len(cdecl.levels) != 1:
         return False
     lvl_name = cdecl.levels[0]
     if dag is not None and cdecl.type_id >= 0:
-        n0 = cdecl.type_id
-        if dag.tag(n0) != DAG_FORALL:
-            return False
-        d0 = dag.node_a(n0)
-        if dag.tag(d0) != DAG_SORT:
-            return False
-        s0 = dag.node_sort_level(d0)
-        if not (isinstance(s0, LevelParam) and s0.name.syntactic_eq(lvl_name)):
-            return False
-        n1 = dag.node_b(n0)
-        if dag.tag(n1) != DAG_FORALL:
-            return False
-        d1 = dag.node_a(n1)
-        if not (dag.tag(d1) == DAG_BVAR and dag.node_a(d1) == 0):
-            return False
-        n2 = dag.node_b(n1)
-        head_id, rev_args = dag.unapp_ids(n2)
-        if len(rev_args) != 3 or dag.tag(head_id) != DAG_CONST:
-            return False
-        if not dag.node_const_name(head_id).syntactic_eq(_EQ_NAME):
-            return False
-        lvls = dag.node_const_levels(head_id)
-        if len(lvls) != 1:
-            return False
-        lv0 = lvls[0]
-        if not (isinstance(lv0, LevelParam) and lv0.name.syntactic_eq(lvl_name)):
-            return False
-        return (
-            dag.tag(rev_args[2]) == DAG_BVAR and dag.node_a(rev_args[2]) == 1
-            and dag.tag(rev_args[1]) == DAG_BVAR and dag.node_a(rev_args[1]) == 0
-            and dag.tag(rev_args[0]) == DAG_BVAR and dag.node_a(rev_args[0]) == 0
-        )
-    t0 = cdecl.type
-    if not isinstance(t0, ForAll):
+        return _is_eq_refl_type_dag(dag, cdecl.type_id, lvl_name)
+    ty = cdecl.type
+    if ty is None:
         return False
-    d0 = t0.binder.type
-    if not isinstance(d0, Sort):
-        return False
-    s0 = d0.level
-    if not (isinstance(s0, LevelParam) and s0.name.syntactic_eq(lvl_name)):
-        return False
-    t1 = t0.body
-    if not isinstance(t1, ForAll):
-        return False
-    d1 = t1.binder.type
-    if not (isinstance(d1, BVar) and d1.id == 0):
-        return False
-    t2 = t1.body
-    if not isinstance(t2, App):
-        return False
-    head, rev_args = t2.unapp()
-    if len(rev_args) != 3 or not isinstance(head, Const):
-        return False
-    if not head.name.syntactic_eq(_EQ_NAME) or len(head.levels) != 1:
-        return False
-    lv0 = head.levels[0]
-    if not (isinstance(lv0, LevelParam) and lv0.name.syntactic_eq(lvl_name)):
-        return False
-    a0 = rev_args[2]
-    a1 = rev_args[1]
-    a2 = rev_args[0]
-    return (
-        isinstance(a0, BVar) and a0.id == 1
-        and isinstance(a1, BVar) and a1.id == 0
-        and isinstance(a2, BVar) and a2.id == 0
-    )
+    tmp = FlatDAG.new_interning(16)
+    try:
+        nid = tmp.intern_expr(ty)
+        return nid >= 0 and _is_eq_refl_type_dag(tmp, nid, lvl_name)
+    finally:
+        tmp.free()
+
+
+def _is_4lam_bvar0_dag(dag, cur):
+    for _ in range(4):
+        if dag.tag(cur) != DAG_LAM:
+            return False
+        cur = dag.node_b(cur)
+    return dag.tag(cur) == DAG_BVAR and dag.node_a(cur) == 0
 
 
 def _is_4lam_bvar0(dag, rhs_id, rhs):
     """Verify an `Eq.rec` rule RHS is `fun α a motive refl => refl`."""
     if dag is not None and rhs_id >= 0:
-        cur = rhs_id
-        for _ in range(4):
-            if dag.tag(cur) != DAG_LAM:
-                return False
-            cur = dag.node_b(cur)
-        return dag.tag(cur) == DAG_BVAR and dag.node_a(cur) == 0
-    if rhs is not None:
-        cur = rhs
-        for _ in range(4):
-            if not isinstance(cur, Lambda):
-                return False
-            cur = cur.body
-        return isinstance(cur, BVar) and cur.id == 0
-    return False
+        return _is_4lam_bvar0_dag(dag, rhs_id)
+    if rhs is None:
+        return False
+    tmp = FlatDAG.new_interning(16)
+    try:
+        nid = tmp.intern_expr(rhs)
+        return nid >= 0 and _is_4lam_bvar0_dag(tmp, nid)
+    finally:
+        tmp.free()
 
 
 def _peel_clams(node, count):
@@ -518,13 +493,19 @@ def _is_cbvar_idx(node, idx):
     return isinstance(node, CBVar) and node.idx == idx
 
 
+def _peel_capp(node, arity):
+    if isinstance(node, CApp) and len(node.args) == arity:
+        return node
+    return None
+
+
 def _is_standard_quot_rec_body(cache, body):
     """Verify `Quot.rec` is Lean 4's standard definition via `Eq.ndrecOn`,
     `Eq.ndrec`, verified K-like `Eq.rec`, `PSigma.{fst,snd,mk}`, `Quot.lift`,
     and `Quot.indep` (eliminating into a non-`Prop` motive), so reducing
     `Quot.rec α r motive f h (Quot.mk _ _ a)` to `f a` matches kernel WHNF."""
-    inner = _peel_clams(body, 6)
-    if not (isinstance(inner, CApp) and len(inner.args) == 6):
+    inner = _peel_capp(_peel_clams(body, 6), 6)
+    if inner is None:
         return False
     c_ndrec_on = inner.fn
     if not isinstance(c_ndrec_on, CDef):
@@ -532,41 +513,36 @@ def _is_standard_quot_rec_body(cache, body):
     qargs = inner.args
     if not _is_cbvar_idx(qargs[3], 0):
         return False
-    a_app = qargs[1]
-    m_app = qargs[5]
-    if not (isinstance(a_app, CApp) and len(a_app.args) == 3):
+    a_app = _peel_capp(qargs[1], 3)
+    m_app = _peel_capp(qargs[5], 3)
+    if a_app is None or m_app is None:
         return False
     c_fst = a_app.fn
-    if not isinstance(c_fst, CDef):
-        return False
-    if not (isinstance(m_app, CApp) and len(m_app.args) == 3):
-        return False
     c_snd = m_app.fn
-    if not isinstance(c_snd, CDef):
+    if not (isinstance(c_fst, CDef) and isinstance(c_snd, CDef)):
         return False
-    fst_lift = a_app.args[2]
-    snd_lift = m_app.args[2]
-    if not (isinstance(fst_lift, CApp) and fst_lift.fn is _C_QUOT_LIFT
-            and len(fst_lift.args) == 6 and _is_cbvar_idx(fst_lift.args[5], 0)):
+    fst_lift = _peel_capp(a_app.args[2], 6)
+    snd_lift = _peel_capp(m_app.args[2], 6)
+    if (fst_lift is None or fst_lift.fn is not _C_QUOT_LIFT
+            or not _is_cbvar_idx(fst_lift.args[5], 0)):
         return False
-    if not (isinstance(snd_lift, CApp) and snd_lift.fn is _C_QUOT_LIFT
-            and len(snd_lift.args) == 6 and _is_cbvar_idx(snd_lift.args[5], 0)):
+    if (snd_lift is None or snd_lift.fn is not _C_QUOT_LIFT
+            or not _is_cbvar_idx(snd_lift.args[5], 0)):
         return False
-    indep1 = fst_lift.args[3]
-    indep2 = snd_lift.args[3]
-    if not (isinstance(indep1, CApp) and len(indep1.args) == 4
-            and _is_cbvar_idx(indep1.args[3], 2)):
+    indep1 = _peel_capp(fst_lift.args[3], 4)
+    indep2 = _peel_capp(snd_lift.args[3], 4)
+    if indep1 is None or indep2 is None:
         return False
     c_indep = indep1.fn
-    if not isinstance(c_indep, CDef):
-        return False
-    if not (isinstance(indep2, CApp) and len(indep2.args) == 4
-            and indep2.fn is c_indep and _is_cbvar_idx(indep2.args[3], 2)):
+    if (not isinstance(c_indep, CDef)
+            or indep2.fn is not c_indep
+            or not _is_cbvar_idx(indep1.args[3], 2)
+            or not _is_cbvar_idx(indep2.args[3], 2)):
         return False
 
     # Verify `Eq.ndrecOn` -> `Eq.ndrec` -> verified K-like `Eq.rec`.
-    nb = _peel_clams(cache.ensure_def_body(c_ndrec_on), 6)
-    if not (isinstance(nb, CApp) and len(nb.args) == 6):
+    nb = _peel_capp(_peel_clams(cache.ensure_def_body(c_ndrec_on), 6), 6)
+    if nb is None:
         return False
     c_ndrec = nb.fn
     if not isinstance(c_ndrec, CDef):
@@ -575,8 +551,8 @@ def _is_standard_quot_rec_body(cache, body):
     if not (_is_cbvar_idx(nargs[1], 4) and _is_cbvar_idx(nargs[3], 0)
             and _is_cbvar_idx(nargs[4], 2) and _is_cbvar_idx(nargs[5], 1)):
         return False
-    eb = _peel_clams(cache.ensure_def_body(c_ndrec), 6)
-    if not (isinstance(eb, CApp) and len(eb.args) == 6):
+    eb = _peel_capp(_peel_clams(cache.ensure_def_body(c_ndrec), 6), 6)
+    if eb is None:
         return False
     c_eq_rec = eb.fn
     if not (isinstance(c_eq_rec, CRec) and c_eq_rec.is_eq_rec):
@@ -612,11 +588,10 @@ def _is_standard_quot_rec_body(cache, body):
             and len(fc0.field_codes) == 1
             and _is_cbvar_idx(fc0.field_codes[0], 0)):
         return False
-    fc1 = ib.field_codes[1]
+    fc1 = _peel_capp(ib.field_codes[1], 1)
     return (
-        isinstance(fc1, CApp)
+        fc1 is not None
         and _is_cbvar_idx(fc1.fn, 1)
-        and len(fc1.args) == 1
         and _is_cbvar_idx(fc1.args[0], 0)
     )
 
@@ -714,7 +689,7 @@ class _ConstCompiler(DeclKindWalker):
         decl = self.decl
         name = const.name
         cache = self.cache
-        level_subst = _build_level_subst(decl, const)
+        lparams, llevels = _level_subst_lists(decl, const)
         nrules = len(kind.rules)
         rules_rhs = [None] * nrules
         rules_nfields = [0] * nrules
@@ -811,7 +786,7 @@ class _ConstCompiler(DeclKindWalker):
             for i in range(nrules):
                 r = kind.rules[i]
                 rhs_node = cache._compile_dag_or_expr(
-                    dag, r.rhs_id, r.rhs, level_subst,
+                    dag, r.rhs_id, r.rhs, lparams, llevels,
                 )
                 rules_rhs[i] = rhs_node
                 rules_is_rec[i] = _code_has_rec(rhs_node)
@@ -1065,7 +1040,7 @@ class CodeCache(object):
         cls = lit.__class__
         if cls is LitNat:
             assert isinstance(lit, LitNat)
-            return CVal(mk_const_nat_from_bigint(lit.val))
+            return CVal(mk_nat_from_bigint(lit.val))
         if cls is LitStr:
             assert isinstance(lit, LitStr)
             return CVal(self.litstr_val(lit))
@@ -1117,11 +1092,11 @@ class CodeCache(object):
             return self._lower_const(e)
         return self._lower_lit(e)
 
-    def _compile_dag_or_expr(self, dag, nid, expr, level_subst):
+    def _compile_dag_or_expr(self, dag, nid, expr, lparams, llevels):
         if dag is not None and nid >= 0:
-            return self.compile_dag(dag, nid, level_subst)
+            return self.compile_dag(dag, nid, lparams, llevels)
         if expr is not None:
-            return self.compile_expr(expr, level_subst)
+            return self.compile_expr(expr, lparams, llevels)
         raise _EvalBail()
 
     @jit.dont_look_inside
@@ -1132,9 +1107,9 @@ class CodeCache(object):
         const = def_node.const
         kind = decl.kind
         assert isinstance(kind, Definition)
-        level_subst = _build_level_subst(decl, const)
+        lparams, llevels = _level_subst_lists(decl, const)
         body = self._compile_dag_or_expr(
-            self.store.dag, kind.value_id, kind.value, level_subst,
+            self.store.dag, kind.value_id, kind.value, lparams, llevels,
         )
         def_node.body = body
         def_node.is_compiled = True
@@ -1159,7 +1134,7 @@ class CodeCache(object):
         )
         codepoints = decode_codepoints(lit.val)
         for i in range(len(codepoints) - 1, -1, -1):
-            ch = CApp(char_of_nat, [CVal(mk_const_small_nat(codepoints[i]))])
+            ch = CApp(char_of_nat, [CVal(mk_small_nat(codepoints[i]))])
             if cons_ctor is not None:
                 lst = _compile_full_ctor(cons_ctor, [char_node, ch, lst], True)
             else:
@@ -1167,18 +1142,18 @@ class CodeCache(object):
         return CApp(str_of_list, [lst])
 
     @jit.dont_look_inside
-    def compile_expr(self, expr, level_subst):
+    def compile_expr(self, expr, lparams=None, llevels=None):
         """Compile an `Expr` AST by interning into a temporary `FlatDAG`."""
         dag = FlatDAG.new_interning(64)
         try:
             nid = dag.intern_expr(expr)
             if nid < 0:
                 raise _EvalBail()
-            return self.compile_dag(dag, nid, level_subst)
+            return self.compile_dag(dag, nid, lparams, llevels)
         finally:
             dag.free()
 
-    def _compile_dag_leaf(self, dag, nid, level_subst):
+    def _compile_dag_leaf(self, dag, nid, lparams, llevels):
         tag = dag.tag(nid)
         if tag == DAG_BVAR:
             return _mk_bvar(dag.node_a(nid))
@@ -1187,11 +1162,12 @@ class CodeCache(object):
         if tag == DAG_CONST:
             name = dag.node_const_name(nid)
             lvls = dag.node_const_levels(nid)
-            if level_subst is not None and lvls:
+            if lparams is not None and lvls:
+                assert llevels is not None
                 for i in range(len(lvls)):
                     lv = lvls[i]
                     if lv.has_param:
-                        lvls[i] = lv.subst_levels(level_subst)
+                        lvls[i] = lv.subst_levels_lists(lparams, llevels)
             return self._lower_const(name.const(lvls))
         if tag == DAG_SORT or (tag == DAG_FORALL and dag.loose_bvar_range(nid) == 0):
             return CVal(VClosedAtom())
@@ -1199,7 +1175,7 @@ class CodeCache(object):
 
     @specialize.arg(1)
     def _compile_worklist(
-        self, from_dag, root_id, dag, arena, level_subst,
+        self, from_dag, root_id, dag, arena, lparams, llevels,
         memo, stack_id, stack_st,
     ):
         while stack_id:
@@ -1216,7 +1192,9 @@ class CodeCache(object):
                 ck = _KIND_TO_CK[arena.kind(nid)]
             if ck == _CK_OTHER:
                 if from_dag:
-                    memo[nid] = self._compile_dag_leaf(dag, nid, level_subst)
+                    memo[nid] = self._compile_dag_leaf(
+                        dag, nid, lparams, llevels,
+                    )
                 elif arena.loose_bvar_range(nid) == 0 and not arena.has_fvar(nid):
                     memo[nid] = CVal(VClosedAtom())
                 else:
@@ -1286,10 +1264,10 @@ class CodeCache(object):
         return memo[root_id]
 
     @jit.dont_look_inside
-    def compile_dag(self, dag, root_id, level_subst):
+    def compile_dag(self, dag, root_id, lparams=None, llevels=None):
         """Iteratively compile a `FlatDAG` subgraph into immutable `CodeNode`s."""
         return self._compile_worklist(
-            True, root_id, dag, None, level_subst, {}, [root_id], [0],
+            True, root_id, dag, None, lparams, llevels, {}, [root_id], [0],
         )
 
     @jit.dont_look_inside
@@ -1302,7 +1280,7 @@ class CodeCache(object):
         stack_st.append(0)
         try:
             return self._compile_worklist(
-                False, root_id, None, arena, None, memo, stack_h, stack_st,
+                False, root_id, None, arena, None, None, memo, stack_h, stack_st,
             )
         finally:
             if len(memo) > 2048:

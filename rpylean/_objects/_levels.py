@@ -78,38 +78,32 @@ def level_imax(lhs, rhs):
     return _mk_level_imax(lhs, rhs)
 
 
-def _mk_level_max(lhs, rhs):
-    assert isinstance(lhs, Level)
-    assert isinstance(rhs, Level)
-    h = _mix2(lhs.hash(), rhs.hash())
-    bucket = _INTERN_LEVEL_MAX.get(h, None)
-    if bucket is None:
-        e = LevelMax(lhs, rhs)
-        _INTERN_LEVEL_MAX[h] = [e]
+def _make_binary_intern(cls, table):
+    def mk(lhs, rhs):
+        assert isinstance(lhs, Level)
+        assert isinstance(rhs, Level)
+        h = _mix2(lhs.hash(), rhs.hash())
+        bucket = table.get(h, None)
+        if bucket is None:
+            e = cls(lhs, rhs)
+            table[h] = [e]
+            return e
+        for existing in bucket:
+            if existing.lhs is lhs and existing.rhs is rhs:
+                return existing
+        e = cls(lhs, rhs)
+        bucket.append(e)
         return e
-    for existing in bucket:
-        if existing.lhs is lhs and existing.rhs is rhs:
-            return existing
-    e = LevelMax(lhs, rhs)
-    bucket.append(e)
-    return e
+    return mk
 
 
-def _mk_level_imax(lhs, rhs):
-    assert isinstance(lhs, Level)
-    assert isinstance(rhs, Level)
-    h = _mix2(lhs.hash(), rhs.hash())
-    bucket = _INTERN_LEVEL_IMAX.get(h, None)
-    if bucket is None:
-        e = LevelIMax(lhs, rhs)
-        _INTERN_LEVEL_IMAX[h] = [e]
-        return e
-    for existing in bucket:
-        if existing.lhs is lhs and existing.rhs is rhs:
-            return existing
-    e = LevelIMax(lhs, rhs)
-    bucket.append(e)
-    return e
+def _format_max_arg(lvl):
+    text, balance = lvl.pretty_parts()
+    if not text:
+        return str(balance)
+    if balance == 0:
+        return text
+    return "(%s + %s)" % (text, balance)
 
 
 def _mk_level_param(name):
@@ -355,9 +349,6 @@ class LevelZero(Level):
     def pretty_parts(self):
         return "", 0
 
-    def subst_levels(self, substs):
-        return self
-
     def subst_levels_lists(self, params, levels):
         return self
 
@@ -432,14 +423,6 @@ class LevelSucc(Level):
         text, balance = self.parent.pretty_parts()
         return text, balance + 1
 
-    def subst_levels(self, substs):
-        if not self.has_param:
-            return self
-        new_parent = self.parent.subst_levels(substs)
-        if new_parent is self.parent:
-            return self
-        return new_parent.succ()
-
     def subst_levels_lists(self, params, levels):
         if not self.has_param:
             return self
@@ -462,19 +445,19 @@ class LevelSucc(Level):
         return Level.max(self, other)
 
 
-class LevelMax(Level):
+class _BinaryLevel(Level):
     _attrs_ = ['lhs', 'rhs']
     _immutable_fields_ = ['lhs', 'rhs']
     _normal_under_succ = False
 
-    def __init__(self, lhs, rhs):
+    def _init_binary(self, lhs, rhs, salt):
         self.lhs = lhs
         self.rhs = rhs
         hp = lhs.has_param or rhs.has_param
         self.has_param = hp
         self._subst_tag = _LVL_COMPLEX if hp else _LVL_CLOSED
         h = (lhs.hash() * 1000003) ^ rhs.hash()
-        self._hash = ((h * 1000003) ^ 0x6D4A) & 0xFFFFFFFF
+        self._hash = ((h * 1000003) ^ salt) & 0xFFFFFFFF
         self._init_singleton()
 
     def check_params(self, allowed):
@@ -484,6 +467,38 @@ class LevelMax(Level):
         if bad is not None:
             return bad
         return self.rhs.check_params(allowed)
+
+    def norm_lt_same_kind(self, other):
+        assert isinstance(other, _BinaryLevel)
+        if not syntactic_eq(self.lhs, other.lhs):
+            return self.lhs.norm_lt(other.lhs)
+        return self.rhs.norm_lt(other.rhs)
+
+    def _combine(self, lhs, rhs):
+        raise NotImplementedError
+
+    def subst_levels_lists(self, params, levels):
+        if not self.has_param:
+            return self
+        new_lhs = self.lhs.subst_levels_lists(params, levels)
+        new_rhs = self.rhs.subst_levels_lists(params, levels)
+        if new_lhs is self.lhs and new_rhs is self.rhs:
+            return self
+        return self._combine(new_lhs, new_rhs)
+
+    def syntactic_eq(self, other):
+        assert isinstance(other, _BinaryLevel)
+        return syntactic_eq(self.lhs, other.lhs) and syntactic_eq(self.rhs, other.rhs)
+
+
+class LevelMax(_BinaryLevel):
+    _attrs_ = []
+
+    def __init__(self, lhs, rhs):
+        self._init_binary(lhs, rhs, 0x6D4A)
+
+    def _combine(self, lhs, rhs):
+        return lhs.max(rhs)
 
     def __repr__(self):
         return "<Level max({!r} {!r})>".format(self.lhs, self.rhs)
@@ -505,12 +520,6 @@ class LevelMax(Level):
 
     def norm_kind(self):
         return 2
-
-    def norm_lt_same_kind(self, other):
-        assert isinstance(other, LevelMax)
-        if not syntactic_eq(self.lhs, other.lhs):
-            return self.lhs.norm_lt(other.lhs)
-        return self.rhs.norm_lt(other.rhs)
 
     @dont_inline
     def is_not_zero(self):
@@ -570,69 +579,17 @@ class LevelMax(Level):
         return result
 
     def pretty_parts(self):
-        left, balance = self.lhs.pretty_parts()
-        if not left:
-            lhs = str(balance)
-        elif balance == 0:
-            lhs = left
-        else:
-            lhs = "(%s + %s)" % (left, balance)
-
-        right, balance = self.rhs.pretty_parts()
-        if not right:
-            rhs = str(balance)
-        elif balance == 0:
-            rhs = right
-        else:
-            rhs = "(%s + %s)" % (right, balance)
-
-        return "(max %s %s)" % (lhs, rhs), 0
-
-    def subst_levels(self, substs):
-        if not self.has_param:
-            return self
-        new_lhs = self.lhs.subst_levels(substs)
-        new_rhs = self.rhs.subst_levels(substs)
-        if new_lhs is self.lhs and new_rhs is self.rhs:
-            return self
-        return new_lhs.max(new_rhs)
-
-    def subst_levels_lists(self, params, levels):
-        if not self.has_param:
-            return self
-        new_lhs = self.lhs.subst_levels_lists(params, levels)
-        new_rhs = self.rhs.subst_levels_lists(params, levels)
-        if new_lhs is self.lhs and new_rhs is self.rhs:
-            return self
-        return new_lhs.max(new_rhs)
-
-    def syntactic_eq(self, other):
-        assert isinstance(other, LevelMax)
-        return syntactic_eq(self.lhs, other.lhs) and syntactic_eq(self.rhs, other.rhs)
+        return "(max %s %s)" % (_format_max_arg(self.lhs), _format_max_arg(self.rhs)), 0
 
 
-class LevelIMax(Level):
-    _attrs_ = ['lhs', 'rhs']
-    _immutable_fields_ = ['lhs', 'rhs']
-    _normal_under_succ = False
+class LevelIMax(_BinaryLevel):
+    _attrs_ = []
 
     def __init__(self, lhs, rhs):
-        self.lhs = lhs
-        self.rhs = rhs
-        hp = lhs.has_param or rhs.has_param
-        self.has_param = hp
-        self._subst_tag = _LVL_COMPLEX if hp else _LVL_CLOSED
-        h = (lhs.hash() * 1000003) ^ rhs.hash()
-        self._hash = ((h * 1000003) ^ 0x694D) & 0xFFFFFFFF
-        self._init_singleton()
+        self._init_binary(lhs, rhs, 0x694D)
 
-    def check_params(self, allowed):
-        if not self.has_param:
-            return None
-        bad = self.lhs.check_params(allowed)
-        if bad is not None:
-            return bad
-        return self.rhs.check_params(allowed)
+    def _combine(self, lhs, rhs):
+        return lhs.imax(rhs)
 
     def __repr__(self):
         return "<Level imax({!r} {!r})>".format(self.lhs, self.rhs)
@@ -657,12 +614,6 @@ class LevelIMax(Level):
 
     def norm_kind(self):
         return 3
-
-    def norm_lt_same_kind(self, other):
-        assert isinstance(other, LevelIMax)
-        if not syntactic_eq(self.lhs, other.lhs):
-            return self.lhs.norm_lt(other.lhs)
-        return self.rhs.norm_lt(other.rhs)
 
     @dont_inline
     def is_not_zero(self):
@@ -691,27 +642,9 @@ class LevelIMax(Level):
     def pretty_parts(self):
         return "(imax %s %s)" % (self.lhs.str(), self.rhs.str()), 0
 
-    def subst_levels(self, substs):
-        if not self.has_param:
-            return self
-        new_lhs = self.lhs.subst_levels(substs)
-        new_rhs = self.rhs.subst_levels(substs)
-        if new_lhs is self.lhs and new_rhs is self.rhs:
-            return self
-        return new_lhs.imax(new_rhs)
 
-    def subst_levels_lists(self, params, levels):
-        if not self.has_param:
-            return self
-        new_lhs = self.lhs.subst_levels_lists(params, levels)
-        new_rhs = self.rhs.subst_levels_lists(params, levels)
-        if new_lhs is self.lhs and new_rhs is self.rhs:
-            return self
-        return new_lhs.imax(new_rhs)
-
-    def syntactic_eq(self, other):
-        assert isinstance(other, LevelIMax)
-        return syntactic_eq(self.lhs, other.lhs) and syntactic_eq(self.rhs, other.rhs)
+_mk_level_max = _make_binary_intern(LevelMax, _INTERN_LEVEL_MAX)
+_mk_level_imax = _make_binary_intern(LevelIMax, _INTERN_LEVEL_IMAX)
 
 
 class LevelParam(Level):
@@ -762,12 +695,6 @@ class LevelParam(Level):
         assert isinstance(other, LevelParam)
         return syntactic_eq(self.name, other.name)
 
-    def is_named(self, name):
-        return self.name.syntactic_eq(name)
-
-    def subst_levels(self, substs):
-        return substs.get(self.name, self)
-
     def subst_levels_lists(self, params, levels):
         name = self.name
         n = len(params)
@@ -803,28 +730,30 @@ class LevelParam(Level):
 
     def imax_leq(self, imax, other, balance):
         """Check imax ≤ other by case-splitting on this param."""
-        subst_zero = {self.name: LEVEL_ZERO}
-        subst_succ = {self.name: self.succ()}
+        params = [self.name]
+        zero = LEVEL_ZERO._singleton_list
+        succ = self.succ()._singleton_list
         return (
-            imax.subst_levels(subst_zero).leq(
-                other.subst_levels(subst_zero), balance,
+            imax.subst_levels_lists(params, zero).leq(
+                other.subst_levels_lists(params, zero), balance,
             )
-            and imax.subst_levels(subst_succ).leq(
-                other.subst_levels(subst_succ), balance,
+            and imax.subst_levels_lists(params, succ).leq(
+                other.subst_levels_lists(params, succ), balance,
             )
         )
 
     def imax_gt(self, imax, other, balance):
         """Check other ≤ imax by case-splitting on this param."""
-        subst_zero = {self.name: LEVEL_ZERO}
-        subst_succ = {self.name: self.succ()}
+        params = [self.name]
+        zero = LEVEL_ZERO._singleton_list
+        succ = self.succ()._singleton_list
         # `gt` carries its offset on the other side from `leq`.
         return (
-            other.subst_levels(subst_zero).leq(
-                imax.subst_levels(subst_zero), -balance,
+            other.subst_levels_lists(params, zero).leq(
+                imax.subst_levels_lists(params, zero), -balance,
             )
-            and other.subst_levels(subst_succ).leq(
-                imax.subst_levels(subst_succ), -balance,
+            and other.subst_levels_lists(params, succ).leq(
+                imax.subst_levels_lists(params, succ), -balance,
             )
         )
 

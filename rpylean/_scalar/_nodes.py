@@ -108,12 +108,6 @@ def mk_small_nat(n):
     return VSmallNat(n)
 
 
-def mk_const_small_nat(n):
-    if 0 <= n < 256:
-        return _SMALL_NATS[n]
-    return VSmallNat(n)
-
-
 class VBigNat(Val):
     """A Nat too large for a signed machine word."""
 
@@ -130,12 +124,6 @@ class VBigNat(Val):
 def mk_nat_from_bigint(big):
     if big.le(_MAX_SMALL_NAT) and big.ge(_BIG_ZERO):
         return mk_small_nat(big.toint())
-    return VBigNat(big)
-
-
-def mk_const_nat_from_bigint(big):
-    if big.le(_MAX_SMALL_NAT) and big.ge(_BIG_ZERO):
-        return mk_const_small_nat(big.toint())
     return VBigNat(big)
 
 
@@ -195,17 +183,6 @@ class VCtorN(VCtor):
     def __init__(self, ctor_node, fields):
         self.ctor_node = ctor_node
         self.fields = fields
-
-
-class VPartialCtor(Val):
-    """An under-applied constructor waiting for more arguments."""
-
-    _attrs_ = ['ctor_node', 'collected']
-    _immutable_fields_ = ['ctor_node', 'collected[*]']
-
-    def __init__(self, ctor_node, collected):
-        self.ctor_node = ctor_node
-        self.collected = collected
 
 
 class _ClosureMemoState(object):
@@ -298,7 +275,7 @@ class VInductN(Val):
 
 
 class VPartialApp(Val):
-    """An under-applied `CRec` or `CQuotLift` waiting for more arguments."""
+    """An under-applied `CCtor`, `CRec`, or `CQuotLift` waiting for more arguments."""
 
     _attrs_ = ['code', 'collected']
     _immutable_fields_ = ['code', 'collected[*]']

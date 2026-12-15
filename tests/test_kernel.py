@@ -4131,44 +4131,49 @@ class TestExportToDagAndIsolatedImport(object):
         w_lvl = w_name.as_level_param()
         r_lvl = r_name.as_level_param()
 
-        c0 = Name.simple("C0").const()
-        c1 = Name.simple("C1").const([u_lvl])
-        c2 = Name.simple("C2").const([u_lvl, v_lvl])
-        c3 = Name.simple("C3").const([u_lvl, v_lvl, w_lvl])
-        s_u = u_lvl.sort()
-        s_0 = PROP
-        ln = LitNat.int(42)
-        ls = LitStr("hello")
-        b_big = BVar(270)
+        def _build_roots(lvl):
+            c0 = Name.simple("C0").const()
+            c1 = Name.simple("C1").const([lvl])
+            c2 = Name.simple("C2").const([lvl, v_lvl])
+            c3 = Name.simple("C3").const([lvl, v_lvl, w_lvl])
+            s_u = lvl.sort()
+            s_0 = PROP
+            ln = LitNat.int(42)
+            ls = LitStr("hello")
+            b_big = BVar(270)
 
-        # 1-arg App (KIND_APP) and 4-arg App (KIND_APPS)
-        app1 = c0.app(ln)
-        app4 = c1.app(c0, c2, c3, ls)
+            # 1-arg App (KIND_APP) and 4-arg App (KIND_APPS)
+            app1 = c0.app(ln)
+            app4 = c1.app(c0, c2, c3, ls)
 
-        # All 4 binder styles on Lambda & ForAll
-        b_def = Binder.default(Name.ANONYMOUS, s_u)
-        b_imp = Binder.implicit(Name.ANONYMOUS, s_0)
-        b_inst = Binder.instance(Name.ANONYMOUS, c0)
-        b_str = Binder.strict_implicit(Name.ANONYMOUS, c1)
+            # All 4 binder styles on Lambda & ForAll
+            b_def = Binder.default(Name.ANONYMOUS, s_u)
+            b_imp = Binder.implicit(Name.ANONYMOUS, s_0)
+            b_inst = Binder.instance(Name.ANONYMOUS, c0)
+            b_str = Binder.strict_implicit(Name.ANONYMOUS, c1)
 
-        lam_all = Lambda(
-            b_def,
-            Lambda(b_imp, Lambda(b_inst, Lambda(b_str, app4.app(b0, b1, b2, b3_)))),
-        )
-        pi_all = ForAll(
-            b_def,
-            ForAll(b_imp, ForAll(b_inst, ForAll(b_str, b_big))),
-        )
+            lam_all = Lambda(
+                b_def,
+                Lambda(b_imp, Lambda(b_inst, Lambda(b_str, app4.app(b0, b1, b2, b3_)))),
+            )
+            pi_all = ForAll(
+                b_def,
+                ForAll(b_imp, ForAll(b_inst, ForAll(b_str, b_big))),
+            )
 
-        # Normal Proj + overflow Proj (fidx >= 1024) + Let
-        proj_norm = S.proj(1, app1)
-        proj_ovf = S.proj(1025, app4)
-        let_expr = Let(Name.ANONYMOUS, s_u, c2, proj_norm.app(b0))
+            # Normal Proj + overflow Proj (fidx >= 1024) + Let
+            proj_norm = S.proj(1, app1)
+            proj_ovf = S.proj(1025, app4)
+            let_expr = Let(Name.ANONYMOUS, s_u, c2, proj_norm.app(b0))
 
-        # Shared subterm inside one expression and across two expressions
-        shared = c0.app(c1, ln)
-        root1 = f.const().app(shared, shared, lam_all, proj_ovf, let_expr)
-        root2 = g.const().app(shared, pi_all)
+            # Shared subterm inside one expression and across two expressions
+            shared = c0.app(c1, ln)
+            r1 = f.const().app(shared, shared, lam_all, proj_ovf, let_expr)
+            r2 = g.const().app(shared, pi_all)
+            return r1, r2, shared, (b_def, b_imp, b_inst, b_str)
+
+        root1, root2, shared, (b_def, b_imp, b_inst, b_str) = _build_roots(u_lvl)
+        root1_ren, root2_ren, _, _ = _build_roots(r_lvl)
 
         dag = FlatDAG.new_interning(16)
         try:
@@ -4202,7 +4207,7 @@ class TestExportToDagAndIsolatedImport(object):
                 assert arena.import_dag_isolated(dag, nid1, sgen1) == h1
                 assert arena.import_dag_isolated(dag, nid2, sgen1) == h2
 
-                # Isolated import with level renaming `u -> r` matches AST subst_levels.
+                # Isolated import with level renaming `u -> r` matches direct AST construction.
                 sgen2 = _next_cache_gen()
                 lgen2 = _next_cache_gen()
                 h1_ren = arena.import_dag_isolated(
@@ -4211,8 +4216,8 @@ class TestExportToDagAndIsolatedImport(object):
                 h2_ren = arena.import_dag_isolated(
                     dag, nid2, sgen2, [u_name], [r_lvl], lgen2,
                 )
-                expected1_ren = arena.import_expr(root1.subst_levels({u_name: r_lvl}))
-                expected2_ren = arena.import_expr(root2.subst_levels({u_name: r_lvl}))
+                expected1_ren = arena.import_expr(root1_ren)
+                expected2_ren = arena.import_expr(root2_ren)
                 assert h1_ren == expected1_ren
                 assert h2_ren == expected2_ren
         finally:

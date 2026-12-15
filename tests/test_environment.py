@@ -2491,14 +2491,6 @@ class TestP0CrashFixes(object):
         )
         assert "bad rule" in str(err.as_diagnostic())
 
-    def test_fvar_subst_levels_is_noop(self):
-        u = Name.simple("u")
-        u_lvl = u.as_level_param()
-        fv = x.binder(type=NAT).fvar()
-        expr = fv.app(Sort(u_lvl))
-        subst = expr.subst_levels({u: LEVEL_ZERO})
-        assert subst == fv.app(PROP)
-
     def test_inductive_cache_isolated_per_environment(self):
         from rpylean._kernel._inductive import recursors_of
 
@@ -3003,22 +2995,36 @@ class TestRecursorSpecFlatDagSeam(object):
             assert len(br.levels) == 2
             orig_elim = br.levels[0]
             assert orig_elim != m_name
-            subst = {orig_elim: m_lvl}
-            renamed_box_rec = br.name.recursor(
-                type=br.type.subst_levels(subst),
-                rules=[
-                    RecRule(r.ctor_name, r.num_fields, r.rhs.subst_levels(subst))
-                    for r in br.kind.rules
-                ],
-                num_motives=br.kind.num_motives,
-                num_params=br.kind.num_params,
-                num_indices=br.kind.num_indices,
-                num_minors=br.kind.num_minors,
-                k=br.kind.k,
-                all=list(br.kind.all),
-                levels=[m_name, u_name],
-                is_unsafe=br.is_unsafe(),
-            )
+            from rpylean._objects._dag import FlatDAG
+
+            ren_dag = FlatDAG.new_interning(32)
+            try:
+                with ExprArena(capacity=128) as arena:
+                    def _subst_lvl(e):
+                        nid = ren_dag.intern_expr(e)
+                        return arena.export_expr(
+                            arena.import_dag_levels(
+                                ren_dag, nid, [orig_elim], [m_lvl],
+                            ),
+                        )
+
+                    renamed_box_rec = br.name.recursor(
+                        type=_subst_lvl(br.type),
+                        rules=[
+                            RecRule(r.ctor_name, r.num_fields, _subst_lvl(r.rhs))
+                            for r in br.kind.rules
+                        ],
+                        num_motives=br.kind.num_motives,
+                        num_params=br.kind.num_params,
+                        num_indices=br.kind.num_indices,
+                        num_minors=br.kind.num_minors,
+                        k=br.kind.k,
+                        all=list(br.kind.all),
+                        levels=[m_name, u_name],
+                        is_unsafe=br.is_unsafe(),
+                    )
+            finally:
+                ren_dag.free()
             src_env.register_declaration(renamed_box_rec, group=mb_decl.group)
             ndjson = src_env.to_export_str()
         finally:

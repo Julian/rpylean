@@ -9,7 +9,6 @@ from rpython.rlib.objectmodel import (
     always_inline,
     compute_hash,
     instantiate,
-    newlist_hint,
     not_rpython,
     r_dict,
     specialize,
@@ -406,24 +405,6 @@ class Expr(_Item):
             )
         return self
 
-    def unapp(self):
-        """
-        Decompose an application spine into head and reversed arg list.
-
-        For ``f a b c``, returns ``(f, [c, b, a])``. The args are
-        reversed because they are peeled outermost-first; callers that
-        need left-to-right order should reverse the result.
-        """
-        # Most spines we see are 1-4 args; preallocating skips the
-        # first 2-3 list resizes per call (this is a hot path —
-        # profiles consistently put `unapp` near the top).
-        args = newlist_hint(4)
-        expr = self
-        while isinstance(expr, App):
-            args.append(expr.arg)
-            expr = expr.fn
-        return expr, args
-
     def whnf(self, env):
         """The weak head normal form of this expression in ``env``."""
         return env.whnf(self)
@@ -431,51 +412,6 @@ class Expr(_Item):
     def infer(self, env):
         """The type of this expression in ``env``, checking it along the way."""
         return env.infer(self)
-
-    def subst_levels(self, substs):
-        if not self.has_level_param():
-            return self
-        if isinstance(self, Sort):
-            new_level = self.level.subst_levels(substs)
-            return self if new_level is self.level else new_level.sort()
-        if isinstance(self, Const):
-            levels = self.levels
-            n = len(levels)
-            new_levels = [LEVEL_ZERO] * n
-            changed = False
-            for i in range(n):
-                nl = levels[i].subst_levels(substs)
-                if nl is not levels[i]:
-                    changed = True
-                new_levels[i] = nl
-            return self.name.const(new_levels) if changed else self
-        if isinstance(self, App):
-            new_fn = self.fn.subst_levels(substs)
-            new_arg = self.arg.subst_levels(substs)
-            if new_fn is self.fn and new_arg is self.arg:
-                return self
-            return new_fn.app(new_arg)
-        if isinstance(self, FunBase):
-            new_type = self.type.subst_levels(substs)
-            new_body = self.body.subst_levels(substs)
-            if new_type is self.type and new_body is self.body:
-                return self
-            return self._rebuild(new_type, new_body)
-        if isinstance(self, Let):
-            new_type = self.type.subst_levels(substs)
-            new_value = self.value.subst_levels(substs)
-            new_body = self.body.subst_levels(substs)
-            if (new_type is self.type
-                    and new_value is self.value
-                    and new_body is self.body):
-                return self
-            return self.name.let(
-                type=new_type, value=new_value, body=new_body,
-            )
-        if isinstance(self, Proj):
-            new_expr = self.struct_expr.subst_levels(substs)
-            return self if new_expr is self.struct_expr else self.with_expr(new_expr)
-        return self
 
     @unroll_safe
     def app(self, arg, *more):
@@ -1021,7 +957,11 @@ class App(Expr):
         )
 
     def __repr__(self):
-        current, args = self.unapp()
+        args = []
+        current = self
+        while isinstance(current, App):
+            args.append(current.arg)
+            current = current.fn
         args.reverse()
         return "<App fn={!r} args={!r}>".format(current, args)
 

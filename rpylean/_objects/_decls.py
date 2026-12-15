@@ -324,11 +324,6 @@ class DeclarationKind(_Item):
         """
         return
 
-    # Returns the value associated with this declaration kind.
-    # This is the def value for a Definition, and `None` for things like Inductive
-    def get_delta_reduce_target(self, dag=None):
-        return None
-
     def has_delta_reduce_target(self):
         return False
 
@@ -463,16 +458,6 @@ class Definition(_ValueDeclKind):
     def accept(self, visitor):
         visitor.visit_definition(self)
 
-    def get_delta_reduce_target(self, dag=None):
-        v = self.value
-        if v is not None:
-            return v
-        if self.value_id >= 0 and dag is not None:
-            v = dag.materialize(self.value_id)
-            self.value = v
-            return v
-        return None
-
     def has_delta_reduce_target(self):
         return self.value is not None or self.value_id >= 0
 
@@ -594,27 +579,20 @@ class Quotient(DeclarationKind):
     def is_opaque_type_head(self):
         return self.kind == Quotient.KIND_TYPE
 
+    _KIND_NAMES = ["type", "ctor", "lift", "ind"]
+
     def kind_str(self):
-        if self.kind == Quotient.KIND_TYPE:
-            return "type"
-        if self.kind == Quotient.KIND_CTOR:
-            return "ctor"
-        if self.kind == Quotient.KIND_LIFT:
-            return "lift"
-        if self.kind == Quotient.KIND_IND:
-            return "ind"
-        raise ValueError("unknown quot kind: %d" % self.kind)
+        k = self.kind
+        if 0 <= k < len(Quotient._KIND_NAMES):
+            return Quotient._KIND_NAMES[k]
+        raise ValueError("unknown quot kind: %d" % k)
 
     @staticmethod
     def kind_from_str(s):
-        if s == "type":
-            return Quotient.KIND_TYPE
-        if s == "ctor":
-            return Quotient.KIND_CTOR
-        if s == "lift":
-            return Quotient.KIND_LIFT
-        if s == "ind":
-            return Quotient.KIND_IND
+        names = Quotient._KIND_NAMES
+        for i in range(len(names)):
+            if names[i] == s:
+                return i
         raise ValueError("unknown quot kind: %s" % s)
 
 

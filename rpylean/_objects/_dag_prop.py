@@ -148,7 +148,7 @@ class _FlatDAGPropMixin(object):
                 if (i < rc_len and rffi.cast(lltype.Signed, rc_data[i]) != 1)
                 else 0
             )
-            if tag == DAG_APP:
+            if tag == DAG_APP or tag == DAG_LAM or tag == DAG_FORALL:
                 a = _s32(nodes[base + 1])
                 b = _s32(nodes[base + 2])
                 if r_uint(a) >= r_uint(i) or r_uint(b) >= r_uint(i):
@@ -158,24 +158,11 @@ class _FlatDAGPropMixin(object):
                 if (ha & DAG_TAG_MASK) == DAG_DEAD or (hb & DAG_TAG_MASK) == DAG_DEAD:
                     raise OutOfOrderDAG()
                 lbr_a = ha >> DAG_LBR_SHIFT
-                lbr_b = hb >> DAG_LBR_SHIFT
+                lbr_b = (hb >> DAG_LBR_SHIFT) - (0 if tag == DAG_APP else 1)
                 lbr = lbr_a if lbr_a >= lbr_b else lbr_b
                 lp = (ha | hb) & DAG_LP_BIT
-                nodes[base] = _u32(DAG_APP | lp | sbit | (lbr << DAG_LBR_SHIFT))
-            elif tag == DAG_LAM or tag == DAG_FORALL:
-                a = _s32(nodes[base + 1])
-                b = _s32(nodes[base + 2])
-                if r_uint(a) >= r_uint(i) or r_uint(b) >= r_uint(i):
-                    raise OutOfOrderDAG()
-                ha = _s32(nodes[a * 3])
-                hb = _s32(nodes[b * 3])
-                if (ha & DAG_TAG_MASK) == DAG_DEAD or (hb & DAG_TAG_MASK) == DAG_DEAD:
-                    raise OutOfOrderDAG()
-                lbr_a = ha >> DAG_LBR_SHIFT
-                lbr_b = (hb >> DAG_LBR_SHIFT) - 1
-                lbr = lbr_a if lbr_a >= lbr_b else lbr_b
-                lp = (ha | hb) & DAG_LP_BIT
-                nodes[base] = _u32((w0 & 0xCF) | lp | sbit | (lbr << DAG_LBR_SHIFT))
+                keep = DAG_APP if tag == DAG_APP else (w0 & 0xCF)
+                nodes[base] = _u32(keep | lp | sbit | (lbr << DAG_LBR_SHIFT))
             elif tag == DAG_CONST:
                 sub = (w0 >> DAG_SUB_SHIFT) & DAG_SUB_MASK
                 if sub == 0 or sub == 1:

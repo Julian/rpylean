@@ -100,6 +100,13 @@ from rpylean._rlib.rraw import (
 )
 
 
+def _grow_u32_pairs(arr, old_cap):
+    if old_cap == 0:
+        return _alloc_u32_uninit(32 << 1), 32
+    new_cap = old_cap << 1
+    return _grow_u32_uninit(arr, old_cap << 1, new_cap << 1), new_cap
+
+
 class FlatDAG(object):
     """Compact raw-memory expression DAG indexed directly by export `ie` IDs."""
 
@@ -355,29 +362,15 @@ class FlatDAG(object):
 
     @dont_inline
     def _grow_let_pairs(self):
-        old_cap = self.let_cap
-        if old_cap == 0:
-            self.let_pairs = _alloc_u32_uninit(32 << 1)
-            self.let_cap = 32
-            return
-        new_cap = old_cap << 1
-        self.let_pairs = _grow_u32_uninit(
-            self.let_pairs, old_cap << 1, new_cap << 1,
+        self.let_pairs, self.let_cap = _grow_u32_pairs(
+            self.let_pairs, self.let_cap,
         )
-        self.let_cap = new_cap
 
     @dont_inline
     def _grow_proj_pairs(self):
-        old_cap = self.proj_cap
-        if old_cap == 0:
-            self.proj_pairs = _alloc_u32_uninit(32 << 1)
-            self.proj_cap = 32
-            return
-        new_cap = old_cap << 1
-        self.proj_pairs = _grow_u32_uninit(
-            self.proj_pairs, old_cap << 1, new_cap << 1,
+        self.proj_pairs, self.proj_cap = _grow_u32_pairs(
+            self.proj_pairs, self.proj_cap,
         )
-        self.proj_cap = new_cap
 
     @dont_inline
     def _grow_level_ids(self, needed):

@@ -202,18 +202,24 @@ def test_layer_boundaries():
 
 
 def test_objects_public_surface():
-    """`rpylean/objects.py` must only re-export public symbols listed in `__all__`."""
-    import rpylean.objects as objects_mod
-
-    all_set = set(objects_mod.__all__)
+    """`rpylean/objects.py` must only re-export public symbols from `rpylean._objects.*`."""
     with open(os.path.join(_RPYLEAN_ROOT, "objects.py")) as fp:
         tree = ast.parse(fp.read())
-    imported = set()
-    for node in tree.body:
-        if isinstance(node, ast.ImportFrom):
-            for alias in node.names:
-                imported.add(alias.asname or alias.name)
-    leaked = sorted(imported - all_set)
-    assert not leaked, "rpylean/objects.py leaks non-__all__ symbols: %s" % leaked
-    private = sorted(s for s in all_set if s.startswith("_"))
-    assert not private, "rpylean/objects.py exposes private symbols in __all__: %s" % private
+    body = tree.body
+    if (body and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Str)):
+        body = body[1:]
+    private = []
+    for node in body:
+        assert isinstance(node, ast.ImportFrom), (
+            "rpylean/objects.py must only contain re-export imports, found %s"
+            % type(node).__name__
+        )
+        assert node.module and node.module.startswith("rpylean._objects."), (
+            "rpylean/objects.py imports outside rpylean._objects: %s" % node.module
+        )
+        for alias in node.names:
+            exported = alias.asname or alias.name
+            if exported.startswith("_"):
+                private.append(exported)
+    assert not private, "rpylean/objects.py exposes private symbols: %s" % sorted(private)

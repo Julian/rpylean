@@ -90,42 +90,47 @@ def _bind_fvars(expr, fvar_idx, limit):
     return _bind_fvars_rec(expr, fvar_idx, limit, 0, memo)
 
 
-def _mk_binders(fvars, body, is_pi):
-    n = len(fvars)
+@not_rpython
+def _build_binders(items, body, is_pi):
+    n = len(items)
     if n == 0:
         return body
     fvar_idx = {}
     for i in range(n):
-        fvar = fvars[i]
-        assert isinstance(fvar, FVar)
-        assert fvar.id not in fvar_idx
-        fvar_idx[fvar.id] = i
-    body = _bind_fvars(body, fvar_idx, n)
-    i = n - 1
-    while i >= 0:
-        fvar = fvars[i]
-        assert isinstance(fvar, FVar)
-        binder = fvar.binder
+        item = items[i]
+        if isinstance(item, FVar):
+            if item.id in fvar_idx:
+                raise ValueError(
+                    "duplicate FVar in telescope: %s"
+                    % (item.binder.name.str(),),
+                )
+            fvar_idx[item.id] = i
+    result = _bind_fvars(body, fvar_idx, n)
+    for i in range(n - 1, -1, -1):
+        item = items[i]
+        binder = item.binder if isinstance(item, FVar) else item
+        assert isinstance(binder, Binder)
         new_type = _bind_fvars(binder.type, fvar_idx, i)
         if new_type is not binder.type:
             binder = binder.with_type(new_type)
-        body = ForAll(binder, body) if is_pi else Lambda(binder, body)
-        i -= 1
-    return body
+        result = ForAll(binder, result) if is_pi else Lambda(binder, result)
+    return result
 
 
+@not_rpython
 def forall_fvars(fvars, body):
     """Abstract ``fvars`` (a list of `FVar`s, outermost first) over ``body``
     as nested `ForAll` binders, turning matching free variables into de Bruijn
     indices."""
-    return _mk_binders(fvars, body, True)
+    return _build_binders(fvars, body, True)
 
 
+@not_rpython
 def fun_fvars(fvars, body):
     """Abstract ``fvars`` (a list of `FVar`s, outermost first) over ``body``
     as nested `Lambda` binders, turning matching free variables into de Bruijn
     indices."""
-    return _mk_binders(fvars, body, False)
+    return _build_binders(fvars, body, False)
 
 
 def _arrow(dom, cod):
@@ -161,37 +166,12 @@ class Telescope(object):
         self._items = list(items)
 
     @not_rpython
-    def _build(self, body, is_pi):
-        items = self._items
-        n = len(items)
-        fvar_idx = {}
-        for i in range(n):
-            item = items[i]
-            if isinstance(item, FVar):
-                if item.id in fvar_idx:
-                    raise ValueError(
-                        "duplicate FVar in telescope: %s"
-                        % (item.binder.name.str(),),
-                    )
-                fvar_idx[item.id] = i
-        result = _bind_fvars(body, fvar_idx, n)
-        for i in range(n - 1, -1, -1):
-            item = items[i]
-            binder = item.binder if isinstance(item, FVar) else item
-            assert isinstance(binder, Binder)
-            new_type = _bind_fvars(binder.type, fvar_idx, i)
-            if new_type is not binder.type:
-                binder = binder.with_type(new_type)
-            result = ForAll(binder, result) if is_pi else Lambda(binder, result)
-        return result
-
-    @not_rpython
     def forall(self, body):
-        return self._build(body, True)
+        return _build_binders(self._items, body, True)
 
     @not_rpython
     def fun(self, body):
-        return self._build(body, False)
+        return _build_binders(self._items, body, False)
 
 
 @not_rpython

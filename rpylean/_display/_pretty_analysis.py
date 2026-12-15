@@ -147,7 +147,7 @@ def _decl_delta_target_id(dag, owns_dag, decl):
 
 
 class _PropEnv(object):
-    """Linked environment frame mapping BVar 0 -> `(nid, expr_env, expr_lsubst, is_value)`
+    """Linked environment frame mapping BVar 0 -> `(nid, expr_env, lparams, llevels, is_value)`
     for allocation-free `_is_prop_type` checks without AST-copying
     `instantiate`.
 
@@ -155,13 +155,14 @@ class _PropEnv(object):
     when True, ``nid`` is the *value* substituted for it.
     """
 
-    _attrs_ = ['nid', 'expr_env', 'expr_lsubst', 'is_value', 'prev']
-    _immutable_fields_ = ['nid', 'expr_env', 'expr_lsubst', 'is_value', 'prev']
+    _attrs_ = ['nid', 'expr_env', 'lparams', 'llevels', 'is_value', 'prev']
+    _immutable_fields_ = ['nid', 'expr_env', 'lparams', 'llevels', 'is_value', 'prev']
 
-    def __init__(self, nid, expr_env, expr_lsubst, is_value, prev):
+    def __init__(self, nid, expr_env, lparams, llevels, is_value, prev):
         self.nid = nid
         self.expr_env = expr_env
-        self.expr_lsubst = expr_lsubst
+        self.lparams = lparams
+        self.llevels = llevels
         self.is_value = is_value
         self.prev = prev
 
@@ -170,29 +171,32 @@ def _prop_env_from_binders(bvar_env):
     env = None
     if bvar_env is not None:
         for slot in bvar_env:
-            env = _PropEnv(slot.type_nid, env, None, False, env)
+            env = _PropEnv(slot.type_nid, env, None, None, False, env)
     return env
 
 
-def _const_level_subst(decl, const_levels, enclosing_lsubst):
+def _const_level_subst(decl, const_levels, enclosing_params, enclosing_levels):
     if decl.levels and len(const_levels) == len(decl.levels):
-        substs = {}
-        for k in range(len(decl.levels)):
-            lv = const_levels[k]
-            if enclosing_lsubst is not None:
-                lv = lv.subst_levels(enclosing_lsubst)
-            substs[decl.levels[k]] = lv
-        return substs
-    return None
+        if enclosing_params is None:
+            return decl.levels, const_levels
+        assert enclosing_levels is not None
+        n = len(const_levels)
+        out = [LEVEL_ZERO] * n
+        for i in range(n):
+            out[i] = const_levels[i].subst_levels_lists(
+                enclosing_params, enclosing_levels,
+            )
+        return decl.levels, out
+    return None, None
 
 
-def _peel_prop_binders(dag, nid, args, env, lsubst, expected_tag):
+def _peel_prop_binders(dag, nid, args, env, lparams, llevels, expected_tag):
     out_env = None
     j = len(args) - 1
     while j >= 0:
         if dag.tag(nid) != expected_tag:
             return -1, None
-        out_env = _PropEnv(args[j], env, lsubst, True, out_env)
+        out_env = _PropEnv(args[j], env, lparams, llevels, True, out_env)
         nid = dag.node_b(nid)
         j -= 1
     return nid, out_env
@@ -200,29 +204,30 @@ def _peel_prop_binders(dag, nid, args, env, lsubst, expected_tag):
 
 def _is_prop_type(dag, owns_dag, nid, constants, init_env):
     """Whether `FlatDAG` node ``nid`` has type ``Prop`` (``Sort 0``)."""
-    # Stack items are `(current_nid, env, lsubst, checking_type)`:
+    # Stack items are `(current_nid, env, lparams, llevels, checking_type)`:
     #   checking_type=False -> test whether `current` has type `Prop`
     #   checking_type=True  -> test whether `current` reduces to `Sort 0`
-    stack = [(nid, init_env, None, False)]
+    stack = [(nid, init_env, None, None, False)]
     steps = 0
     while stack and steps < 256:
         steps += 1
-        current, env, lsubst, checking_type = stack.pop()
+        current, env, lparams, llevels, checking_type = stack.pop()
         if current < 0:
             continue
         tag = dag.tag(current)
         if tag == _TAG_SORT:
             if checking_type:
                 lvl = dag.node_sort_level(current)
-                if lsubst is not None:
-                    lvl = lvl.subst_levels(lsubst)
+                if lparams is not None:
+                    assert llevels is not None
+                    lvl = lvl.subst_levels_lists(lparams, llevels)
                 if lvl.eq(LEVEL_ZERO):
                     return True
         elif tag == _TAG_FVAR:
             if not checking_type:
                 ftid = dag.node_fvar_type_id(current)
                 if ftid > 0:
-                    stack.append((ftid, None, None, True))
+                    stack.append((ftid, None, None, None, True))
         elif tag == _TAG_BVAR:
             bid = dag.node_a(current)
             cur_env = env
@@ -233,19 +238,21 @@ def _is_prop_type(dag, owns_dag, nid, constants, init_env):
                 if cur_env.is_value:
                     stack.append((
                         cur_env.nid, cur_env.expr_env,
-                        cur_env.expr_lsubst, checking_type,
+                        cur_env.lparams, cur_env.llevels, checking_type,
                     ))
                 elif not checking_type:
                     stack.append((
                         cur_env.nid, cur_env.expr_env,
-                        cur_env.expr_lsubst, True,
+                        cur_env.lparams, cur_env.llevels, True,
                     ))
         elif tag == _TAG_FORALL:
             if not checking_type:
                 # imax(sort_of(A), sort_of(B)) = 0 whenever sort_of(B) = 0,
                 # so ∀ (x : A), B is Prop iff B is Prop.
-                next_env = _PropEnv(dag.node_a(current), env, lsubst, False, env)
-                stack.append((dag.node_b(current), next_env, lsubst, False))
+                next_env = _PropEnv(
+                    dag.node_a(current), env, lparams, llevels, False, env,
+                )
+                stack.append((dag.node_b(current), next_env, lparams, llevels, False))
         elif tag == _TAG_CONST:
             decl = constants.get(dag.node_const_name(current), None)
             if decl is not None:
@@ -255,10 +262,10 @@ def _is_prop_type(dag, owns_dag, nid, constants, init_env):
                     else _decl_type_id(dag, owns_dag, decl)
                 )
                 if target_id >= 0:
-                    new_ls = _const_level_subst(
-                        decl, dag.node_const_levels(current), lsubst,
+                    new_lp, new_ll = _const_level_subst(
+                        decl, dag.node_const_levels(current), lparams, llevels,
                     )
-                    stack.append((target_id, None, new_ls, True))
+                    stack.append((target_id, None, new_lp, new_ll, True))
         elif tag == _TAG_APP:
             head, args = dag.unapp_ids(current)
             if dag.tag(head) != _TAG_CONST:
@@ -270,21 +277,25 @@ def _is_prop_type(dag, owns_dag, nid, constants, init_env):
             val_id = _decl_delta_target_id(dag, owns_dag, decl)
             if val_id >= 0:
                 body_id, val_env = _peel_prop_binders(
-                    dag, val_id, args, env, lsubst, _TAG_LAM,
+                    dag, val_id, args, env, lparams, llevels, _TAG_LAM,
                 )
                 if body_id >= 0:
-                    new_ls = _const_level_subst(decl, head_lvls, lsubst)
-                    stack.append((body_id, val_env, new_ls, checking_type))
+                    new_lp, new_ll = _const_level_subst(
+                        decl, head_lvls, lparams, llevels,
+                    )
+                    stack.append((body_id, val_env, new_lp, new_ll, checking_type))
                     continue
             if not checking_type:
                 dt_id = _decl_type_id(dag, owns_dag, decl)
                 if dt_id >= 0:
                     body_id, dt_env = _peel_prop_binders(
-                        dag, dt_id, args, env, lsubst, _TAG_FORALL,
+                        dag, dt_id, args, env, lparams, llevels, _TAG_FORALL,
                     )
                     if body_id >= 0:
-                        new_ls = _const_level_subst(decl, head_lvls, lsubst)
-                        stack.append((body_id, dt_env, new_ls, True))
+                        new_lp, new_ll = _const_level_subst(
+                            decl, head_lvls, lparams, llevels,
+                        )
+                        stack.append((body_id, dt_env, new_lp, new_ll, True))
     return False
 
 
@@ -293,7 +304,7 @@ def _forall_is_quantifier(dag, owns_dag, fa_nid, constants, prop_env):
     than an arrow, returning ``(is_forall, body_prop_env)``."""
     ty_nid = dag.node_a(fa_nid)
     body_nid = dag.node_b(fa_nid)
-    body_env = _PropEnv(ty_nid, prop_env, None, False, prop_env)
+    body_env = _PropEnv(ty_nid, prop_env, None, None, False, prop_env)
     rhs_is_prop = _is_prop_type(dag, owns_dag, body_nid, constants, body_env)
     if not rhs_is_prop:
         return False, body_env

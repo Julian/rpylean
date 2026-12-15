@@ -553,9 +553,9 @@ class TestFlatDAG(object):
         from rpylean.parser import EnvironmentBuilder, prescan_refcounts
 
         # A Definition checked AFTER another declaration lazily materialized
-        # its `wk.value` via `get_delta_reduce_target(dag)` (while `decl.type`
-        # is still None with `decl.type_id >= 0`) must still dispatch to
-        # `check_value_dag` instead of calling `check_value(None, wk.value)`.
+        # its `wk.value` (while `decl.type` is still None with
+        # `decl.type_id >= 0`) must still dispatch to `check_value_dag` instead
+        # of calling `check_value(None, wk.value)`.
         ndjson = "\n".join([
             '{"in":1,"str":{"pre":0,"str":"P"}}',
             '{"in":2,"str":{"pre":0,"str":"x"}}',
@@ -579,8 +579,9 @@ class TestFlatDAG(object):
             decl = env["id_def"]
             assert decl.type is None and decl.type_id == 5
             assert decl.kind.value is None and decl.kind.value_id == 6
-            # Simulate a later declaration unfolding `id_def` first.
-            val = decl.kind.get_delta_reduce_target(env.dag)
+            # Simulate a later declaration materializing `id_def`'s value first.
+            val = env.dag.materialize(decl.kind.value_id)
+            decl.kind.value = val
             assert val is not None
             assert decl.type is None
             assert env.type_check_one(decl, measure=False).error is None
