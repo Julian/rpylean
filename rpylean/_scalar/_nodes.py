@@ -209,12 +209,12 @@ class VPartialCtor(Val):
 
 
 class _ClosureMemoState(object):
-    """Base for `VClosure.memo`: `None` (uncalled; 1-shot & tail-recursive
+    """Base for `VFinClosure.memo`: `None` (uncalled; 1-shot & tail-recursive
     closures stay zero-allocation and TCO-safe), `_VCLOSURE_SEEN` (called once;
     2nd call probes via cold `_probe_fin_memo_*`), `_VCLOSURE_SEEN2` (2nd call
     saw an unforced thunk; one retry before giving up), `_VCLOSURE_NOMEMO`
-    (reused non-`Fin` closure; bypasses probing), or `VClosureMemo` (reused
-    `Fin`-indexed closure with a 16-slot cache table)."""
+    (reused non-`Fin` or large-`Fin` closure; bypasses probing), or
+    `VClosureMemo` (reused `Fin`-indexed closure with a 16-slot cache table)."""
 
     _attrs_ = []
 
@@ -225,7 +225,7 @@ _VCLOSURE_NOMEMO = _ClosureMemoState()
 
 
 class VClosureMemo(_ClosureMemoState):
-    """Lazy 16-slot memo table attached to a reused `Fin`-indexed `VClosure`."""
+    """Lazy 16-slot memo table attached to a reused `Fin`-indexed `VFinClosure`."""
 
     _attrs_ = ['ctor_node', 'vals']
     _immutable_fields_ = ['ctor_node', 'vals']
@@ -238,8 +238,20 @@ class VClosureMemo(_ClosureMemoState):
 class VClosure(Val):
     """An unapplied lambda closed over its environment."""
 
-    _attrs_ = ['lam_node', 'env', 'memo']
+    _attrs_ = ['lam_node', 'env']
     _immutable_fields_ = ['lam_node', 'env']
+
+    def __init__(self, lam_node, env):
+        self.lam_node = lam_node
+        self.env = env
+
+
+class VFinClosure(VClosure):
+    """Open `VClosure` whose `CLam` has `memo_fin = True`; carries a lazy
+    memo state (`None`, `_VCLOSURE_SEEN*`, `_VCLOSURE_NOMEMO`, or `VClosureMemo`)
+    so plain `VClosure`s stay 2 fields and emit zero memo ops in JIT traces."""
+
+    _attrs_ = ['memo']
 
     def __init__(self, lam_node, env):
         self.lam_node = lam_node
@@ -585,17 +597,25 @@ class CBVar(CodeNode):
         self._bvar_mask = (1 << idx) if idx < 61 else _BVAR_OVERFLOW_BIT
 
 
-class CLam(CodeNode):
-    _attrs_ = ['body', 'closed_val', 'uses_arg', 'memo_eligible']
-    _immutable_fields_ = ['body', 'closed_val', 'uses_arg', 'memo_eligible']
+FIN_NEVER = 0
+FIN_POLY = 1
+FIN_DIRECT = 2
 
-    def __init__(self, body, may_be_fin=False):
+
+class CLam(CodeNode):
+    _attrs_ = ['body', 'closed_val', 'uses_arg', 'memo_eligible', 'memo_fin']
+    _immutable_fields_ = [
+        'body', 'closed_val', 'uses_arg', 'memo_eligible', 'memo_fin?',
+    ]
+
+    def __init__(self, body, fin_kind=FIN_NEVER):
         self.tag = TAG_LAM
         self.body = body
         bm = body._bvar_mask
         uses = _bvar_uses_zero(bm)
         self.uses_arg = uses
-        self.memo_eligible = uses and may_be_fin
+        self.memo_eligible = uses and fin_kind != FIN_NEVER
+        self.memo_fin = uses and fin_kind == FIN_DIRECT
         out_mask = _shift_bvar_mask(bm)
         self._bvar_mask = out_mask
         self.closed_val = VClosure(self, None) if out_mask == 0 else None

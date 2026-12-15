@@ -83,6 +83,7 @@ from rpylean._scalar._nodes import (
     VCtor1,
     VCtor2,
     VCtorN,
+    VFinClosure,
     VInduct0,
     VInductN,
     VLitStr,
@@ -344,7 +345,8 @@ def _peek_eval_slot(arg_code, env):
 def _fin_full_ctor_key(cfull, env):
     """If `cfull` is a `Fin`-like `CFullCtor` (`prop_field_mask == 2`, 2 fields)
     whose field 0 is already a `VSmallNat` in `0..15`, return `(cnode, k, f0)`;
-    else `(None, -1, None)`."""
+    if field 0 is an out-of-range `Nat` (`VSmallNat >= 16` or `VBigNat`),
+    return `(None, -2, None)`; else `(None, -1, None)`."""
     cnode = cfull.ctor_node
     if cnode.prop_field_mask == 2 and len(cfull.field_codes) == 2:
         f0 = _peek_eval_slot(cfull.field_codes[0], env)
@@ -355,6 +357,9 @@ def _fin_full_ctor_key(cfull, env):
                 k = f0.n
                 if 0 <= k < _CLOSURE_MEMO_LIMIT:
                     return cnode, k, f0
+                return None, -2, None
+            if isinstance(f0, VBigNat):
+                return None, -2, None
     return None, -1, None
 
 
@@ -363,8 +368,9 @@ def _fin_memo_key(slot):
     """If `slot` is a `Fin`-like `VCtor2` (directly, via a forced `Thunk`, or
     via an unforced `Thunk(CFullCtor)` whose field 0 is a `VSmallNat` in
     `0..15`), return `(ctor_node, k, bind_slot)` with any forced `Thunk`
-    unwrapped; else `(None, -1, slot)`. Because `prop_field_mask == 2` erases
-    field 1 to `_V_ATOM`, `(ctor_node, k)` uniquely identifies the value."""
+    unwrapped; if field 0 is `>= 16`, return `(None, -2, slot)`; else
+    `(None, -1, slot)`. Because `prop_field_mask == 2` erases field 1 to
+    `_V_ATOM`, `(ctor_node, k)` uniquely identifies the value."""
     if isinstance(slot, Thunk):
         val = slot.val
         if val is not None:
@@ -375,7 +381,7 @@ def _fin_memo_key(slot):
             cnode, k, _ = _fin_full_ctor_key(cfull, slot.env)
             if cnode is not None:
                 return cnode, k, slot
-            return None, -1, slot
+            return None, k, slot
         else:
             return None, -1, slot
     if isinstance(slot, VCtor2):
@@ -388,6 +394,9 @@ def _fin_memo_key(slot):
                 k = f0.n
                 if 0 <= k < _CLOSURE_MEMO_LIMIT:
                     return cnode, k, slot
+                return None, -2, slot
+            if isinstance(f0, VBigNat):
+                return None, -2, slot
     return None, -1, slot
 
 
@@ -396,18 +405,20 @@ def _peek_fin_code(arg_code, env):
     """Zero-allocation peek at `cargs[0]` in `TAG_APP`. Returns
     `(cnode, k, bind_slot, f0_val)` where `bind_slot` is `None` and `f0_val` is
     the `VSmallNat` for `CFullCtor` (so cache hits allocate nothing and misses
-    materialize `VCtor2(cnode, f0_val, _V_ATOM)` without a `Thunk`)."""
+    materialize `VCtor2(cnode, f0_val, _V_ATOM)` without a `Thunk`). Returns
+    `k == -2` for out-of-range `Fin` (`>= 16`)."""
     if arg_code.tag == TAG_FULL_CTOR:
         assert isinstance(arg_code, CFullCtor)
         cnode, k, f0 = _fin_full_ctor_key(arg_code, env)
         if cnode is not None:
             return cnode, k, None, f0
-        return None, -1, None, None
+        return None, k, None, None
     peek0 = _peek_eval_slot(arg_code, env)
     if peek0 is not None:
         cnode, k, bslot = _fin_memo_key(peek0)
         if cnode is not None:
             return cnode, k, bslot, None
+        return None, k, None, None
     return None, -1, None, None
 
 
@@ -437,9 +448,8 @@ def _is_unforced_fin_slot(slot):
 @dont_inline
 @jit.dont_look_inside
 def _probe_fin_memo_slot(clos, arg0):
-    """Cold 2nd-call probe for a reused `memo_eligible` `VClosure` (inner apply).
-    Invisible to the JIT so polymorphic non-`Fin` closures never emit `VCtor2`
-    guards or bridges on `List.cons`/`List.nil`."""
+    """Cold 2nd-call probe for a reused `VFinClosure` (inner apply).
+    Invisible to the JIT so non-`Fin` / large-`Fin` closures retire cleanly."""
     cnode, k, bslot = _fin_memo_key(arg0)
     if cnode is not None:
         memo_obj = VClosureMemo(cnode, [None] * _CLOSURE_MEMO_LIMIT)
@@ -457,7 +467,7 @@ def _probe_fin_memo_slot(clos, arg0):
 @dont_inline
 @jit.dont_look_inside
 def _probe_fin_memo_code(clos, arg_code, env):
-    """Cold 2nd-call probe for a reused `memo_eligible` `VClosure` (`TAG_APP`)."""
+    """Cold 2nd-call probe for a reused `VFinClosure` (`TAG_APP`)."""
     cnode, k, bslot, f0 = _peek_fin_code(arg_code, env)
     if cnode is not None:
         memo_obj = VClosureMemo(cnode, [None] * _CLOSURE_MEMO_LIMIT)
@@ -487,6 +497,27 @@ def _probe_fin_memo_code(clos, arg_code, env):
     else:
         clos.memo = _VCLOSURE_NOMEMO
     return None, -1, None
+
+
+@dont_inline
+@jit.dont_look_inside
+def _maybe_enable_fin_memo_slot(lam, arg0):
+    """Interpreter-only discovery for polymorphic `memo_eligible` lambdas
+    (e.g. `Matrix.mul` over `i : m`): promote `lam.memo_fin = True` on the
+    first `Fin 0..15` call so subsequent closures allocate `VFinClosure`."""
+    cnode, _, _ = _fin_memo_key(arg0)
+    if cnode is not None:
+        lam.memo_fin = True
+
+
+@dont_inline
+@jit.dont_look_inside
+def _maybe_enable_fin_memo_code(lam, arg_code, env):
+    """Interpreter-only discovery for polymorphic `memo_eligible` lambdas in
+    `TAG_APP`."""
+    cnode, _, _, _ = _peek_fin_code(arg_code, env)
+    if cnode is not None:
+        lam.memo_fin = True
 
 
 @always_inline
@@ -542,6 +573,8 @@ def _arg_to_slot(arg_code, env):
         cv = arg_code.closed_val
         if cv is not None:
             return cv
+        if arg_code.memo_fin:
+            return VFinClosure(arg_code, env)
         return VClosure(arg_code, env)
     return Thunk(arg_code, env)
 
@@ -884,7 +917,7 @@ def eval_whnf(root_code, cache, checker):
                 fslot = lookup_env(env, fn.idx)
                 if isinstance(fslot, VClosure):
                     lam = jit.promote(fslot.lam_node)
-                    if lam.memo_eligible and fslot.env is not None and len(cargs) >= 1:
+                    if isinstance(fslot, VFinClosure) and len(cargs) >= 1:
                         memo = fslot.memo
                         if memo is None:
                             fslot.memo = _VCLOSURE_SEEN
@@ -912,6 +945,10 @@ def eval_whnf(root_code, cache, checker):
                                         else:
                                             assert f0 is not None
                                             miss_bslot = VCtor2(cnode, f0, _V_ATOM)
+                                elif k == -2:
+                                    # Large `Fin n` (`n > 16`, e.g. `Fin 36`): retire
+                                    # partial cache so JIT traces don't split on `k < 16`.
+                                    fslot.memo = _VCLOSURE_NOMEMO
                             else:
                                 miss_memo, miss_k, miss_bslot = _probe_fin_memo_code(
                                     fslot, cargs[0], env,
@@ -932,6 +969,12 @@ def eval_whnf(root_code, cache, checker):
                             )
                             continue
                     else:
+                        if (not jit.we_are_jitted()
+                                and lam.memo_eligible
+                                and not lam.memo_fin
+                                and fslot.env is not None
+                                and len(cargs) >= 1):
+                            _maybe_enable_fin_memo_code(lam, cargs[0], env)
                         code, env, args = _apply_cargs_to_lam(
                             lam, cargs, env, fslot.env, args,
                         )
@@ -992,6 +1035,8 @@ def eval_whnf(root_code, cache, checker):
             cv = code.closed_val
             if cv is not None:
                 slot = cv
+            elif code.memo_fin:
+                slot = VFinClosure(code, env)
             else:
                 slot = VClosure(code, env)
             env = None
@@ -1203,7 +1248,7 @@ def eval_whnf(root_code, cache, checker):
                         steps = _tick_limits(steps, checker)
                         lam = jit.promote(val.lam_node)
                         arg0 = args.slot
-                        if lam.memo_eligible and val.env is not None:
+                        if isinstance(val, VFinClosure):
                             memo = val.memo
                             if memo is None:
                                 val.memo = _VCLOSURE_SEEN
@@ -1225,6 +1270,8 @@ def eval_whnf(root_code, cache, checker):
                                         miss_memo = memo
                                         miss_k = k
                                         miss_bslot = bslot
+                                    elif k == -2:
+                                        val.memo = _VCLOSURE_NOMEMO
                                 else:
                                     miss_memo, miss_k, miss_bslot = _probe_fin_memo_slot(
                                         val, arg0,
@@ -1241,6 +1288,11 @@ def eval_whnf(root_code, cache, checker):
                                         rec_edge = False
                                         is_backedge = True
                                     break
+                        elif (not jit.we_are_jitted()
+                                and lam.memo_eligible
+                                and not lam.memo_fin
+                                and val.env is not None):
+                            _maybe_enable_fin_memo_slot(lam, arg0)
                         env = _bind_lam_slot(lam, val.env, arg0)
                         args = args.tail
                         code = lam.body

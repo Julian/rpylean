@@ -832,6 +832,7 @@ def test_compile_dag_and_compile_expr_id_parity():
         elif isinstance(ca, CLam):
             assert ca.uses_arg == cb.uses_arg
             assert ca.memo_eligible == cb.memo_eligible
+            assert ca.memo_fin == cb.memo_fin
             assert (ca.closed_val is None) == (cb.closed_val is None)
             _assert_code_eq(ca.body, cb.body)
         elif isinstance(ca, CLet):
@@ -2191,12 +2192,14 @@ def test_eq_rec_deep_budget_checker_and_edge_branches():
 
 
 def test_fin_closure_memoization_and_thunk_env_clearing():
-    """`Fin`-indexed `VClosure` calls statically skip non-`Fin` concrete
-    lambdas (`CLam.memo_eligible`), memoize reused closures on `0..15`
-    (including `Fin.foldl`-style `CFullCtor`/`Thunk(CFullCtor)` and `TAG_DEF`),
-    preserve TCO on 1-shot closures and `rec_edge` on `List (Fin n)` hits,
-    isolate distinct `ctor_node`s, handle bail/boundary cases cleanly, and
-    `KUpdate` clears `thunk.env` only after forcing succeeds."""
+    """`Fin`-indexed `VFinClosure` calls statically skip non-`Fin` concrete
+    lambdas (`CLam.memo_eligible`/`memo_fin`), keep plain `VClosure`s 2-field
+    with zero memo ops on non-`Fin` JIT traces, promote polymorphic `Fin`
+    lambdas on first `Fin` call, memoize reused closures on `0..15` (including
+    `Fin.foldl`-style `CFullCtor`/`Thunk(CFullCtor)` and `TAG_DEF`), preserve
+    TCO on 1-shot closures and `rec_edge` on `List (Fin n)` hits, isolate
+    distinct `ctor_node`s, handle bail/boundary cases cleanly, and `KUpdate`
+    clears `thunk.env` only after forcing succeeds."""
     from rpylean._scalar._code import CodeCache
     from rpylean._scalar._nodes import (
         _VCLOSURE_NOMEMO,
@@ -2209,6 +2212,7 @@ def test_fin_closure_memoization_and_thunk_env_clearing():
         Thunk,
         VClosure,
         VClosureMemo,
+        VFinClosure,
         _EvalBail,
     )
     from rpylean._scalar._vm import eval_whnf
@@ -2304,11 +2308,58 @@ def test_fin_closure_memoization_and_thunk_env_clearing():
         type=arrow(TYPE, TYPE), constructors=[list_nil, list_cons],
         num_params=1, is_recursive=True,
     )
+    # Level-dependent `PSigma`-like inductive (`dm <= -2` -> `FIN_POLY`):
+    # `PSig.{u} (A : Sort u) : Type u` with `mk (x : Nat) (y : A) : PSig.{u} A`.
+    u_lvl = Name.simple("u")
+    psig_n = Name.simple("PSigLike")
+    psig_mk = psig_n.child("mk").constructor(
+        levels=[u_lvl],
+        type=forall(
+            a.binder(u_lvl.level().sort()),
+            x.binder(NAT),
+            h.binder(BVar(1)),
+        )(psig_n.const([u_lvl.level()]).app(BVar(2))),
+        num_params=1, cidx=0,
+    )
+    psig_ind = psig_n.inductive(
+        levels=[u_lvl],
+        type=arrow(u_lvl.level().sort(), u_lvl.level().succ().sort()),
+        constructors=[psig_mk],
+        num_params=1,
+    )
+    # 2-constructor inductive where ctor 0 is level-dependent (`FIN_POLY`) and
+    # ctor 1 is `FIN_DIRECT` (`prop_field_mask == 2`) -> upgrades to `FIN_DIRECT`.
+    mix_n = Name.simple("MixFin")
+    mix_poly = mix_n.child("poly").constructor(
+        levels=[u_lvl],
+        type=forall(
+            a.binder(u_lvl.level().sort()),
+            x.binder(NAT),
+            h.binder(BVar(1)),
+        )(mix_n.const([u_lvl.level()]).app(BVar(2))),
+        num_params=1, cidx=0,
+    )
+    mix_fin = mix_n.child("fin").constructor(
+        levels=[u_lvl],
+        type=forall(
+            a.binder(u_lvl.level().sort()),
+            x.binder(NAT),
+            h.binder(P_ax.const()),
+        )(mix_n.const([u_lvl.level()]).app(BVar(2))),
+        num_params=1, cidx=1,
+    )
+    mix_ind = mix_n.inductive(
+        levels=[u_lvl],
+        type=arrow(u_lvl.level().sort(), u_lvl.level().succ().sort()),
+        constructors=[mix_poly, mix_fin],
+        num_params=1,
+    )
 
     env = _bool_nat_env(
         extra=[
             P_ax, hp, opaque_nat, fin_a_ind, fin_b_ind, fin_alias, two_fin_def,
             ex_ind, pair_ind, rev_ind, bothp_ind, box_ind, list_ind,
+            psig_ind, mix_ind,
         ],
     )
     env.add_recursors(fin_a_ind)
@@ -2364,13 +2415,24 @@ def test_fin_closure_memoization_and_thunk_env_clearing():
         assert cache.compile_expr(fun(x.binder(rev_n.const()))(BVar(0)), None).memo_eligible is False
         assert cache.compile_expr(fun(x.binder(bothp_n.const()))(BVar(0)), None).memo_eligible is False
         assert cache.compile_expr(fun(x.binder(ex_n.const()))(BVar(0)), None).memo_eligible is False
-        assert cache.compile_expr(fun(x.binder(fin2))(BVar(0)), None).memo_eligible is True
-        assert cache.compile_expr(fun(x.binder(fin_alias.const()))(BVar(0)), None).memo_eligible is True
-        # Undeclared type name is conservatively True and NOT cached in `_type_fin_memo`.
+        fin2_lam = cache.compile_expr(fun(x.binder(fin2))(BVar(0)), None)
+        assert fin2_lam.memo_eligible is True and fin2_lam.memo_fin is True
+        alias_lam = cache.compile_expr(fun(x.binder(fin_alias.const()))(BVar(0)), None)
+        assert alias_lam.memo_eligible is True and alias_lam.memo_fin is False
+        psig_lam = cache.compile_expr(
+            fun(x.binder(psig_n.const([LEVEL_ZERO]).app(P_ax.const())))(BVar(0)), None,
+        )
+        assert psig_lam.memo_eligible is True and psig_lam.memo_fin is False
+        mix_lam = cache.compile_expr(
+            fun(x.binder(mix_n.const([LEVEL_ZERO]).app(P_ax.const())))(BVar(0)), None,
+        )
+        assert mix_lam.memo_eligible is True and mix_lam.memo_fin is True
+        # Undeclared type name is conservatively FIN_POLY and NOT cached in `_type_fin_memo`.
         ghost = Name.simple("GhostType")
-        assert cache.compile_expr(fun(x.binder(ghost.const()))(BVar(0)), None).memo_eligible is True
+        ghost_lam = cache.compile_expr(fun(x.binder(ghost.const()))(BVar(0)), None)
+        assert ghost_lam.memo_eligible is True and ghost_lam.memo_fin is False
         assert ghost not in cache._type_fin_memo
-        # `_rewrite_bvars` (full-laziness hoisting) preserves `memo_eligible` on inner `CLam`.
+        # `_rewrite_bvars` (full-laziness hoisting) preserves `memo_eligible` & `memo_fin`.
         hoist_lam = cache.compile_expr(
             fun(b.binder(NAT), n.binder(NAT))(
                 Let(
@@ -2386,9 +2448,10 @@ def test_fin_closure_memoization_and_thunk_env_clearing():
         assert isinstance(hoist_lam.body.body, CLam)
         assert isinstance(hoist_lam.body.body.body, CLam)
         assert hoist_lam.body.body.body.memo_eligible is True
+        assert hoist_lam.body.body.body.memo_fin is True
         poly_id_code = cache.compile_expr(fun(ty.binder(TYPE), x.binder(BVar(0)))(BVar(0)), None)
         assert poly_id_code.memo_eligible is False  # `ty : Type`
-        assert poly_id_code.body.memo_eligible is True  # `x : ty` (`BVar`)
+        assert poly_id_code.body.memo_eligible is True and poly_id_code.body.memo_fin is False
 
         # 2b. 1 call vs 2 calls: `None -> _VCLOSURE_SEEN -> VClosureMemo`.
         e_1call = _wrap_open_fin_fn(
@@ -2562,32 +2625,47 @@ def test_fin_closure_memoization_and_thunk_env_clearing():
         step_inner_lam = tco_app.args[2].body.body
         assert isinstance(step_inner_lam, CLam) and step_inner_lam.memo_eligible is True
 
-        # 4. Genuine polymorphic open-closure `ctor_node` isolation (`FinA.mk 0 _`
-        #    vs `FinB.mk 0 _`): `x : ty` (`BVar`) makes `memo_eligible = True` and
-        #    `f` captures `a = 10`. Call `f` 2x on `FinA` (allocating `VClosureMemo`
-        #    locked to `FinA.mk`), 2x on `FinB` (projecting as `FinB` — would bail
-        #    on struct mismatch if `FinA` hit), then 1x on `FinA` (still hits!).
-        #    Test BOTH `TAG_APP` (`fn_tag == TAG_BVAR`) AND inner `VClosure` apply!
+        # 4. Polymorphic runtime promotion (`memo_fin: False -> True`) AND
+        #    genuine open-closure `ctor_node` isolation (`FinA.mk 0 _` vs
+        #    `FinB.mk 0 _`): `mk = fun (a : Nat) (x : ty) => Pair2.mk TYPE Nat x a`.
+        #    Warming `mk 1 i0` flips the inner polymorphic `CLam`'s `memo_fin = True`,
+        #    so the second closure `f = mk 10` allocates a `VFinClosure`. Then call
+        #    `f` 2x on `FinA` (allocating `VClosureMemo` locked to `FinA.mk`), 2x on
+        #    `FinB` (projecting as `FinB` — would bail if `FinA` hit), then 1x on
+        #    `FinA`, and test inner `VFinClosure` apply too!
+        poly_pair_ty = pair_n.const().app(TYPE, NAT)
         e_distinct = Let(
-            a, NAT, LitNat.int(10),
+            ty, TYPE, TYPE,
             Let(
-                ty, TYPE, TYPE,
+                g, arrow(NAT, BVar(0), poly_pair_ty),
+                fun(a.binder(NAT), x.binder(BVar(1)))(
+                    pair_mk.app(TYPE, NAT, BVar(0), BVar(1)),
+                ),
                 Let(
-                    f, arrow(BVar(0), pair_n.const().app(BVar(0), NAT)),
-                    fun(x.binder(BVar(0)))(pair_mk.app(TYPE, NAT, BVar(0), BVar(2))),
-                    pair_mk.app(
-                        arrow(TYPE, pair_n.const().app(TYPE, NAT)), NAT, BVar(0),
-                        NAT_ADD.app(
+                    n, NAT,
+                    Let(
+                        h, arrow(TYPE, poly_pair_ty), BVar(0).app(LitNat.int(1)),
+                        pair_n.proj(1, BVar(0).app(i0)),
+                    ),
+                    Let(
+                        f, arrow(TYPE, poly_pair_ty), BVar(1).app(LitNat.int(10)),
+                        pair_mk.app(
+                            arrow(TYPE, poly_pair_ty), NAT, BVar(0),
                             NAT_ADD.app(
-                                fin_a.proj(0, pair_n.proj(0, BVar(0).app(i0))),
-                                fin_a.proj(0, pair_n.proj(0, BVar(0).app(i0))),
-                            ),
-                            NAT_ADD.app(
+                                BVar(1),  # forces warmup call `mk 1 i0` BEFORE `f = mk 10`!
                                 NAT_ADD.app(
-                                    fin_b.proj(0, pair_n.proj(0, BVar(0).app(b0))),
-                                    pair_n.proj(1, BVar(0).app(b0)),
+                                    NAT_ADD.app(
+                                        fin_a.proj(0, pair_n.proj(0, BVar(0).app(i0))),
+                                        fin_a.proj(0, pair_n.proj(0, BVar(0).app(i0))),
+                                    ),
+                                    NAT_ADD.app(
+                                        NAT_ADD.app(
+                                            fin_b.proj(0, pair_n.proj(0, BVar(0).app(b0))),
+                                            pair_n.proj(1, BVar(0).app(b0)),
+                                        ),
+                                        pair_n.proj(1, BVar(0).app(i0)),
+                                    ),
                                 ),
-                                pair_n.proj(1, BVar(0).app(i0)),
                             ),
                         ),
                     ),
@@ -2595,35 +2673,140 @@ def test_fin_closure_memoization_and_thunk_env_clearing():
             ),
         )
         v_distinct = eval_whnf(cache.compile_expr(e_distinct, None), cache, tc)
-        clos_d = v_distinct.f0
-        assert eval_whnf(CThunk(v_distinct.f1), cache, tc).n == 20
+        assert eval_whnf(CThunk(v_distinct.f1), cache, tc).n == 21
+        clos_d = eval_whnf(CThunk(v_distinct.f0), cache, tc)
+        assert isinstance(clos_d, VFinClosure)
+        assert clos_d.lam_node.memo_fin is True
         assert isinstance(clos_d.memo, VClosureMemo)
         fin_a_cnode = cache.const_node(fin_a_mk.const())
         assert clos_d.memo.ctor_node is fin_a_cnode
         assert clos_d.memo.vals[0] is not None
-        # Also test inner `VClosure` apply path (`CApp(CVal(clos_d), [CVal(b0)])`).
+        # Also test inner `VFinClosure` apply path (`CApp(CVal(clos_d), [CVal(b0)])`).
         b0_val = eval_whnf(cache.compile_expr(b0, None), cache, tc)
         inner_b = eval_whnf(CApp(CVal(clos_d), [CVal(b0_val)]), cache, tc)
         assert inner_b.f0.ctor_node is cache.const_node(fin_b_mk.const())
         assert clos_d.memo.ctor_node is fin_a_cnode
 
-        # 5. Genuine open-closure boundary `k = 15` (memoized) vs `k = 16` (bypassed).
+        # 4b. Positive `_maybe_enable_fin_memo_code` promotion via `TAG_APP`
+        #     (`fn_tag == TAG_BVAR` where `f` is already a bound `VClosure`).
+        e_promo_tagapp = Let(
+            ty, TYPE, TYPE,
+            Let(
+                g, arrow(NAT, NAT),
+                fun(a.binder(NAT))(
+                    Let(
+                        f, arrow(BVar(1), poly_pair_ty),
+                        fun(x.binder(BVar(1)))(pair_mk.app(TYPE, NAT, BVar(0), BVar(1))),
+                        pair_n.proj(1, BVar(0).app(i0)),
+                    ),
+                ),
+                BVar(0).app(LitNat.int(1)),
+            ),
+        )
+        promo_code = cache.compile_expr(e_promo_tagapp, None)
+        promo_root = promo_code.thunk.code if isinstance(promo_code, CThunk) else promo_code
+        promo_inner_lam = promo_root.body.val_code.body.val_code
+        assert isinstance(promo_inner_lam, CLam)
+        assert promo_inner_lam.memo_eligible is True and promo_inner_lam.memo_fin is False
+        assert eval_whnf(promo_code, cache, tc).n == 1
+        assert promo_inner_lam.memo_fin is True
+
+        # 5. Genuine open-closure boundary `k = 15` (memoized) vs `k = 16`
+        #    (retires partial `VClosureMemo` to `_VCLOSURE_NOMEMO` so large `Fin`
+        #    domains like `Fin 36` never split JIT traces on `k < 16`).
         i15 = fin_a_mk.app(LitNat.int(30), LitNat.int(15), hp.const())
         i16 = fin_a_mk.app(LitNat.int(30), LitNat.int(16), hp.const())
         e_bound = _wrap_open_fin_fn(
             pair_mk.app(
                 arrow(fin2, NAT), NAT, BVar(0),
-                NAT_ADD.app(
-                    NAT_ADD.app(BVar(0).app(i15), BVar(0).app(i15)),
-                    NAT_ADD.app(BVar(0).app(i16), BVar(0).app(i15)),
-                ),
+                NAT_ADD.app(BVar(0).app(i15), BVar(0).app(i15)),
             ),
         )
         v_bound = eval_whnf(cache.compile_expr(e_bound, None), cache, tc)
         clos_b = v_bound.f0
-        assert eval_whnf(CThunk(v_bound.f1), cache, tc).n == 101
+        assert eval_whnf(CThunk(v_bound.f1), cache, tc).n == 50
         assert isinstance(clos_b.memo, VClosureMemo)
         assert clos_b.memo.vals[15].n == 25
+        # Seeing `k = 16` retires `clos_b.memo` to `_VCLOSURE_NOMEMO` while
+        # returning the exact result for both `k = 16` and subsequent `k = 15`.
+        i15_val = eval_whnf(cache.compile_expr(i15, None), cache, tc)
+        i16_val = eval_whnf(cache.compile_expr(i16, None), cache, tc)
+        assert eval_whnf(CApp(CVal(clos_b), [CVal(i16_val)]), cache, tc).n == 26
+        assert clos_b.memo is _VCLOSURE_NOMEMO
+        assert eval_whnf(CApp(CVal(clos_b), [CVal(i15_val)]), cache, tc).n == 25
+
+        # Also test `k == -2` retirement via `TAG_APP` (`fn_tag == TAG_BVAR`)
+        # with bound `i16`, dynamic `CFullCtor(FinA.mk, [_, BVar(16), _])`,
+        # unforced `Thunk(CFullCtor)` with `f0 = 16`, and `VBigNat`!
+        e_retire_tagapp = _wrap_open_fin_fn(
+            pair_mk.app(
+                arrow(fin2, NAT), NAT, BVar(0),
+                NAT_ADD.app(
+                    NAT_ADD.app(BVar(0).app(i15), BVar(0).app(i15)),
+                    BVar(0).app(i16),
+                ),
+            ),
+        )
+        v_rt = eval_whnf(cache.compile_expr(e_retire_tagapp, None), cache, tc)
+        assert eval_whnf(CThunk(v_rt.f1), cache, tc).n == 76
+        assert v_rt.f0.memo is _VCLOSURE_NOMEMO
+
+        e_retire_cfull = _wrap_open_fin_fn(
+            Let(
+                n, NAT, LitNat.int(16),
+                pair_mk.app(
+                    arrow(fin2, NAT), NAT, BVar(1),
+                    NAT_ADD.app(
+                        NAT_ADD.app(BVar(1).app(i15), BVar(1).app(i15)),
+                        BVar(1).app(fin_a_mk.app(LitNat.int(30), BVar(0), hp.const())),
+                    ),
+                ),
+            ),
+        )
+        v_rcf = eval_whnf(cache.compile_expr(e_retire_cfull, None), cache, tc)
+        assert eval_whnf(CThunk(v_rcf.f1), cache, tc).n == 76
+        assert v_rcf.f0.memo is _VCLOSURE_NOMEMO
+
+        # Unforced `Thunk(CFullCtor)` with `f0 = 16` retires a live `VClosureMemo`.
+        e_retire_th = _wrap_open_fin_fn(
+            pair_mk.app(
+                arrow(fin2, NAT), NAT, BVar(0),
+                NAT_ADD.app(BVar(0).app(i15), BVar(0).app(i15)),
+            ),
+        )
+        v_rth = eval_whnf(cache.compile_expr(e_retire_th, None), cache, tc)
+        assert eval_whnf(CThunk(v_rth.f1), cache, tc).n == 50
+        clos_rth = v_rth.f0
+        assert isinstance(clos_rth.memo, VClosureMemo)
+        th_cfull16 = eval_whnf(
+            cache.compile_expr(
+                Let(
+                    n, NAT, LitNat.int(16),
+                    box_mk.app(fin_a_mk.app(LitNat.int(30), BVar(0), hp.const())),
+                ),
+                None,
+            ),
+            cache, tc,
+        ).f0
+        assert isinstance(th_cfull16, Thunk) and th_cfull16.val is None
+        assert eval_whnf(CApp(CVal(clos_rth), [CThunk(th_cfull16)]), cache, tc).n == 26
+        assert clos_rth.memo is _VCLOSURE_NOMEMO
+
+        # `VBigNat` (`1 << 80`) also retires an already-active `VClosureMemo`.
+        v_rbig = eval_whnf(cache.compile_expr(e_retire_th, None), cache, tc)
+        assert eval_whnf(CThunk(v_rbig.f1), cache, tc).n == 50
+        assert isinstance(v_rbig.f0.memo, VClosureMemo)
+        i_big_val = eval_whnf(
+            cache.compile_expr(
+                fin_a_mk.app(LitNat.long(1 << 80), LitNat.long(1 << 80), hp.const()),
+                None,
+            ),
+            cache, tc,
+        )
+        assert eval_whnf(CApp(CVal(v_rbig.f0), [CVal(i_big_val)]), cache, tc).big.eq(
+            LitNat.long((1 << 80) + 10).val,
+        )
+        assert v_rbig.f0.memo is _VCLOSURE_NOMEMO
 
         e_only16 = _wrap_open_fin_fn(
             pair_mk.app(
@@ -2636,7 +2819,7 @@ def test_fin_closure_memoization_and_thunk_env_clearing():
         assert v_only16.f0.memo is _VCLOSURE_NOMEMO
 
         # 6. Negative, `_VCLOSURE_SEEN2`/`_VCLOSURE_NOMEMO`, & bail edge cases:
-        # 6a. Closed `CLam.closed_val` (`env is None`) never memoizes (`memo is None`).
+        # 6a. Closed `CLam.closed_val` (`env is None`) stays a plain `VClosure`.
         e_closed = Let(
             f, arrow(fin2, NAT),
             fun(x.binder(fin2))(NAT_ADD.app(fin_a.proj(0, BVar(0)), LitNat.int(1))),
@@ -2647,9 +2830,9 @@ def test_fin_closure_memoization_and_thunk_env_clearing():
         )
         v_closed = eval_whnf(cache.compile_expr(e_closed, None), cache, tc)
         assert eval_whnf(CThunk(v_closed.f1), cache, tc).n == 2
-        assert v_closed.f0.env is None and v_closed.f0.memo is None
+        assert v_closed.f0.env is None and not isinstance(v_closed.f0, VFinClosure)
 
-        # 6b. Open `VClosure` with `uses_arg == False` has `memo_eligible == False`.
+        # 6b. Open `VClosure` with `uses_arg == False` stays a plain `VClosure`.
         e_unused = Let(
             a, NAT, LitNat.int(7),
             Let(
@@ -2663,7 +2846,8 @@ def test_fin_closure_memoization_and_thunk_env_clearing():
         )
         v_unused = eval_whnf(cache.compile_expr(e_unused, None), cache, tc)
         assert eval_whnf(CThunk(v_unused.f1), cache, tc).n == 14
-        assert v_unused.f0.lam_node.memo_eligible is False and v_unused.f0.memo is None
+        assert v_unused.f0.lam_node.memo_eligible is False
+        assert not isinstance(v_unused.f0, VFinClosure)
 
         # 6c. `VBigNat` field 0 (`1 << 80`) transitions to `_VCLOSURE_NOMEMO`.
         big_val = LitNat.long(1 << 80)
@@ -2680,9 +2864,9 @@ def test_fin_closure_memoization_and_thunk_env_clearing():
         )
         assert v_big.f0.memo is _VCLOSURE_NOMEMO
 
-        # 6d. Polymorphic (`x : ty`, `memo_eligible = True`) closure called on
-        #     non-`pmask == 2` `VCtor2` (`pmask == 0`, `1`, `3`) transitions
-        #     `None -> _VCLOSURE_SEEN -> _VCLOSURE_NOMEMO`.
+        # 6d. Polymorphic (`x : ty`, `memo_eligible = True`, `memo_fin = False`)
+        #     closure called on non-`pmask == 2` `VCtor2` (`pmask == 0`, `1`, `3`)
+        #     never promotes `memo_fin` and stays a plain 2-field `VClosure`!
         p0_val = pair_mk.app(NAT, NAT, LitNat.int(0), LitNat.int(1))
         r1_val = rev_mk.app(hp.const(), LitNat.int(0))
         bp3_val = bothp_mk.app(hp.const(), hp.const())
@@ -2710,9 +2894,10 @@ def test_fin_closure_memoization_and_thunk_env_clearing():
             v_pm = eval_whnf(cache.compile_expr(e_pm, None), cache, tc)
             assert eval_whnf(CThunk(v_pm.f1), cache, tc).n == 10
             assert v_pm.f0.lam_node.memo_eligible is True
-            assert v_pm.f0.memo is _VCLOSURE_NOMEMO
+            assert v_pm.f0.lam_node.memo_fin is False
+            assert not isinstance(v_pm.f0, VFinClosure)
 
-        # 6e. Unforced retry state transitions:
+        # 6e. Unforced retry state transitions on `VFinClosure`:
         #     - Generic unforced thunk: `None -> _VCLOSURE_SEEN -> _VCLOSURE_SEEN2 -> _VCLOSURE_NOMEMO`.
         #     - Lazy `Fin` (`VCtor2` with unforced `f0` thunk, e.g. `Fin.succ`/`Fin.add`)
         #       transitions `_VCLOSURE_SEEN -> _VCLOSURE_SEEN2`, then recovers to
@@ -2720,13 +2905,10 @@ def test_fin_closure_memoization_and_thunk_env_clearing():
         #     - Same recovery via `TAG_APP` when Call 2 passes `CFullCtor(Fin.mk, [CApp(...), _])`!
         e_unforced_retry = Let(
             a, NAT, LitNat.int(5),
-            Let(
-                ty, TYPE, TYPE,
-                fun(x.binder(BVar(0)))(pair_mk.app(TYPE, NAT, BVar(0), BVar(2))),
-            ),
+            fun(x.binder(fin2))(pair_mk.app(TYPE, NAT, BVar(0), BVar(1))),
         )
         clos_u = eval_whnf(cache.compile_expr(e_unforced_retry, None), cache, tc)
-        assert clos_u.memo is None
+        assert isinstance(clos_u, VFinClosure) and clos_u.memo is None
         th_c = cache.compile_expr(NAT_ADD.app(LitNat.int(1), LitNat.int(2)), None)
         assert isinstance(th_c, CThunk)
         for expected_state in (_VCLOSURE_SEEN, _VCLOSURE_SEEN2, _VCLOSURE_NOMEMO):

@@ -57,6 +57,9 @@ from rpylean._scalar._nodes import (
     CTOR_NAT_ZERO,
     CTOR_NORMAL,
     CTOR_QUOT_MK,
+    FIN_DIRECT,
+    FIN_NEVER,
+    FIN_POLY,
     TAG_APP,
     TAG_BVAR,
     TAG_FULL_CTOR,
@@ -270,7 +273,14 @@ def _rewrite_bvars(root, is_swap):
             if tag == TAG_LAM:
                 assert isinstance(n, CLam)
                 nb = memos[d + 1][n.body]
-                memo[n] = n if nb is n.body else CLam(nb, n.memo_eligible)
+                if nb is n.body:
+                    memo[n] = n
+                else:
+                    fk = (
+                        FIN_DIRECT if n.memo_fin
+                        else (FIN_POLY if n.memo_eligible else FIN_NEVER)
+                    )
+                    memo[n] = CLam(nb, fk)
             elif tag == TAG_APP:
                 assert isinstance(n, CApp)
                 nfn = memo[n.fn]
@@ -301,8 +311,8 @@ def _rewrite_bvars(root, is_swap):
     return memos[0][root]
 
 
-def _mk_lam(body, may_be_fin=False):
-    """Construct `CLam(body, may_be_fin)`, floating non-trivial `CLet` bindings
+def _mk_lam(body, fin_kind=FIN_NEVER):
+    """Construct `CLam(body, fin_kind)`, floating non-trivial `CLet` bindings
     that do not depend on `BVar(0)` outside the lambda (full laziness)."""
     floated = None
     cur = body
@@ -317,7 +327,7 @@ def _mk_lam(body, may_be_fin=False):
             cur = _rewrite_bvars(cur.body, True)
         else:
             break
-    res = CLam(cur, may_be_fin)
+    res = CLam(cur, fin_kind)
     if floated is not None:
         i = len(floated) - 1
         while i >= 0:
@@ -899,81 +909,81 @@ class CodeCache(object):
         table[name] = idx
         return idx
 
-    def _const_type_may_be_fin(self, name):
-        """Return `False` only when `name` is a rigid `Inductive` whose
-        constructors can never produce a `Fin`-like `VCtor2` (`prop_field_mask == 2`)."""
+    def _const_type_fin_kind(self, name):
+        """Classify a binder type head `name`:
+        - `FIN_NEVER`: rigid `Inductive` that can never produce `Fin`-like `VCtor2`.
+        - `FIN_DIRECT`: rigid `Inductive` with a 2-field `prop_field_mask == 2` ctor.
+        - `FIN_POLY`: alias, `Quot`, polymorphic, or unclassified (runtime probe)."""
         cached = self._type_fin_memo.get(name, -1)
         if cached >= 0:
-            return cached != 0
+            return cached
         decl = find_decl(self.declarations, name)
         if decl is None:
-            return True
+            return FIN_POLY
         kind = decl.kind
         if isinstance(kind, Inductive):
             m, rlvl = _pm_decl_ret_sort(decl, self.store.dag)
             if m >= 0 and rlvl is not None and not rlvl.has_param and not rlvl.is_not_zero():
                 # `Prop`-valued inductives (e.g. `Exists`) always have `prop_field_mask == 0`.
-                self._type_fin_memo[name] = 0
-                return False
-            res = False
+                self._type_fin_memo[name] = FIN_NEVER
+                return FIN_NEVER
+            res = FIN_NEVER
             for cname in kind.ctor_names:
                 cdecl = find_decl(self.declarations, cname)
                 if cdecl is None:
-                    return True
+                    return FIN_POLY
                 ckind = cdecl.kind
                 if not isinstance(ckind, Constructor):
-                    return True
+                    return FIN_POLY
                 if ckind.num_fields == 2:
                     dm = cdecl._prop_mask
                     if dm == 0:
                         if self.prop_masks is None:
-                            res = True
-                            break
+                            res = FIN_POLY
+                            continue
                         dm = init_prop_mask(cdecl, self.store)
                     if dm > 0:
                         np = ckind.num_params
                         pos1 = np + 1
                         if pos1 < 62 and (dm & (1 << pos1)) != 0 and (dm & (1 << np)) == 0:
-                            res = True
+                            res = FIN_DIRECT
                             break
                     elif dm == -1 and cdecl._prop_mask == 0:
                         # Transient (`store.dag is None` or `type_id < 0`): don't cache.
-                        return True
+                        return FIN_POLY
                     else:
                         # Unclassified (`dm == -1`, may be upgraded by WHNF `_compute_prop_mask`)
-                        # or level-dependent (`dm <= -2`, e.g. `PSigma`): conservative.
-                        res = True
-                        break
-            self._type_fin_memo[name] = 1 if res else 0
+                        # or level-dependent (`dm <= -2`, e.g. `PSigma`): runtime probe.
+                        res = FIN_POLY
+            self._type_fin_memo[name] = res
             return res
         # Definition (type alias), Quotient (`Quot.lift` eliminates into types), etc.
-        self._type_fin_memo[name] = 1
-        return True
+        self._type_fin_memo[name] = FIN_POLY
+        return FIN_POLY
 
     @specialize.arg(1)
-    def _type_may_be_fin(self, from_dag, dag, arena, tid):
-        """Conservative static check whether lambda binder type `tid` may be
-        inhabited by a `Fin`-like `VCtor2` (`prop_field_mask == 2`)."""
+    def _type_fin_kind(self, from_dag, dag, arena, tid):
+        """Conservative static classification of lambda binder type `tid`."""
         if from_dag:
             while dag.tag(tid) == DAG_APP:
                 tid = dag.node_a(tid)
             t = dag.tag(tid)
             if t == DAG_SORT or t == DAG_FORALL:
-                return False
+                return FIN_NEVER
             if t == DAG_CONST:
-                return self._const_type_may_be_fin(dag.node_const_name(tid))
-            return True
+                return self._const_type_fin_kind(dag.node_const_name(tid))
+            return FIN_POLY
         tid = arena.head(tid)
         if is_leaf(tid):
             leaf = arena.leaf(tid)
             cls = leaf.__class__
             if cls is Sort:
-                return False
+                return FIN_NEVER
             if cls is Const:
                 assert isinstance(leaf, Const)
-                return self._const_type_may_be_fin(leaf.name)
-            return True
-        return arena.kind(tid) != KIND_FORALL
+                return self._const_type_fin_kind(leaf.name)
+            return FIN_POLY
+        return FIN_NEVER if arena.kind(tid) == KIND_FORALL else FIN_POLY
 
     def _ctor_prop_field_mask(self, decl, kind, const):
         """Bitmask of `Prop`-typed fields on a constructor of a non-`Prop`
@@ -1242,8 +1252,8 @@ class CodeCache(object):
                     _push_unseen(stack_id, stack_st, memo, bid)
                 else:
                     tid = dag.node_a(nid) if from_dag else arena.field_a(nid)
-                    may_be_fin = self._type_may_be_fin(from_dag, dag, arena, tid)
-                    memo[nid] = _mk_lam(memo[bid], may_be_fin)
+                    fin_kind = self._type_fin_kind(from_dag, dag, arena, tid)
+                    memo[nid] = _mk_lam(memo[bid], fin_kind)
             elif ck == _CK_LET:
                 if from_dag:
                     vid = dag.node_let_value(nid)
