@@ -491,10 +491,9 @@ _prescan_dag_chunk_fast_raw = _make_chunk_fast(_CHUNK_PRESCAN_DAG)
 
 def _parse_chunk_rem_dag_raw(line, pos, end, target, stop_on_decl):
     """Fast SWAR driver for `consume_preparsed_dag` remainder buffers
-    (`in`, `const`, `letE`, `proj`, `thm`, `def`; rare lines like `il`,
-    `bvar`, `sort`, `natVal`, `strVal`, `opaque`, `inductive` fall back to
-    `parse_cursor_general`), avoiding the `App`/`lam`/`forallE` hot loop
-    since parallel workers already populated those into `FlatDAG.nodes`."""
+    (`il`, `bvar`, `sort`, `letE`, `proj`, `const2+`, `natVal`, `strVal`,
+    `thm`, `def`, `opaque`, and fallback `in`), avoiding the `App`/`lam`/`forallE`
+    hot loop since parallel workers already populated those into `FlatDAG.nodes`."""
     if not _USE_FAST_WORDS:
         return ~pos
     while pos < end:

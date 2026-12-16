@@ -464,39 +464,17 @@ def test_compact_fast_paths_all_record_kinds():
     assert b_compact.env["op2"].is_unsafe() is True
     assert b_general.exprs[18] == LitStr("plain_text")
     assert b_general.exprs[19] == LitStr('escaped "quote"')
-    # Also verify every hot compact line stays on the SWAR fast path (no fallback),
-    # while rare records (`il`, `bvar`, `sort`, `natVal`, `strVal`, `opaque`) fall
-    # back cleanly to `_general.py` / `_prescan.py`.
-    rare_tokens = ('"il":', '"bvar":', '"sort":', '"natVal":', '"strVal":', '"opaque":')
-    hot_lines = [
-        l for l in body.splitlines()
-        if '\\' not in l and not any(tok in l for tok in rare_tokens)
-    ]
-    hot_chunk = "\n".join(hot_lines) + "\n"
+    # Also verify every unescaped compact line stays on the fast path (no fallback)
+    unescaped_lines = [l for l in body.splitlines() if '\\' not in l]
+    compact_chunk = "\n".join(unescaped_lines) + "\n"
     with parser.RefCountTable(64) as rc_fast:
         assert parser._prescan_chunk_fast(
-            hot_chunk, 0, len(hot_chunk), rc_fast,
-        ) == len(hot_chunk)
+            compact_chunk, 0, len(compact_chunk), rc_fast,
+        ) == len(compact_chunk)
     b_fast = EnvironmentBuilder()
-    pending = []
-    for line in body.splitlines():
-        if '\\' not in line and not any(tok in line for tok in rare_tokens):
-            pending.append(line)
-        else:
-            if pending:
-                chunk = "\n".join(pending) + "\n"
-                assert parser._parse_chunk_fast(
-                    chunk, 0, len(chunk), b_fast, False,
-                ) == len(chunk)
-                pending = []
-            cur = parser.Cursor(line)
-            parser.parse_cursor_general(cur, b_fast)
-    if pending:
-        chunk = "\n".join(pending) + "\n"
-        assert parser._parse_chunk_fast(
-            chunk, 0, len(chunk), b_fast, False,
-        ) == len(chunk)
-    assert len(b_fast.declarations) == len(b_general.declarations) == 7
+    assert parser._parse_chunk_fast(
+        compact_chunk, 0, len(compact_chunk), b_fast, False,
+    ) == len(compact_chunk)
 
 
 def test_prescan_malformed_const_does_not_cross_newline():

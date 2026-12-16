@@ -1,38 +1,50 @@
 """
-Compact NDJSON hot-record parsers (`in`, `const`, `letE`, `proj`, `def`, `thm`)
-for lean4export streams. Rare records (`il`, `bvar`, `sort`, `natVal`, `strVal`,
-`opaque`, `axiom`, `quot`, `inductive`) fall through to `_general.py` /
-`_prescan.py`. Used by the SWAR chunk drivers in `_swar.py` and `_swar_dag.py`.
+Compact NDJSON leaf and rare-record parsers (`in`, `il`, `ie` leaves
+`bvar`/`sort`/`natVal`/`strVal`, `const`, `letE`, `proj`, `def`, `thm`,
+`opaque`) for lean4export streams. Used by the SWAR chunk drivers in `_swar.py`
+and `_swar_dag.py`.
 """
 
 from rpython.rlib.objectmodel import (
     always_inline,
     dont_inline,
 )
+from rpython.rlib.rarithmetic import r_uint
+from rpython.rlib.rbigint import rbigint
 
 from rpylean import objects
+from rpylean._objects import _exprs
 from rpylean._parser._refcount import (
     _get_level,
 )
 from rpylean._parser._swar_ops import (
     _MASK48,
     _W2_CLOSE2,
+    _W2_COLON,
     _W4_AFE_Q,
     _W4_ALL_0,
     _W4_ALL_1,
+    _W4_ALSE,
+    _W4_BVAR_IE0,
     _W4_H_REG_1,
     _W4_IN_NUM_1,
+    _W4_ISUN_1,
+    _W4_OPQ_1,
     _W4_PRE_0,
     _W4_PRE_1,
     _W4_SAF_1,
     _W4_SAFE,
     _W4_STRUCT_1,
     _W4_TNAME_1,
+    _W4_TRUE,
     _W4_UNSA,
     _W4_US_0,
     _W4_US_1,
+    _W4_VAL_Q,
     _W6_IE,
+    _W6_IL,
     _W6_IN,
+    _W8_BVAR_0,
     _W8_CLPAR_0,
     _W8_CLPAR_1,
     _W8_CONST_0,
@@ -42,26 +54,36 @@ from rpylean._parser._swar_ops import (
     _W8_H_OPAQUE,
     _W8_H_REG_0,
     _W8_HINTS_0,
+    _W8_IMAX_0,
     _W8_IN_NUM_0,
     _W8_IN_STR_0,
     _W8_IN_STR_1,
     _W8_IN_STR_2,
+    _W8_ISUN_0,
     _W8_LETE_0,
     _W8_LETE_1,
     _W8_LPAR_0,
     _W8_LPAR_1,
+    _W8_MAX,
     _W8_NAME,
+    _W8_NATV_0,
     _W8_NDEP_0,
     _W8_NDEP_F,
     _W8_NDEP_T,
+    _W8_OPQ_0,
+    _W8_PARAM_0,
     _W8_PARTIAL,
     _W8_PROJ_0,
     _W8_PROJ_1,
     _W8_SAF_0,
+    _W8_SORT,
     _W8_STRUCT_0,
+    _W8_STRV_0,
+    _W8_SUCC,
     _W8_THM_0,
     _W8_TNAME_0,
     _at_eol_pos,
+    _find_nl,
     _match_close2_eol,
     _match_close_ie_eol,
     _match_type_value_eol,
@@ -185,6 +207,97 @@ _parse_compact_in = _make_compact_in(False)
 _prescan_dag_in_raw = _make_compact_in(True)
 
 
+@always_inline
+def _parse_compact_il(line, pos, end, builder):
+    # {"il":U,"succ":P | "param":N | "max":[L,R] | "imax":[L,R]}
+    uidx, q = _read_uint(line, pos + 6, end)
+    if uidx < 0 or q + 8 > end:
+        return -1
+    dw = _load_u64(line, q)
+    if dw == _W8_SUCC or (dw == _W8_PARAM_0 and q + 9 <= end and _load_u8(line, q + 8) == 58):
+        is_succ = dw == _W8_SUCC
+        arg, q = _read_uint(line, q + (8 if is_succ else 9), end)
+        if arg >= 0 and q < end and _load_u8(line, q) == 125:
+            np = _at_eol_pos(line, q + 1, end)
+            if np >= 0:
+                lvl = (
+                    _get_level(builder.levels, arg).succ()
+                    if is_succ else builder.get_name(arg).as_level_param()
+                )
+                builder.register_level(uidx, lvl)
+                return np << 1
+        return -1
+    is_max = dw == _W8_MAX
+    if is_max or (dw == _W8_IMAX_0 and q + 9 <= end and _load_u8(line, q + 8) == 91):
+        lhs, q = _read_uint(line, q + (8 if is_max else 9), end)
+        if lhs >= 0 and q < end and _load_u8(line, q) == 44:
+            rhs, q = _read_uint(line, q + 1, end)
+            if (rhs >= 0 and q + 2 <= end
+                    and _load_u8(line, q) == 93 and _load_u8(line, q + 1) == 125):
+                np = _at_eol_pos(line, q + 2, end)
+                if np >= 0:
+                    lvls = builder.levels
+                    l, r = _get_level(lvls, lhs), _get_level(lvls, rhs)
+                    lvl = objects.level_max(l, r) if is_max else objects.level_imax(l, r)
+                    builder.register_level(uidx, lvl)
+                    return np << 1
+    return -1
+
+
+@always_inline
+def _parse_compact_ie_leaf(line, q, end, dw, eidx, builder):
+    if dw == _W8_SORT:
+        # ,"sort":L}
+        lidx, q = _read_uint(line, q + 8, end)
+        if lidx >= 0 and q < end and _load_u8(line, q) == 125:
+            np = _at_eol_pos(line, q + 1, end)
+            if np >= 0:
+                lvl = _get_level(builder.levels, lidx)
+                sbit = builder._dag_sbit(eidx)
+                if sbit >= 0:
+                    dag = builder.dag
+                    assert dag is not None
+                    dag.set_sort(dag.slot_for_ie(eidx), lidx, lvl.has_param, sbit)
+                return np << 1
+        return -1
+    lit = None
+    np = -1
+    if dw == _W8_STRV_0 and q + 11 <= end and _load_u32(line, q + 7) == _W4_VAL_Q:
+        # ,"strVal":"..."}
+        s = q + 11
+        q = _scan_plain_str(line, s, end)
+        if q >= 0 and q + 2 <= end and _load_u8(line, q + 1) == 125:
+            np = _at_eol_pos(line, q + 2, end)
+            if np >= 0:
+                assert s >= 0 and q >= s
+                lit = _exprs._mk_litstr(_slice_buf(line, s, q))
+    elif dw == _W8_NATV_0 and q + 11 <= end and _load_u32(line, q + 7) == _W4_VAL_Q:
+        # ,"natVal":"..."}
+        q2 = q + 11
+        val = 0
+        digits = 0
+        while q2 < end and digits < 18:
+            dd = _load_u8(line, q2) - 48
+            if r_uint(dd) > r_uint(9):
+                break
+            val = val * 10 + dd
+            q2 += 1
+            digits += 1
+        if (digits > 0 and q2 + 2 <= end
+                and _load_u8(line, q2) == 34 and _load_u8(line, q2 + 1) == 125):
+            np = _at_eol_pos(line, q2 + 2, end)
+            if np >= 0:
+                lit = _exprs._mk_litnat(rbigint.fromint(val))
+    if lit is not None:
+        sbit = builder._dag_sbit(eidx)
+        if sbit >= 0:
+            dag = builder.dag
+            assert dag is not None
+            dag.set_lit(dag.slot_for_ie(eidx), lit, sbit)
+        return np << 1
+    return -1
+
+
 def _make_compact_rare(prescan):
     """Import-time factory generating the monomorphic SWAR rare-record parser
     (``prescan=False``, target is ``EnvironmentBuilder``) and prescanner
@@ -301,9 +414,28 @@ def _make_compact_rare(prescan):
                                 )
                         return np << 1
             return -1
-        if w0 == _W8_THM_0:
+        is_thm = w0 == _W8_THM_0
+        if is_thm or (w0 == _W8_OPQ_0 and pos + 11 <= end
+                      and _load_u32(line, pos + 7) == _W4_OPQ_1):
             # {"thm":{"all":[...],"levelParams":[...],"name":N,"type":T,"value":V}}
-            q = _skip_optional_all(line, pos + 8, end)
+            # {"opaque":{"all":[...],"isUnsafe":B,"levelParams":[...],"name":N,"type":T,"value":V}}
+            q = _skip_optional_all(line, pos + (8 if is_thm else 11), end)
+            is_unsafe = False
+            if not is_thm:
+                if not (q >= 0 and q + 11 <= end and _load_u64(line, q) == _W8_ISUN_0
+                        and _load_u32(line, q + 7) == _W4_ISUN_1):
+                    return -1
+                q += 11
+                if (q + 6 <= end and _load_u8(line, q) == 102
+                        and _load_u32(line, q + 1) == _W4_ALSE
+                        and _load_u8(line, q + 5) == 44):
+                    q += 6
+                elif (q + 5 <= end and _load_u32(line, q) == _W4_TRUE
+                        and _load_u8(line, q + 4) == 44):
+                    is_unsafe = True
+                    q += 5
+                else:
+                    return -1
             if (q >= 0 and q + 15 <= end and _load_u64(line, q) == _W8_LPAR_0
                     and _load_u64(line, q + 7) == _W8_LPAR_1):
                 if prescan:
@@ -323,13 +455,19 @@ def _make_compact_rare(prescan):
                                 target.bump(type_eidx)
                                 target.bump(value_eidx)
                                 return np
-                            decl = target.get_name(name_idx).theorem(
-                                levels=levels,
-                                type=None,
-                                value=None,
-                                value_id=target.ref_dag_id(value_eidx),
-                                type_id=target.ref_live_dag_id(type_eidx),
-                            )
+                            nm = target.get_name(name_idx)
+                            vid = target.ref_dag_id(value_eidx)
+                            tid = target.ref_live_dag_id(type_eidx)
+                            if is_thm:
+                                decl = nm.theorem(
+                                    levels=levels, type=None, value=None,
+                                    value_id=vid, type_id=tid,
+                                )
+                            else:
+                                decl = nm.opaque(
+                                    levels=levels, type=None, value=None,
+                                    is_unsafe=is_unsafe, value_id=vid, type_id=tid,
+                                )
                             target.register_declaration(decl)
                             return (np << 1) | 1
             return -1
@@ -415,7 +553,13 @@ def _make_compact_rare(prescan):
                                         )
                                     return np << 1
                 return -1
-            return -1
+            if prescan:
+                if dw == _W8_SORT or dw == _W8_STRV_0 or dw == _W8_NATV_0:
+                    np = _find_nl(line, q + 8, end)
+                    target.ensure(eidx)
+                    return np
+                return -1
+            return _parse_compact_ie_leaf(line, q, end, dw, eidx, target)
         if w0 == _W8_DEF_0:
             # {"def":{"all":[...],"hints":...,"levelParams":[...],"name":N,"safety":"...","type":T,"value":V}}
             q = pos + 8
@@ -502,6 +646,28 @@ def _make_compact_rare(prescan):
             )
             target.register_declaration(decl)
             return (np << 1) | 1
+        if not prescan and w6 == _W6_IL:
+            return _parse_compact_il(line, pos, end, target)
+        if w0 == _W8_BVAR_0:
+            # {"bvar":B,"ie":E}
+            bidx, q = _read_uint(line, pos + 8, end)
+            if (0 <= bidx < _exprs._LOOSE_MASK and q + 6 <= end
+                    and _load_u32(line, q) == _W4_BVAR_IE0
+                    and _load_u16(line, q + 4) == _W2_COLON):
+                eidx, q = _read_uint(line, q + 6, end)
+                if eidx >= 0 and q < end and _load_u8(line, q) == 125:
+                    np = _at_eol_pos(line, q + 1, end)
+                    if np >= 0:
+                        if prescan:
+                            target.ensure(eidx)
+                            return np
+                        sbit = target._dag_sbit(eidx)
+                        if sbit >= 0:
+                            dag = target.dag
+                            assert dag is not None
+                            dag.set_bvar(dag.slot_for_ie(eidx), bidx, sbit)
+                        return np << 1
+            return -1
         return -1
 
     _compact_rare.__name__ = (
