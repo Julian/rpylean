@@ -8,7 +8,12 @@ fields remain flat directly on `_LgzDecoder` with zero extra indirection.
 
 from __future__ import absolute_import
 
-from rpython.rlib.objectmodel import always_inline, dont_inline, newlist_hint
+from rpython.rlib.objectmodel import (
+    always_inline,
+    dont_inline,
+    newlist_hint,
+    specialize,
+)
 
 from rpylean._objects._dag import DAG_FORALL, DAG_LAM, DAG_SHARED_BIT
 from rpylean._objects._exprs import _LOOSE_MASK, _mk_litnat, _mk_litstr
@@ -127,34 +132,52 @@ class _LgzExprMixin(object):
             return self._temp_name_from_ctor(self.shared_objs[v])
         raise LtarError("expected Name backref, got kind %d" % k)
 
-    def _dec_temp_name_exprish(self):
+    @specialize.arg(1, 2)
+    def _dec_name_or_level(self, is_level, is_exprish):
         op = self.zr.read_u8()
+        if not is_exprish and op == _OP_EXPRISH:
+            self._enter_depth()
+            res = self._dec_name_or_level(is_level, True)
+            self._leave_depth()
+            return res
         if op == _OP_SHARE:
             self._enter_depth()
-            tid = self._dec_temp_name_exprish()
+            res = self._dec_name_or_level(is_level, is_exprish)
             self._leave_depth()
-            self.brefs.push(_BK_NAME, tid)
-            return tid
+            if is_level:
+                self._push_bref(_BK_LEVEL, res)
+            else:
+                self.brefs.push(_BK_NAME, res)
+            return res
         if self._is_backref_op(op):
             k, v = self._read_bref_kv(op)
-            return self._temp_name_from_kv(k, v)
+            return (
+                self._level_from_kv(k, v) if is_level
+                else self._temp_name_from_kv(k, v)
+            )
         if self._is_scalar_op(op):
-            self._expect_zero_scalar(op, "Name")
+            self._expect_zero_scalar(op, "Level" if is_level else "Name")
             return 0
-        if op == _EOP_OBJ_ESCAPE:
-            self._enter_depth()
-            tid = self._dec_temp_name_obj()
-            self._leave_depth()
-            return tid
-        return self._dec_temp_name_exprish_op(op)
+        if is_exprish:
+            if op == _EOP_OBJ_ESCAPE:
+                self._enter_depth()
+                res = self._dec_name_or_level(is_level, False)
+                self._leave_depth()
+                return res
+            return (
+                self._dec_level_exprish_op(op) if is_level
+                else self._dec_temp_name_exprish_op(op)
+            )
+        ctor = self._read_ctor_obj(op)
+        return self._level_from_ctor(ctor) if is_level else self._temp_name_from_ctor(ctor)
 
     def _dec_temp_name_exprish_op(self, op):
         self._enter_depth()
         if op == _EOP_NAME_STR:
-            ptid = self._dec_temp_name_exprish()
+            ptid = self._dec_name_or_level(False, True)
             res = self.name_pool.add_str(ptid, self._dec_str_obj())
         elif op == _EOP_NAME_NUM:
-            ptid = self._dec_temp_name_exprish()
+            ptid = self._dec_name_or_level(False, True)
             nop = self.zr.read_u8()
             if self._is_scalar_op(nop):
                 res = self.name_pool.add_num_int(
@@ -169,32 +192,11 @@ class _LgzExprMixin(object):
         self._leave_depth()
         return res
 
-    def _dec_temp_name_obj(self):
-        op = self.zr.read_u8()
-        if op == _OP_EXPRISH:
-            self._enter_depth()
-            tid = self._dec_temp_name_exprish()
-            self._leave_depth()
-            return tid
-        if op == _OP_SHARE:
-            self._enter_depth()
-            tid = self._dec_temp_name_obj()
-            self._leave_depth()
-            self.brefs.push(_BK_NAME, tid)
-            return tid
-        if self._is_backref_op(op):
-            k, v = self._read_bref_kv(op)
-            return self._temp_name_from_kv(k, v)
-        if self._is_scalar_op(op):
-            self._expect_zero_scalar(op, "Name")
-            return 0
-        return self._temp_name_from_ctor(self._read_ctor_obj(op))
-
     def _dec_dag_name_exprish(self):
-        return self.name_pool.to_dag_idx(self._dec_temp_name_exprish())
+        return self.name_pool.to_dag_idx(self._dec_name_or_level(False, True))
 
     def _dec_name_obj(self):
-        return self.name_pool.materialize_obj(self._dec_temp_name_obj())
+        return self.name_pool.materialize_obj(self._dec_name_or_level(False, False))
 
     def _dec_binder_name_exprish(self):
         if self.keep_binder_names:
@@ -270,37 +272,16 @@ class _LgzExprMixin(object):
             return self._level_from_ctor(self.shared_objs[v])
         raise LtarError("expected Level backref, got kind %d" % k)
 
-    def _dec_level_exprish(self):
-        op = self.zr.read_u8()
-        if op == _OP_SHARE:
-            self._enter_depth()
-            lidx = self._dec_level_exprish()
-            self._leave_depth()
-            self._push_bref(_BK_LEVEL, lidx)
-            return lidx
-        if self._is_backref_op(op):
-            k, v = self._read_bref_kv(op)
-            return self._level_from_kv(k, v)
-        if self._is_scalar_op(op):
-            self._expect_zero_scalar(op, "Level")
-            return 0
-        if op == _EOP_OBJ_ESCAPE:
-            self._enter_depth()
-            lidx = self._dec_level_obj()
-            self._leave_depth()
-            return lidx
-        return self._dec_level_exprish_op(op)
-
     def _dec_level_exprish_op(self, op):
         self._enter_depth()
         if op == _EOP_LEVEL_SUCC:
-            res = self._intern_level_succ(self._dec_level_exprish())
+            res = self._intern_level_succ(self._dec_name_or_level(True, True))
         elif op == _EOP_LEVEL_MAX or op == _EOP_LEVEL_IMAX:
-            c0 = self._dec_level_exprish()
-            c1 = self._dec_level_exprish()
+            c0 = self._dec_name_or_level(True, True)
+            c1 = self._dec_name_or_level(True, True)
             res = self._intern_level_binop(c0, c1, op == _EOP_LEVEL_MAX)
         elif op == _EOP_LEVEL_PARAM:
-            res = self._intern_level_param(self._dec_temp_name_exprish())
+            res = self._intern_level_param(self._dec_name_or_level(False, True))
         elif op == _EOP_LEVEL_MVAR:
             if not self.in_nonkernel:
                 raise LtarError("Level.mvar not allowed in kernel ConstantInfo")
@@ -310,27 +291,6 @@ class _LgzExprMixin(object):
             raise LtarError("unexpected Level exprish opcode 0x%x" % op)
         self._leave_depth()
         return res
-
-    def _dec_level_obj(self):
-        op = self.zr.read_u8()
-        if op == _OP_EXPRISH:
-            self._enter_depth()
-            lidx = self._dec_level_exprish()
-            self._leave_depth()
-            return lidx
-        if op == _OP_SHARE:
-            self._enter_depth()
-            lidx = self._dec_level_obj()
-            self._leave_depth()
-            self._push_bref(_BK_LEVEL, lidx)
-            return lidx
-        if self._is_backref_op(op):
-            k, v = self._read_bref_kv(op)
-            return self._level_from_kv(k, v)
-        if self._is_scalar_op(op):
-            self._expect_zero_scalar(op, "Level")
-            return 0
-        return self._level_from_ctor(self._read_ctor_obj(op))
 
     def _level_list_from_obj(self, obj):
         cached = obj.cached_lidxs
@@ -379,7 +339,7 @@ class _LgzExprMixin(object):
         invalid = False
         while True:
             sc_words = self._expect_cons_header(op, "Level")
-            lidx = self._dec_level_obj()
+            lidx = self._dec_name_or_level(True, False)
             if lidx < 0:
                 invalid = True
             else:
@@ -431,6 +391,12 @@ class _LgzExprMixin(object):
             raise LtarError("projection field index out of range: %d" % fidx)
         return fidx
 
+    @always_inline
+    def _reuse_const_nid(self, nid):
+        if (_s32(self.dag.nodes[nid * 3]) & DAG_SHARED_BIT) == 0:
+            self._mark_dag_shared(nid)
+        return nid
+
     def _emit_const(self, cnidx, lidxs, has_lp):
         dag = self.dag
         nl = len(lidxs)
@@ -441,9 +407,7 @@ class _LgzExprMixin(object):
             key = cnidx + 1
             nid = m0.get(key, 0)
             if nid != 0:
-                if (_s32(dag.nodes[nid * 3]) & DAG_SHARED_BIT) == 0:
-                    self._mark_dag_shared(nid)
-                return nid
+                return self._reuse_const_nid(nid)
             nid = self._alloc_nid()
             dag.set_const0(nid, cnidx, 0)
             m0.set(key, nid)
@@ -456,9 +420,7 @@ class _LgzExprMixin(object):
             key = cnidx + 1
             nid = m1.get(key, l0, 0)
             if nid != 0:
-                if (_s32(dag.nodes[nid * 3]) & DAG_SHARED_BIT) == 0:
-                    self._mark_dag_shared(nid)
-                return nid
+                return self._reuse_const_nid(nid)
             nid = self._alloc_nid()
             dag.set_const1(nid, cnidx, l0, has_lp, 0)
             m1.set(key, l0, nid)
@@ -474,9 +436,7 @@ class _LgzExprMixin(object):
                 k2 = (l0 << 32) | l1
                 nid = m2.get(k1, k2, 0)
                 if nid != 0:
-                    if (_s32(dag.nodes[nid * 3]) & DAG_SHARED_BIT) == 0:
-                        self._mark_dag_shared(nid)
-                    return nid
+                    return self._reuse_const_nid(nid)
                 nid = self._alloc_nid()
                 dag.set_const2(nid, cnidx, l0, l1, has_lp, 0)
                 m2.set(k1, k2, nid)
@@ -499,9 +459,7 @@ class _LgzExprMixin(object):
                 k2 = (l1 << 32) | l2
                 nid = m3.get(k1, k2, 0)
                 if nid != 0:
-                    if (_s32(dag.nodes[nid * 3]) & DAG_SHARED_BIT) == 0:
-                        self._mark_dag_shared(nid)
-                    return nid
+                    return self._reuse_const_nid(nid)
                 nid = self._alloc_nid()
                 dag.set_const_many(nid, cnidx, lidxs, has_lp, 0)
                 m3.set(k1, k2, nid)
@@ -702,7 +660,7 @@ class _LgzExprMixin(object):
             res = self._alloc_nid()
             dag.set_bvar(res, bidx, 0)
         elif op == _EOP_SORT:
-            res = self._emit_sort(self._dec_level_exprish())
+            res = self._emit_sort(self._dec_name_or_level(True, True))
         elif op == _EOP_LET or op == _EOP_LET_NONDEP:
             bnidx = self._dec_binder_name_exprish()
             tid = self._dec_exprish()

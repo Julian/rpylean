@@ -9,7 +9,7 @@ tables across all `.olean` entries in an `.ltar` archive.
 
 from __future__ import absolute_import
 
-from rpython.rlib.objectmodel import import_from_mixin
+from rpython.rlib.objectmodel import import_from_mixin, specialize
 from rpython.rlib.rarithmetic import intmask, r_uint, r_ulonglong
 
 from rpylean._objects._decls import (
@@ -157,22 +157,36 @@ class _LgzDecoder(object):
             tid = self._temp_name_from_kv(fks[i], fvs[i])
             out.append(pool.materialize_obj(tid))
 
-    def _dec_name_list_obj(self):
+    @specialize.arg(1)
+    def _dec_typed_list(self, is_rec_rule):
         zr = self.zr
         out = []
+        label = "RecursorRule" if is_rec_rule else "Name"
+        list_label = "List RecursorRule" if is_rec_rule else "List Name"
         while True:
             op = zr.read_u8()
             if op == _OP_SCALAR_ZERO:
                 return out
             if op == _OP_SHARE or self._is_backref_op(op):
                 k, v = self._dec_bref_or_shared_kv(op)
-                self._name_list_from_kv(k, v, out)
+                if is_rec_rule:
+                    fks, fvs = self._unpack_list_kv(k, v, label)
+                    for i in range(len(fks)):
+                        if fks[i] != _BK_OBJ:
+                            raise LtarError("unexpected RecursorRule item")
+                        out.append(
+                            self._rec_rule_from_ctor(self.shared_objs[fvs[i]])
+                        )
+                else:
+                    self._name_list_from_kv(k, v, out)
                 return out
             if self._is_scalar_op(op):
-                self._expect_zero_scalar(op, "List Name")
+                self._expect_zero_scalar(op, list_label)
                 return out
-            sc_words = self._expect_cons_header(op, "Name")
-            out.append(self._dec_name_obj())
+            sc_words = self._expect_cons_header(op, label)
+            out.append(
+                self._dec_rec_rule_obj() if is_rec_rule else self._dec_name_obj()
+            )
             if sc_words > 0:
                 zr.skip(sc_words << 3)
 
@@ -247,7 +261,7 @@ class _LgzDecoder(object):
                 "unexpected ConstantVal header tag=%d nobjs=%d" % (tag, num_objs)
             )
         name = self._dec_name_obj()
-        levels = _freeze_level_names(self._dec_name_list_obj())
+        levels = _freeze_level_names(self._dec_typed_list(False))
         type_id = self._require_valid_nid(self._dec_expr_obj(), "ConstantVal.type")
         if sc_words > 0:
             self.zr.skip(sc_words << 3)
@@ -275,31 +289,6 @@ class _LgzDecoder(object):
 
     def _dec_rec_rule_obj(self):
         return self._rec_rule_from_ctor(self._dec_ctor_obj("RecursorRule"))
-
-    def _dec_rec_rules_list_obj(self):
-        zr = self.zr
-        rules = []
-        while True:
-            op = zr.read_u8()
-            if op == _OP_SCALAR_ZERO:
-                return rules
-            if op == _OP_SHARE or self._is_backref_op(op):
-                k, v = self._dec_bref_or_shared_kv(op)
-                fks, fvs = self._unpack_list_kv(k, v, "RecursorRule")
-                for i in range(len(fks)):
-                    if fks[i] != _BK_OBJ:
-                        raise LtarError("unexpected RecursorRule item")
-                    rules.append(
-                        self._rec_rule_from_ctor(self.shared_objs[fvs[i]])
-                    )
-                return rules
-            if self._is_scalar_op(op):
-                self._expect_zero_scalar(op, "List RecursorRule")
-                return rules
-            sc_words = self._expect_cons_header(op, "RecursorRule")
-            rules.append(self._dec_rec_rule_obj())
-            if sc_words > 0:
-                zr.skip(sc_words << 3)
 
     def _dec_constant_info(self):
         op, shared_ci = self._read_shared_op()
@@ -342,7 +331,7 @@ class _LgzDecoder(object):
                 self._dec_expr_obj(), "DefinitionVal.value",
             )
             hint = self._dec_hints_obj()
-            all_names = self._dec_name_list_obj()
+            all_names = self._dec_typed_list(False)
             sc0 = self._read_scalar_u64(vsc)
             sb = _sc_byte(sc0, 0)
             if sb >= len(SAFETY_FROM_LEAN):
@@ -384,10 +373,10 @@ class _LgzDecoder(object):
         elif ci_tag == CI_TAG_INDUCT:
             num_params = self._dec_nat_int_obj()
             num_indices = self._dec_nat_int_obj()
-            all_names = self._dec_name_list_obj()
+            all_names = self._dec_typed_list(False)
             if not all_names:
                 raise LtarError("InductiveVal has empty `all` list")
-            ctor_names = self._dec_name_list_obj()
+            ctor_names = self._dec_typed_list(False)
             num_nested = self._dec_nat_int_obj()
             sc0 = self._read_scalar_u64(vsc)
             decl = name.inductive(
@@ -420,14 +409,14 @@ class _LgzDecoder(object):
                 type_id=type_id,
             )
         else:  # CI_TAG_REC
-            all_names = self._dec_name_list_obj()
+            all_names = self._dec_typed_list(False)
             if not all_names:
                 raise LtarError("RecursorVal has empty `all` list")
             num_params = self._dec_nat_int_obj()
             num_indices = self._dec_nat_int_obj()
             num_motives = self._dec_nat_int_obj()
             num_minors = self._dec_nat_int_obj()
-            rules = self._dec_rec_rules_list_obj()
+            rules = self._dec_typed_list(True)
             sc0 = self._read_scalar_u64(vsc)
             decl = name.recursor(
                 type=None,
@@ -527,7 +516,7 @@ class _LgzDecoder(object):
             pool = self.name_pool
             i = 0
             while i < n_cn:
-                pool.to_dag_idx(self._dec_temp_name_obj())
+                pool.to_dag_idx(self._dec_name_or_level(False, False))
                 i += 1
             if shared_cn:
                 self._push_shared_array_bref(n_cn)

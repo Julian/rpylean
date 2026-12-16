@@ -589,6 +589,36 @@ def order_declarations(decls, dag, num_nodes):
     return res
 
 
+@try_inline
+def _push_frame(stk, sbuf, stop, scap, frame):
+    if stop == scap:
+        sbuf = stk.grow(stop)
+        scap = stk.cap
+    sbuf[stop] = frame
+    return sbuf, stop + 1, scap
+
+
+@try_inline
+def _ensure_stack_cap(stk, sbuf, stop, scap, need):
+    if stop + need > scap:
+        sbuf = stk.grow(stop)
+        scap = stk.cap
+    return sbuf, scap
+
+
+@try_inline
+def _push_dep_group(
+    dep_g, group_color, cur_group_stack, group_rep_name, stk, sbuf, stop, scap,
+):
+    if dep_g >= 0:
+        gc = group_color[dep_g]
+        if gc != _BLACK:
+            if gc == _GRAY:
+                _raise_cycle(dep_g, cur_group_stack, group_rep_name)
+            return _push_frame(stk, sbuf, stop, scap, (dep_g << 2) | 2)
+    return sbuf, stop, scap
+
+
 def _topo_dfs(
     decls, dag, num_nodes, node_color, stk, n_groups,
     group_head, decl_next, name_to_decl, decl_to_group,
@@ -617,11 +647,7 @@ def _topo_dfs(
     for start_g in range(n_groups):
         if group_color[start_g] != _WHITE:
             continue
-        if stop == scap:
-            sbuf = stk.grow(stop)
-            scap = stk.cap
-        sbuf[stop] = (start_g << 2) | 2
-        stop += 1
+        sbuf, stop, scap = _push_frame(stk, sbuf, stop, scap, (start_g << 2) | 2)
         while stop > 0:
             stop -= 1
             frame = sbuf[stop]
@@ -661,11 +687,9 @@ def _topo_dfs(
                         _raise_cycle(g, cur_group_stack, group_rep_name)
                     group_color[g] = _GRAY
                     cur_group_stack.append(g)
-                    if stop == scap:
-                        sbuf = stk.grow(stop)
-                        scap = stk.cap
-                    sbuf[stop] = (g << 2) | 3  # EXIT group
-                    stop += 1
+                    sbuf, stop, scap = _push_frame(
+                        stk, sbuf, stop, scap, (g << 2) | 3,
+                    )
                     del roots[:]
                     del extra_names[:]
                     d = group_head[g]
@@ -702,11 +726,9 @@ def _topo_dfs(
                     else:
                         for r_nid in roots:
                             if _child_is_live(r_nid, num_nodes, nodes, node_color):
-                                if stop == scap:
-                                    sbuf = stk.grow(stop)
-                                    scap = stk.cap
-                                sbuf[stop] = r_nid << 2  # ENTER node
-                                stop += 1
+                                sbuf, stop, scap = _push_frame(
+                                    stk, sbuf, stop, scap, r_nid << 2,
+                                )
             elif is_exit:
                 _set_node_color(node_color, ident, _BLACK)
             else:
@@ -725,36 +747,23 @@ def _topo_dfs(
                                 bhdr = _s32(nodes[b * 3])
                                 if (bhdr & DAG_SHARED_BIT) != 0:
                                     if _get_node_color(node_color, b) != _BLACK:
-                                        if stop == scap:
-                                            sbuf = stk.grow(stop)
-                                            scap = stk.cap
-                                        sbuf[stop] = b << 2
-                                        stop += 1
+                                        sbuf, stop, scap = _push_frame(
+                                            stk, sbuf, stop, scap, b << 2,
+                                        )
                                 else:
                                     btag = bhdr & DAG_TAG_MASK
                                     if btag == DAG_CONST:
                                         dep_g = dag_name_to_group[
                                             _s32(nodes[b * 3 + 1])
                                         ]
-                                        if dep_g >= 0:
-                                            gc = group_color[dep_g]
-                                            if gc != _BLACK:
-                                                if gc == _GRAY:
-                                                    _raise_cycle(
-                                                        dep_g, cur_group_stack,
-                                                        group_rep_name,
-                                                    )
-                                                if stop == scap:
-                                                    sbuf = stk.grow(stop)
-                                                    scap = stk.cap
-                                                sbuf[stop] = (dep_g << 2) | 2
-                                                stop += 1
+                                        sbuf, stop, scap = _push_dep_group(
+                                            dep_g, group_color, cur_group_stack,
+                                            group_rep_name, stk, sbuf, stop, scap,
+                                        )
                                     elif btag != DAG_BVAR and btag != DAG_SORT:
-                                        if stop == scap:
-                                            sbuf = stk.grow(stop)
-                                            scap = stk.cap
-                                        sbuf[stop] = b << 2
-                                        stop += 1
+                                        sbuf, stop, scap = _push_frame(
+                                            stk, sbuf, stop, scap, b << 2,
+                                        )
                             if 0 <= a < num_nodes:
                                 nid = a
                                 continue
@@ -764,18 +773,10 @@ def _topo_dfs(
                                 tag, _s32(nodes[base + 1]),
                                 dag_name_to_group, lits, nat_group, string_group,
                             )
-                            if dep_g >= 0:
-                                gc = group_color[dep_g]
-                                if gc == _GRAY:
-                                    _raise_cycle(
-                                        dep_g, cur_group_stack, group_rep_name,
-                                    )
-                                if gc != _BLACK:
-                                    if stop == scap:
-                                        sbuf = stk.grow(stop)
-                                        scap = stk.cap
-                                    sbuf[stop] = (dep_g << 2) | 2
-                                    stop += 1
+                            sbuf, stop, scap = _push_dep_group(
+                                dep_g, group_color, cur_group_stack,
+                                group_rep_name, stk, sbuf, stop, scap,
+                            )
                             break
                         if tag == DAG_LET:
                             a = _s32(nodes[base + 1])
@@ -783,17 +784,13 @@ def _topo_dfs(
                             v = _s32(let_pairs[pidx << 1])
                             b = _s32(let_pairs[(pidx << 1) + 1])
                             if _child_is_live(b, num_nodes, nodes, node_color):
-                                if stop == scap:
-                                    sbuf = stk.grow(stop)
-                                    scap = stk.cap
-                                sbuf[stop] = b << 2
-                                stop += 1
+                                sbuf, stop, scap = _push_frame(
+                                    stk, sbuf, stop, scap, b << 2,
+                                )
                             if _child_is_live(v, num_nodes, nodes, node_color):
-                                if stop == scap:
-                                    sbuf = stk.grow(stop)
-                                    scap = stk.cap
-                                sbuf[stop] = v << 2
-                                stop += 1
+                                sbuf, stop, scap = _push_frame(
+                                    stk, sbuf, stop, scap, v << 2,
+                                )
                             if 0 <= a < num_nodes:
                                 nid = a
                                 continue
@@ -802,18 +799,10 @@ def _topo_dfs(
                             sid = _s32(nodes[base + 1])
                             pidx = _s32(nodes[base + 2])
                             dep_g = dag_name_to_group[_s32(proj_pairs[pidx << 1])]
-                            if dep_g >= 0:
-                                gc = group_color[dep_g]
-                                if gc == _GRAY:
-                                    _raise_cycle(
-                                        dep_g, cur_group_stack, group_rep_name,
-                                    )
-                                if gc != _BLACK:
-                                    if stop == scap:
-                                        sbuf = stk.grow(stop)
-                                        scap = stk.cap
-                                    sbuf[stop] = (dep_g << 2) | 2
-                                    stop += 1
+                            sbuf, stop, scap = _push_dep_group(
+                                dep_g, group_color, cur_group_stack,
+                                group_rep_name, stk, sbuf, stop, scap,
+                            )
                             if 0 <= sid < num_nodes:
                                 nid = sid
                                 continue
@@ -845,9 +834,7 @@ def _topo_dfs(
                             _set_node_color(node_color, nid, _BLACK)
                         else:
                             _set_node_color(node_color, nid, _GRAY)
-                            if stop + 3 > scap:
-                                sbuf = stk.grow(stop)
-                                scap = stk.cap
+                            sbuf, scap = _ensure_stack_cap(stk, sbuf, stop, scap, 3)
                             sbuf[stop] = (nid << 2) | 1  # EXIT node
                             stop += 1
                             if b_live:
@@ -867,9 +854,7 @@ def _topo_dfs(
                             _raise_cycle(dep_g, cur_group_stack, group_rep_name)
                         else:
                             _set_node_color(node_color, nid, _GRAY)
-                            if stop + 2 > scap:
-                                sbuf = stk.grow(stop)
-                                scap = stk.cap
+                            sbuf, scap = _ensure_stack_cap(stk, sbuf, stop, scap, 2)
                             sbuf[stop] = (nid << 2) | 1
                             sbuf[stop + 1] = (dep_g << 2) | 2
                             stop += 2
@@ -885,9 +870,7 @@ def _topo_dfs(
                             _set_node_color(node_color, nid, _BLACK)
                         else:
                             _set_node_color(node_color, nid, _GRAY)
-                            if stop + 4 > scap:
-                                sbuf = stk.grow(stop)
-                                scap = stk.cap
+                            sbuf, scap = _ensure_stack_cap(stk, sbuf, stop, scap, 4)
                             sbuf[stop] = (nid << 2) | 1
                             stop += 1
                             if b_live:
@@ -911,9 +894,7 @@ def _topo_dfs(
                             _set_node_color(node_color, nid, _BLACK)
                         else:
                             _set_node_color(node_color, nid, _GRAY)
-                            if stop + 3 > scap:
-                                sbuf = stk.grow(stop)
-                                scap = stk.cap
+                            sbuf, scap = _ensure_stack_cap(stk, sbuf, stop, scap, 3)
                             sbuf[stop] = (nid << 2) | 1
                             stop += 1
                             if g_live:
