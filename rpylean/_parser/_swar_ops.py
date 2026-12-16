@@ -54,7 +54,6 @@ _U64_0000FFFF = r_uint(0x0000ffff0000ffff) if _IS_64BIT else r_uint(0)
 _W8_APP_0 = _w8('{"app":{')
 _W8_APP_1 = _w8(':{"arg":')
 _W6_FN = _w6(',"fn":')
-_W2_COLON = _w2('":')
 _W7_IE = _w('},"ie":')
 _W2_CLOSE_NL = _w2('}\n')
 _W3_CLOSE2_NL = _w('}}\n')
@@ -99,8 +98,6 @@ _W2_CLOSE2 = _w2('}}')
 
 _W8_THM_0 = _w8('{"thm":{')
 _W8_DEF_0 = _w8('{"def":{')
-_W8_OPQ_0 = _w8('{"opaque')
-_W4_OPQ_1 = _w4('e":{')
 _W4_ALL_0 = _w4('"all')
 _W4_ALL_1 = _w4('l":[')
 _W8_LPAR_0 = _w8('"levelPa')
@@ -120,14 +117,6 @@ _W8_PARTIAL = _w8('partial"')
 _W4_UNSA = _w4('unsa')
 _W4_AFE_Q = _w4('afe"')
 
-_W8_ISUN_0 = _w8('"isUnsaf')
-_W4_ISUN_1 = _w4('fe":')
-_W4_ALSE = _w4('alse')
-_W4_TRUE = _w4('true')
-
-_W8_BVAR_0 = _w8('{"bvar":')
-_W4_BVAR_IE0 = _w4(',"ie')
-_W8_SORT = _w8(',"sort":')
 _W8_LETE_0 = _w8(',"letE":')
 _W8_LETE_1 = _w8('{"body":')
 _W8_NDEP_0 = _w8(',"nondep')
@@ -139,14 +128,6 @@ _W8_STRUCT_0 = _w8(',"struct')
 _W4_STRUCT_1 = _w4('ct":')
 _W8_TNAME_0 = _w8(',"typeNa')
 _W4_TNAME_1 = _w4('me":')
-_W8_STRV_0 = _w8(',"strVal')
-_W8_NATV_0 = _w8(',"natVal')
-_W4_VAL_Q = _w4('l":"')
-
-_W8_SUCC = _w8(',"succ":')
-_W8_PARAM_0 = _w8(',"param"')
-_W8_MAX = _w8(',"max":[')
-_W8_IMAX_0 = _w8(',"imax":')
 
 
 @always_inline
@@ -212,6 +193,20 @@ def _swar_parse_8(a):
     return intmask((v & r_uint(0xFFFF)) * r_uint(10000) + (v >> 32))
 
 
+@dont_inline
+def _read_uint_swar_u64_9_10(line, p, a, d8):
+    """Outlined 9..10-digit tail (`>= 10^8`) for `_read_uint` / `_read_uint_swar_u64`
+    (returns bare packed `(val << 1) | is_10_digit`, or `-1` on >=11 digits)."""
+    val = _swar_parse_8(a) * 10 + d8
+    d9 = _load_u8(line, p) - 48
+    if r_uint(d9) > r_uint(9):
+        return val << 1
+    val = val * 10 + d9
+    if r_uint(_load_u8(line, p + 1) - 48) <= r_uint(9):
+        return -1
+    return (val << 1) | 1
+
+
 @always_inline
 def _read_uint(line, p, end):
     """Parse an unsigned ASCII decimal integer starting at ``p``.
@@ -229,15 +224,17 @@ def _read_uint(line, p, end):
                 return -1, p
             k = _first_msb_byte_idx(non_digit)
             a = a << ((8 - k) << 3)
-            p += k
-            ok = True
-        elif p + 8 == end or r_uint(_load_u8(line, p + 8) - 48) > r_uint(9):
-            p += 8
-            ok = True
-        else:
-            ok = False
-        if ok:
-            return _swar_parse_8(a), p
+            return _swar_parse_8(a), p + k
+        p8 = p + 8
+        if p8 == end:
+            return _swar_parse_8(a), p8
+        d8 = _load_u8(line, p8) - 48
+        if r_uint(d8) > r_uint(9):
+            return _swar_parse_8(a), p8
+        if p8 + 3 <= end:
+            r = _read_uint_swar_u64_9_10(line, p8 + 1, a, d8)
+            if r >= 0:
+                return r >> 1, p8 + 1 + (r & 1)
     val = _read_uint_tail_val(line, p, end)
     if val < 0:
         return -1, p
@@ -266,10 +263,10 @@ def _skip_uint(line, p, end):
             if (non_digit & r_uint(0xF0)) != r_uint(0):
                 return -1
             return p + _first_msb_byte_idx(non_digit)
-        p += 8
-        while p < end and r_uint(_load_u8(line, p) - 48) <= r_uint(9):
-            p += 1
-        return p
+        p8 = p + 8
+        if p8 == end or r_uint(_load_u8(line, p8) - 48) > r_uint(9):
+            return p8
+        return _skip_uint_tail(line, p8, end)
     return _skip_uint_tail(line, p, end)
 
 
@@ -331,20 +328,6 @@ def _match_close_ie_eol(line, q, end):
     return q, -1
 
 
-@dont_inline
-def _read_uint_swar_u64_9_10(line, p, a, d8):
-    """Outlined 9..10-digit tail (`>= 10^8`) for `_read_uint_swar_u64`
-    (returns bare packed `(val << 1) | is_10_digit`, or `-1` on >=11 digits)."""
-    val = _swar_parse_8(a) * 10 + d8
-    d9 = _load_u8(line, p) - 48
-    if r_uint(d9) > r_uint(9):
-        return val << 1
-    val = val * 10 + d9
-    if r_uint(_load_u8(line, p + 1) - 48) <= r_uint(9):
-        return -1
-    return (val << 1) | 1
-
-
 @always_inline
 def _read_uint_swar_u64(line, p):
     """Unchecked 1..10-digit SWAR uint parser for callers guaranteeing
@@ -367,123 +350,86 @@ def _read_uint_swar_u64(line, p):
     return r >> 1, p + 9 + (r & 1)
 
 
-@dont_inline
-def _read_uint_swar_9_10(line, p, end, a, d8):
-    """Outlined 9..10-digit tail (`>= 10^8`) for `_read_uint_swar`."""
-    val = _swar_parse_8(a) * 10 + d8
-    if p >= end:
-        return val << 1
-    d9 = _load_u8(line, p) - 48
-    if r_uint(d9) > r_uint(9):
-        return val << 1
-    val = val * 10 + d9
-    p += 1
-    if p < end and r_uint(_load_u8(line, p) - 48) <= r_uint(9):
-        return -1
-    return (val << 1) | 1
-
-
 @always_inline
-def _read_uint_swar(line, p, end):
-    """Pure SWAR parser for 1..10 digit unsigned integers when ``p + 8 <= end``.
-    Covers 9- and 10-digit `mathlib` indices (`>= 10^8`) with zero loops and
-    returns ``(-1, p)`` otherwise so hot chunk loops never inline scalar tails."""
-    if _USE_FAST_WORDS and p + 8 <= end:
-        w = _load_u64(line, p)
-        a = w ^ _U64_30
-        non_digit = (a | (a + _U64_06)) & _U64_F0
-        if non_digit != r_uint(0):
-            if (non_digit & r_uint(0xF0)) != r_uint(0):
-                return -1, p
-            k = _first_msb_byte_idx(non_digit)
-            a = a << ((8 - k) << 3)
-            return _swar_parse_8(a), p + k
-        p8 = p + 8
-        if p8 == end:
-            return _swar_parse_8(a), p8
-        d8 = _load_u8(line, p8) - 48
-        if r_uint(d8) > r_uint(9):
-            return _swar_parse_8(a), p8
-        r = _read_uint_swar_9_10(line, p8 + 1, end, a, d8)
-        if r < 0:
-            return -1, p
-        return r >> 1, p8 + 1 + (r & 1)
-    return -1, p
-
-
-@dont_inline
-def _skip_uint_swar_9_10(line, p, end):
-    if p < end and r_uint(_load_u8(line, p) - 48) <= r_uint(9):
-        p += 1
-        if p < end and r_uint(_load_u8(line, p) - 48) <= r_uint(9):
-            return -1
-    return p
-
-
-@always_inline
-def _skip_uint_swar(line, p, end):
-    """Pure SWAR digit skipper for 1..10 digit unsigned integers in hot prescan
-    loops; returns ``-1`` when ``p + 8 > end`` or >= 11 digits need fallback."""
-    if _USE_FAST_WORDS and p + 8 <= end:
-        w = _load_u64(line, p)
-        a = w ^ _U64_30
-        non_digit = (a | (a + _U64_06)) & _U64_F0
-        if non_digit != r_uint(0):
-            if (non_digit & r_uint(0xF0)) != r_uint(0):
-                return -1
-            return p + _first_msb_byte_idx(non_digit)
-        p8 = p + 8
-        if p8 == end or r_uint(_load_u8(line, p8) - 48) > r_uint(9):
-            return p8
-        return _skip_uint_swar_9_10(line, p8 + 1, end)
-    return -1
-
-
-@always_inline
-def _match_close_ie_eol_swar(line, q, end):
-    """Hot-loop variant of `_match_close_ie_eol` using pure-SWAR `_read_uint_swar`."""
-    if q + 8 <= end and (_load_u64(line, q) & _MASK56) == _W7_IE:
-        eidx, q = _read_uint_swar(line, q + 7, end)
-        if eidx >= 0:
-            if q + 2 <= end and _load_u16(line, q) == _W2_CLOSE_NL:
-                return eidx, q + 2
-            if q < end and _load_u8(line, q) == 125:
-                np = _at_eol_pos(line, q + 1, end)
+def _match_app_bounded(line, pos, end):
+    """Match ``{"app":{"arg":A,"fn":F},"ie":E}\\n`` with bounds checks.
+    Returns ``(arg_eidx, fn_eidx, eidx, next_pos)`` or ``(pos, -1, -1, -1)``."""
+    if pos + 14 <= end and _load_u64(line, pos + 6) == _W8_APP_1:
+        arg_eidx, q = _read_uint(line, pos + 14, end)
+        if (arg_eidx >= 0 and q + 8 <= end
+                and (_load_u64(line, q) & _MASK48) == _W6_FN):
+            fn_eidx, q = _read_uint(line, q + 6, end)
+            if fn_eidx >= 0:
+                eidx, np = _match_close_ie_eol(line, q, end)
                 if np >= 0:
-                    return eidx, np
-    return q, -1
+                    return arg_eidx, fn_eidx, eidx, np
+    return pos, -1, -1, -1
 
 
-def _make_match_binder_fields(prescan):
-    """Generate `_match_binder_fields_swar` (reads ``name``) and
-    `_match_binder_fields_prescan_swar` (skips ``name`` digits)."""
+def _make_match_binder(prescan):
+    """Generate `_match_binder_swar` (reads ``name``) and
+    `_match_binder_prescan_swar` (skips ``name`` digits) for canonical
+    compact `lam` / `forallE` lines."""
 
     @always_inline
-    def _match(line, q, end):
-        if q + 8 <= end and _load_u64(line, q) == _W8_BODY:
-            body_eidx, q = _read_uint_swar(line, q + 8, end)
+    def _match(line, pos, end, w0):
+        w6 = w0 & _MASK48
+        is_lam = 0
+        eidx = -1
+        q = -1
+        if w6 == _W6_IE:
+            eidx, q = _read_uint(line, pos + 6, end)
+            if (eidx >= 0 and q + 22 <= end
+                    and _load_u64(line, q) == _W8_LAM_0
+                    and _load_u64(line, q + 8) == _W8_LAM_1
+                    and _load_u64(line, q + 14) == _W8_LAM_2):
+                q += 22
+                is_lam = 1
+            else:
+                return pos, -1, -1, -1, -1, -1, -1
+        elif w0 == _W8_FORALL_0:
+            if (pos + 26 <= end
+                    and _load_u64(line, pos + 8) == _W8_FORALL_1
+                    and _load_u64(line, pos + 16) == _W8_FORALL_2
+                    and _load_u16(line, pos + 24) == _W2_COL_Q):
+                q = pos + 26
+            else:
+                return pos, -1, -1, -1, -1, -1, -1
+        else:
+            return pos, -1, -1, -1, -1, -1, -1
+        bcode, q = _match_binfo_at(line, q, end)
+        if bcode >= 0 and q + 8 <= end and _load_u64(line, q) == _W8_BODY:
+            body_eidx, q = _read_uint(line, q + 8, end)
             if body_eidx >= 0 and q + 8 <= end and _load_u64(line, q) == _W8_NAME:
                 if prescan:
-                    q = _skip_uint_swar(line, q + 8, end)
+                    q = _skip_uint(line, q + 8, end)
                     name_idx = 0
                 else:
-                    name_idx, q = _read_uint_swar(line, q + 8, end)
+                    name_idx, q = _read_uint(line, q + 8, end)
                 if (q >= 0 and name_idx >= 0 and q + 8 <= end
                         and _load_u64(line, q) == _W8_TYPE):
-                    type_eidx, q = _read_uint_swar(line, q + 8, end)
+                    type_eidx, q = _read_uint(line, q + 8, end)
                     if type_eidx >= 0:
-                        return body_eidx, name_idx, type_eidx, q
-        return q, -1, -1, -1
+                        if is_lam:
+                            np = _match_close2_eol(line, q, end)
+                        else:
+                            eidx, np = _match_close_ie_eol(line, q, end)
+                        if np >= 0:
+                            return (
+                                np, is_lam, eidx, bcode,
+                                name_idx, type_eidx, body_eidx,
+                            )
+        return pos, -1, -1, -1, -1, -1, -1
 
     _match.__name__ = (
-        "_match_binder_fields_prescan_swar"
-        if prescan else "_match_binder_fields_swar"
+        "_match_binder_prescan_swar"
+        if prescan else "_match_binder_swar"
     )
     return _match
 
 
-_match_binder_fields_swar = _make_match_binder_fields(False)
-_match_binder_fields_prescan_swar = _make_match_binder_fields(True)
+_match_binder_swar = _make_match_binder(False)
+_match_binder_prescan_swar = _make_match_binder(True)
 
 
 @always_inline
@@ -513,21 +459,6 @@ def _skip_optional_all(line, q, end):
             return -1
         q += 1
     return q
-
-
-@always_inline
-def _match_pair_close_eol(line, q, end):
-    """Match ``L,R]}\\n`` starting at ``q``. Returns ``(lhs, rhs, next_pos)`` or ``(q, -1, -1)``."""
-    lhs, q = _read_uint(line, q, end)
-    if lhs >= 0 and q < end and _load_u8(line, q) == 44:
-        rhs, q = _read_uint(line, q + 1, end)
-        if (rhs >= 0 and q + 2 <= end
-                and _load_u8(line, q) == 93
-                and _load_u8(line, q + 1) == 125):
-            np = _at_eol_pos(line, q + 2, end)
-            if np >= 0:
-                return lhs, rhs, np
-    return q, -1, -1
 
 
 @always_inline

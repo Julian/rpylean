@@ -51,7 +51,7 @@ from rpylean._parser._refcount import (
     _raise_bad_index,
     _register_at,
 )
-from rpylean._parser._stream import _consume_stream, _drain_hook
+from rpylean._parser._stream import _consume_stream, _drain_hook, _slice_raw_line
 from rpylean._parser._swar import (  # noqa: F401
     _find_nl,
     _parse_chunk_fast,
@@ -62,7 +62,6 @@ from rpylean._parser._swar import (  # noqa: F401
 )
 from rpylean._parser._topo import order_declarations
 from rpylean._rlib.rjson import Cursor
-from rpylean._rlib.rraw import load_u8 as _load_u8, slice_buf as _slice_buf
 from rpylean.environment import DeclarationHook, Environment  # noqa: F401
 from rpylean.exceptions import (  # noqa: F401
     ExportVersionError,
@@ -188,6 +187,13 @@ class EnvironmentBuilder(object):
         self.dag = None
         self.flat_names = None
 
+    def _presize_names(self, n):
+        if len(self.names) == 1 and n > 16384:
+            nhint = n >> 4
+            names = newlist_hint(nhint if nhint >= 1024 else 1024)
+            names.append(objects.Name.ANONYMOUS)
+            self.names = names
+
     def set_refcount(
         self, counts, compact_proofs=False,
         scratch_threshold=_dag.DAG_SCRATCH_RESET_THRESHOLD,
@@ -203,11 +209,7 @@ class EnvironmentBuilder(object):
         if not keep_binder_names:
             self._materialize_decls = False
         n = counts.length
-        if len(self.names) == 1 and n > 16384:
-            nhint = n >> 4
-            names = newlist_hint(nhint if nhint >= 1024 else 1024)
-            names.append(objects.Name.ANONYMOUS)
-            self.names = names
+        self._presize_names(n)
         old_dag = self.dag
         if compact_proofs and not keep_binder_names and (
             n >= _dag.DAG_COMPACT_MIN_NODES
@@ -329,12 +331,7 @@ class EnvironmentBuilder(object):
         counts = preparse.refcount
         self._refcount = counts
         self._materialize_decls = False
-        n = counts.length
-        if len(self.names) == 1 and n > 16384:
-            nhint = n >> 4
-            names = newlist_hint(nhint if nhint >= 1024 else 1024)
-            names.append(objects.Name.ANONYMOUS)
-            self.names = names
+        self._presize_names(counts.length)
         old_dag = self.dag
         dag = preparse.take_dag(self.names, self.levels)
         fn = preparse.take_flat_names()
@@ -361,16 +358,7 @@ class EnvironmentBuilder(object):
                 else:
                     pos = ~res
                     assert pos >= 0
-                    nl_next = _find_nl(buf, pos, blen)
-                    end = (
-                        nl_next - 1
-                        if nl_next > pos and _load_u8(buf, nl_next - 1) == 10
-                        else nl_next
-                    )
-                    if end > pos and _load_u8(buf, end - 1) == 13:
-                        end -= 1
-                    line = _slice_buf(buf, pos, end)
-                    cursor.reset(line, 0, len(line))
+                    nl_next = _slice_raw_line(buf, pos, blen, cursor)
                     parse_cursor_general(cursor, self)
                     pos = nl_next
                 if hook is not None:

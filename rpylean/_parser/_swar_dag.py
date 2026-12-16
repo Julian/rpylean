@@ -7,7 +7,7 @@ from rpython.rlib.objectmodel import always_inline, dont_inline
 from rpython.rlib.rarithmetic import r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
-from rpylean._objects import _dag, _exprs
+from rpylean._objects import _dag
 from rpylean._parser._compact import (
     _prescan_dag_in_raw,
     _try_prescan_compact_rare,
@@ -15,38 +15,21 @@ from rpylean._parser._compact import (
 from rpylean._parser._refcount import _RC_SAT, _PrescanOverflow
 from rpylean._parser._swar_ops import (
     _MASK48,
-    _W2_COL_Q,
-    _W2_COLON,
-    _W4_BVAR_IE0,
     _W4_US_0,
     _W4_US_1,
-    _W6_IE,
     _W6_IL,
     _W6_IN,
     _W8_APP_0,
-    _W8_BVAR_0,
     _W8_CONST_0,
     _W8_CONST_1,
     _W8_FORALL_0,
-    _W8_FORALL_1,
-    _W8_FORALL_2,
-    _W8_LAM_0,
-    _W8_LAM_1,
-    _W8_LAM_2,
-    _W8_SORT,
-    _at_eol_pos,
     _find_nl,
-    _match_binder_fields_prescan_swar,
-    _match_binfo_at,
-    _match_close2_eol,
+    _match_binder_prescan_swar,
     _match_close_ie_eol,
-    _match_close_ie_eol_swar,
     _read_uint,
-    _read_uint_swar,
 )
 from rpylean._rlib.rraw import (
     load_u8 as _load_u8,
-    load_u16 as _load_u16,
     load_u32 as _load_u32,
     load_u64 as _load_u64,
 )
@@ -126,66 +109,7 @@ def _make_prescan_non_app(is_dag):
                     target.append_rem_raw(line, pos, np)
                     pos = np
                     continue
-            is_binder = 0
-            eidx = -1
-            q = -1
-            if w6 == _W6_IE:
-                eidx, q = _read_uint_swar(line, pos + 6, end)
-                if eidx >= 0 and q + 8 <= end:
-                    dw = _load_u64(line, q)
-                    if (dw == _W8_LAM_0 and q + 22 <= end
-                            and _load_u64(line, q + 8) == _W8_LAM_1
-                            and _load_u64(line, q + 14) == _W8_LAM_2):
-                        q += 22
-                        is_binder = 1
-                    elif is_dag and dw == _W8_SORT:
-                        # {"ie":E,"sort":L}
-                        lidx, sq = _read_uint(line, q + 8, end)
-                        if lidx >= 0 and sq < end and _load_u8(line, sq) == 125:
-                            np = _at_eol_pos(line, sq + 1, end)
-                            if np >= 0:
-                                rc_data, rc_len, rc_cap = _prescan_ensure(
-                                    target, rc_data, rc_len, rc_cap, eidx,
-                                )
-                                _pdag_write_node(
-                                    dag_nodes, dag_cap, eidx,
-                                    _dag.DAG_SORT, lidx, 0,
-                                )
-                                pos = np
-                                continue
-            elif w0 == _W8_FORALL_0:
-                if (pos + 26 <= end
-                        and _load_u64(line, pos + 8) == _W8_FORALL_1
-                        and _load_u64(line, pos + 16) == _W8_FORALL_2
-                        and _load_u16(line, pos + 24) == _W2_COL_Q):
-                    q = pos + 26
-                    is_binder = 2
-                else:
-                    target.length = rc_len
-                    return ~pos
-            elif not is_dag and (w6 == _W6_IN or w6 == _W6_IL):
-                pos = _find_nl(line, pos + 6, end)
-                continue
-            elif is_dag and w0 == _W8_BVAR_0:
-                bidx, bq = _read_uint(line, pos + 8, end)
-                if (0 <= bidx < _exprs._LOOSE_MASK and bq + 6 <= end
-                        and _load_u32(line, bq) == _W4_BVAR_IE0
-                        and _load_u16(line, bq + 4) == _W2_COLON):
-                    beidx, bq = _read_uint(line, bq + 6, end)
-                    if beidx >= 0 and bq < end and _load_u8(line, bq) == 125:
-                        np = _at_eol_pos(line, bq + 1, end)
-                        if np >= 0:
-                            rc_data, rc_len, rc_cap = _prescan_ensure(
-                                target, rc_data, rc_len, rc_cap, beidx,
-                            )
-                            _pdag_write_node(
-                                dag_nodes, dag_cap, beidx,
-                                _dag.DAG_BVAR, bidx, 0,
-                            )
-                            pos = np
-                            continue
-            elif is_dag and w0 == _W8_CONST_0:
-                if (pos + 17 <= end
+                if (w0 == _W8_CONST_0 and pos + 17 <= end
                         and _load_u64(line, pos + 8) == _W8_CONST_1
                         and _load_u8(line, pos + 16) == 58):
                     nidx, cq = _read_uint(line, pos + 17, end)
@@ -220,37 +144,29 @@ def _make_prescan_non_app(is_dag):
                                     )
                                     pos = np
                                     continue
-            if is_binder != 0:
-                bcode, q = _match_binfo_at(line, q, end)
-                if bcode >= 0:
-                    body_eidx, _name_idx, type_eidx, q = (
-                        _match_binder_fields_prescan_swar(line, q, end)
+            elif w6 == _W6_IN or w6 == _W6_IL:
+                pos = _find_nl(line, pos + 6, end)
+                continue
+            np, is_lam, eidx, bcode, _name_idx, type_eidx, body_eidx = (
+                _match_binder_prescan_swar(line, pos, end, w0)
+            )
+            if is_lam >= 0:
+                rc_data, rc_len, rc_cap = _prescan_record2(
+                    target, rc_data, rc_len, rc_cap,
+                    eidx, type_eidx, body_eidx,
+                )
+                if is_dag:
+                    tag = _dag.DAG_LAM if is_lam else _dag.DAG_FORALL
+                    _pdag_write_node(
+                        dag_nodes, dag_cap, eidx,
+                        tag | (bcode << _dag.DAG_SUB_SHIFT),
+                        type_eidx, body_eidx,
                     )
-                    if q >= 0:
-                        if is_binder == 1:
-                            np = _match_close2_eol(line, q, end)
-                        else:
-                            eidx, np = _match_close_ie_eol_swar(line, q, end)
-                        if np >= 0:
-                            rc_data, rc_len, rc_cap = _prescan_record2(
-                                target, rc_data, rc_len, rc_cap,
-                                eidx, type_eidx, body_eidx,
-                            )
-                            if is_dag:
-                                tag = (
-                                    _dag.DAG_LAM
-                                    if is_binder == 1 else _dag.DAG_FORALL
-                                )
-                                _pdag_write_node(
-                                    dag_nodes, dag_cap, eidx,
-                                    tag | (bcode << _dag.DAG_SUB_SHIFT),
-                                    type_eidx, body_eidx,
-                                )
-                            pos = np
-                            continue
-                if is_binder == 2:
-                    target.length = rc_len
-                    return ~pos
+                pos = np
+                continue
+            if w0 == _W8_FORALL_0:
+                target.length = rc_len
+                return ~pos
             target.length = rc_len
             np = _try_prescan_compact_rare(line, pos, end, target)
             rc_data = target.data

@@ -11,19 +11,19 @@ from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean._objects import _dag
 from rpylean._parser._general import validate_export_metadata
-from rpylean._parser._prescan import _prescan_line_general
 from rpylean._parser._refcount import (
-    _MAX_CAP,
     ParallelDagTarget,
     RefCountTable,
     _PrescanOverflow,
 )
-from rpylean._parser._stream import _prescan_stream
+from rpylean._parser._stream import (
+    _grow_if_full,
+    _make_raw_chunk_ops,
+    _prescan_stream,
+)
 from rpylean._parser._swar import (
     _STREAM_BUF_CAP,
     _find_nl,
-    _prescan_chunk_fast_raw,
-    _prescan_dag_chunk_fast_raw,
     _rfind_nl,
 )
 from rpylean._rlib import rposix
@@ -31,13 +31,11 @@ from rpylean._rlib.rjson import Cursor
 from rpylean._rlib.rraw import (
     U8_ARRAY as _U8_ARRAY,
     U32_ARRAY as _U32_ARRAY,
-    grow_raw_buf as _grow_raw_buf,
     load_u8 as _load_u8,
     move_raw_buf as _move_raw_buf,
     pack_u32_le as _pack_u32,
     pack_u64_le as _pack_u64,
     sat_add_u8 as _sat_add_u8,
-    slice_buf as _slice_buf,
     unpack_u32_le as _unpack_u32,
     unpack_u64_le as _unpack_u64,
 )
@@ -75,9 +73,7 @@ def _merge_child_refcounts(counts, child_bufs, child_lens):
 def _make_prescan_fd_range(is_dag):
     """Import-time factory generating `_prescan_fd_range` (refcount only) and
     `_prescan_dag_fd_range` (fused refcount + `MAP_SHARED` `FlatDAG.nodes`)."""
-    chunk_fn = (
-        _prescan_dag_chunk_fast_raw if is_dag else _prescan_chunk_fast_raw
-    )
+    _run_eof, _run_lines = _make_raw_chunk_ops(True, is_dag)
 
     def _fd_range(fd, start_off, end_off, target, cursor):
         if start_off >= end_off:
@@ -98,46 +94,15 @@ def _make_prescan_fd_range(is_dag):
                     got = 0
                 if got == 0:
                     if rem > 0:
-                        end = rem
-                        if _load_u8(buf, end - 1) == 13:
-                            end -= 1
-                        res = chunk_fn(buf, 0, end, target)
-                        if res < 0:
-                            tail = _slice_buf(buf, 0, end)
-                            cursor.reset(tail, 0, end)
-                            _prescan_line_general(cursor, target)
-                            if is_dag:
-                                target.append_rem_nl_raw(buf, 0, end)
+                        _run_eof(buf, rem, target, cursor, None, 0)
                     return
                 clen = rem + got
                 last_nl = _rfind_nl(buf, rem, clen)
                 if last_nl < 0:
-                    if clen == cap:
-                        if cap >= _MAX_CAP:
-                            raise MalformedLine("line buffer overflow")
-                        buf = _grow_raw_buf(buf, clen, cap * 2)
-                        cap *= 2
+                    buf, cap = _grow_if_full(buf, clen, cap)
                     rem = clen
                     continue
-                limit = last_nl + 1
-                pos = 0
-                while pos <= last_nl:
-                    res = chunk_fn(buf, pos, limit, target)
-                    if res >= 0:
-                        pos = res
-                    else:
-                        pos = ~res
-                        assert pos >= 0
-                        nl_next = _find_nl(buf, pos, limit)
-                        end = nl_next - 1
-                        if end > pos and _load_u8(buf, end - 1) == 13:
-                            end -= 1
-                        line = _slice_buf(buf, pos, end)
-                        cursor.reset(line, 0, len(line))
-                        _prescan_line_general(cursor, target)
-                        if is_dag:
-                            target.append_rem_raw(buf, pos, nl_next)
-                        pos = nl_next
+                pos, _ = _run_lines(buf, last_nl, target, cursor, None, 0)
                 rem = clen - pos
                 if rem > 0:
                     _move_raw_buf(buf, 0, pos, rem)

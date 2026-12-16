@@ -60,7 +60,6 @@ from rpylean.objects import (
     Constructor,
     DeclKindVisitor,
     DeclKindWalker,
-    Definition,
     Inductive,
     LevelIMax,
     LevelMax,
@@ -273,26 +272,55 @@ class _DeclDumper(DeclKindVisitor):
     def visit_definition(self, kind):
         decl = self.decl
         exp = self.exporter
-        vdag, vnid = exp._begin_valued_decl(decl, kind.value_id, kind.value)
-        exp._emit_def(decl, vdag, vnid, kind.hint)
+        nid, levels_json, tid, vid = exp._prepare_valued_decl(
+            decl, kind.value_id, kind.value,
+        )
+        all_names = kind.all
+        all_json = (
+            "[%d]" % nid
+            if all_names is None
+            else exp._name_ids_json(all_names)
+        )
+        exp.stream.write(
+            '{"def":{"all":%s,"hints":%s,"levelParams":%s,'
+            '"name":%d,"safety":"%s","type":%d,"value":%d}}\n'
+            % (all_json, exp._hint_json(kind.hint),
+               levels_json, nid, _SAFETY_JSON[decl.safety], tid, vid),
+        )
 
     def visit_theorem(self, kind):
         decl = self.decl
         exp = self.exporter
-        vdag, vnid = exp._begin_valued_decl(decl, kind.value_id, kind.value)
-        exp._emit_thm(decl, vdag, vnid)
+        nid, levels_json, tid, vid = exp._prepare_valued_decl(
+            decl, kind.value_id, kind.value,
+        )
+        exp.stream.write(
+            '{"thm":{"all":[%d],"levelParams":%s,"name":%d,'
+            '"type":%d,"value":%d}}\n'
+            % (nid, levels_json, nid, tid, vid),
+        )
 
     def visit_opaque(self, kind):
         decl = self.decl
         exp = self.exporter
-        vdag, vnid = exp._begin_valued_decl(decl, kind.value_id, kind.value)
-        exp._emit_opaque(decl, vdag, vnid)
+        nid, levels_json, tid, vid = exp._prepare_valued_decl(
+            decl, kind.value_id, kind.value,
+        )
+        exp.stream.write(
+            '{"opaque":{"all":[%d],"isUnsafe":%s,"levelParams":%s,'
+            '"name":%d,"type":%d,"value":%d}}\n'
+            % (nid, _json_bool(decl.is_unsafe()), levels_json, nid, tid, vid),
+        )
 
     def visit_quotient(self, kind):
         decl = self.decl
         exp = self.exporter
-        exp._begin_decl(decl)
-        exp._emit_quot(decl, kind.kind_str())
+        tdag, tnid = exp._begin_decl(decl)
+        nid, levels_json, tid = exp._decl_header(decl, tdag, tnid)
+        exp.stream.write(
+            '{"quot":{"kind":"%s","levelParams":%s,"name":%d,"type":%d}}\n'
+            % (kind.kind_str(), levels_json, nid, tid),
+        )
 
     def visit_inductive(self, kind):
         self.exporter._dump_inductive(self.decl, kind)
@@ -304,8 +332,7 @@ class _DeclDumper(DeclKindVisitor):
         if induct_name is not None and induct_name in exp.decls:
             exp.dump_constant(exp.decls[induct_name])
             return
-        exp._begin_decl(decl)
-        exp._emit_axiom(decl)
+        self.visit_axiom(kind)
 
     def visit_recursor(self, kind):
         exp = self.exporter
@@ -316,8 +343,13 @@ class _DeclDumper(DeclKindVisitor):
     def visit_axiom(self, kind):
         decl = self.decl
         exp = self.exporter
-        exp._begin_decl(decl)
-        exp._emit_axiom(decl)
+        tdag, tnid = exp._begin_decl(decl)
+        nid, levels_json, tid = exp._decl_header(decl, tdag, tnid)
+        exp.stream.write(
+            '{"axiom":{"isUnsafe":%s,"levelParams":%s,'
+            '"name":%d,"type":%d}}\n'
+            % (_json_bool(decl.is_unsafe()), levels_json, nid, tid),
+        )
 
 
 class Exporter(object):
@@ -369,11 +401,15 @@ class Exporter(object):
         self.dag = dag
         self._owns_dag = owns
 
+    def _new_intern_dag(self):
+        dag = FlatDAG.new_interning(64)
+        dag.enable_binder_names()
+        return dag
+
     def _ensure_dag(self):
         dag = self.dag
         if dag is None:
-            dag = FlatDAG.new_interning(64)
-            dag.enable_binder_names()
+            dag = self._new_intern_dag()
             self.dag = dag
             self._owns_dag = True
         return dag
@@ -386,8 +422,7 @@ class Exporter(object):
             return dag
         ast_dag = self._ast_dag
         if ast_dag is None:
-            ast_dag = FlatDAG.new_interning(64)
-            ast_dag.enable_binder_names()
+            ast_dag = self._new_intern_dag()
             self._ast_dag = ast_dag
             self._ast_expr_ids = {}
         return ast_dag
@@ -453,16 +488,17 @@ class Exporter(object):
     def _dump_expr_deps(self, nid, expr):
         dag, resolved = self._resolve(nid, expr)
         self.dump_deps(resolved, dag)
+        return dag, resolved
 
     def _begin_decl(self, decl):
         self._visited[decl.name] = True
-        self._dump_expr_deps(decl.type_id, decl.type)
+        return self._dump_expr_deps(decl.type_id, decl.type)
 
-    def _begin_valued_decl(self, decl, value_id, value):
-        self._begin_decl(decl)
-        vdag, vnid = self._resolve(value_id, value)
-        self.dump_deps(vnid, vdag)
-        return vdag, vnid
+    def _prepare_valued_decl(self, decl, value_id, value):
+        tdag, tnid = self._begin_decl(decl)
+        vdag, vnid = self._dump_expr_deps(value_id, value)
+        nid, levels_json, tid = self._decl_header(decl, tdag, tnid)
+        return nid, levels_json, tid, self.expr_id(vnid, vdag)
 
     def dump_all(self):
         """Emit every registered declaration in dependency order.
@@ -771,63 +807,13 @@ class Exporter(object):
     def _name_ids_json(self, names):
         return self._ids_list([self.name_id(n) for n in names])
 
-    def _decl_header(self, decl):
+    def _decl_header(self, decl, tdag=None, tnid=-1):
         nid = self.name_id(decl.name)
         levels_json = self._ids_list(self._level_param_ids(decl.levels))
-        tdag, tnid = self._resolve(decl.type_id, decl.type)
+        if tdag is None:
+            tdag, tnid = self._resolve(decl.type_id, decl.type)
         tid = self.expr_id(tnid, tdag)
         return nid, levels_json, tid
-
-    def _emit_axiom(self, decl):
-        nid, levels_json, tid = self._decl_header(decl)
-        self.stream.write(
-            '{"axiom":{"isUnsafe":%s,"levelParams":%s,'
-            '"name":%d,"type":%d}}\n'
-            % (_json_bool(decl.is_unsafe()), levels_json, nid, tid),
-        )
-
-    def _emit_quot(self, decl, kind):
-        nid, levels_json, tid = self._decl_header(decl)
-        self.stream.write(
-            '{"quot":{"kind":"%s","levelParams":%s,"name":%d,"type":%d}}\n'
-            % (kind, levels_json, nid, tid),
-        )
-
-    def _emit_def(self, decl, vdag, vnid, hint):
-        nid, levels_json, tid = self._decl_header(decl)
-        vid = self.expr_id(vnid, vdag)
-        kind = decl.kind
-        assert isinstance(kind, Definition)
-        all_names = kind.all
-        all_json = (
-            "[%d]" % nid
-            if all_names is None
-            else self._name_ids_json(all_names)
-        )
-        self.stream.write(
-            '{"def":{"all":%s,"hints":%s,"levelParams":%s,'
-            '"name":%d,"safety":"%s","type":%d,"value":%d}}\n'
-            % (all_json, self._hint_json(hint),
-               levels_json, nid, _SAFETY_JSON[decl.safety], tid, vid),
-        )
-
-    def _emit_thm(self, decl, vdag, vnid):
-        nid, levels_json, tid = self._decl_header(decl)
-        vid = self.expr_id(vnid, vdag)
-        self.stream.write(
-            '{"thm":{"all":[%d],"levelParams":%s,"name":%d,'
-            '"type":%d,"value":%d}}\n'
-            % (nid, levels_json, nid, tid, vid),
-        )
-
-    def _emit_opaque(self, decl, vdag, vnid):
-        nid, levels_json, tid = self._decl_header(decl)
-        vid = self.expr_id(vnid, vdag)
-        self.stream.write(
-            '{"opaque":{"all":[%d],"isUnsafe":%s,"levelParams":%s,'
-            '"name":%d,"type":%d,"value":%d}}\n'
-            % (nid, _json_bool(decl.is_unsafe()), levels_json, nid, tid, vid),
-        )
 
     def _hint_json(self, hint):
         if hint == HINT_OPAQUE:

@@ -32,29 +32,18 @@ from rpylean._parser._swar_ops import (  # noqa: F401
     _STREAM_BUF_CAP,
     _USE_FAST_WORDS,
     _W2_CLOSE_NL,
-    _W2_COL_Q,
     _W6_FN,
-    _W6_IE,
     _W7_IE,
     _W8_APP_0,
     _W8_APP_1,
     _W8_FORALL_0,
-    _W8_FORALL_1,
-    _W8_FORALL_2,
-    _W8_LAM_0,
-    _W8_LAM_1,
-    _W8_LAM_2,
     _find_nl,
-    _match_binder_fields_swar,
-    _match_binfo_at,
-    _match_close2_eol,
-    _match_close_ie_eol_swar,
+    _match_app_bounded,
+    _match_binder_swar,
     _read_uint,
-    _read_uint_swar,
     _read_uint_swar_u64,
     _rfind_nl,
     _skip_uint,
-    _skip_uint_swar,
 )
 from rpylean._rlib.rraw import (
     load_u16 as _load_u16,
@@ -66,35 +55,6 @@ _CHUNK_PRESCAN = 2
 _CHUNK_DAG = 3
 _CHUNK_PRESCAN_DAG = 4
 _CHUNK_DAG_COMPACT = 5
-
-
-@always_inline
-def _dag_record_app_plain(dag_nodes, dag_cap, rc_data, rc_len, eidx, fn_eidx, arg_eidx):
-    if r_uint(fn_eidx) >= r_uint(dag_cap):
-        _raise_bad_index("expr", fn_eidx)
-    if r_uint(arg_eidx) >= r_uint(dag_cap):
-        _raise_bad_index("expr", arg_eidx)
-    fh = rffi.cast(lltype.Signed, dag_nodes[fn_eidx * 3])
-    if (fh & _dag.DAG_TAG_MASK) == 0:
-        _raise_bad_index("expr", fn_eidx)
-    ah = rffi.cast(lltype.Signed, dag_nodes[arg_eidx * 3])
-    if (ah & _dag.DAG_TAG_MASK) == 0:
-        _raise_bad_index("expr", arg_eidx)
-    if r_uint(eidx) < r_uint(rc_len):
-        c = rffi.cast(lltype.Signed, rc_data[eidx])
-        if c != 0:
-            fl = fh >> _dag.DAG_LBR_SHIFT
-            al = ah >> _dag.DAG_LBR_SHIFT
-            lbr = fl if fl >= al else al
-            sbit = 0 if c == 1 else _dag.DAG_SHARED_BIT
-            base = eidx * 3
-            dag_nodes[base] = rffi.cast(
-                rffi.UINT,
-                _dag.DAG_APP | ((fh | ah) & _dag.DAG_LP_BIT)
-                | sbit | (lbr << _dag.DAG_LBR_SHIFT),
-            )
-            dag_nodes[base + 1] = rffi.cast(rffi.UINT, fn_eidx)
-            dag_nodes[base + 2] = rffi.cast(rffi.UINT, arg_eidx)
 
 
 @always_inline
@@ -110,46 +70,60 @@ def _dag_resolve_child(dag, s_base, s_ie, rc_data, rc_len, eidx):
     return dag.lookup_old_ie(eidx)
 
 
-@always_inline
-def _dag_record_app(
-    dag, dag_nodes, dag_cap, s_base, s_ie, rc_data, rc_len,
-    eidx, fn_eidx, arg_eidx,
-):
-    fn_nid = _dag_resolve_child(dag, s_base, s_ie, rc_data, rc_len, fn_eidx)
-    arg_nid = _dag_resolve_child(dag, s_base, s_ie, rc_data, rc_len, arg_eidx)
-    if r_uint(fn_nid) >= r_uint(dag_cap):
-        _raise_bad_index("expr", fn_eidx)
-    if r_uint(arg_nid) >= r_uint(dag_cap):
-        _raise_bad_index("expr", arg_eidx)
-    fh = rffi.cast(lltype.Signed, dag_nodes[fn_nid * 3])
-    if (fh & _dag.DAG_TAG_MASK) == 0:
-        _raise_bad_index("expr", fn_eidx)
-    ah = rffi.cast(lltype.Signed, dag_nodes[arg_nid * 3])
-    if (ah & _dag.DAG_TAG_MASK) == 0:
-        _raise_bad_index("expr", arg_eidx)
-    if r_uint(eidx) < r_uint(rc_len):
-        c = rffi.cast(lltype.Signed, rc_data[eidx])
-        if c != 0:
-            fl = fh >> _dag.DAG_LBR_SHIFT
-            al = ah >> _dag.DAG_LBR_SHIFT
-            lbr = fl if fl >= al else al
-            sbit = 0 if c == 1 else _dag.DAG_SHARED_BIT
-            if s_base == 0:
-                dst_nid = eidx
-            elif eidx >= s_ie:
-                if eidx >= dag.scratch_hi:
-                    dag.scratch_hi = eidx + 1
-                dst_nid = s_base + (eidx - s_ie)
-            else:
-                dst_nid = dag._alloc_live_for_old_ie(eidx)
-            base = dst_nid * 3
-            dag_nodes[base] = rffi.cast(
-                rffi.UINT,
-                _dag.DAG_APP | ((fh | ah) & _dag.DAG_LP_BIT)
-                | sbit | (lbr << _dag.DAG_LBR_SHIFT),
-            )
-            dag_nodes[base + 1] = rffi.cast(rffi.UINT, fn_nid)
-            dag_nodes[base + 2] = rffi.cast(rffi.UINT, arg_nid)
+def _make_dag_record_app(is_compact):
+    @always_inline
+    def _record_app(
+        dag, dag_nodes, dag_cap, s_base, s_ie, rc_data, rc_len,
+        eidx, fn_eidx, arg_eidx,
+    ):
+        if is_compact:
+            fn_nid = _dag_resolve_child(dag, s_base, s_ie, rc_data, rc_len, fn_eidx)
+            arg_nid = _dag_resolve_child(dag, s_base, s_ie, rc_data, rc_len, arg_eidx)
+        else:
+            fn_nid = fn_eidx
+            arg_nid = arg_eidx
+        if r_uint(fn_nid) >= r_uint(dag_cap):
+            _raise_bad_index("expr", fn_eidx)
+        if r_uint(arg_nid) >= r_uint(dag_cap):
+            _raise_bad_index("expr", arg_eidx)
+        fh = rffi.cast(lltype.Signed, dag_nodes[fn_nid * 3])
+        if (fh & _dag.DAG_TAG_MASK) == 0:
+            _raise_bad_index("expr", fn_eidx)
+        ah = rffi.cast(lltype.Signed, dag_nodes[arg_nid * 3])
+        if (ah & _dag.DAG_TAG_MASK) == 0:
+            _raise_bad_index("expr", arg_eidx)
+        if r_uint(eidx) < r_uint(rc_len):
+            c = rffi.cast(lltype.Signed, rc_data[eidx])
+            if c != 0:
+                fl = fh >> _dag.DAG_LBR_SHIFT
+                al = ah >> _dag.DAG_LBR_SHIFT
+                lbr = fl if fl >= al else al
+                sbit = 0 if c == 1 else _dag.DAG_SHARED_BIT
+                if not is_compact or s_base == 0:
+                    dst_nid = eidx
+                elif eidx >= s_ie:
+                    if eidx >= dag.scratch_hi:
+                        dag.scratch_hi = eidx + 1
+                    dst_nid = s_base + (eidx - s_ie)
+                else:
+                    dst_nid = dag._alloc_live_for_old_ie(eidx)
+                base = dst_nid * 3
+                dag_nodes[base] = rffi.cast(
+                    rffi.UINT,
+                    _dag.DAG_APP | ((fh | ah) & _dag.DAG_LP_BIT)
+                    | sbit | (lbr << _dag.DAG_LBR_SHIFT),
+                )
+                dag_nodes[base + 1] = rffi.cast(rffi.UINT, fn_nid)
+                dag_nodes[base + 2] = rffi.cast(rffi.UINT, arg_nid)
+
+    _record_app.__name__ = (
+        "_dag_record_app" if is_compact else "_dag_record_app_plain"
+    )
+    return _record_app
+
+
+_dag_record_app_plain = _make_dag_record_app(False)
+_dag_record_app = _make_dag_record_app(True)
 
 
 @dont_inline
@@ -169,84 +143,52 @@ def _parse_non_app_dag(line, pos, end, target, stop_on_decl):
         w0 = _load_u64(line, pos)
         if w0 == _W8_APP_0:
             return pos << 1
-        w6 = w0 & _MASK48
-        is_binder = 0
-        eidx = -1
-        q = -1
-        if w6 == _W6_IE:
-            eidx, q = _read_uint_swar(line, pos + 6, end)
-            if (eidx >= 0 and q + 22 <= end
-                    and _load_u64(line, q) == _W8_LAM_0
-                    and _load_u64(line, q + 8) == _W8_LAM_1
-                    and _load_u64(line, q + 14) == _W8_LAM_2):
-                q += 22
-                is_binder = 1
-        elif w0 == _W8_FORALL_0:
-            if (pos + 26 <= end
-                    and _load_u64(line, pos + 8) == _W8_FORALL_1
-                    and _load_u64(line, pos + 16) == _W8_FORALL_2
-                    and _load_u16(line, pos + 24) == _W2_COL_Q):
-                q = pos + 26
-                is_binder = 2
-            else:
-                return ~pos
-        if is_binder != 0:
-            bcode, q = _match_binfo_at(line, q, end)
-            if bcode >= 0:
-                body_eidx, name_idx, type_eidx, q = _match_binder_fields_swar(
-                    line, q, end,
-                )
-                if q >= 0:
-                    if is_binder == 1:
-                        np = _match_close2_eol(line, q, end)
-                    else:
-                        eidx, np = _match_close_ie_eol_swar(line, q, end)
-                    if np >= 0:
-                        target.check_name_exists(name_idx)
-                        type_nid = _dag_resolve_child(
-                            dag, s_base, s_ie, rc_data, rc_len, type_eidx,
-                        )
-                        body_nid = _dag_resolve_child(
-                            dag, s_base, s_ie, rc_data, rc_len, body_eidx,
-                        )
-                        if r_uint(type_nid) >= r_uint(dag_cap):
-                            _raise_bad_index("expr", type_eidx)
-                        if r_uint(body_nid) >= r_uint(dag_cap):
-                            _raise_bad_index("expr", body_eidx)
-                        th = rffi.cast(lltype.Signed, dag_nodes[type_nid * 3])
-                        if (th & _dag.DAG_TAG_MASK) == 0:
-                            _raise_bad_index("expr", type_eidx)
-                        bh = rffi.cast(lltype.Signed, dag_nodes[body_nid * 3])
-                        if (bh & _dag.DAG_TAG_MASK) == 0:
-                            _raise_bad_index("expr", body_eidx)
-                        if r_uint(eidx) < r_uint(rc_len):
-                            assert eidx >= 0
-                            c = rffi.cast(lltype.Signed, rc_data[eidx])
-                            if c != 0:
-                                tl = th >> _dag.DAG_LBR_SHIFT
-                                bl = bh >> _dag.DAG_LBR_SHIFT
-                                bl1 = bl - 1 if bl > 0 else 0
-                                lbr = tl if tl >= bl1 else bl1
-                                sbit = 0 if c == 1 else _dag.DAG_SHARED_BIT
-                                tag = (
-                                    _dag.DAG_LAM
-                                    if is_binder == 1 else _dag.DAG_FORALL
-                                )
-                                dst_nid = dag.slot_for_ie(eidx)
-                                base = dst_nid * 3
-                                dag_nodes[base] = rffi.cast(
-                                    rffi.UINT,
-                                    tag | ((th | bh) & _dag.DAG_LP_BIT)
-                                    | sbit | ((bcode & _dag.DAG_SUB_MASK)
-                                              << _dag.DAG_SUB_SHIFT)
-                                    | (lbr << _dag.DAG_LBR_SHIFT),
-                                )
-                                dag_nodes[base + 1] = rffi.cast(rffi.UINT, type_nid)
-                                dag_nodes[base + 2] = rffi.cast(rffi.UINT, body_nid)
-                        pos = np
-                        continue
-            if is_binder == 2:
-                return ~pos
+        np, is_lam, eidx, bcode, name_idx, type_eidx, body_eidx = (
+            _match_binder_swar(line, pos, end, w0)
+        )
+        if is_lam >= 0:
+            target.check_name_exists(name_idx)
+            type_nid = _dag_resolve_child(
+                dag, s_base, s_ie, rc_data, rc_len, type_eidx,
+            )
+            body_nid = _dag_resolve_child(
+                dag, s_base, s_ie, rc_data, rc_len, body_eidx,
+            )
+            if r_uint(type_nid) >= r_uint(dag_cap):
+                _raise_bad_index("expr", type_eidx)
+            if r_uint(body_nid) >= r_uint(dag_cap):
+                _raise_bad_index("expr", body_eidx)
+            th = rffi.cast(lltype.Signed, dag_nodes[type_nid * 3])
+            if (th & _dag.DAG_TAG_MASK) == 0:
+                _raise_bad_index("expr", type_eidx)
+            bh = rffi.cast(lltype.Signed, dag_nodes[body_nid * 3])
+            if (bh & _dag.DAG_TAG_MASK) == 0:
+                _raise_bad_index("expr", body_eidx)
+            if r_uint(eidx) < r_uint(rc_len):
+                assert eidx >= 0
+                c = rffi.cast(lltype.Signed, rc_data[eidx])
+                if c != 0:
+                    tl = th >> _dag.DAG_LBR_SHIFT
+                    bl = bh >> _dag.DAG_LBR_SHIFT
+                    bl1 = bl - 1 if bl > 0 else 0
+                    lbr = tl if tl >= bl1 else bl1
+                    sbit = 0 if c == 1 else _dag.DAG_SHARED_BIT
+                    tag = _dag.DAG_LAM if is_lam else _dag.DAG_FORALL
+                    dst_nid = dag.slot_for_ie(eidx)
+                    base = dst_nid * 3
+                    dag_nodes[base] = rffi.cast(
+                        rffi.UINT,
+                        tag | ((th | bh) & _dag.DAG_LP_BIT)
+                        | sbit | ((bcode & _dag.DAG_SUB_MASK)
+                                  << _dag.DAG_SUB_SHIFT)
+                        | (lbr << _dag.DAG_LBR_SHIFT),
+                    )
+                    dag_nodes[base + 1] = rffi.cast(rffi.UINT, type_nid)
+                    dag_nodes[base + 2] = rffi.cast(rffi.UINT, body_nid)
+            pos = np
+            continue
+        if w0 == _W8_FORALL_0:
+            return ~pos
         rr = _try_parse_compact_rare(line, pos, end, target)
         if rr >= 0:
             pos = rr >> 1
@@ -292,35 +234,29 @@ def _make_chunk_tail(mode):
                 break
             w0 = _load_u64(line, pos)
             if w0 == _W8_APP_0:
-                if pos + 14 <= end and _load_u64(line, pos + 6) == _W8_APP_1:
-                    arg_eidx, q = _read_uint_swar(line, pos + 14, end)
-                    if (arg_eidx >= 0 and q + 8 <= end
-                            and (_load_u64(line, q) & _MASK48) == _W6_FN):
-                        fn_eidx, q = _read_uint_swar(line, q + 6, end)
-                        if fn_eidx >= 0:
-                            eidx, np = _match_close_ie_eol_swar(line, q, end)
-                            if np >= 0:
-                                if is_dag:
-                                    _dag_record_app(
-                                        dag, dag_nodes, dag_cap, s_base, s_ie,
-                                        rc_data, rc_len, eidx, fn_eidx, arg_eidx,
-                                    )
-                                elif is_prescan:
-                                    rc_data, rc_len, rc_cap = _prescan_record2(
-                                        target, rc_data, rc_len, rc_cap,
-                                        eidx, fn_eidx, arg_eidx,
-                                    )
-                                else:
-                                    rc_data, rc_len, rc_cap = _prescan_record2(
-                                        target, rc_data, rc_len, rc_cap,
-                                        eidx, fn_eidx, arg_eidx,
-                                    )
-                                    _pdag_write_node(
-                                        dag_nodes, dag_cap, eidx,
-                                        _dag.DAG_APP, fn_eidx, arg_eidx,
-                                    )
-                                pos = np
-                                continue
+                arg_eidx, fn_eidx, eidx, np = _match_app_bounded(line, pos, end)
+                if np >= 0:
+                    if is_dag:
+                        _dag_record_app(
+                            dag, dag_nodes, dag_cap, s_base, s_ie,
+                            rc_data, rc_len, eidx, fn_eidx, arg_eidx,
+                        )
+                    elif is_prescan:
+                        rc_data, rc_len, rc_cap = _prescan_record2(
+                            target, rc_data, rc_len, rc_cap,
+                            eidx, fn_eidx, arg_eidx,
+                        )
+                    else:
+                        rc_data, rc_len, rc_cap = _prescan_record2(
+                            target, rc_data, rc_len, rc_cap,
+                            eidx, fn_eidx, arg_eidx,
+                        )
+                        _pdag_write_node(
+                            dag_nodes, dag_cap, eidx,
+                            _dag.DAG_APP, fn_eidx, arg_eidx,
+                        )
+                    pos = np
+                    continue
                 break
             if is_dag:
                 nr = _parse_non_app_dag(line, pos, end, target, stop_on_decl)
@@ -437,7 +373,8 @@ def _make_chunk_fast(mode):
                                         )
                                     elif is_dag:
                                         _dag_record_app_plain(
-                                            dag_nodes, dag_cap, rc_data, rc_len,
+                                            dag, dag_nodes, dag_cap, 0, 0,
+                                            rc_data, rc_len,
                                             eidx, fn_eidx, arg_eidx,
                                         )
                                     else:
@@ -493,79 +430,35 @@ def _make_chunk_fast(mode):
             w0 = _load_u64(line, pos)
             if w0 == _W8_APP_0:
                 # {"app":{"arg":A,"fn":F},"ie":E}  (~73% of all lines)
-                if pos + 14 <= end and _load_u64(line, pos + 6) == _W8_APP_1:
-                    arg_eidx, q = _read_uint_swar(line, pos + 14, end)
-                    if (arg_eidx >= 0 and q + 8 <= end
-                            and (_load_u64(line, q) & _MASK48) == _W6_FN):
-                        fn_eidx, q = _read_uint_swar(line, q + 6, end)
-                        if fn_eidx >= 0:
-                            eidx, np = _match_close_ie_eol_swar(line, q, end)
-                            if np >= 0:
-                                fn_id = target.ref_dag_id(fn_eidx)
-                                arg_id = target.ref_dag_id(arg_eidx)
-                                sbit = target._dag_sbit(eidx)
-                                if sbit >= 0:
-                                    dag.set_app(
-                                        dag.slot_for_ie(eidx),
-                                        fn_id, arg_id, sbit,
-                                    )
-                                pos = np
-                                continue
+                arg_eidx, fn_eidx, eidx, np = _match_app_bounded(line, pos, end)
+                if np >= 0:
+                    fn_id = target.ref_dag_id(fn_eidx)
+                    arg_id = target.ref_dag_id(arg_eidx)
+                    sbit = target._dag_sbit(eidx)
+                    if sbit >= 0:
+                        dag.set_app(
+                            dag.slot_for_ie(eidx), fn_id, arg_id, sbit,
+                        )
+                    pos = np
+                    continue
                 break
-            w6 = w0 & _MASK48
-            if w6 == _W6_IE:
-                # {"ie":E,"lam":{"binderInfo":"...","body":B,"name":N,"type":T}}
-                eidx, q = _read_uint_swar(line, pos + 6, end)
-                if (eidx >= 0 and q + 22 <= end
-                        and _load_u64(line, q) == _W8_LAM_0
-                        and _load_u64(line, q + 8) == _W8_LAM_1
-                        and _load_u64(line, q + 14) == _W8_LAM_2):
-                    bcode, q = _match_binfo_at(line, q + 22, end)
-                    if bcode >= 0:
-                        body_eidx, name_idx, type_eidx, q = (
-                            _match_binder_fields_swar(line, q, end)
-                        )
-                        if q >= 0:
-                            np = _match_close2_eol(line, q, end)
-                            if np >= 0:
-                                target.check_name_exists(name_idx)
-                                tid = target.ref_dag_id(type_eidx)
-                                bid = target.ref_dag_id(body_eidx)
-                                sbit = target._dag_sbit(eidx)
-                                if sbit >= 0:
-                                    dag.set_binder(
-                                        dag.slot_for_ie(eidx),
-                                        _dag.DAG_LAM, bcode, name_idx,
-                                        tid, bid, sbit,
-                                    )
-                                pos = np
-                                continue
-            elif w0 == _W8_FORALL_0:
-                # {"forallE":{"binderInfo":"...","body":B,"name":N,"type":T},"ie":E}
-                if (pos + 26 <= end
-                        and _load_u64(line, pos + 8) == _W8_FORALL_1
-                        and _load_u64(line, pos + 16) == _W8_FORALL_2
-                        and _load_u16(line, pos + 24) == _W2_COL_Q):
-                    bcode, q = _match_binfo_at(line, pos + 26, end)
-                    if bcode >= 0:
-                        body_eidx, name_idx, type_eidx, q = (
-                            _match_binder_fields_swar(line, q, end)
-                        )
-                        if q >= 0:
-                            eidx, np = _match_close_ie_eol_swar(line, q, end)
-                            if np >= 0:
-                                target.check_name_exists(name_idx)
-                                tid = target.ref_dag_id(type_eidx)
-                                bid = target.ref_dag_id(body_eidx)
-                                sbit = target._dag_sbit(eidx)
-                                if sbit >= 0:
-                                    dag.set_binder(
-                                        dag.slot_for_ie(eidx),
-                                        _dag.DAG_FORALL, bcode, name_idx,
-                                        tid, bid, sbit,
-                                    )
-                                pos = np
-                                continue
+            np, is_lam, eidx, bcode, name_idx, type_eidx, body_eidx = (
+                _match_binder_swar(line, pos, end, w0)
+            )
+            if is_lam >= 0:
+                target.check_name_exists(name_idx)
+                tid = target.ref_dag_id(type_eidx)
+                bid = target.ref_dag_id(body_eidx)
+                sbit = target._dag_sbit(eidx)
+                if sbit >= 0:
+                    dag.set_binder(
+                        dag.slot_for_ie(eidx),
+                        _dag.DAG_LAM if is_lam else _dag.DAG_FORALL,
+                        bcode, name_idx, tid, bid, sbit,
+                    )
+                pos = np
+                continue
+            if w0 == _W8_FORALL_0:
                 break
             rr = _try_parse_compact_rare(line, pos, end, target)
             if rr >= 0:
@@ -598,8 +491,9 @@ _prescan_dag_chunk_fast_raw = _make_chunk_fast(_CHUNK_PRESCAN_DAG)
 
 def _parse_chunk_rem_dag_raw(line, pos, end, target, stop_on_decl):
     """Fast SWAR driver for `consume_preparsed_dag` remainder buffers
-    (`il`, `letE`, `proj`, `const2+`, `natVal`, `strVal`, `thm`, `def`,
-    `opaque`, and fallback `in`), avoiding the `App`/`lam`/`forallE` hot loop
+    (`in`, `const`, `letE`, `proj`, `thm`, `def`; rare lines like `il`,
+    `bvar`, `sort`, `natVal`, `strVal`, `opaque`, `inductive` fall back to
+    `parse_cursor_general`), avoiding the `App`/`lam`/`forallE` hot loop
     since parallel workers already populated those into `FlatDAG.nodes`."""
     if not _USE_FAST_WORDS:
         return ~pos

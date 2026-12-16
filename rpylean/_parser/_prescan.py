@@ -137,29 +137,29 @@ def _key_is(cursor, ks, ke, decoded, literal):
     return decoded == literal
 
 
-def _prescan_type_array_stream(cursor, counts):
+def _prescan_obj_array_stream(cursor, counts, field_key, skip_depth, empty_msg):
     cursor.expect('[')
     if cursor.maybe(']'):
         return
     while True:
         cursor.expect('{')
         if cursor.maybe('}'):
-            raise MalformedLine("empty inductive entry")
-        type_eidx = 0
-        seen_type = False
+            raise MalformedLine(empty_msg)
+        eidx = 0
+        seen_field = False
         while True:
             ks, ke, decoded = _read_key_match(cursor)
-            if _key_is(cursor, ks, ke, decoded, "type"):
-                if seen_type:
-                    raise MalformedLine("duplicate key type")
-                seen_type = True
-                type_eidx = cursor.read_int()
+            if _key_is(cursor, ks, ke, decoded, field_key):
+                if seen_field:
+                    raise MalformedLine("duplicate key %s" % field_key)
+                seen_field = True
+                eidx = cursor.read_int()
             else:
-                cursor.skip_value(4)
+                cursor.skip_value(skip_depth)
             if cursor.maybe('}'):
                 break
             cursor.expect(',')
-        counts.bump(type_eidx)
+        counts.bump(eidx)
         if cursor.maybe(']'):
             return
         cursor.expect(',')
@@ -183,30 +183,7 @@ def _prescan_rec_stream(cursor, counts):
             if seen_rules:
                 raise MalformedLine("duplicate key rules")
             seen_rules = True
-            cursor.expect('[')
-            if not cursor.maybe(']'):
-                while True:
-                    cursor.expect('{')
-                    if cursor.maybe('}'):
-                        raise MalformedLine("empty rec rule")
-                    rhs_eidx = 0
-                    seen_rhs = False
-                    while True:
-                        rks, rke, rdec = _read_key_match(cursor)
-                        if _key_is(cursor, rks, rke, rdec, "rhs"):
-                            if seen_rhs:
-                                raise MalformedLine("duplicate key rhs")
-                            seen_rhs = True
-                            rhs_eidx = cursor.read_int()
-                        else:
-                            cursor.skip_value(6)
-                        if cursor.maybe('}'):
-                            break
-                        cursor.expect(',')
-                    counts.bump(rhs_eidx)
-                    if cursor.maybe(']'):
-                        break
-                    cursor.expect(',')
+            _prescan_obj_array_stream(cursor, counts, "rhs", 6, "empty rec rule")
         else:
             cursor.skip_value(4)
         if cursor.maybe('}'):
@@ -226,12 +203,16 @@ def _prescan_inductive_stream(cursor, counts):
             if seen & 1:
                 raise MalformedLine("duplicate key types")
             seen |= 1
-            _prescan_type_array_stream(cursor, counts)
+            _prescan_obj_array_stream(
+                cursor, counts, "type", 4, "empty inductive entry",
+            )
         elif _key_is(cursor, ks, ke, decoded, "ctors"):
             if seen & 2:
                 raise MalformedLine("duplicate key ctors")
             seen |= 2
-            _prescan_type_array_stream(cursor, counts)
+            _prescan_obj_array_stream(
+                cursor, counts, "type", 4, "empty inductive entry",
+            )
         elif _key_is(cursor, ks, ke, decoded, "recs"):
             if seen & 4:
                 raise MalformedLine("duplicate key recs")
@@ -288,25 +269,22 @@ def _prescan_line_general_inner(cursor, counts):
         return
     if nfields != 1:
         raise MalformedLine("unexpected keys in record")
-    if "thm" in fields:
-        _prescan_decl(counts, obj.get_obj("thm"), True)
+    key = ""
+    val = None
+    for k, v in fields.iteritems():
+        key = k
+        val = v
+    assert val is not None
+    if key == "thm" or key == "def" or key == "opaque":
+        _prescan_decl(counts, val.as_obj(), True)
         return
-    if "def" in fields:
-        _prescan_decl(counts, obj.get_obj("def"), True)
+    if key == "axiom" or key == "quot":
+        _prescan_decl(counts, val.as_obj(), False)
         return
-    if "opaque" in fields:
-        _prescan_decl(counts, obj.get_obj("opaque"), True)
+    if key == "inductive":
+        _prescan_inductive(counts, val.as_obj())
         return
-    if "axiom" in fields:
-        _prescan_decl(counts, obj.get_obj("axiom"), False)
-        return
-    if "quot" in fields:
-        _prescan_decl(counts, obj.get_obj("quot"), False)
-        return
-    if "inductive" in fields:
-        _prescan_inductive(counts, obj.get_obj("inductive"))
-        return
-    if "rec" in fields:
-        _prescan_recursor_record(counts, obj.get_obj("rec"))
+    if key == "rec":
+        _prescan_recursor_record(counts, val.as_obj())
         return
     raise MalformedLine("unknown record kind")

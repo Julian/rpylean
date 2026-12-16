@@ -464,17 +464,39 @@ def test_compact_fast_paths_all_record_kinds():
     assert b_compact.env["op2"].is_unsafe() is True
     assert b_general.exprs[18] == LitStr("plain_text")
     assert b_general.exprs[19] == LitStr('escaped "quote"')
-    # Also verify every unescaped compact line stays on the fast path (no fallback)
-    unescaped_lines = [l for l in body.splitlines() if '\\' not in l]
-    compact_chunk = "\n".join(unescaped_lines) + "\n"
+    # Also verify every hot compact line stays on the SWAR fast path (no fallback),
+    # while rare records (`il`, `bvar`, `sort`, `natVal`, `strVal`, `opaque`) fall
+    # back cleanly to `_general.py` / `_prescan.py`.
+    rare_tokens = ('"il":', '"bvar":', '"sort":', '"natVal":', '"strVal":', '"opaque":')
+    hot_lines = [
+        l for l in body.splitlines()
+        if '\\' not in l and not any(tok in l for tok in rare_tokens)
+    ]
+    hot_chunk = "\n".join(hot_lines) + "\n"
     with parser.RefCountTable(64) as rc_fast:
         assert parser._prescan_chunk_fast(
-            compact_chunk, 0, len(compact_chunk), rc_fast,
-        ) == len(compact_chunk)
+            hot_chunk, 0, len(hot_chunk), rc_fast,
+        ) == len(hot_chunk)
     b_fast = EnvironmentBuilder()
-    assert parser._parse_chunk_fast(
-        compact_chunk, 0, len(compact_chunk), b_fast, False,
-    ) == len(compact_chunk)
+    pending = []
+    for line in body.splitlines():
+        if '\\' not in line and not any(tok in line for tok in rare_tokens):
+            pending.append(line)
+        else:
+            if pending:
+                chunk = "\n".join(pending) + "\n"
+                assert parser._parse_chunk_fast(
+                    chunk, 0, len(chunk), b_fast, False,
+                ) == len(chunk)
+                pending = []
+            cur = parser.Cursor(line)
+            parser.parse_cursor_general(cur, b_fast)
+    if pending:
+        chunk = "\n".join(pending) + "\n"
+        assert parser._parse_chunk_fast(
+            chunk, 0, len(chunk), b_fast, False,
+        ) == len(chunk)
+    assert len(b_fast.declarations) == len(b_general.declarations) == 7
 
 
 def test_prescan_malformed_const_does_not_cross_newline():
@@ -559,17 +581,6 @@ def test_swar_read_and_skip_uint_edge_cases():
         assert (val, pos) == (expected_val, expected_pos), (buf, val, pos)
         spos = parser._skip_uint(buf, 0, len(buf))
         assert spos == expected_pos, (buf, spos)
-        if len(buf) >= 8:
-            from rpylean._parser._swar import _read_uint_swar, _skip_uint_swar
-            assert _read_uint_swar(buf, 0, len(buf)) == (expected_val, expected_pos), buf
-            assert _skip_uint_swar(buf, 0, len(buf)) == expected_pos, buf
-
-    # 11-digit integer and <8-byte tail bail cleanly to (-1, pos) / -1
-    from rpylean._parser._swar import _read_uint_swar, _skip_uint_swar
-    assert _read_uint_swar("12345678901,", 0, 12) == (-1, 10) or _read_uint_swar("12345678901,", 0, 12)[0] == -1
-    assert _skip_uint_swar("12345678901,", 0, 12) == -1
-    assert _read_uint_swar("123}", 0, 4)[0] == -1
-    assert _skip_uint_swar("123}", 0, 4) == -1
 
     # Non-digit at offset 0 across every byte value outside '0'..'9'
     for b in range(256):
@@ -906,35 +917,26 @@ def test_rc_shared_bit_and_dead_expr_skip():
 def test_swar_uint_exhaustive_non_digit_bytes():
     """Verify XOR+0x06/0xF0 SWAR digit detection rejects every non-digit byte
     (0x00..0xFF minus '0'..'9') at every lane 0..7 without cross-lane borrow."""
-    from rpylean._parser._swar import (
-        _read_uint,
-        _read_uint_swar,
-        _skip_uint,
-        _skip_uint_swar,
-    )
+    from rpylean._parser._swar import _read_uint, _skip_uint
     for b in range(256):
         ch = chr(b)
         is_digit = 48 <= b <= 57
         # Lane 0 (byte 0): must fail for every non-digit, succeed for digits
         s0 = ch + "1234567,"
-        for fn in (_read_uint, _read_uint_swar):
-            v, q = fn(s0, 0, len(s0))
-            if is_digit:
-                assert (v, q) == (int(ch + "1234567"), 8)
-            else:
-                assert (v, q) == (-1, 0)
-        for fn in (_skip_uint, _skip_uint_swar):
-            assert fn(s0, 0, len(s0)) == (8 if is_digit else -1)
+        v, q = _read_uint(s0, 0, len(s0))
+        if is_digit:
+            assert (v, q) == (int(ch + "1234567"), 8)
+        else:
+            assert (v, q) == (-1, 0)
+        assert _skip_uint(s0, 0, len(s0)) == (8 if is_digit else -1)
         # Lanes 1..7: valid digits in 0..k-1 followed by test byte at lane k
         if not is_digit:
             for k in range(1, 8):
                 prefix = "1234567"[:k]
                 buf = prefix + ch + "99999999"
                 expected = int(prefix)
-                for fn in (_read_uint, _read_uint_swar):
-                    assert fn(buf, 0, len(buf)) == (expected, k)
-                for fn in (_skip_uint, _skip_uint_swar):
-                    assert fn(buf, 0, len(buf)) == k
+                assert _read_uint(buf, 0, len(buf)) == (expected, k)
+                assert _skip_uint(buf, 0, len(buf)) == k
 
 
 def test_swar_rc_and_prescan_fast_app_and_tail_edge_cases():
