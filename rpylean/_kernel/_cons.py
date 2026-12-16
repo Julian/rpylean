@@ -521,17 +521,17 @@ class _ConsMixin(object):
                 return ~i
             i = (i + 1) & tmask
 
-    def _cons_general(self, kind, a, b, info, binder=None):
+    def _cons_general(self, kind, a, b, info):
         """Dedicated single-word packed `(kind:3 | a:20 | b:20 | slot:20)`
         hash table for non-`KIND_APP` records (zero `recs[]` load on hit),
         promoting losslessly to tag+`recs[]` mode above 2^20."""
         if (a | b) >= self._other_limit:
-            return self._cons_general_wide(kind, a, b, info, binder)
+            return self._cons_general_wide(kind, a, b, info)
         key = (kind << 40) | (a << 20) | b
         res = self._probe_other(key)
         if res >= 0:
             return res
-        return self._cons_general_miss(kind, a, b, info, key, ~res, binder)
+        return self._cons_general_miss(kind, a, b, info, key, ~res)
 
     @always_inline
     def _write_general_rec(self, idx, kind, a, b, info):
@@ -554,11 +554,29 @@ class _ConsMixin(object):
         self._write_general_rec(idx, kind, a, b, info)
 
     @dont_inline
-    def _cons_general_miss(self, kind, a, b, info, key, i, binder=None):
+    def _cons_general_miss_slow(self, kind, a, b, info, key, i, binder):
         idx = self.nrecs
         if idx + 1 >= _OTHER_PACK_LIMIT:
             return self._cons_general_wide(kind, a, b, info, binder)
         self._append_general_rec(idx, kind, a, b, info, binder)
+        nother = self.nother + 1
+        self.nother = nother
+        h = rec_id(idx)
+        if nother * 2 > self.tmask + 1:
+            return self._rehash(h)
+        self.table[i] = (key << 20) | (idx + 1)
+        return h
+
+    @dont_inline
+    def _cons_general_miss(self, kind, a, b, info, key, i, binder=None):
+        idx = self.nrecs
+        if (idx + 1 >= _OTHER_PACK_LIMIT
+                or idx == self.cap
+                or (binder is not None and self.record_nodes)):
+            return self._cons_general_miss_slow(kind, a, b, info, key, i, binder)
+        if binder is not None:
+            info = 0
+        self._write_general_rec(idx, kind, a, b, info)
         nother = self.nother + 1
         self.nother = nother
         h = rec_id(idx)
@@ -702,6 +720,15 @@ class _ConsMixin(object):
             idx += 1
         return ret
 
+    def _cons_binder(self, kind, binder, a, b):
+        if (a | b) >= self._other_limit:
+            return self._cons_general_wide(kind, a, b, 0, binder)
+        key = (kind << 40) | (a << 20) | b
+        res = self._probe_other(key)
+        if res >= 0:
+            return res
+        return self._cons_general_miss(kind, a, b, 0, key, ~res, binder)
+
     @dont_inline
     def _cons_let_wide(self, name, a, pair):
         nid = self._name_index(name) if self.record_nodes else 0
@@ -714,11 +741,11 @@ class _ConsMixin(object):
 
     @always_inline
     def lam(self, binder, type, body):
-        return self._cons_general(KIND_LAMBDA, type, body, 0, binder)
+        return self._cons_binder(KIND_LAMBDA, binder, type, body)
 
     @always_inline
     def forall(self, binder, type, body):
-        return self._cons_general(KIND_FORALL, type, body, 0, binder)
+        return self._cons_binder(KIND_FORALL, binder, type, body)
 
     def _proj_pack(self, name_id, field_index):
         if name_id < _PROJ_OVF_NAME and 0 <= field_index <= _PROJ_MASK:

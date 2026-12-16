@@ -3,7 +3,7 @@ Substitution, de Bruijn shifting, and fvar-binding mixin and factories
 for `ExprArena`.
 """
 
-from rpython.rlib.objectmodel import always_inline, dont_inline, try_inline
+from rpython.rlib.objectmodel import always_inline, dont_inline
 from rpython.rlib.rarithmetic import r_uint
 
 from rpylean._kernel._ll import (
@@ -135,13 +135,13 @@ class _SubstMixin(object):
         self._inst_memo.set_packed(key, h, sub, 0, r)
         return r
 
-    @try_inline
+    @always_inline
     def inst_bvar_buf(self, h, start, count):
         """Substitute a known-open BVar leaf ``h`` against `_spine_buf[start:start+count]`."""
         bid = (_s32(self.leaf_meta[leaf_index(h)]) >> 1) - 1
         return _s32(self._spine_buf[start + bid]) if bid < count else self.bvar(bid - count)
 
-    @try_inline
+    @always_inline
     def inst_buf_d0(self, h, start, count):
         """Instantiate ``h`` at depth 0 against ``count >= 1`` entries in `_spine_buf`."""
         if count == 1:

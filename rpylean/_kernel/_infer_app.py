@@ -62,7 +62,8 @@ class _InferAppMixin(object):
                         expected, exp_start, exp_n):
         arena = self.arena
         if is_leaf(fn_type):
-            return arena.inst_bvar_buf(fn_type, mark, plen)
+            bid = (_s32(arena.leaf_meta[leaf_index(fn_type)]) >> 1) - 1
+            return arena.spine_arg(mark + bid) if bid < plen else arena.bvar(bid - plen)
         if expected != 0 and not self.def_eq_hooked:
             if exp_n == 0:
                 if (not is_leaf(expected)
@@ -71,7 +72,9 @@ class _InferAppMixin(object):
             elif arena.inst_eq_inst_buf(
                     fn_type, mark, plen, expected, exp_start, exp_n):
                 return 0
-        return arena.inst_buf_d0(fn_type, mark, plen)
+        if plen == 1:
+            return arena.instantiate(fn_type, arena.spine_arg(mark), 0)
+        return arena.instantiate_multi_buf(fn_type, mark, plen, 0)
 
     @dont_inline
     def _infer_app1_push(self, fn, j, arg, check, expected, exp_start, exp_n):
@@ -249,7 +252,11 @@ class _InferAppMixin(object):
                 arg_type = self.infer_expected(arg, domain)
                 self._check_arg_eq(arg, domain, arg_type, head, n - 1 - i)
             elif is_leaf(domain):
-                domain = arena.inst_bvar_buf(domain, mark + i + 1, plen)
+                bid = (_s32(arena.leaf_meta[leaf_index(domain)]) >> 1) - 1
+                domain = (
+                    arena.spine_arg(mark + i + 1 + bid)
+                    if bid < plen else arena.bvar(bid - plen)
+                )
                 arg_type = self.infer_expected(arg, domain)
                 self._check_arg_eq(arg, domain, arg_type, head, n - 1 - i)
             else:
@@ -264,7 +271,14 @@ class _InferAppMixin(object):
                         and not self.def_eq_hooked
                         and arena.inst_eq_buf(
                             domain, mark + i + 1, plen, arg_type)):
-                    domain = arena.inst_buf_d0(domain, mark + i + 1, plen)
+                    if plen == 1:
+                        domain = arena.instantiate(
+                            domain, arena.spine_arg(mark + i + 1), 0,
+                        )
+                    else:
+                        domain = arena.instantiate_multi_buf(
+                            domain, mark + i + 1, plen, 0,
+                        )
                     self._check_arg_eq(arg, domain, arg_type, head, n - 1 - i)
             fn_type = arena.field_b(fn_type)
             if arena.loose_bvar_range(fn_type) == 0:

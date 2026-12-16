@@ -3,7 +3,7 @@ Expected-type and pattern-guided lambda/app/let inference mixin and factory
 for `KernelChecker`.
 """
 
-from rpython.rlib.objectmodel import always_inline, dont_inline, try_inline
+from rpython.rlib.objectmodel import always_inline, dont_inline
 
 from rpylean._kernel._ll import (
     _CHECKED_PERM,
@@ -316,7 +316,7 @@ def _install_infer_lambda_expected(checker_cls):
             exp_body = arena.import_const_dag(const_e, decl, dag, t_id)
             return 0 if (r == exp_body or self.def_eq(exp_body, r)) else r
 
-        @try_inline
+        @always_inline
         def _check_open_codomain(
             self, v, t_h, const_e, decl, dag, t_id, buf_start, buf_n,
         ):
@@ -506,10 +506,39 @@ def _install_infer_lambda_expected(checker_cls):
                     arena._spine_buf[smark] = _u32(fvar)
                     total = 1 + exp_n
                     try:
-                        r = _check_open_codomain(
-                            self, vc, tc, const_e, decl, dag, tc_id,
-                            smark, total,
-                        )
+                        if is_dag:
+                            r = self._cheap_beta(self.infer(vc, True))
+                            if arena.dag_inst_eq_buf(
+                                    dag, tc_id, params, clevels,
+                                    smark, total, r):
+                                r = 0
+                            else:
+                                exp_body = arena.import_const_dag_subst_buf(
+                                    const_e, decl, dag, tc_id, smark, total,
+                                )
+                                if r == exp_body or self.def_eq(exp_body, r):
+                                    r = 0
+                        else:
+                            if not is_leaf(vc):
+                                vk = _s32(arena.recs[rec_index(vc) << 2]) & _KIND_MASK
+                                if vk <= KIND_APPS:
+                                    r = self._infer_app_expected_pat(vc, tc, smark, total)
+                                elif vk == KIND_LET:
+                                    r = self._infer_let_expected_pat(vc, tc, smark, total)
+                                else:
+                                    r = self.infer(vc, True)
+                            else:
+                                r = self.infer(vc, True)
+                            if r != 0:
+                                r = self._cheap_beta(r)
+                                if arena.inst_eq_buf(tc, smark, total, r):
+                                    r = 0
+                                else:
+                                    exp_body = arena.instantiate_multi_buf(
+                                        tc, smark, total, 0,
+                                    )
+                                    if self.def_eq(exp_body, r):
+                                        r = 0
                     finally:
                         arena.unapp_pop(smark)
                 if fvar != 0:

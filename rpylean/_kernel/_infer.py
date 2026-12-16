@@ -712,7 +712,9 @@ class _InferMixin(object):
                 if field_index == 0:
                     if nt == 0:
                         return ft_h
-                    return arena.inst_buf_d0(ft_h, tmark, nt)
+                    if nt == 1:
+                        return arena.instantiate(ft_h, arena.spine_arg(tmark), 0)
+                    return arena.instantiate_multi_buf(ft_h, tmark, nt, 0)
                 uses = struct_kind._proj_field_uses_earlier
                 assert uses is not None
                 mat_struct = 0

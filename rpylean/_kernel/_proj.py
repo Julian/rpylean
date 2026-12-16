@@ -208,8 +208,11 @@ class _ProjMixin(object):
             if total == 0 or arena.loose_bvar_range(fh) == 0:
                 return fh
             if is_leaf(fh):
-                return arena.inst_bvar_buf(fh, smark, total)
-            return arena.inst_buf_d0(fh, smark, total)
+                bid = (_s32(arena.leaf_meta[leaf_index(fh)]) >> 1) - 1
+                return arena.spine_arg(smark + bid) if bid < total else arena.bvar(bid - total)
+            if total == 1:
+                return arena.instantiate(fh, arena.spine_arg(smark), 0)
+            return arena.instantiate_multi_buf(fh, smark, total, 0)
         finally:
             arena.unapp_pop(smark)
 
