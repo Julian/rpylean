@@ -78,6 +78,7 @@ from rpylean._scalar._nodes import (
     CLet,
     CProj,
     CRec,
+    CRecPlan,
     CThunk,
     CVal,
     Thunk,
@@ -499,6 +500,68 @@ def _peel_capp(node, arity):
     return None
 
 
+def _extract_canonical_rec_rule(rec_node, rhs_node, keep, skip, nfields):
+    """Recognize standard Lean recursor rules of the form:
+        fun p_0 ... p_{keep-1} f_0 ... f_{nfields-1} =>
+            p_{minor} arg_0 ... arg_{m-1}
+    where each `arg_k` is either a constructor field `f_j` (`e = j >= 0`) or,
+    when `skip == keep` (no indices), a direct recursive call
+    `rec_node p_0 ... p_{keep-1} f_j` (`e = -(j + 1) < 0`).
+    Returns a `CRecPlan` or `None` (falling back to `_bind_rec_rule`).
+    """
+    total = keep + nfields
+    body = _peel_clams(rhs_node, total)
+    if body is None:
+        return None
+    if isinstance(body, CBVar):
+        idx = body.idx
+        if nfields <= idx < total:
+            return CRecPlan(total - 1 - idx, [])
+        return None
+    if not isinstance(body, CApp):
+        return None
+    fn = body.fn
+    if not isinstance(fn, CBVar):
+        return None
+    fn_idx = fn.idx
+    if not (nfields <= fn_idx < total):
+        return None
+    minor_idx = total - 1 - fn_idx
+    cargs = body.args
+    m = len(cargs)
+    entries = [0] * m
+    for k in range(m):
+        a = cargs[k]
+        if isinstance(a, CBVar):
+            a_idx = a.idx
+            if 0 <= a_idx < nfields:
+                entries[k] = nfields - 1 - a_idx
+            else:
+                return None
+        elif (skip == keep
+                and isinstance(a, CApp)
+                and a.fn is rec_node
+                and len(a.args) == keep + 1):
+            rargs = a.args
+            ok = True
+            for j in range(keep):
+                if not _is_cbvar_idx(rargs[j], total - 1 - j):
+                    ok = False
+                    break
+            if not ok:
+                return None
+            maj = rargs[keep]
+            if not isinstance(maj, CBVar):
+                return None
+            m_idx = maj.idx
+            if not (0 <= m_idx < nfields):
+                return None
+            entries[k] = -(nfields - 1 - m_idx) - 1
+        else:
+            return None
+    return CRecPlan(minor_idx, entries)
+
+
 def _is_standard_quot_rec_body(cache, body):
     """Verify `Quot.rec` is Lean 4's standard definition via `Eq.ndrecOn`,
     `Eq.ndrec`, verified K-like `Eq.rec`, `PSigma.{fst,snd,mk}`, `Quot.lift`,
@@ -695,6 +758,7 @@ class _ConstCompiler(DeclKindWalker):
         rules_nfields = [0] * nrules
         rules_ctor_ids = [0] * nrules
         rules_is_rec = [False] * nrules
+        rules_plans = [None] * nrules
         ind_id = cache._intern_id(cache._induct_ids, kind.all[0]) if kind.all else -1
         is_simple = len(kind.all) == 1
         for i in range(nrules):
@@ -758,10 +822,11 @@ class _ConstCompiler(DeclKindWalker):
                         and _is_eq_refl_type(dag, refl_decl)
                         and _is_4lam_bvar0(dag, kind.rules[0].rhs_id, kind.rules[0].rhs)):
                     is_eq_rec = True
+        skip = keep + kind.num_indices
         node = CRec(
             name_str=name.str(),
             induct_id=ind_id,
-            skip=keep + kind.num_indices,
+            skip=skip,
             keep=keep,
             is_nat_rec=is_nat_rec,
             is_simple_cidx=is_simple,
@@ -769,6 +834,7 @@ class _ConstCompiler(DeclKindWalker):
             rules_nfields=rules_nfields,
             rules_ctor_ids=rules_ctor_ids,
             rules_is_rec=rules_is_rec,
+            rules_plans=rules_plans,
             is_eq_rec=is_eq_rec,
         )
         # Register before compiling rule RHSs because recursive recursors
@@ -790,6 +856,10 @@ class _ConstCompiler(DeclKindWalker):
                 )
                 rules_rhs[i] = rhs_node
                 rules_is_rec[i] = _code_has_rec(rhs_node)
+                if not is_nat_rec and not is_eq_rec:
+                    rules_plans[i] = _extract_canonical_rec_rule(
+                        node, rhs_node, keep, skip, r.num_fields,
+                    )
         except:
             cache._rec_compiling_depth -= 1
             j = len(cache._rec_inserted) - 1

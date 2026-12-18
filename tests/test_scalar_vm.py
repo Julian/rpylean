@@ -3113,3 +3113,274 @@ def test_nested_recursor_rollback_under_quot_rec_bail():
     with pytest.raises(_EvalBail):
         cache.const_node(r2_rec.const())
     assert r2_rec.const() not in cache._consts
+
+
+def test_canonical_rec_plan_and_rec_thunk():
+    """Canonical recursors (`List.rec`, `Option.rec`, multi-recursive `Tree.rec`)
+    extract `CRecPlan`s, skip `RecThunk` when `ih` is unused (`casesOn`), handle
+    non-`VClosure` minors, and fall back cleanly on non-canonical reflexive rules."""
+    from rpylean._scalar._code import CodeCache
+    from rpylean._scalar._nodes import CLam, CRec, CRecPlan
+    from rpylean._scalar._vm import eval_whnf
+
+    u = Name.simple("u")
+    u_lvl = u.as_level_param()
+    type_u = u_lvl.succ().sort()
+    alpha, a, x, l, r, ihl, ihr, hd, tl, ih, n = names(
+        "α", "a", "x", "l", "r", "ihl", "ihr", "hd", "tl", "ih", "n",
+    )
+    alpha_fv = alpha.binder(type_u).fvar()
+
+    # List.{nil, cons}
+    list_n = Name.simple("MyList")
+    list_u = list_n.const([u_lvl])
+    list_nil = list_n.child("nil").constructor(
+        levels=[u], type=forall(alpha_fv)(list_u.app(alpha_fv)),
+        num_params=1, cidx=0,
+    )
+    list_cons = list_n.child("cons").constructor(
+        levels=[u],
+        type=forall(alpha_fv, hd.binder(alpha_fv), tl.binder(list_u.app(alpha_fv)))(
+            list_u.app(alpha_fv),
+        ),
+        num_params=1, cidx=1,
+    )
+    list_ind = list_n.inductive(
+        levels=[u], type=arrow(type_u, type_u),
+        constructors=[list_nil, list_cons],
+        num_params=1, is_recursive=True,
+    )
+
+    # Option.{none, some}
+    opt_n = Name.simple("MyOpt")
+    opt_u = opt_n.const([u_lvl])
+    opt_none = opt_n.child("none").constructor(
+        levels=[u], type=forall(alpha_fv)(opt_u.app(alpha_fv)),
+        num_params=1, cidx=0,
+    )
+    opt_some = opt_n.child("some").constructor(
+        levels=[u], type=forall(alpha_fv, a.binder(alpha_fv))(opt_u.app(alpha_fv)),
+        num_params=1, cidx=1,
+    )
+    opt_ind = opt_n.inductive(
+        levels=[u], type=arrow(type_u, type_u),
+        constructors=[opt_none, opt_some],
+        num_params=1, is_recursive=False,
+    )
+
+    # Binary Tree.{leaf, node} (two recursive fields!)
+    tree_n = Name.simple("BinTree")
+    tree_t = tree_n.const()
+    tree_leaf = tree_n.child("leaf").constructor(
+        type=arrow(NAT, tree_t), cidx=0,
+    )
+    tree_node = tree_n.child("node").constructor(
+        type=arrow(tree_t, tree_t, tree_t), cidx=1,
+    )
+    tree_ind = tree_n.inductive(
+        type=TYPE, constructors=[tree_leaf, tree_node], is_recursive=True,
+    )
+
+    # Reflexive tree: RTree.rnode (f : Nat -> RTree) — non-canonical fallback!
+    rtree_n = Name.simple("RTree")
+    rtree_t = rtree_n.const()
+    rtree_rleaf = rtree_n.child("rleaf").constructor(
+        type=arrow(NAT, rtree_t), cidx=0,
+    )
+    rtree_rnode = rtree_n.child("rnode").constructor(
+        type=arrow(arrow(NAT, rtree_t), rtree_t), cidx=1,
+    )
+    rtree_ind = rtree_n.inductive(
+        type=TYPE, constructors=[rtree_rleaf, rtree_rnode], is_recursive=True,
+    )
+
+    # Non-VClosure minor helper definition: `consSum hd tl ih := hd + ih`
+    list_nat = list_n.const([LEVEL_ZERO]).app(NAT)
+    cons_sum = Name.simple("consSum").definition(
+        type=arrow(NAT, list_nat, NAT, NAT),
+        value=fun(hd.binder(NAT), tl.binder(list_nat), ih.binder(NAT))(
+            NAT_ADD.app(BVar(2), BVar(0)),
+        ),
+    )
+
+    env = _bool_nat_env(extra=[list_ind, opt_ind, tree_ind, rtree_ind, cons_sum])
+    env.add_recursors(list_ind)
+    env.add_recursors(opt_ind)
+    env.add_recursors(tree_ind)
+    env.add_recursors(rtree_ind)
+
+    cache = CodeCache(env.store)
+    list_rec = list_n.child("rec").const([LEVEL_ONE, LEVEL_ZERO])
+    opt_rec = opt_n.child("rec").const([LEVEL_ONE, LEVEL_ZERO])
+    tree_rec = tree_n.child("rec").const([LEVEL_ONE])
+    rtree_rec = rtree_n.child("rec").const([LEVEL_ONE])
+
+    lr_node = cache.const_node(list_rec)
+    assert isinstance(lr_node, CRec)
+    assert isinstance(lr_node.rules_plans[0], CRecPlan)
+    assert lr_node.rules_plans[0].minor_idx == 2 and lr_node.rules_plans[0].entries == []
+    assert isinstance(lr_node.rules_plans[1], CRecPlan)
+    assert lr_node.rules_plans[1].minor_idx == 3 and lr_node.rules_plans[1].entries == [0, 1, -2]
+
+    or_node = cache.const_node(opt_rec)
+    assert isinstance(or_node, CRec)
+    assert or_node.rules_plans[0].entries == []
+    assert or_node.rules_plans[1].entries == [0]
+
+    tr_node = cache.const_node(tree_rec)
+    assert isinstance(tr_node, CRec)
+    assert tr_node.rules_plans[0].entries == [0]
+    assert tr_node.rules_plans[1].entries == [0, 1, -1, -2]
+
+    # Reflexive rule (`fun x => rtree_rec ... (f x)`) must stay non-canonical (`None`).
+    rtr_node = cache.const_node(rtree_rec)
+    assert isinstance(rtr_node, CRec)
+    assert rtr_node.rules_plans[0] is not None
+    assert rtr_node.rules_plans[1] is None
+
+    # 1. List.rec sum via VClosure minor + non-VClosure CDef minor (`consSum`)
+    xs = list_cons.const([LEVEL_ZERO]).app(
+        NAT, LitNat.int(10),
+        list_cons.const([LEVEL_ZERO]).app(
+            NAT, LitNat.int(20),
+            list_cons.const([LEVEL_ZERO]).app(
+                NAT, LitNat.int(12),
+                list_nil.const([LEVEL_ZERO]).app(NAT),
+            ),
+        ),
+    )
+    sum_vclos = list_rec.app(
+        NAT, fun(x.binder(list_nat))(NAT), LitNat.int(0),
+        fun(hd.binder(NAT), tl.binder(list_nat), ih.binder(NAT))(
+            NAT_ADD.app(BVar(2), BVar(0)),
+        ),
+        xs,
+    )
+    sum_cdef = list_rec.app(
+        NAT, fun(x.binder(list_nat))(NAT), LitNat.int(0),
+        cons_sum.const(), xs,
+    )
+    assert syntactic_eq(env.eval_scalar(sum_vclos), LitNat.int(42))
+    assert syntactic_eq(env.eval_scalar(sum_cdef), LitNat.int(42))
+
+    # 2. Unused-ih casesOn pattern on List.rec (returns head = 10 without forcing tail)
+    head_or_0 = list_rec.app(
+        NAT, fun(x.binder(list_nat))(NAT), LitNat.int(0),
+        fun(hd.binder(NAT), tl.binder(list_nat), ih.binder(NAT))(BVar(2)),
+        xs,
+    )
+    assert syntactic_eq(env.eval_scalar(head_or_0), LitNat.int(10))
+
+    # 3. Option.rec none and some
+    opt_nat = opt_n.const([LEVEL_ZERO]).app(NAT)
+    opt_none_val = opt_rec.app(
+        NAT, fun(x.binder(opt_nat))(NAT), LitNat.int(7),
+        fun(a.binder(NAT))(NAT_ADD.app(BVar(0), LitNat.int(1))),
+        opt_none.const([LEVEL_ZERO]).app(NAT),
+    )
+    opt_some_val = opt_rec.app(
+        NAT, fun(x.binder(opt_nat))(NAT), LitNat.int(7),
+        fun(a.binder(NAT))(NAT_ADD.app(BVar(0), LitNat.int(1))),
+        opt_some.const([LEVEL_ZERO]).app(NAT, LitNat.int(41)),
+    )
+    assert syntactic_eq(env.eval_scalar(opt_none_val), LitNat.int(7))
+    assert syntactic_eq(env.eval_scalar(opt_some_val), LitNat.int(42))
+
+    # 4. Multi-recursive BinTree sum: node(node(leaf 10, leaf 12), leaf 20) == 42
+    t = tree_node.app(
+        tree_node.app(tree_leaf.app(LitNat.int(10)), tree_leaf.app(LitNat.int(12))),
+        tree_leaf.app(LitNat.int(20)),
+    )
+    tree_sum = tree_rec.app(
+        fun(x.binder(tree_t))(NAT),
+        fun(n.binder(NAT))(BVar(0)),
+        fun(l.binder(tree_t), r.binder(tree_t), ihl.binder(NAT), ihr.binder(NAT))(
+            NAT_ADD.app(BVar(1), BVar(0)),
+        ),
+        t,
+    )
+    assert syntactic_eq(env.eval_scalar(tree_sum), LitNat.int(42))
+
+    # 5. Non-canonical reflexive RTree fallback: rnode (fun k => rleaf (k + 10))
+    #    summed at k=0 and k=1 -> 10 + 11 = 21
+    rt = rtree_rnode.app(fun(n.binder(NAT))(rtree_rleaf.app(NAT_ADD.app(BVar(0), LitNat.int(10)))))
+    rt_sum = rtree_rec.app(
+        fun(x.binder(rtree_t))(NAT),
+        fun(n.binder(NAT))(BVar(0)),
+        fun(l.binder(arrow(NAT, rtree_t)), ih.binder(arrow(NAT, NAT)))(
+            NAT_ADD.app(BVar(0).app(LitNat.int(0)), BVar(0).app(LitNat.int(1))),
+        ),
+        rt,
+    )
+    assert syntactic_eq(env.eval_scalar(rt_sum), LitNat.int(21))
+
+    # 6. Higher-order closure loop (`g 14 0` = 16384 steps > _JIT_MIN_NONREC_STEPS = 8192)
+    #    promotes `lam_hot` on the higher-order lambda `fun a => ih (ih a)`.
+    nat_rec = NAT.name.child("rec").const([LEVEL_ONE])
+    g_expr = nat_rec.app(
+        fun(n.binder(NAT))(arrow(NAT, NAT)),
+        fun(a.binder(NAT))(NAT_ADD.app(BVar(0), LitNat.int(1))),
+        fun(n.binder(NAT), ih.binder(arrow(NAT, NAT)), a.binder(NAT))(
+            BVar(1).app(BVar(1).app(BVar(0))),
+        ),
+        LitNat.int(14),
+        LitNat.int(0),
+    )
+    with env.checker() as tc:
+        g_code = cache.compile_expr(g_expr, None)
+        assert eval_whnf(g_code, cache, tc).n == 16384
+        rec_app = g_code.thunk.code if hasattr(g_code, "thunk") else g_code
+        ho_lam = rec_app.args[2].body.body
+        assert isinstance(ho_lam, CLam) and ho_lam.lam_hot is True
+
+    # 7. Higher-order recursor `ho_lam` specialization + `steps` reset:
+    #    A shared combinator `hoListRec (xs : MyList Nat) (step : Nat -> Nat -> Nat)`
+    #    closes over `step` in its `cons` minor's `target.env.slot`.
+    #    Running a 3050-element list with `hot_step` promotes `hot_step.jit_hot`
+    #    (not the shared combinator body) and resets `steps = 0`, so a subsequent
+    #    5-element call with `cold_step` in the same `eval_whnf` leaves
+    #    `cold_step.jit_hot == False`.
+    step_ty = arrow(NAT, NAT, NAT)
+    f_var = Name.simple("f")
+    ho_list_rec = Name.simple("hoListRec").definition(
+        type=arrow(list_nat, step_ty, NAT),
+        value=fun(x.binder(list_nat), f_var.binder(step_ty))(
+            list_rec.app(
+                NAT, fun(tl.binder(list_nat))(NAT), LitNat.int(0),
+                fun(hd.binder(NAT), tl.binder(list_nat), ih.binder(NAT))(
+                    BVar(3).app(BVar(2), BVar(0)),
+                ),
+                BVar(1),
+            ),
+        ),
+    )
+    env2 = _bool_nat_env(extra=[list_ind, ho_list_rec])
+    env2.add_recursors(list_ind)
+    cache2 = CodeCache(env2.store)
+    mk_list = lambda count: nat_rec.app(
+        fun(n.binder(NAT))(list_nat),
+        list_nil.const([LEVEL_ZERO]).app(NAT),
+        fun(n.binder(NAT), ih.binder(list_nat))(
+            list_cons.const([LEVEL_ZERO]).app(NAT, LitNat.int(1), BVar(0)),
+        ),
+        LitNat.int(count),
+    )
+    hot_step = fun(a.binder(NAT), x.binder(NAT))(NAT_ADD.app(BVar(1), BVar(0)))
+    cold_step = fun(a.binder(NAT), x.binder(NAT))(
+        NAT_ADD.app(NAT_ADD.app(BVar(1), LitNat.int(1)), BVar(0)),
+    )
+    combo_expr = NAT_ADD.app(
+        ho_list_rec.const().app(mk_list(3050), hot_step),
+        ho_list_rec.const().app(mk_list(5), cold_step),
+    )
+    with env2.checker() as tc2:
+        combo_code = cache2.compile_expr(combo_expr, None)
+        assert eval_whnf(combo_code, cache2, tc2).n == 3050 + 10
+        root_app = combo_code.thunk.code if hasattr(combo_code, "thunk") else combo_code
+        hot_call = root_app.args[0].thunk.code
+        cold_call = root_app.args[1].thunk.code
+        assert hot_call.args[1].jit_hot is True
+        assert cold_call.args[1].jit_hot is False
+        ho_def = cache2.const_node(ho_list_rec.const())
+        shared_body = ho_def.body.body.body.args[3].body.body.body
+        assert shared_body.jit_hot is False

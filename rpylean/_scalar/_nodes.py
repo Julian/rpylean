@@ -309,20 +309,18 @@ class Thunk(Slot):
         self.env = env
 
 
-class RecNatThunk(Thunk):
-    """Suspended `Nat.rec motive zero_case succ_case pred`."""
+class RecThunk(Thunk):
+    """Suspended canonical recursor call `rec prefix... major_slot`."""
 
-    _attrs_ = ['motive', 'zero_case', 'succ_case', 'pred_slot']
-    _immutable_fields_ = ['motive', 'zero_case', 'succ_case', 'pred_slot']
+    _attrs_ = ['prefix', 'major_slot']
+    _immutable_fields_ = ['prefix[*]', 'major_slot']
 
-    def __init__(self, rec_node, motive, zero_case, succ_case, pred_slot):
+    def __init__(self, rec_node, prefix, major_slot):
         self.val = None
         self.code = rec_node
         self.env = None
-        self.motive = motive
-        self.zero_case = zero_case
-        self.succ_case = succ_case
-        self.pred_slot = pred_slot
+        self.prefix = prefix
+        self.major_slot = major_slot
 
 
 # ---- Linked de Bruijn environment ----------------------------------------
@@ -525,7 +523,7 @@ def _shift_bvar_mask(bm):
 
 class CodeNode(object):
     _attrs_ = ['tag', 'jit_hot', '_bvar_mask']
-    _immutable_fields_ = ['tag', 'jit_hot?', '_bvar_mask']
+    _immutable_fields_ = ['tag', '_bvar_mask']
     jit_hot = False
     _bvar_mask = 0
 
@@ -580,14 +578,15 @@ FIN_DIRECT = 2
 
 
 class CLam(CodeNode):
-    _attrs_ = ['body', 'closed_val', 'uses_arg', 'memo_eligible', 'memo_fin']
+    _attrs_ = ['body', 'closed_val', 'uses_arg', 'memo_eligible', 'memo_fin', 'lam_hot']
     _immutable_fields_ = [
-        'body', 'closed_val', 'uses_arg', 'memo_eligible', 'memo_fin?',
+        'body', 'closed_val', 'uses_arg', 'memo_eligible', 'memo_fin?', 'lam_hot?',
     ]
 
     def __init__(self, body, fin_kind=FIN_NEVER):
         self.tag = TAG_LAM
         self.body = body
+        self.lam_hot = False
         bm = body._bvar_mask
         uses = _bvar_uses_zero(bm)
         self.uses_arg = uses
@@ -742,21 +741,36 @@ class CDef(CodeNode):
         return self.self_thunk
 
 
+class CRecPlan(object):
+    """Immutable direct-dispatch plan for a canonical recursor rule.
+
+    Each entry `e` in `entries` is either `>= 0` (constructor field `e`) or
+    `< 0` (recursive call `RecThunk(rec_node, prefix, field[-(e + 1)])`).
+    """
+
+    _attrs_ = ['minor_idx', 'entries']
+    _immutable_fields_ = ['minor_idx', 'entries[*]']
+
+    def __init__(self, minor_idx, entries):
+        self.minor_idx = minor_idx
+        self.entries = entries
+
+
 class CRec(CodeNode):
     _attrs_ = [
         'induct_id', 'skip', 'keep', 'is_nat_rec', 'is_eq_rec',
         'is_simple_cidx', 'rules_rhs', 'rules_nfields', 'rules_ctor_ids',
-        'rules_is_rec', 'name_str',
+        'rules_is_rec', 'rules_plans', 'name_str',
     ]
     _immutable_fields_ = [
         'induct_id', 'skip', 'keep', 'is_nat_rec', 'is_eq_rec',
         'is_simple_cidx', 'rules_rhs[*]', 'rules_nfields[*]',
-        'rules_ctor_ids[*]', 'rules_is_rec[*]', 'name_str',
+        'rules_ctor_ids[*]', 'rules_is_rec[*]', 'rules_plans[*]', 'name_str',
     ]
 
     def __init__(self, name_str, induct_id, skip, keep, is_nat_rec,
                  is_simple_cidx, rules_rhs, rules_nfields, rules_ctor_ids,
-                 rules_is_rec, is_eq_rec=False):
+                 rules_is_rec, rules_plans, is_eq_rec=False):
         self.tag = TAG_REC
         self._bvar_mask = 0
         self.induct_id = induct_id
@@ -769,6 +783,7 @@ class CRec(CodeNode):
         self.rules_nfields = rules_nfields
         self.rules_ctor_ids = rules_ctor_ids
         self.rules_is_rec = rules_is_rec
+        self.rules_plans = rules_plans
         self.name_str = name_str
 
     @jit.elidable

@@ -17,14 +17,15 @@ closed compound term against a `Bool` or `Nat` scalar, so non-looping type
 checking pays negligible JIT bookkeeping overhead.
 """
 
-from rpython.rlib import jit
-from rpython.rlib.objectmodel import always_inline, dont_inline
+from rpython.rlib import jit, rgc
+from rpython.rlib.objectmodel import always_inline, dont_inline, we_are_translated
 from rpython.rlib.rbigint import rbigint
 
 from rpylean._objects._exprs import (
     _BIG_ONE,
     _BIG_ZERO,
 )
+from rpylean._rlib import rgcstats
 from rpylean._scalar._code import CodeCache
 from rpylean._scalar._nodes import (
     _V_ATOM,
@@ -71,7 +72,7 @@ from rpylean._scalar._nodes import (
     KQuotLift,
     KRecMajor,
     KUpdate,
-    RecNatThunk,
+    RecThunk,
     Thunk,
     Val,
     VBigNat,
@@ -107,7 +108,7 @@ _TAG_NAMES = [
 ]
 
 
-def _printable_location(rec_edge, code):
+def _printable_location(rec_edge, has_limits, code, ho_lam):
     tag = code.tag
     if tag == TAG_DEF:
         assert isinstance(code, CDef)
@@ -123,10 +124,11 @@ def _printable_location(rec_edge, code):
 
 
 _JIT_MIN_CALL_STEPS = 3000
+_JIT_MIN_NONREC_STEPS = 8192
 
 scalar_jitdriver = jit.JitDriver(
-    greens=['rec_edge', 'code'],
-    reds=['steps', 'env', 'args', 'cont', 'cache', 'checker'],
+    greens=['rec_edge', 'has_limits', 'code', 'ho_lam'],
+    reds=['steps', 'nonrec_steps', 'env', 'args', 'cont', 'cache', 'checker'],
     name='scalar_vm',
     get_printable_location=_printable_location,
 )
@@ -148,8 +150,58 @@ def configure_jit_defaults():
 
 @jit.dont_look_inside
 def _check_limits(checker):
-    if checker.has_limits:
-        checker.check_limits()
+    checker.check_limits()
+
+
+class _ThunkUnforced(Exception):
+    pass
+
+
+_THUNK_UNFORCED = _ThunkUnforced()
+
+
+@jit.elidable
+def _forced_thunk_val(th):
+    """Elidable read of a write-once `Thunk.val`.
+
+    In call-by-need, `Thunk.val` transitions `None -> Val` at most once and
+    never mutates afterwards. Raising `_THUNK_UNFORCED` when `val is None`
+    causes RPython's JIT to ignore `@jit.elidable` for unforced thunks while
+    constant-folding already-forced constant thunks (typeclass dicts, closed
+    definitions) to `ConstPtr(val)` with zero guards and zero quasi-immut
+    aborts.
+    """
+    val = th.val
+    if val is None:
+        raise _THUNK_UNFORCED
+    return val
+
+
+@jit.elidable
+def _elidable_peek_thunk_val(th):
+    return th.val
+
+
+@always_inline
+def _peek_const_thunk_val(th):
+    """Zero-op speculative unwrap of a constant `Thunk` at sites where
+    keeping the `Thunk` wrapped when `None` is always semantically sound
+    (e.g. `_arg_to_slot`, fast-path unwraps). Avoids emitting residual
+    `call_r(_forced_thunk_val)` + `guard_exception` in traces that carry an
+    unforced constant `CThunk` across a loop."""
+    if jit.isconstant(th):
+        return _elidable_peek_thunk_val(th)
+    return th.val
+
+
+@always_inline
+def _read_thunk_val(th):
+    if jit.isconstant(th):
+        try:
+            return _forced_thunk_val(th)
+        except _ThunkUnforced:
+            return None
+    return th.val
 
 
 @dont_inline
@@ -324,17 +376,17 @@ def _peek_eval_slot(arg_code, env):
         return arg_code.val
     if tag == TAG_THUNK:
         assert isinstance(arg_code, CThunk)
-        return arg_code.thunk.val
+        return _peek_const_thunk_val(arg_code.thunk)
     if tag == TAG_DEF:
         assert isinstance(arg_code, CDef)
-        return arg_code.self_thunk.val
+        return _peek_const_thunk_val(arg_code.self_thunk)
     return None
 
 
 @always_inline
 def _fin_nat_key(f0):
     if isinstance(f0, Thunk):
-        f0 = f0.val
+        f0 = _peek_const_thunk_val(f0)
     if isinstance(f0, VSmallNat):
         k = f0.n
         if 0 <= k < _CLOSURE_MEMO_LIMIT:
@@ -370,7 +422,7 @@ def _fin_memo_key(slot):
     `(None, -1, slot)`. Because `prop_field_mask == 2` erases field 1 to
     `_V_ATOM`, `(ctor_node, k)` uniquely identifies the value."""
     if isinstance(slot, Thunk):
-        val = slot.val
+        val = _peek_const_thunk_val(slot)
         if val is not None:
             slot = val
         elif slot.code.tag == TAG_FULL_CTOR:
@@ -502,8 +554,8 @@ def _maybe_enable_fin_memo_code(lam, arg_code, env):
 
 
 @always_inline
-def _tick_limits(steps, checker):
-    if not jit.we_are_jitted() and checker.has_limits:
+def _tick_limits(steps, has_limits, checker):
+    if has_limits and not jit.we_are_jitted():
         steps += 1
         if (steps & 16383) == 0:
             _check_limits(checker)
@@ -538,14 +590,14 @@ def _arg_to_slot(arg_code, env):
     if tag == TAG_THUNK:
         assert isinstance(arg_code, CThunk)
         th = arg_code.thunk
-        cached = th.val
+        cached = _peek_const_thunk_val(th)
         if cached is not None:
             return cached
         return th
     if tag == TAG_DEF:
         assert isinstance(arg_code, CDef)
         th = arg_code.self_thunk
-        cached = th.val
+        cached = _peek_const_thunk_val(th)
         if cached is not None:
             return cached
         return th
@@ -616,6 +668,70 @@ def _apply_cargs_to_lam(cur, cargs, call_env, target_env, args):
     if i < n:
         args = _push_spine_from(cargs, i, call_env, args)
     return cur, target_env, args
+
+
+@always_inline
+def _check_vctor_nfields(val, nfields):
+    if isinstance(val, VCtor0):
+        return nfields == 0
+    if isinstance(val, VCtor1):
+        return nfields == 1
+    if isinstance(val, VCtor2):
+        return nfields == 2
+    if isinstance(val, VCtorN):
+        return nfields == len(val.fields)
+    return False
+
+
+@always_inline
+def _vctor_field(val, fi):
+    if isinstance(val, VCtor1):
+        return val.f0
+    if isinstance(val, VCtor2):
+        return val.f0 if fi == 0 else val.f1
+    assert isinstance(val, VCtorN)
+    return val.fields[fi]
+
+
+@jit.unroll_safe
+def _push_rec_plan_args(rec_node, prefix, val, entries, start, trailing):
+    args = trailing
+    i = len(entries) - 1
+    while i >= start:
+        e = entries[i]
+        if e >= 0:
+            slot = _vctor_field(val, e)
+        else:
+            slot = RecThunk(rec_node, prefix, _vctor_field(val, -(e + 1)))
+        args = ArgNode(slot, args)
+        i -= 1
+    return args
+
+
+@jit.unroll_safe
+def _apply_rec_plan_to_lam(cur, rec_node, prefix, val, entries, target_env, trailing):
+    """Bind leading `CLam` parameters of a canonical recursor minor directly
+    from `val`'s constructor fields and lazy `RecThunk`s (skipping `RecThunk`
+    allocation whenever the corresponding `ih` binder is unused)."""
+    n = len(entries)
+    i = 0
+    while i < n and cur.tag == TAG_LAM:
+        assert isinstance(cur, CLam)
+        base = None if cur.closed_val is not None else target_env
+        if cur.uses_arg:
+            e = entries[i]
+            if e >= 0:
+                slot = _vctor_field(val, e)
+            else:
+                slot = RecThunk(rec_node, prefix, _vctor_field(val, -(e + 1)))
+            target_env = extend_env(base, slot)
+        else:
+            target_env = _bind_unused(base, cur.body)
+        cur = cur.body
+        i += 1
+    if i < n:
+        trailing = _push_rec_plan_args(rec_node, prefix, val, entries, i, trailing)
+    return cur, target_env, trailing
 
 
 @jit.unroll_safe
@@ -811,23 +927,48 @@ def _collect_args_onto(existing, args):
     return out
 
 
+@always_inline
+def _rec_ho_lam(target):
+    """Return the promoted `CLam` of a loop-invariant closure captured at the
+    head of a recursor minor's environment (e.g. `F` in `List.brecOn` /
+    `Nat.brecOn`, or the callback in higher-order recursors). Keying
+    `scalar_jitdriver` and `jit_hot` on this `CLam` gives each hot caller its
+    own O(1) loop and keeps cold callers out of hot bridge chains."""
+    tenv = target.env
+    if tenv is not None:
+        s0 = tenv.slot
+        if isinstance(s0, Thunk):
+            cached = _peek_const_thunk_val(s0)
+            if cached is not None:
+                s0 = cached
+        if isinstance(s0, VClosure):
+            return jit.promote(s0.lam_node)
+    return None
+
+
 def eval_whnf(root_code, cache, checker):
     """Evaluate closed `root_code` to WHNF `Val`, or raise `_EvalBail`."""
     code = root_code
     rec_edge = False
+    has_limits = checker.has_limits
+    ho_lam = None
     env = None
     args = None
     cont = None
     steps = 0
+    nonrec_steps = 0
 
     while True:
         scalar_jitdriver.jit_merge_point(
-            code=code, rec_edge=rec_edge,
-            steps=steps, env=env, args=args, cont=cont,
+            rec_edge=rec_edge, has_limits=has_limits, code=code, ho_lam=ho_lam,
+            steps=steps, nonrec_steps=nonrec_steps,
+            env=env, args=args, cont=cont,
             cache=cache, checker=checker,
         )
 
+        ho_lam = None
         is_backedge = False
+        lam_backedge = False
         slot = None
         tag = code.tag
 
@@ -843,12 +984,15 @@ def eval_whnf(root_code, cache, checker):
                     rec_edge = False
                     arg1 = _arg_to_slot(cargs[0], env)
                     arg2 = _arg_to_slot(cargs[1], env)
-                    cont = KNatOp1(op_id, arg2, args, cont)
-                    args = None
+                    if isinstance(arg1, VSmallNat) and isinstance(arg2, VSmallNat):
+                        slot = _eval_nat_op(op_id, arg1, arg2, cache)
+                    else:
+                        cont = KNatOp1(op_id, arg2, args, cont)
+                        args = None
+                        slot = arg1
                     env = None
-                    slot = arg1
                 elif fn.is_compiled and not rec_edge:
-                    steps = _tick_limits(steps, checker)
+                    steps = _tick_limits(steps, has_limits, checker)
                     body = fn.body
                     if body.tag == TAG_LAM:
                         code, env, args = _apply_cargs_to_lam(
@@ -872,6 +1016,10 @@ def eval_whnf(root_code, cache, checker):
             elif fn_tag == TAG_BVAR and not rec_edge:
                 assert isinstance(fn, CBVar)
                 fslot = lookup_env(env, fn.idx)
+                if isinstance(fslot, Thunk):
+                    cached = _peek_const_thunk_val(fslot)
+                    if cached is not None:
+                        fslot = cached
                 if isinstance(fslot, VClosure):
                     lam = jit.promote(fslot.lam_node)
                     if isinstance(fslot, VFinClosure) and len(cargs) >= 1:
@@ -924,7 +1072,21 @@ def eval_whnf(root_code, cache, checker):
                             code, env, args = _apply_cargs_to_lam(
                                 lam, cargs, env, fslot.env, args,
                             )
-                            continue
+                            if lam.lam_hot:
+                                is_backedge = True
+                                lam_backedge = True
+                            elif not jit.we_are_jitted():
+                                nonrec_steps += 1
+                                if (nonrec_steps >= _JIT_MIN_NONREC_STEPS
+                                        and code.tag == TAG_APP
+                                        and isinstance(code, CApp)
+                                        and code.fn.tag == TAG_BVAR):
+                                    lam.lam_hot = True
+                                    nonrec_steps = 0
+                                    is_backedge = True
+                                    lam_backedge = True
+                            if not is_backedge:
+                                continue
                     else:
                         if (not jit.we_are_jitted()
                                 and lam.memo_eligible
@@ -935,7 +1097,21 @@ def eval_whnf(root_code, cache, checker):
                         code, env, args = _apply_cargs_to_lam(
                             lam, cargs, env, fslot.env, args,
                         )
-                        continue
+                        if lam.lam_hot:
+                            is_backedge = True
+                            lam_backedge = True
+                        elif not jit.we_are_jitted():
+                            nonrec_steps += 1
+                            if (nonrec_steps >= _JIT_MIN_NONREC_STEPS
+                                    and code.tag == TAG_APP
+                                    and isinstance(code, CApp)
+                                    and code.fn.tag == TAG_BVAR):
+                                lam.lam_hot = True
+                                nonrec_steps = 0
+                                is_backedge = True
+                                lam_backedge = True
+                        if not is_backedge:
+                            continue
                 else:
                     args = _push_spine_from(cargs, 0, env, args)
                     rec_edge = False
@@ -1056,7 +1232,7 @@ def eval_whnf(root_code, cache, checker):
                     rec_edge = False
                     is_backedge = True
                 else:
-                    steps = _tick_limits(steps, checker)
+                    steps = _tick_limits(steps, has_limits, checker)
                     continue
 
         elif tag == TAG_NAT_OP:
@@ -1171,25 +1347,20 @@ def eval_whnf(root_code, cache, checker):
                     val = slot
                 else:
                     assert isinstance(slot, Thunk)
-                    cached = slot.val
+                    cached = _read_thunk_val(slot)
                     if cached is not None:
                         val = cached
-                    elif isinstance(slot, RecNatThunk):
-                        cont = KUpdate(slot, args, cont)
-                        args = ArgNode(
-                            slot.motive,
-                            ArgNode(
-                                slot.zero_case,
-                                ArgNode(
-                                    slot.succ_case,
-                                    ArgNode(slot.pred_slot, None),
-                                ),
-                            ),
+                    elif isinstance(slot, RecThunk):
+                        rnode = jit.promote(slot.code)
+                        assert isinstance(rnode, CRec)
+                        cont = KRecMajor(
+                            rnode, slot.prefix, None, KUpdate(slot, args, cont),
                         )
-                        code = jit.promote(slot.code)
+                        args = None
                         env = None
                         rec_edge = False
-                        break
+                        slot = slot.major_slot
+                        continue
                     else:
                         cont = KUpdate(slot, args, cont)
                         args = None
@@ -1202,7 +1373,7 @@ def eval_whnf(root_code, cache, checker):
 
                 if args is not None:
                     if isinstance(val, VClosure):
-                        steps = _tick_limits(steps, checker)
+                        steps = _tick_limits(steps, has_limits, checker)
                         lam = jit.promote(val.lam_node)
                         arg0 = args.slot
                         if isinstance(val, VFinClosure):
@@ -1256,6 +1427,19 @@ def eval_whnf(root_code, cache, checker):
                         if rec_edge:
                             rec_edge = False
                             is_backedge = True
+                        elif lam.lam_hot:
+                            is_backedge = True
+                            lam_backedge = True
+                        elif not jit.we_are_jitted():
+                            nonrec_steps += 1
+                            if (nonrec_steps >= _JIT_MIN_NONREC_STEPS
+                                    and code.tag == TAG_APP
+                                    and isinstance(code, CApp)
+                                    and code.fn.tag == TAG_BVAR):
+                                lam.lam_hot = True
+                                nonrec_steps = 0
+                                is_backedge = True
+                                lam_backedge = True
                         break
                     if isinstance(val, VPartialApp):
                         args = _prepend_collected(val.collected, args)
@@ -1290,6 +1474,8 @@ def eval_whnf(root_code, cache, checker):
                     continue
 
                 if isinstance(cont, KRecMajor):
+                    if not jit.we_are_jitted():
+                        nonrec_steps = 0
                     rec_node = jit.promote(cont.rec_node)
                     prefix = cont.prefix
                     trailing = cont.args
@@ -1321,35 +1507,34 @@ def eval_whnf(root_code, cache, checker):
                             raise _EvalBail()
 
                         target = prefix[2]
+                        if isinstance(target, Thunk):
+                            cached = _peek_const_thunk_val(target)
+                            if cached is not None:
+                                target = cached
                         cont = next_cont
                         if isinstance(target, VClosure):
                             lam = jit.promote(target.lam_node)
+                            ho_lam = _rec_ho_lam(target)
                             env = _bind_lam_slot(lam, target.env, pred)
                             body = lam.body
                             if body.tag == TAG_LAM:
                                 assert isinstance(body, CLam)
                                 base2 = None if body.closed_val is not None else env
                                 if body.uses_arg:
-                                    ih = RecNatThunk(
-                                        rec_node, prefix[0], prefix[1], target, pred,
-                                    )
+                                    ih = RecThunk(rec_node, prefix, pred)
                                     env = extend_env(base2, ih)
                                 else:
                                     env = _bind_unused(base2, body.body)
                                 code = body.body
                                 args = trailing
                             else:
-                                ih = RecNatThunk(
-                                    rec_node, prefix[0], prefix[1], target, pred,
-                                )
+                                ih = RecThunk(rec_node, prefix, pred)
                                 code = body
                                 args = ArgNode(ih, trailing)
                             rec_edge = False
                             is_backedge = True
                             break
-                        ih = RecNatThunk(
-                            rec_node, prefix[0], prefix[1], target, pred,
-                        )
+                        ih = RecThunk(rec_node, prefix, pred)
                         args = ArgNode(pred, ArgNode(ih, trailing))
                         rec_edge = True
                         slot = target
@@ -1360,6 +1545,48 @@ def eval_whnf(root_code, cache, checker):
                         ridx = rec_node.rule_index(cnode)
                         if ridx < 0:
                             raise _EvalBail()
+                        plan = rec_node.rules_plans[ridx]
+                        if plan is not None:
+                            if not _check_vctor_nfields(val, rec_node.rules_nfields[ridx]):
+                                raise _EvalBail()
+                            target = prefix[plan.minor_idx]
+                            if isinstance(target, Thunk):
+                                cached = _peek_const_thunk_val(target)
+                                if cached is not None:
+                                    target = cached
+                            entries = plan.entries
+                            cont = next_cont
+                            if len(entries) == 0:
+                                args = trailing
+                                rec_edge = False
+                                slot = target
+                                continue
+                            if (isinstance(target, VClosure)
+                                    and not isinstance(target, VFinClosure)):
+                                lam = jit.promote(target.lam_node)
+                                if (not jit.we_are_jitted()
+                                        and lam.memo_eligible
+                                        and not lam.memo_fin
+                                        and target.env is not None
+                                        and entries[0] >= 0):
+                                    _maybe_enable_fin_memo_slot(
+                                        lam, _vctor_field(val, entries[0]),
+                                    )
+                                code, env, args = _apply_rec_plan_to_lam(
+                                    lam, rec_node, prefix, val, entries,
+                                    target.env, trailing,
+                                )
+                                rec_edge = False
+                                if rec_node.rules_is_rec[ridx]:
+                                    ho_lam = _rec_ho_lam(target)
+                                    is_backedge = True
+                                break
+                            args = _push_rec_plan_args(
+                                rec_node, prefix, val, entries, 0, trailing,
+                            )
+                            rec_edge = rec_node.rules_is_rec[ridx]
+                            slot = target
+                            continue
                         code, env, args = _bind_rec_rule(
                             rec_node.rules_rhs[ridx],
                             prefix,
@@ -1411,7 +1638,19 @@ def eval_whnf(root_code, cache, checker):
                         continue
                     if not (isinstance(val, VSmallNat) or isinstance(val, VBigNat)):
                         raise _EvalBail()
-                    slot = cont.arg2
+                    arg2 = cont.arg2
+                    if isinstance(arg2, Thunk):
+                        cached = _peek_const_thunk_val(arg2)
+                        if cached is not None:
+                            arg2 = cached
+                    if isinstance(arg2, VSmallNat) or isinstance(arg2, VBigNat):
+                        op_id = jit.promote(cont.op_id)
+                        val = _eval_nat_op(op_id, val, arg2, cache)
+                        args = cont.args
+                        cont = cont.next
+                        slot = val
+                        continue
+                    slot = arg2
                     cont = KNatOp2(cont.op_id, val, cont.args, cont.next)
                     continue
 
@@ -1555,16 +1794,27 @@ def eval_whnf(root_code, cache, checker):
                 raise _EvalBail()
 
         if is_backedge:
-            steps += 1
-            if (steps & 16383) == 0:
-                _check_limits(checker)
-            if not code.jit_hot:
+            if not jit.we_are_jitted():
+                nonrec_steps = 0
+            if has_limits:
+                steps += 1
+                if (steps & 16383) == 0:
+                    _check_limits(checker)
+            elif not jit.we_are_jitted():
+                steps += 1
+            hot_node = ho_lam if ho_lam is not None else code
+            if not lam_backedge and not jit.we_are_jitted() and not hot_node.jit_hot:
                 if steps < _JIT_MIN_CALL_STEPS:
+                    ho_lam = None
                     continue
-                code.jit_hot = True
+                hot_node.jit_hot = True
+                if has_limits:
+                    _check_limits(checker)
+                steps = 0
             scalar_jitdriver.can_enter_jit(
-                code=code, rec_edge=rec_edge,
-                steps=steps, env=env, args=args, cont=cont,
+                rec_edge=rec_edge, has_limits=has_limits, code=code, ho_lam=ho_lam,
+                steps=steps, nonrec_steps=nonrec_steps,
+                env=env, args=args, cont=cont,
                 cache=cache, checker=checker,
             )
 
@@ -1594,6 +1844,14 @@ def _force_nat_succs(val, cache, checker):
     return None
 
 
+# When a single `eval_whnf` call grows live memory by >= 48 MB (e.g. a deep
+# call-by-need continuation chain whose temporary frames become 100% dead on
+# return, while JIT virtualization reduces nursery churn enough that
+# IncrementalMiniMarkGC lags a wave behind), run one major GC when GC is
+# enabled so consecutive evaluations reuse the heap instead of stacking peaks.
+_SCALAR_GC_RECLAIM_BYTES = 48 * 1024 * 1024
+
+
 class ScalarVM(object):
     """Persistent per-`Environment` JIT scalar VM for closed Nat/Bool terms."""
 
@@ -1611,14 +1869,26 @@ class ScalarVM(object):
         cache.refresh_bools()
         try:
             root = cache.compile_expr_id(checker.arena, expr_id)
+        except _EvalBail:
+            return 0
+        live_before = rgcstats.live_memory()
+        handle = 0
+        try:
             val = eval_whnf(root, cache, checker)
             if isinstance(val, VCtor1) and val.ctor_node.tag_kind == CTOR_NAT_SUCC:
                 val = _force_nat_succs(val, cache, checker)
-                if val is None:
-                    return 0
+                if val is not None:
+                    handle = val.to_arena_handle(checker)
+            else:
+                handle = val.to_arena_handle(checker)
         except _EvalBail:
-            return 0
-        return val.to_arena_handle(checker)
+            handle = 0
+        root = None
+        val = None
+        if (we_are_translated() and rgc.isenabled()
+                and rgcstats.live_memory() - live_before >= _SCALAR_GC_RECLAIM_BYTES):
+            rgc.collect()
+        return handle
 
 
 @dont_inline

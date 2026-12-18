@@ -87,6 +87,9 @@ JIT_PERF_FIXTURES = (
     "grind-ring-5.ndjson",
     "magma-list-deep-n21.ndjson",
     "magma-list-deep-n36.ndjson",
+    "magma-string-n4.ndjson",
+    "magma-string-pair-n9.ndjson",
+    "unfold-before-literal-fallback.ndjson",
 )
 
 RE_LINUX_PERF_INST = re.compile(r"^\s*([\d,]+)\s+instructions(?::\S*)?", re.MULTILINE)
@@ -166,6 +169,7 @@ class RunMetrics:
     jit_aborts: int | None = None
     jit_compile_s: float | None = None
     jit_opt_ops: int | None = None
+    jit_opt_guards: int | None = None
 
     @property
     def ipc(self) -> float | None:
@@ -268,14 +272,16 @@ def _parse_summary_metrics(
 
 def _parse_jit_summary(
     path: str,
-) -> tuple[int | None, int | None, int | None, float | None, int | None]:
+) -> tuple[
+    int | None, int | None, int | None, float | None, int | None, int | None
+]:
     if not os.path.exists(path):
-        return None, None, None, None, None
+        return None, None, None, None, None, None
     txt = Path(path).read_text(errors="replace")
     if not txt.strip():
-        return 0, 0, 0, 0.0, 0
+        return 0, 0, 0, 0.0, 0, 0
     js = parse_jit_summary_text(txt)
-    return js.loops, js.bridges, js.aborts, js.compile_s, js.opt_ops
+    return js.loops, js.bridges, js.aborts, js.compile_s, js.opt_ops, js.opt_guards
 
 
 def _run_darwin(
@@ -320,8 +326,10 @@ def _run_darwin(
             raise click.ClickException(
                 f"Could not parse `/usr/bin/time -l` output:\n{err[-400:]}"
             )
-        jl, jb, ja, jc, jo = (
-            _parse_jit_summary(jit_log) if jit_log else (None, None, None, None, None)
+        jl, jb, ja, jc, jo, jg = (
+            _parse_jit_summary(jit_log)
+            if jit_log
+            else (None, None, None, None, None, None)
         )
         summary_lines = _extract_stats(r.stdout, err)
         dc, dt, gp, ga = _parse_summary_metrics(summary_lines)
@@ -345,6 +353,7 @@ def _run_darwin(
             jit_aborts=ja,
             jit_compile_s=jc,
             jit_opt_ops=jo,
+            jit_opt_guards=jg,
         )
     finally:
         if jit_log and os.path.exists(jit_log):
@@ -388,10 +397,10 @@ def _run_linux(
             m_real = RE_LINUX_PERF_TIME.search(err)
             m_user = RE_LINUX_PERF_USER.search(err)
             m_sys = RE_LINUX_PERF_SYS.search(err)
-            jl, jb, ja, jc, jo = (
+            jl, jb, ja, jc, jo, jg = (
                 _parse_jit_summary(jit_log)
                 if jit_log
-                else (None, None, None, None, None)
+                else (None, None, None, None, None, None)
             )
             summary_lines = _extract_stats(r.stdout, err)
             dc, dt, gp, ga = _parse_summary_metrics(summary_lines)
@@ -413,6 +422,7 @@ def _run_linux(
                 jit_aborts=ja,
                 jit_compile_s=jc,
                 jit_opt_ops=jo,
+                jit_opt_guards=jg,
             )
         t0 = time.perf_counter()
         if Path("/usr/bin/time").exists():
@@ -442,8 +452,10 @@ def _run_linux(
         m_rss = RE_LINUX_RSS_KB.search(r.stderr)
         m_icx = RE_LINUX_ICX.search(r.stderr)
         m_recl = RE_LINUX_MINFLT.search(r.stderr)
-        jl, jb, ja, jc, jo = (
-            _parse_jit_summary(jit_log) if jit_log else (None, None, None, None, None)
+        jl, jb, ja, jc, jo, jg = (
+            _parse_jit_summary(jit_log)
+            if jit_log
+            else (None, None, None, None, None, None)
         )
         summary_lines = _extract_stats(r.stdout, r.stderr)
         dc, dt, gp, ga = _parse_summary_metrics(summary_lines)
@@ -467,6 +479,7 @@ def _run_linux(
             jit_aborts=ja,
             jit_compile_s=jc,
             jit_opt_ops=jo,
+            jit_opt_guards=jg,
         )
     finally:
         if jit_log and os.path.exists(jit_log):
@@ -537,6 +550,7 @@ def aggregate(runs: list[RunMetrics]) -> AggregateMetrics:
     jaborts = [r.jit_aborts for r in runs if r.jit_aborts is not None]
     jcomps = [r.jit_compile_s for r in runs if r.jit_compile_s is not None]
     jops = [r.jit_opt_ops for r in runs if r.jit_opt_ops is not None]
+    jguards = [r.jit_opt_guards for r in runs if r.jit_opt_guards is not None]
     med = RunMetrics(
         real_s=statistics.median(r.real_s for r in runs),
         user_s=statistics.median(r.user_s for r in runs),
@@ -557,6 +571,7 @@ def aggregate(runs: list[RunMetrics]) -> AggregateMetrics:
         jit_aborts=int(statistics.median(jaborts)) if jaborts else None,
         jit_compile_s=statistics.median(jcomps) if jcomps else None,
         jit_opt_ops=int(statistics.median(jops)) if jops else None,
+        jit_opt_guards=int(statistics.median(jguards)) if jguards else None,
     )
     return AggregateMetrics(median=med, runs=runs)
 
@@ -858,6 +873,7 @@ def run_perf_fixtures(
         )
         return [], {}
     jit_notes: list[str] = []
+    jit_warnings: list[str] = []
     regressions: list[str] = []
     jit_perf_data: dict[str, dict[str, object]] = {}
     cand_has_jobs = binary_supports_jobs(binary)
@@ -876,7 +892,7 @@ def run_perf_fixtures(
         jit_table.add_column("inst Δ", justify="right", no_wrap=True)
         jit_table.add_column("wall (s)", justify="right", no_wrap=True)
         jit_table.add_column("JIT L/B", justify="right", no_wrap=True)
-        jit_table.add_column("opt_ops", justify="right", no_wrap=True)
+        jit_table.add_column("opt ops/G", justify="right", no_wrap=True)
         jit_table.add_column("gc P/A Δ", justify="right", no_wrap=True)
         if check_cow_perf and cand_has_jobs:
             jit_table.add_column("-j 4 wall", justify="right", no_wrap=True)
@@ -1000,11 +1016,28 @@ def run_perf_fixtures(
                         f"{prefix}: wall regressed {om.real_s:.2f}s -> {nm.real_s:.2f}s (limit {wall_limit:.2f}s)"
                     )
                 note = f"{stem}={om.real_s:.2f}s->{nm.real_s:.2f}s"
-                ops_str = (
-                    f"{om.jit_opt_ops}->{nm.jit_opt_ops}"
-                    if om.jit_opt_ops is not None and nm.jit_opt_ops is not None
-                    else "n/a"
-                )
+                if om.jit_opt_ops is not None and nm.jit_opt_ops is not None:
+                    og = om.jit_opt_guards or 0
+                    ng = nm.jit_opt_guards or 0
+                    ops_str = f"{om.jit_opt_ops}/{og}->{nm.jit_opt_ops}/{ng}"
+                else:
+                    ops_str = "n/a"
+                if (
+                    nm.jit_loops == 0
+                    and nm.inst is not None
+                    and nm.inst >= 500_000_000
+                ):
+                    jit_warnings.append(
+                        f"{stem}: 0 JIT loops despite {nm.inst / 1e9:.2f}G inst (blind spot?)"
+                    )
+                elif (
+                    (nm.jit_loops or 0) > 0
+                    and (nm.jit_bridges or 0) >= 10
+                    and (nm.jit_bridges or 0) / (nm.jit_loops or 1) >= 5.0
+                ):
+                    jit_warnings.append(
+                        f"{stem}: high bridge/loop ratio ({nm.jit_loops}L/{nm.jit_bridges}B)"
+                    )
                 gc_str = style_gc_delta(
                     om.gc_peak_mb, nm.gc_peak_mb, om.gc_alloc_mb, nm.gc_alloc_mb
                 )
@@ -1080,6 +1113,8 @@ def run_perf_fixtures(
     )
     if jit_table is not None and jit_table.row_count > 0:
         console.print(jit_table)
+    for w in jit_warnings:
+        console.print(f"[yellow]JIT WARNING:[/yellow] {w}")
     return regressions, jit_perf_data
 
 
@@ -1548,6 +1583,19 @@ def render_summary(
             f"[yellow]NOISE WARNING:[/yellow] high cycle spread (>5%) on "
             f"{', '.join(noisy)} — host preemption detected; trust `inst Δ` or re-run on a quieter host."
         )
+    if has_jit:
+        bridge_heavy = [
+            f"{c} ({n.median.jit_loops}L/{n.median.jit_bridges}B)"
+            for c, (_, n) in results.items()
+            if (n.median.jit_loops or 0) > 0
+            and (n.median.jit_bridges or 0) >= 10
+            and (n.median.jit_bridges or 0) / (n.median.jit_loops or 1) >= 5.0
+        ]
+        if bridge_heavy:
+            console.print(
+                f"[yellow]JIT BRIDGE WARNING:[/yellow] high bridge/loop ratio on "
+                f"{', '.join(bridge_heavy)} — run `./scripts/xray.py jit <corpus> --traces` to inspect guards."
+            )
     return regressions
 
 

@@ -55,6 +55,7 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 from _common import (
+    analyze_jit_trace_log,
     binary_supports_jobs,
     find_tests_dir,
     grow_stack_preexec,
@@ -189,6 +190,19 @@ def _classify_sym(sym: str) -> str:
             "scalar_vm",
             "CodeCache",
             "compile_expr_id",
+            "_arg_to_slot",
+            "_bind_rec_rule",
+            "_apply_cargs_to_lam",
+            "_push_spine_from",
+            "_eval_nat_op",
+            "_fin_memo_key",
+            "_peek_fin_code",
+            "mk_small_nat",
+            "lookup_env",
+            "_lookup_small",
+            "_lookup_deep",
+            "_pop_rec_args",
+            "_pop_ctor_args",
         )
     ):
         return "JIT / ScalarVM"
@@ -1127,6 +1141,9 @@ DEFAULT_JIT_CORPORA = (
     "perf/grind-ring-5",
     "perf/magma-list-deep-n21",
     "perf/magma-list-deep-n36",
+    "perf/magma-string-n4",
+    "perf/magma-string-pair-n9",
+    "perf/unfold-before-literal-fallback",
 )
 
 def _measure_jit_run(
@@ -1318,6 +1335,63 @@ def _summarize_jit_traces(corpus_name: str, log_txt: str, top_n: int) -> None:
             guard_info[gm.group(1)] = (f"{op}{detail}", ctx)
         else:
             last_op = s_op
+
+    health = analyze_jit_trace_log(log_txt)
+    htbl = Table(
+        title=f"JIT Trace Health — {corpus_name} ({health.loops} loops, {health.bridges} bridges)",
+        box=box.SIMPLE_HEAVY,
+    )
+    htbl.add_column("Metric", style="bold")
+    htbl.add_column("Value", justify="right")
+    htbl.add_column("Details", style="dim", overflow="fold")
+    avg_alloc = (health.loop_body_allocs / health.loops) if health.loops else 0.0
+    alloc_types_str = ", ".join(
+        f"{cls}={cnt}" for cls, cnt in health.loop_alloc_types.most_common(6)
+    )
+    htbl.add_row(
+        "Loop-body GC allocs",
+        f"{health.loop_body_allocs} (max {health.max_loop_body_allocs}/loop, avg {avg_alloc:.1f})",
+        alloc_types_str or "none",
+    )
+    htbl.add_row(
+        "Bridge GC allocs",
+        str(health.bridge_allocs),
+        f"{health.bridges / health.loops:.1f} bridges/loop"
+        if health.loops
+        else "n/a",
+    )
+    htbl.add_row(
+        "ConstPtr(Thunk).val reads",
+        str(health.const_thunk_val_reads),
+        "un-folded constant closed thunks (typeclass dicts)"
+        if health.const_thunk_val_reads
+        else "clean",
+    )
+    htbl.add_row(
+        "Env.prev walks",
+        f"{health.env_prev_derefs} (max chain {health.max_env_chain})",
+        "linked Env pointer chases in loop bodies & bridges"
+        if health.env_prev_derefs
+        else "clean",
+    )
+    htbl.add_row(
+        "steps & 16383 limit guards",
+        str(health.limit_check_guards),
+        "unconditional limit checks inside traces"
+        if health.limit_check_guards
+        else "clean",
+    )
+    lam_bridges = sum(
+        cnt for (g, _), cnt in bridge_triggers.items() if "VClosure.lam_node" in g
+    )
+    lam_pct = (100.0 * lam_bridges / n_bridges) if n_bridges else 0.0
+    htbl.add_row(
+        "VClosure.lam_node bridges",
+        f"{lam_bridges}/{n_bridges} ({lam_pct:.0f}%)",
+        f"{health.lam_node_guards} total lam_node guards in traces",
+    )
+    console.print()
+    console.print(htbl)
 
     tbl = Table(
         title=f"JIT Trace Anatomy — {corpus_name} ({n_loops} loops, {n_bridges} bridges)",
@@ -1618,11 +1692,12 @@ def jit_cmd(
     tbl.add_column("wall Δ", justify="right", no_wrap=True)
     tbl.add_column("L/B/Ab", justify="right", no_wrap=True)
     tbl.add_column("Compile", justify="right", no_wrap=True)
-    tbl.add_column("Opt Ops", justify="right", no_wrap=True)
+    tbl.add_column("Opt Ops/G", justify="right", no_wrap=True)
     tbl.add_column("icx off/on", justify="right", no_wrap=True)
 
     trace_logs: list[tuple[str, str]] = []
-    for name, path in resolved:
+    warnings: list[str] = []
+    for spec, (name, path) in zip(specs, resolved, strict=True):
         r_off, i_off, c_off, x_off, _ = _measure_jit_run(
             bin_path, path, ("--jit", "off"), None
         )
@@ -1633,6 +1708,25 @@ def jit_cmd(
         jm = parse_jit_summary_text(log_txt)
         if traces and (jm.loops or jm.bridges):
             trace_logs.append((name, log_txt))
+
+        is_perf = "perf/" in spec or path.parent.name == "perf"
+        if is_perf and jm.loops == 0 and (i_on or 0) >= 500_000_000:
+            warnings.append(
+                f"{name}: 0 JIT loops compiled despite {i_on / 1e9:.2f}G inst ({r_on:.2f}s) — "
+                "possible ScalarVM hotness or closure-recursion blind spot"
+            )
+        if jm.loops > 0 and i_off and i_on is not None:
+            di = 100.0 * (i_on - i_off) / i_off
+            if di > 0.5:
+                warnings.append(
+                    f"{name}: JIT compiled {jm.loops}L/{jm.bridges}B ({jm.opt_ops:,} ops) "
+                    f"but regressed instructions by {di:+.2f}%"
+                )
+        if jm.loops > 0 and jm.bridges >= 10 and (jm.bridges / jm.loops) >= 5.0:
+            warnings.append(
+                f"{name}: high bridge fan-out ({jm.bridges} bridges / {jm.loops} loops = "
+                f"{jm.bridges / jm.loops:.1f} B/L) — inspect with `--traces`"
+            )
 
         def _fmt_d(old: float | None, new: float | None, deadband: float = 0.5) -> str:
             if not old or new is None:
@@ -1646,6 +1740,11 @@ def jit_cmd(
             return f"[dim]{txt}[/dim]"
 
         compile_ms = round(jm.compile_s * 1000)
+        ops_cell = (
+            f"{jm.opt_ops:,}/{jm.opt_guards:,}"
+            if jm.opt_ops or jm.opt_guards
+            else "0"
+        )
         tbl.add_row(
             name,
             f"{i_off / 1e9:6.2f}G" if i_off is not None else "n/a",
@@ -1656,12 +1755,16 @@ def jit_cmd(
             _fmt_d(r_off, r_on, 1.0),
             f"{jm.loops}/{jm.bridges}/{jm.aborts}",
             f"{compile_ms}ms",
-            f"{jm.opt_ops:,}",
+            ops_cell,
             f"{x_off}/{x_on}" if x_off is not None and x_on is not None else "n/a",
         )
 
     console.print()
     console.print(tbl)
+    if warnings:
+        console.print("[bold yellow]JIT Health Warnings:[/bold yellow]")
+        for w in warnings:
+            console.print(f"  [yellow]- {w}[/yellow]")
     if traces:
         console.print(
             "[dim]Note: --traces enables PYPYLOG=jit-log-opt I/O on the 'on' run; "
