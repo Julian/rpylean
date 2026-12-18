@@ -3384,3 +3384,532 @@ def test_canonical_rec_plan_and_rec_thunk():
         ho_def = cache2.const_node(ho_list_rec.const())
         shared_body = ho_def.body.body.body.args[3].body.body.body
         assert shared_body.jit_hot is False
+
+
+def test_linear_brec_on_deforestation():
+    """`CBrecOn` / `VBrecBelow` / `KBrecMajor` deforests verified linear
+    `T.brecOn` calls (both `List.brecOn` and `Nat.brecOn`, with 0 or >0 extra
+    args, `CDef` / `CApp(CDef)` / `CThunk` step functions, and trailing-arg
+    `casesOn` splitters), while rejecting non-linear / course-of-values /
+    under-applied / adversarial callers and falling back cleanly."""
+    from rpylean._scalar._code import CodeCache
+    from rpylean._scalar._nodes import CBrecOn, CLam
+    from rpylean._scalar._vm import eval_whnf
+    from rpylean.objects import Let
+
+    a, b, f, hd, tl, ih, idx, m, n, t, x, d = names(
+        "a", "b", "f", "hd", "tl", "ih", "idx", "m", "n", "t", "x", "d",
+    )
+    a_fv = a.binder(TYPE).fvar()
+    b_fv = b.binder(TYPE).fvar()
+
+    # PUnit and PProd
+    punit_n = Name.simple("MyPUnit")
+    punit_mk = punit_n.child("unit").constructor(type=punit_n.const(), cidx=0)
+    punit_ind = punit_n.structure(type=TYPE, constructor=punit_mk)
+
+    pprod_n = Name.simple("MyPProd")
+    pprod_mk = pprod_n.child("mk").constructor(
+        type=forall(a_fv, b_fv, x.binder(a_fv), d.binder(b_fv))(
+            pprod_n.app(a_fv, b_fv),
+        ),
+        num_params=2,
+    )
+    pprod_ind = pprod_n.structure(
+        type=arrow(TYPE, TYPE, TYPE), constructor=pprod_mk, num_params=2,
+    )
+
+    # MyList (α : Type)
+    list_n = Name.simple("MyList")
+    list_a = list_n.app(a_fv)
+    list_nil = list_n.child("nil").constructor(
+        type=forall(a_fv)(list_a), cidx=0, num_params=1,
+    )
+    list_cons = list_n.child("cons").constructor(
+        type=forall(a_fv, hd.binder(a_fv), tl.binder(list_a))(list_a),
+        cidx=1, num_params=1,
+    )
+    list_ind = list_n.inductive(
+        type=arrow(TYPE, TYPE),
+        constructors=[list_nil, list_cons],
+        num_params=1,
+        is_recursive=True,
+    )
+    list_nat = list_n.app(NAT)
+    list_rec = list_n.child("rec").const([LEVEL_ONE])
+    nat_rec = NAT.name.child("rec").const([LEVEL_ONE])
+
+    # MyList.casesOn & Nat.casesOn (splitters)
+    list_cases_on = list_n.child("casesOn").definition(
+        type=arrow(TYPE, TYPE, TYPE, TYPE, TYPE, TYPE),
+        value=fun(
+            a.binder(TYPE), m.binder(TYPE), t.binder(TYPE),
+            x.binder(TYPE), f.binder(TYPE),
+        )(
+            list_rec.app(
+                BVar(4), BVar(3), BVar(1),
+                fun(hd.binder(TYPE), tl.binder(TYPE), ih.binder(TYPE))(
+                    BVar(3).app(BVar(2), BVar(1)),
+                ),
+                BVar(2),
+            ),
+        ),
+    )
+    nat_cases_on = NAT.name.child("casesOn").definition(
+        type=arrow(TYPE, NAT, TYPE, TYPE, TYPE),
+        value=fun(
+            m.binder(TYPE), t.binder(NAT), x.binder(TYPE), f.binder(TYPE),
+        )(
+            nat_rec.app(
+                BVar(3), BVar(1),
+                fun(n.binder(NAT), ih.binder(TYPE))(BVar(2).app(BVar(1))),
+                BVar(2),
+            ),
+        ),
+    )
+
+    # Standard MyList.brecOn.go and MyList.brecOn
+    list_brec_go = list_n.child("brecOn").child("go").definition(
+        type=arrow(TYPE, TYPE, TYPE, TYPE, TYPE),
+        value=fun(a.binder(TYPE), m.binder(TYPE), t.binder(TYPE), f.binder(TYPE))(
+            list_rec.app(
+                BVar(3), BVar(2),
+                pprod_mk.app(
+                    TYPE, TYPE,
+                    BVar(0).app(list_nil.app(BVar(3)), punit_mk.const()),
+                    punit_mk.const(),
+                ),
+                fun(hd.binder(TYPE), tl.binder(TYPE), ih.binder(TYPE))(
+                    pprod_mk.app(
+                        TYPE, TYPE,
+                        BVar(3).app(
+                            list_cons.app(BVar(6), BVar(2), BVar(1)),
+                            BVar(0),
+                        ),
+                        BVar(0),
+                    ),
+                ),
+                BVar(1),
+            ),
+        ),
+    )
+    list_brec_on = list_n.child("brecOn").definition(
+        type=arrow(TYPE, TYPE, TYPE, TYPE, TYPE),
+        value=fun(a.binder(TYPE), m.binder(TYPE), t.binder(TYPE), f.binder(TYPE))(
+            pprod_n.proj(
+                0, list_brec_go.app(BVar(3), BVar(2), BVar(1), BVar(0)),
+            ),
+        ),
+    )
+
+    # Standard Nat.brecOn.go and Nat.brecOn
+    nat_brec_go = NAT.name.child("brecOn").child("go").definition(
+        type=arrow(TYPE, NAT, TYPE, TYPE),
+        value=fun(m.binder(TYPE), t.binder(NAT), f.binder(TYPE))(
+            nat_rec.app(
+                BVar(2),
+                pprod_mk.app(
+                    TYPE, TYPE,
+                    BVar(0).app(LitNat.int(0), punit_mk.const()),
+                    punit_mk.const(),
+                ),
+                fun(n.binder(NAT), ih.binder(TYPE))(
+                    pprod_mk.app(
+                        TYPE, TYPE,
+                        BVar(2).app(NAT_SUCC.app(BVar(1)), BVar(0)),
+                        BVar(0),
+                    ),
+                ),
+                BVar(1),
+            ),
+        ),
+    )
+    nat_brec_on = NAT.name.child("brecOn").definition(
+        type=arrow(TYPE, NAT, TYPE, TYPE),
+        value=fun(m.binder(TYPE), t.binder(NAT), f.binder(TYPE))(
+            pprod_n.proj(0, nat_brec_go.app(BVar(2), BVar(1), BVar(0))),
+        ),
+    )
+
+    # Adversarial fake brecOn that swaps the PProd.mk fields (must NOT be CBrecOn)
+    fake_brec_go = Name.simple("FakeList").child("brecOn").child("go").definition(
+        type=arrow(TYPE, TYPE, TYPE, TYPE, TYPE),
+        value=fun(a.binder(TYPE), m.binder(TYPE), t.binder(TYPE), f.binder(TYPE))(
+            list_rec.app(
+                BVar(3), BVar(2),
+                pprod_mk.app(
+                    TYPE, TYPE,
+                    punit_mk.const(),
+                    BVar(0).app(list_nil.app(BVar(3)), punit_mk.const()),
+                ),
+                fun(hd.binder(TYPE), tl.binder(TYPE), ih.binder(TYPE))(
+                    pprod_mk.app(
+                        TYPE, TYPE,
+                        BVar(0),
+                        BVar(3).app(
+                            list_cons.app(BVar(6), BVar(2), BVar(1)),
+                            BVar(0),
+                        ),
+                    ),
+                ),
+                BVar(1),
+            ),
+        ),
+    )
+    fake_brec_on = Name.simple("FakeList").child("brecOn").definition(
+        type=arrow(TYPE, TYPE, TYPE, TYPE, TYPE),
+        value=fun(a.binder(TYPE), m.binder(TYPE), t.binder(TYPE), f.binder(TYPE))(
+            pprod_n.proj(
+                0, fake_brec_go.app(BVar(3), BVar(2), BVar(1), BVar(0)),
+            ),
+        ),
+    )
+
+    # Step helper `getDF (dflt : Nat) (t : MyList Nat) (below : ...) (idx : Nat)`
+    # matching Lean 4's `List.get!Internal._f` shape with trailing `below` to casesOn!
+    getd_f = Name.simple("getDF").definition(
+        type=arrow(NAT, list_nat, TYPE, NAT, NAT),
+        value=fun(d.binder(NAT), t.binder(list_nat), ih.binder(TYPE), idx.binder(NAT))(
+            list_cases_on.app(
+                NAT, TYPE, BVar(2),
+                fun(x.binder(TYPE))(BVar(4)),
+                fun(hd.binder(NAT), tl.binder(list_nat), x.binder(TYPE))(
+                    nat_cases_on.app(
+                        TYPE, BVar(3),
+                        BVar(2),
+                        fun(n.binder(NAT))(pprod_n.proj(0, BVar(1)).app(BVar(0))),
+                    ),
+                ),
+                BVar(1),
+            ),
+        ),
+    )
+
+    env = _bool_nat_env(extra=[
+        punit_ind, pprod_ind, list_ind,
+        list_cases_on, nat_cases_on,
+        list_brec_go, list_brec_on,
+        nat_brec_go, nat_brec_on,
+        fake_brec_go, fake_brec_on,
+        getd_f,
+    ])
+    env.add_recursors(punit_ind)
+    env.add_recursors(pprod_ind)
+    env.add_recursors(list_ind)
+    cache = CodeCache(env.store)
+
+    # Structural verification: real brecOns extract CBrecOn, fake stays CLam.
+    lb_def = cache.const_node(list_brec_on.const())
+    lb_body = cache.ensure_def_body(lb_def)
+    assert isinstance(lb_body, CBrecOn)
+    assert lb_body.num_args == 4
+    assert lb_body.rules_rec_field == [-1, 1]
+
+    nb_def = cache.const_node(nat_brec_on.const())
+    nb_body = cache.ensure_def_body(nb_def)
+    assert isinstance(nb_body, CBrecOn)
+    assert nb_body.num_args == 3
+    assert nb_body.rules_rec_field == [-1, 0]
+
+    fb_def = cache.const_node(fake_brec_on.const())
+    fb_body = cache.ensure_def_body(fb_def)
+    assert isinstance(fb_body, CLam)
+
+    # Build list [50, 49, ..., 1] via Nat.rec
+    mk_nat_list = lambda count: nat_rec.app(
+        fun(n.binder(NAT))(list_nat),
+        list_nil.app(NAT),
+        fun(n.binder(NAT), ih.binder(list_nat))(
+            list_cons.app(NAT, NAT_ADD.app(BVar(1), LitNat.int(1)), BVar(0)),
+        ),
+        LitNat.int(count),
+    )
+
+    unwrap = lambda node: node.thunk.code if hasattr(node, "thunk") else node
+
+    # 1. Linear MyList.brecOn with 0 extra args (`sum`), even on FIRST call!
+    sum_step = fun(t.binder(list_nat), ih.binder(TYPE))(
+        list_cases_on.app(
+            NAT, TYPE, BVar(1),
+            LitNat.int(0),
+            fun(hd.binder(NAT), tl.binder(list_nat))(
+                NAT_ADD.app(BVar(1), pprod_n.proj(0, BVar(2))),
+            ),
+        ),
+    )
+    sum_expr = list_brec_on.app(NAT, TYPE, mk_nat_list(50), sum_step)
+    with env.checker() as tc:
+        c_sum = cache.compile_expr(sum_expr, None)
+        assert eval_whnf(c_sum, cache, tc).n == 50 * 51 // 2
+        sum_lam = unwrap(unwrap(c_sum).args[3])
+        assert isinstance(sum_lam, CLam)
+        assert sum_lam.brec_linear_extra == 0
+
+    # 2. Linear MyList.brecOn with 1 extra arg (`getDF` via CApp(CDef) + trailing below)
+    getd_hit = list_brec_on.app(
+        NAT, TYPE, mk_nat_list(50), getd_f.app(LitNat.int(999)), LitNat.int(10),
+    )
+    getd_oob = list_brec_on.app(
+        NAT, TYPE, mk_nat_list(50), getd_f.app(LitNat.int(999)), LitNat.int(75),
+    )
+    with env.checker() as tc:
+        c_hit = cache.compile_expr(getd_hit, None)
+        assert eval_whnf(c_hit, cache, tc).n == 40
+        c_oob = cache.compile_expr(getd_oob, None)
+        assert eval_whnf(c_oob, cache, tc).n == 999
+        getd_lam = cache.const_node(getd_f.const()).body.body
+        assert isinstance(getd_lam, CLam)
+        assert getd_lam.brec_linear_extra == 1
+
+    # 3. Partially applied MyList.brecOn (n_extra = 0 < min_extra = 1) falls back cleanly
+    getd_partial = list_brec_on.app(
+        NAT, TYPE, mk_nat_list(10), getd_f.app(LitNat.int(999)),
+    ).app(LitNat.int(3))
+    assert syntactic_eq(env.eval_scalar(getd_partial), LitNat.int(7))
+
+    # 4. Linear Nat.brecOn (sum 0..n) on literal and Nat.succ chain
+    nat_sum_step = fun(t.binder(NAT), ih.binder(TYPE))(
+        nat_cases_on.app(
+            TYPE, BVar(1),
+            LitNat.int(0),
+            fun(n.binder(NAT))(
+                NAT_ADD.app(NAT_ADD.app(BVar(0), LitNat.int(1)), pprod_n.proj(0, BVar(1))),
+            ),
+        ),
+    )
+    nat_sum_expr = nat_brec_on.app(TYPE, LitNat.int(40), nat_sum_step)
+    nat_succ_chain = NAT_SUCC.app(NAT_SUCC.app(NAT_SUCC.app(LitNat.int(0))))
+    nat_sum_succ = nat_brec_on.app(TYPE, nat_succ_chain, nat_sum_step)
+    with env.checker() as tc:
+        c_ns = cache.compile_expr(nat_sum_expr, None)
+        assert eval_whnf(c_ns, cache, tc).n == 40 * 41 // 2
+        ns_lam = unwrap(unwrap(c_ns).args[2])
+        assert isinstance(ns_lam, CLam)
+        assert ns_lam.brec_linear_extra == 0
+        c_nss = cache.compile_expr(nat_sum_succ, None)
+        assert eval_whnf(c_nss, cache, tc).n == 6
+
+    # 5. Course-of-values Fibonacci (`below.1 + below.2.1`) MUST be rejected
+    #    (`brec_linear_extra == -1`) and run in O(n) via fallback_body!
+    fib_step = fun(t.binder(NAT), ih.binder(TYPE))(
+        nat_cases_on.app(
+            TYPE, BVar(1),
+            LitNat.int(0),
+            fun(n.binder(NAT))(
+                nat_cases_on.app(
+                    TYPE, BVar(0),
+                    LitNat.int(1),
+                    fun(m.binder(NAT))(
+                        NAT_ADD.app(
+                            pprod_n.proj(0, BVar(2)),
+                            pprod_n.proj(0, pprod_n.proj(1, BVar(2))),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    fib_expr = nat_brec_on.app(TYPE, LitNat.int(30), fib_step)
+    with env.checker() as tc:
+        c_fib = cache.compile_expr(fib_expr, None)
+        assert eval_whnf(c_fib, cache, tc).n == 832040
+        fib_lam = unwrap(unwrap(c_fib).args[2])
+        assert isinstance(fib_lam, CLam)
+        assert fib_lam.brec_linear_extra == -1
+
+    # 6. Double use (`below.1 + below.1`) MUST be rejected (`-1`) and stay O(n)!
+    pow2_step = fun(t.binder(NAT), ih.binder(TYPE))(
+        nat_cases_on.app(
+            TYPE, BVar(1),
+            LitNat.int(1),
+            fun(n.binder(NAT))(
+                NAT_ADD.app(pprod_n.proj(0, BVar(1)), pprod_n.proj(0, BVar(1))),
+            ),
+        ),
+    )
+    pow2_expr = nat_brec_on.app(TYPE, LitNat.int(25), pow2_step)
+    with env.checker() as tc:
+        c_p2 = cache.compile_expr(pow2_expr, None)
+        assert eval_whnf(c_p2, cache, tc).n == (1 << 25)
+        p2_lam = unwrap(unwrap(c_p2).args[2])
+        assert isinstance(p2_lam, CLam)
+        assert p2_lam.brec_linear_extra == -1
+
+    # 7. Under-applied `below.1` inside `let g := below.1; g 1 + g 2` (extra=1)
+    #    and escaped `below` under unapplied `CLam` MUST both be rejected (`-1`)!
+    sneaky_step = fun(t.binder(NAT), ih.binder(TYPE), idx.binder(NAT))(
+        nat_cases_on.app(
+            TYPE, BVar(2),
+            BVar(0),
+            fun(n.binder(NAT))(
+                Let(
+                    f, arrow(NAT, NAT), pprod_n.proj(0, BVar(2)),
+                    NAT_ADD.app(BVar(0).app(LitNat.int(1)), BVar(0).app(LitNat.int(2))),
+                ),
+            ),
+        ),
+    )
+    sneaky_expr = nat_brec_on.app(TYPE, LitNat.int(4), sneaky_step, LitNat.int(0))
+    with env.checker() as tc:
+        c_sn = cache.compile_expr(sneaky_expr, None)
+        assert eval_whnf(c_sn, cache, tc).n == 24
+        sn_lam = unwrap(unwrap(c_sn).args[2])
+        assert isinstance(sn_lam, CLam)
+        assert sn_lam.brec_linear_extra == -1
+
+    escape_step = fun(t.binder(NAT), ih.binder(TYPE))(
+        nat_cases_on.app(
+            TYPE, BVar(1),
+            fun(x.binder(NAT))(BVar(0)),
+            fun(n.binder(NAT))(
+                fun(x.binder(NAT))(
+                    NAT_ADD.app(pprod_n.proj(0, BVar(2)).app(BVar(0)), LitNat.int(1)),
+                ),
+            ),
+        ),
+    )
+    escape_expr = nat_brec_on.app(TYPE, LitNat.int(5), escape_step, LitNat.int(10))
+    with env.checker() as tc:
+        c_es = cache.compile_expr(escape_expr, None)
+        assert eval_whnf(c_es, cache, tc).n == 15
+        es_lam = unwrap(unwrap(c_es).args[2])
+        assert isinstance(es_lam, CLam)
+        assert es_lam.brec_linear_extra == -1
+
+
+def test_head_strictness_and_apply_strict():
+    """`compute_lam_strict_mode` and `KApplyStrict` evaluate arguments eagerly
+    for statically verified head-strict lambdas (direct `Nat` ops, typeclass
+    projections, `CProj`, `CRec` majors, and inductive `Nat.rec` compositions
+    like `fun a => ih (ih a)`), while preserving exact call-by-need laziness
+    for non-strict lambdas and non-strict `Nat.rec` bases."""
+    from rpylean._scalar._analysis import compute_lam_strict_mode
+    from rpylean._scalar._code import CodeCache
+    from rpylean._scalar._nodes import CLam
+    from rpylean._scalar._vm import eval_whnf
+
+    a, b, f, ih, n, x, y = names("a", "b", "f", "ih", "n", "x", "y")
+    a_fv = a.binder(TYPE).fvar()
+
+    # Structure `Box (x : Nat)` and typeclass `MyAdd (α : Type)` with `add : α → α → α`.
+    box_n = Name.simple("Box")
+    box_mk = box_n.child("mk").constructor(type=arrow(NAT, box_n.const()), cidx=0)
+    box_ind = box_n.structure(type=TYPE, constructor=box_mk)
+
+    add_n = Name.simple("MyAdd")
+    add_mk = add_n.child("mk").constructor(
+        type=forall(a_fv, f.binder(arrow(a_fv, a_fv, a_fv)))(add_n.app(a_fv)),
+        num_params=1,
+    )
+    add_ind = add_n.structure(
+        type=arrow(TYPE, TYPE), constructor=add_mk, num_params=1,
+    )
+    add_add = add_n.child("add").definition(
+        type=arrow(TYPE, TYPE, TYPE),
+        value=fun(a.binder(TYPE), x.binder(TYPE))(add_n.proj(0, BVar(0))),
+    )
+    inst_add_nat = Name.simple("instMyAddNat").definition(
+        type=add_n.app(NAT),
+        value=add_mk.app(NAT, NAT_ADD),
+    )
+    # Opaque Nat axiom that would bail if ever forced!
+    bad_nat = Name.simple("badNat").axiom(type=NAT)
+    bad_expr = NAT_ADD.app(bad_nat.const(), LitNat.int(1))
+
+    env = _bool_nat_env(extra=[box_ind, add_ind, add_add, inst_add_nat, bad_nat])
+    env.add_recursors(env.declarations[BOOL.name])
+    env.add_recursors(box_ind)
+    env.add_recursors(add_ind)
+    cache = CodeCache(env.store)
+
+    nat_rec = NAT.name.child("rec").const([LEVEL_ONE])
+    bool_rec = BOOL.name.child("rec").const([LEVEL_ONE])
+
+    # 1. Unconditionally head-strict lambdas (`strict_mode == 0`)
+    lam_add_l = cache.compile_expr(
+        fun(x.binder(NAT))(NAT_ADD.app(BVar(0), LitNat.int(1))), None,
+    )
+    lam_add_r = cache.compile_expr(
+        fun(x.binder(NAT))(NAT_ADD.app(LitNat.int(1), BVar(0))), None,
+    )
+    lam_tc_add = cache.compile_expr(
+        fun(x.binder(NAT))(
+            add_add.app(NAT, inst_add_nat.const(), BVar(0), LitNat.int(1)),
+        ),
+        None,
+    )
+    lam_id = cache.compile_expr(fun(x.binder(NAT))(BVar(0)), None)
+    lam_proj = cache.compile_expr(
+        fun(x.binder(box_n.const()))(box_n.proj(0, BVar(0))), None,
+    )
+    lam_rec = cache.compile_expr(
+        fun(x.binder(NAT))(
+            nat_rec.app(
+                fun(n.binder(NAT))(NAT), LitNat.int(0),
+                fun(n.binder(NAT), ih.binder(NAT))(BVar(1)), BVar(0),
+            ),
+        ),
+        None,
+    )
+    for lam in (lam_add_l, lam_add_r, lam_tc_add, lam_id, lam_proj, lam_rec):
+        assert isinstance(lam, CLam)
+        assert compute_lam_strict_mode(cache, lam) == 0
+
+    # 2. Non-strict lambdas MUST be rejected (`strict_mode == -1`)
+    lam_unused = cache.compile_expr(fun(x.binder(NAT))(LitNat.int(42)), None)
+    lam_ctor = cache.compile_expr(
+        fun(x.binder(NAT))(box_mk.app(BVar(0))), None,
+    )
+    lam_curried = cache.compile_expr(
+        fun(x.binder(NAT), y.binder(NAT))(NAT_ADD.app(BVar(1), BVar(0))), None,
+    )
+    lam_branch = cache.compile_expr(
+        fun(x.binder(NAT))(
+            bool_rec.app(
+                fun(b.binder(BOOL))(NAT), LitNat.int(7), BVar(0), BOOL_FALSE,
+            ),
+        ),
+        None,
+    )
+    for lam in (lam_unused, lam_ctor, lam_curried, lam_branch):
+        assert isinstance(lam, CLam)
+        assert compute_lam_strict_mode(cache, lam) == -1
+
+    # Lazy non-strict calls MUST NOT force `bad_expr`!
+    lazy_branch_call = fun(x.binder(NAT))(
+        bool_rec.app(
+            fun(b.binder(BOOL))(NAT), LitNat.int(7), BVar(0), BOOL_FALSE,
+        ),
+    ).app(bad_expr)
+    assert syntactic_eq(env.eval_scalar(lazy_branch_call), LitNat.int(7))
+
+    # 3. Inductive Nat.rec strictness (`g 15 0 == 32768`) via typeclass add
+    g_strict = nat_rec.app(
+        fun(n.binder(NAT))(arrow(NAT, NAT)),
+        fun(a.binder(NAT))(
+            add_add.app(NAT, inst_add_nat.const(), BVar(0), LitNat.int(1)),
+        ),
+        fun(n.binder(NAT), ih.binder(arrow(NAT, NAT)), a.binder(NAT))(
+            BVar(1).app(BVar(1).app(BVar(0))),
+        ),
+        LitNat.int(15),
+        LitNat.int(0),
+    )
+    with env.checker() as tc:
+        c_gs = cache.compile_expr(g_strict, None)
+        assert eval_whnf(c_gs, cache, tc).n == 32768
+        rec_app = c_gs.thunk.code if hasattr(c_gs, "thunk") else c_gs
+        assert rec_app.args[1].strict_mode == 0
+        assert rec_app.args[2].body.body.strict_mode == 1
+
+    # 4. Non-strict Nat.rec base (`fun a => 42`) MUST NOT force `bad_expr`!
+    g_lazy = nat_rec.app(
+        fun(n.binder(NAT))(arrow(NAT, NAT)),
+        fun(a.binder(NAT))(LitNat.int(42)),
+        fun(n.binder(NAT), ih.binder(arrow(NAT, NAT)), a.binder(NAT))(
+            BVar(1).app(BVar(1).app(BVar(0))),
+        ),
+        LitNat.int(5),
+        bad_expr,
+    )
+    assert syntactic_eq(env.eval_scalar(g_lazy), LitNat.int(42))

@@ -26,6 +26,11 @@ from rpylean._objects._exprs import (
     _BIG_ZERO,
 )
 from rpylean._rlib import rgcstats
+from rpylean._scalar._analysis import (
+    _peel_clams,
+    compute_brec_linear_extra,
+    compute_lam_strict_mode,
+)
 from rpylean._scalar._code import CodeCache
 from rpylean._scalar._nodes import (
     _V_ATOM,
@@ -35,6 +40,7 @@ from rpylean._scalar._nodes import (
     CTOR_NAT_SUCC,
     CTOR_QUOT_MK,
     TAG_APP,
+    TAG_BREC_ON,
     TAG_BVAR,
     TAG_CTOR,
     TAG_DEF,
@@ -50,6 +56,7 @@ from rpylean._scalar._nodes import (
     TAG_VAL,
     ArgNode,
     CApp,
+    CBrecOn,
     CBVar,
     CCtor,
     CDef,
@@ -62,6 +69,8 @@ from rpylean._scalar._nodes import (
     CRec,
     CThunk,
     CVal,
+    KApplyStrict,
+    KBrecMajor,
     KEqRecA,
     KEqRecB,
     KMemoUpdate,
@@ -76,6 +85,7 @@ from rpylean._scalar._nodes import (
     Thunk,
     Val,
     VBigNat,
+    VBrecBelow,
     VClosedAtom,
     VClosure,
     VClosureMemo,
@@ -105,6 +115,7 @@ from rpylean.objects import NAT_OP_NONE as OP_NONE
 _TAG_NAMES = [
     None, "bvar", "lam", "app", "let", "proj", "ctor",
     None, None, None, None, "nat_op", "full_ctor", "thunk", "induct",
+    "brec_on",
 ]
 
 
@@ -123,7 +134,7 @@ def _printable_location(rec_edge, has_limits, code, ho_lam):
     return "eval:%d" % tag
 
 
-_JIT_MIN_CALL_STEPS = 3000
+_JIT_MIN_CALL_STEPS = 1500
 _JIT_MIN_NONREC_STEPS = 8192
 
 scalar_jitdriver = jit.JitDriver(
@@ -712,7 +723,9 @@ def _push_rec_plan_args(rec_node, prefix, val, entries, start, trailing):
 def _apply_rec_plan_to_lam(cur, rec_node, prefix, val, entries, target_env, trailing):
     """Bind leading `CLam` parameters of a canonical recursor minor directly
     from `val`'s constructor fields and lazy `RecThunk`s (skipping `RecThunk`
-    allocation whenever the corresponding `ih` binder is unused)."""
+    allocation whenever the corresponding `ih` binder is unused). Also returns
+    whether any recursive `RecThunk` was actually bound or pushed."""
+    used_rec = False
     n = len(entries)
     i = 0
     while i < n and cur.tag == TAG_LAM:
@@ -724,6 +737,7 @@ def _apply_rec_plan_to_lam(cur, rec_node, prefix, val, entries, target_env, trai
                 slot = _vctor_field(val, e)
             else:
                 slot = RecThunk(rec_node, prefix, _vctor_field(val, -(e + 1)))
+                used_rec = True
             target_env = extend_env(base, slot)
         else:
             target_env = _bind_unused(base, cur.body)
@@ -731,7 +745,8 @@ def _apply_rec_plan_to_lam(cur, rec_node, prefix, val, entries, target_env, trai
         i += 1
     if i < n:
         trailing = _push_rec_plan_args(rec_node, prefix, val, entries, i, trailing)
-    return cur, target_env, trailing
+        used_rec = True
+    return cur, target_env, trailing, used_rec
 
 
 @jit.unroll_safe
@@ -927,6 +942,202 @@ def _collect_args_onto(existing, args):
     return out
 
 
+class _CacheUnset(Exception):
+    pass
+
+
+_CACHE_UNSET = _CacheUnset()
+
+
+@always_inline
+def _deref_const_thunk(slot):
+    if isinstance(slot, Thunk):
+        cached = _peek_const_thunk_val(slot)
+        if cached is not None:
+            return cached
+    return slot
+
+
+@jit.elidable
+def _elidable_brec_extra(lam, pprod_id):
+    if lam.brec_pprod_id != pprod_id:
+        raise _CACHE_UNSET
+    return lam.brec_linear_extra
+
+
+@jit.elidable
+def _elidable_strict_mode(lam):
+    mode = lam.strict_mode
+    if mode == -2:
+        raise _CACHE_UNSET
+    return mode
+
+
+@always_inline
+def _get_strict_mode(cache, lam):
+    if jit.isconstant(lam):
+        try:
+            return _elidable_strict_mode(lam)
+        except _CacheUnset:
+            pass
+    elif lam.strict_mode != -2:
+        return lam.strict_mode
+    return compute_lam_strict_mode(cache, lam)
+
+
+@always_inline
+def _is_compound_arg(node):
+    t = node.tag
+    return t == TAG_APP or t == TAG_PROJ or t == TAG_LET or t == TAG_FULL_CTOR
+
+
+@always_inline
+def _is_strict_nat_rec_thunk(cache, rt, lam):
+    """Inductive head-strictness proof for `Nat.rec motive base step n`: if
+    `base` is unconditionally head-strict (`strict_mode == 0`) and `step` is
+    `fun n ih => lam` (where `lam` has `strict_mode == 1`, i.e. strict whenever
+    `ih` is strict), then every `RecThunk(Nat.rec, prefix, pred)` evaluates to
+    a head-strict `VClosure` for all `n`."""
+    rnode = jit.promote(rt.code)
+    if not (isinstance(rnode, CRec) and rnode.is_nat_rec):
+        return False
+    prefix = rt.prefix
+    base = _deref_const_thunk(prefix[1])
+    if not isinstance(base, VClosure):
+        return False
+    if _get_strict_mode(cache, jit.promote(base.lam_node)) != 0:
+        return False
+    step = _deref_const_thunk(prefix[2])
+    if not isinstance(step, VClosure):
+        return False
+    slam = jit.promote(step.lam_node)
+    sb = slam.body
+    if sb.tag == TAG_LAM:
+        assert isinstance(sb, CLam)
+        return sb.body is lam
+    return False
+
+
+@always_inline
+def _is_strict_closure(cache, fslot, lam):
+    mode = _get_strict_mode(cache, lam)
+    if mode == 0:
+        return True
+    if mode > 0:
+        fenv = fslot.env
+        if fenv is not None:
+            s = lookup_env(fenv, mode - 1)
+            if mode == 1 and isinstance(s, RecThunk):
+                return _is_strict_nat_rec_thunk(cache, s, lam)
+            s = _deref_const_thunk(s)
+            if isinstance(s, VClosure):
+                return _get_strict_mode(cache, jit.promote(s.lam_node)) == 0
+    return False
+
+
+@always_inline
+def _get_brec_linear_extra(cache, lam, pprod_id):
+    if jit.isconstant(lam) and jit.isconstant(pprod_id):
+        try:
+            return _elidable_brec_extra(lam, pprod_id)
+        except _CacheUnset:
+            pass
+    elif lam.brec_pprod_id == pprod_id:
+        return lam.brec_linear_extra
+    return compute_brec_linear_extra(cache, lam, pprod_id)
+
+
+@always_inline
+def _resolve_brec_fn_lam(fn_code, cache):
+    tag = fn_code.tag
+    if tag == TAG_THUNK:
+        assert isinstance(fn_code, CThunk)
+        fn_code = fn_code.thunk.code
+        tag = fn_code.tag
+    if tag == TAG_LAM:
+        assert isinstance(fn_code, CLam)
+        return fn_code
+    if tag == TAG_DEF:
+        assert isinstance(fn_code, CDef)
+        if fn_code.nat_op != OP_NONE:
+            return None
+        fb = fn_code.body if fn_code.is_compiled else cache.ensure_def_body(fn_code)
+        if fb.tag == TAG_LAM:
+            assert isinstance(fb, CLam)
+            return fb
+        return None
+    if tag == TAG_APP:
+        assert isinstance(fn_code, CApp)
+        sub = fn_code.fn
+        if sub.tag == TAG_DEF:
+            assert isinstance(sub, CDef)
+            if sub.nat_op != OP_NONE:
+                return None
+            fb = sub.body if sub.is_compiled else cache.ensure_def_body(sub)
+            p = _peel_clams(fb, len(fn_code.args))
+            if p is not None and p.tag == TAG_LAM:
+                assert isinstance(p, CLam)
+                return p
+    return None
+
+
+@always_inline
+def _materialize_brec_fn(fn_code, lam, env):
+    if lam.memo_fin:
+        return None
+    orig_thunk = None
+    tag = fn_code.tag
+    if tag == TAG_THUNK:
+        assert isinstance(fn_code, CThunk)
+        orig_thunk = fn_code.thunk
+        cached = _peek_const_thunk_val(orig_thunk)
+        if (
+            isinstance(cached, VClosure)
+            and not isinstance(cached, VFinClosure)
+            and jit.promote(cached.lam_node) is lam
+        ):
+            return cached
+        fn_code = orig_thunk.code
+        tag = fn_code.tag
+        env = None
+    res = None
+    if tag == TAG_LAM:
+        cv = lam.closed_val
+        res = cv if cv is not None else VClosure(lam, env)
+    elif tag == TAG_DEF:
+        cv = lam.closed_val
+        res = cv if cv is not None else VClosure(lam, None)
+    elif tag == TAG_APP:
+        assert isinstance(fn_code, CApp)
+        sub = fn_code.fn
+        assert isinstance(sub, CDef)
+        cur, f_env, rem = _apply_cargs_to_lam(
+            sub.body, fn_code.args, env, None, None,
+        )
+        assert cur is lam and rem is None
+        cv = lam.closed_val
+        res = cv if cv is not None else VClosure(lam, f_env)
+    if orig_thunk is not None and res is not None and orig_thunk.val is None:
+        orig_thunk.val = res
+        orig_thunk.env = None
+    return res
+
+
+@jit.unroll_safe
+def _bind_brec_args(lam, target_env, val, below, trailing):
+    env = _bind_lam_slot(lam, target_env, val)
+    cur = lam.body
+    assert isinstance(cur, CLam)
+    env = _bind_lam_slot(cur, env, below)
+    cur = cur.body
+    while trailing is not None and cur.tag == TAG_LAM:
+        assert isinstance(cur, CLam)
+        env = _bind_lam_slot(cur, env, trailing.slot)
+        trailing = trailing.tail
+        cur = cur.body
+    return cur, env, trailing
+
+
 @always_inline
 def _rec_ho_lam(target):
     """Return the promoted `CLam` of a loop-invariant closure captured at the
@@ -936,11 +1147,7 @@ def _rec_ho_lam(target):
     own O(1) loop and keeps cold callers out of hot bridge chains."""
     tenv = target.env
     if tenv is not None:
-        s0 = tenv.slot
-        if isinstance(s0, Thunk):
-            cached = _peek_const_thunk_val(s0)
-            if cached is not None:
-                s0 = cached
+        s0 = _deref_const_thunk(tenv.slot)
         if isinstance(s0, VClosure):
             return jit.promote(s0.lam_node)
     return None
@@ -991,24 +1198,81 @@ def eval_whnf(root_code, cache, checker):
                         args = None
                         slot = arg1
                     env = None
-                elif fn.is_compiled and not rec_edge:
+                elif not rec_edge:
                     steps = _tick_limits(steps, has_limits, checker)
-                    body = fn.body
-                    if body.tag == TAG_LAM:
+                    body = fn.body if fn.is_compiled else cache.ensure_def_body(fn)
+                    if body.tag == TAG_BREC_ON:
+                        assert isinstance(body, CBrecOn)
+                        na = body.num_args
+                        if len(cargs) >= na:
+                            fn_code = cargs[na - 1]
+                            lam = _resolve_brec_fn_lam(fn_code, cache)
+                            if lam is not None:
+                                min_extra = _get_brec_linear_extra(
+                                    cache, lam, body.pprod_id,
+                                )
+                                n_extra = len(cargs) - na
+                                if min_extra >= 0 and n_extra >= min_extra:
+                                    fn_val = _materialize_brec_fn(
+                                        fn_code, lam, env,
+                                    )
+                                    if fn_val is not None:
+                                        t_slot = _arg_to_slot(cargs[na - 2], env)
+                                        if n_extra > 0:
+                                            args = _push_spine_from(
+                                                cargs, na, env, args,
+                                            )
+                                        cont = KBrecMajor(
+                                            body, fn_val, _rec_ho_lam(fn_val),
+                                            args, cont, False,
+                                        )
+                                        args = None
+                                        env = None
+                                        slot = t_slot
+                        if slot is None:
+                            fb = body.fallback_body
+                            if fb.tag == TAG_LAM:
+                                code, env, args = _apply_cargs_to_lam(
+                                    fb, cargs, env, None, args,
+                                )
+                            else:
+                                args = _push_spine_from(cargs, 0, env, args)
+                                code = fb
+                                env = None
+                            continue
+                    elif body.tag == TAG_LAM:
+                        assert isinstance(body, CLam)
+                        if (len(cargs) == 1
+                                and _is_compound_arg(cargs[0])
+                                and body.closed_val is not None
+                                and _get_strict_mode(cache, body) == 0):
+                            cont = KApplyStrict(body.closed_val, args, cont)
+                            args = None
+                            code = cargs[0]
+                            continue
                         code, env, args = _apply_cargs_to_lam(
                             body, cargs, env, None, args,
                         )
+                        continue
                     else:
                         args = _push_spine_from(cargs, 0, env, args)
                         code = body
                         env = None
-                    continue
+                        continue
                 else:
                     args = _push_spine_from(cargs, 0, env, args)
                     code = fn
                     continue
             elif fn_tag == TAG_LAM:
                 assert isinstance(fn, CLam)
+                if (len(cargs) == 1
+                        and _is_compound_arg(cargs[0])
+                        and fn.closed_val is not None
+                        and _get_strict_mode(cache, fn) == 0):
+                    cont = KApplyStrict(fn.closed_val, args, cont)
+                    args = None
+                    code = cargs[0]
+                    continue
                 code, env, args = _apply_cargs_to_lam(
                     fn, cargs, env, env, args,
                 )
@@ -1094,6 +1358,13 @@ def eval_whnf(root_code, cache, checker):
                                 and fslot.env is not None
                                 and len(cargs) >= 1):
                             _maybe_enable_fin_memo_code(lam, cargs[0], env)
+                        if (len(cargs) == 1
+                                and _is_compound_arg(cargs[0])
+                                and _is_strict_closure(cache, fslot, lam)):
+                            cont = KApplyStrict(fslot, args, cont)
+                            args = None
+                            code = cargs[0]
+                            continue
                         code, env, args = _apply_cargs_to_lam(
                             lam, cargs, env, fslot.env, args,
                         )
@@ -1335,6 +1606,11 @@ def eval_whnf(root_code, cache, checker):
             slot = code.zero_val
             env = None
 
+        elif tag == TAG_BREC_ON:
+            assert isinstance(code, CBrecOn)
+            code = code.fallback_body
+            continue
+
         else:
             # TAG_OPAQUE or unknown
             raise _EvalBail()
@@ -1473,6 +1749,30 @@ def eval_whnf(root_code, cache, checker):
                     slot = val
                     continue
 
+                if isinstance(cont, KApplyStrict):
+                    steps = _tick_limits(steps, has_limits, checker)
+                    fn_val = cont.fn_val
+                    lam = jit.promote(fn_val.lam_node)
+                    env = _bind_lam_slot(lam, fn_val.env, val)
+                    args = cont.args
+                    cont = cont.next
+                    code = lam.body
+                    rec_edge = False
+                    if lam.lam_hot:
+                        is_backedge = True
+                        lam_backedge = True
+                    elif not jit.we_are_jitted():
+                        nonrec_steps += 1
+                        if (nonrec_steps >= _JIT_MIN_NONREC_STEPS
+                                and code.tag == TAG_APP
+                                and isinstance(code, CApp)
+                                and code.fn.tag == TAG_BVAR):
+                            lam.lam_hot = True
+                            nonrec_steps = 0
+                            is_backedge = True
+                            lam_backedge = True
+                    break
+
                 if isinstance(cont, KRecMajor):
                     if not jit.we_are_jitted():
                         nonrec_steps = 0
@@ -1514,7 +1814,6 @@ def eval_whnf(root_code, cache, checker):
                         cont = next_cont
                         if isinstance(target, VClosure):
                             lam = jit.promote(target.lam_node)
-                            ho_lam = _rec_ho_lam(target)
                             env = _bind_lam_slot(lam, target.env, pred)
                             body = lam.body
                             if body.tag == TAG_LAM:
@@ -1523,6 +1822,8 @@ def eval_whnf(root_code, cache, checker):
                                 if body.uses_arg:
                                     ih = RecThunk(rec_node, prefix, pred)
                                     env = extend_env(base2, ih)
+                                    ho_lam = _rec_ho_lam(target)
+                                    is_backedge = True
                                 else:
                                     env = _bind_unused(base2, body.body)
                                 code = body.body
@@ -1531,8 +1832,9 @@ def eval_whnf(root_code, cache, checker):
                                 ih = RecThunk(rec_node, prefix, pred)
                                 code = body
                                 args = ArgNode(ih, trailing)
+                                ho_lam = _rec_ho_lam(target)
+                                is_backedge = True
                             rec_edge = False
-                            is_backedge = True
                             break
                         ih = RecThunk(rec_node, prefix, pred)
                         args = ArgNode(pred, ArgNode(ih, trailing))
@@ -1572,12 +1874,12 @@ def eval_whnf(root_code, cache, checker):
                                     _maybe_enable_fin_memo_slot(
                                         lam, _vctor_field(val, entries[0]),
                                     )
-                                code, env, args = _apply_rec_plan_to_lam(
+                                code, env, args, used_rec = _apply_rec_plan_to_lam(
                                     lam, rec_node, prefix, val, entries,
                                     target.env, trailing,
                                 )
                                 rec_edge = False
-                                if rec_node.rules_is_rec[ridx]:
+                                if rec_node.rules_is_rec[ridx] and used_rec:
                                     ho_lam = _rec_ho_lam(target)
                                     is_backedge = True
                                 break
@@ -1601,9 +1903,89 @@ def eval_whnf(root_code, cache, checker):
 
                     raise _EvalBail()
 
+                if isinstance(cont, KBrecMajor):
+                    if not jit.we_are_jitted():
+                        nonrec_steps = 0
+                    brec = jit.promote(cont.brec_node)
+                    rec_node = brec.rec_node
+                    fn_val = cont.fn_val
+                    fn_ho = jit.promote(cont.fn_ho)
+                    trailing = cont.args
+                    is_step = cont.is_step
+                    next_cont = cont.next
+                    val = _ensure_expanded_litstr(val, cache, checker)
+                    is_rec = False
+                    if rec_node.is_nat_rec:
+                        if isinstance(val, VSmallNat):
+                            n = val.n
+                            if n == 0:
+                                below = brec.punit_val
+                            else:
+                                below = VBrecBelow(
+                                    brec, fn_val, fn_ho, mk_small_nat(n - 1),
+                                )
+                                is_rec = True
+                        elif isinstance(val, VBigNat):
+                            if val.big.eq(_BIG_ZERO):
+                                below = brec.punit_val
+                            else:
+                                below = VBrecBelow(
+                                    brec, fn_val, fn_ho,
+                                    mk_nat_from_bigint(val.big.sub(_BIG_ONE)),
+                                )
+                                is_rec = True
+                        elif isinstance(val, VCtor1):
+                            pred = _peel_nat_succ(val)
+                            below = VBrecBelow(brec, fn_val, fn_ho, pred)
+                            is_rec = True
+                        else:
+                            raise _EvalBail()
+                    elif isinstance(val, VCtor):
+                        cnode = jit.promote(val.ctor_node)
+                        ridx = rec_node.rule_index(cnode)
+                        if (ridx < 0
+                                or not _check_vctor_nfields(
+                                    val, rec_node.rules_nfields[ridx],
+                                )):
+                            raise _EvalBail()
+                        rec_fi = brec.rules_rec_field[ridx]
+                        if rec_fi < 0:
+                            below = brec.punit_val
+                        else:
+                            below = VBrecBelow(
+                                brec, fn_val, fn_ho, _vctor_field(val, rec_fi),
+                            )
+                            is_rec = True
+                    else:
+                        raise _EvalBail()
+                    lam = jit.promote(fn_val.lam_node)
+                    code, env, args = _bind_brec_args(
+                        lam, fn_val.env, val, below, trailing,
+                    )
+                    cont = next_cont
+                    rec_edge = False
+                    if is_rec and is_step:
+                        ho_lam = fn_ho
+                        if ho_lam is None and env is not None:
+                            s0 = env.slot
+                            if isinstance(s0, VClosure):
+                                ho_lam = jit.promote(s0.lam_node)
+                        is_backedge = True
+                    break
+
                 if isinstance(cont, KProj):
                     fidx = jit.promote(cont.field_idx)
                     sid = jit.promote(cont.struct_id)
+                    if isinstance(val, VBrecBelow):
+                        brec = jit.promote(val.brec_node)
+                        if fidx != 0 or sid != brec.pprod_id:
+                            raise _EvalBail()
+                        cont = KBrecMajor(
+                            brec, val.fn_val, val.fn_ho, cont.args, cont.next, True,
+                        )
+                        args = None
+                        slot = val.major_slot
+                        continue
                     val = _ensure_expanded_litstr(val, cache, checker)
                     if not isinstance(val, VCtor):
                         raise _EvalBail()
@@ -1867,8 +2249,12 @@ class ScalarVM(object):
         non-scalar."""
         cache = self.code_cache
         cache.refresh_bools()
+        memo = checker._scalar_memo
+        if memo is None:
+            memo = {}
+            checker._scalar_memo = memo
         try:
-            root = cache.compile_expr_id(checker.arena, expr_id)
+            root = cache.compile_expr_id(checker.arena, expr_id, memo)
         except _EvalBail:
             return 0
         live_before = rgcstats.live_memory()
@@ -1887,6 +2273,7 @@ class ScalarVM(object):
         val = None
         if (we_are_translated() and rgc.isenabled()
                 and rgcstats.live_memory() - live_before >= _SCALAR_GC_RECLAIM_BYTES):
+            checker._scalar_memo = None
             rgc.collect()
         return handle
 

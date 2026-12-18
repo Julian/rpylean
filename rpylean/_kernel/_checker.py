@@ -147,7 +147,7 @@ class KernelChecker(object):
         '_can_perm', '_saw_nonperm',
         '_proj_field_cache', '_proj_fidxs', '_proj_fidx_top', '_proj_popped',
         '_proj_raw_id',
-        '_decl_checker',
+        '_decl_checker', '_scalar_memo',
         'h_prop', 'h_true', 'h_false', 'h_nat', 'h_nat_zero', 'h_string',
     ]
     _immutable_fields_ = [
@@ -205,6 +205,7 @@ class KernelChecker(object):
         self._nat_binop_depth = 0
         self._freed = False
         self._decl_checker = _DeclChecker(self)
+        self._scalar_memo = None
         #: Generation tag for `check=True` memos so warm cross-declaration
         #: caches re-verify reference ordering, safety, and universe params
         #: on every declaration while reusing pure whnf/infer/def_eq memos.
@@ -245,6 +246,7 @@ class KernelChecker(object):
         self.stage_block = None
         self._decl_checker.decl = None
         self._decl_checker.error = None
+        self._scalar_memo = None
 
     def __enter__(self):
         return self
@@ -425,6 +427,7 @@ class KernelChecker(object):
         self._warm_safe_cohort = False
         self._can_perm = False
         self._saw_nonperm = False
+        self._scalar_memo = None
         self._forget()
 
     def free(self):

@@ -46,6 +46,12 @@ from rpylean._objects._ir import (
     is_leaf,
 )
 from rpylean._rlib.rutf8 import decode_codepoints
+from rpylean._scalar._analysis import (
+    _is_cbvar_idx,
+    _peel_capp,
+    _peel_clams,
+    _try_extract_brec_on,
+)
 from rpylean._scalar._nodes import (
     _BVAR_OVERFLOW_BIT,
     _C_ATOM,
@@ -477,27 +483,6 @@ def _is_4lam_bvar0(dag, rhs_id, rhs):
         return nid >= 0 and _is_4lam_bvar0_dag(tmp, nid)
     finally:
         tmp.free()
-
-
-def _peel_clams(node, count):
-    cur = node
-    i = 0
-    while i < count:
-        if not isinstance(cur, CLam):
-            return None
-        cur = cur.body
-        i += 1
-    return cur
-
-
-def _is_cbvar_idx(node, idx):
-    return isinstance(node, CBVar) and node.idx == idx
-
-
-def _peel_capp(node, arity):
-    if isinstance(node, CApp) and len(node.args) == arity:
-        return node
-    return None
 
 
 def _extract_canonical_rec_rule(rec_node, rhs_node, keep, skip, nfields):
@@ -1181,6 +1166,10 @@ class CodeCache(object):
         body = self._compile_dag_or_expr(
             self.store.dag, kind.value_id, kind.value, lparams, llevels,
         )
+        if def_node.name_str.endswith(".brecOn"):
+            brec = _try_extract_brec_on(self, def_node, body)
+            if brec is not None:
+                body = brec
         def_node.body = body
         def_node.is_compiled = True
         return body
@@ -1246,7 +1235,7 @@ class CodeCache(object):
     @specialize.arg(1)
     def _compile_worklist(
         self, from_dag, root_id, dag, arena, lparams, llevels,
-        memo, stack_id, stack_st,
+        memo, stack_id, stack_st, wrap_root=False,
     ):
         while stack_id:
             nid = stack_id.pop()
@@ -1278,7 +1267,7 @@ class CodeCache(object):
                 closed = dag.loose_bvar_range(nid) == 0
             else:
                 closed = (
-                    nid != root_id
+                    (wrap_root or nid != root_id)
                     and arena.loose_bvar_range(nid) == 0
                     and not arena.has_fvar(nid)
                 )
@@ -1341,21 +1330,34 @@ class CodeCache(object):
         )
 
     @jit.dont_look_inside
-    def compile_expr_id(self, arena, root_id):
-        """Iteratively compile an `ExprArena` `ExprId` DAG into `CodeNode`s."""
-        memo = self._ch_memo
+    def compile_expr_id(self, arena, root_id, memo=None):
+        """Iteratively compile an `ExprArena` `ExprId` DAG into `CodeNode`s.
+        When a persistent per-session `memo` dict is provided, already-compiled
+        `ExprId`s are reused directly so repeated scalar evaluations within one
+        declaration share `CLam` identities and compiled JIT loops."""
+        persistent = memo is not None
+        if persistent:
+            cached = memo.get(root_id, None)
+            if cached is not None:
+                return cached
+            if len(memo) > 2048:
+                memo.clear()
+        else:
+            memo = self._ch_memo
         stack_h = self._ch_stack_h
         stack_st = self._ch_stack_st
         stack_h.append(root_id)
         stack_st.append(0)
         try:
             return self._compile_worklist(
-                False, root_id, None, arena, None, None, memo, stack_h, stack_st,
+                False, root_id, None, arena, None, None,
+                memo, stack_h, stack_st, persistent,
             )
         finally:
-            if len(memo) > 2048:
-                self._ch_memo = {}
-            else:
-                memo.clear()
+            if not persistent:
+                if len(memo) > 2048:
+                    self._ch_memo = {}
+                else:
+                    memo.clear()
             del stack_h[:]
             del stack_st[:]

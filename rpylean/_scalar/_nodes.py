@@ -65,6 +65,7 @@ TAG_NAT_OP = 11
 TAG_FULL_CTOR = 12
 TAG_THUNK = 13
 TAG_INDUCT = 14
+TAG_BREC_ON = 15
 
 
 # ---- Runtime slots (Values and Thunks) -----------------------------------
@@ -297,6 +298,23 @@ class VLitStr(Val):
         self.expanded = None
 
 
+class VBrecBelow(Val):
+    """Virtualized `below` pair for a verified linear `T.brecOn` step.
+
+    `KProj(pprod_id, 0)` dispatches `brec_node` directly on `fn_val` and
+    `major_slot` without materializing `PProd.mk`, `Thunk`, `KUpdate`, or
+    `RecThunk`."""
+
+    _attrs_ = ['brec_node', 'fn_val', 'fn_ho', 'major_slot']
+    _immutable_fields_ = ['brec_node', 'fn_val', 'fn_ho', 'major_slot']
+
+    def __init__(self, brec_node, fn_val, fn_ho, major_slot):
+        self.brec_node = brec_node
+        self.fn_val = fn_val
+        self.fn_ho = fn_ho
+        self.major_slot = major_slot
+
+
 class Thunk(Slot):
     """A call-by-need suspension, updated in place when first forced."""
 
@@ -429,6 +447,32 @@ class KRecMajor(Cont):
     def __init__(self, rec_node, prefix, args, next):
         self.rec_node = rec_node
         self.prefix = prefix
+        self.args = args
+        self.next = next
+
+
+class KBrecMajor(Cont):
+    _attrs_ = ['brec_node', 'fn_val', 'fn_ho', 'args', 'is_step']
+    _immutable_fields_ = ['brec_node', 'fn_val', 'fn_ho', 'args', 'is_step']
+
+    def __init__(self, brec_node, fn_val, fn_ho, args, next, is_step=False):
+        self.brec_node = brec_node
+        self.fn_val = fn_val
+        self.fn_ho = fn_ho
+        self.args = args
+        self.is_step = is_step
+        self.next = next
+
+
+class KApplyStrict(Cont):
+    """Apply a proven head-strict `VClosure` to an eagerly evaluated argument
+    `Val`, avoiding `Thunk` + `Env` + `KUpdate` allocation."""
+
+    _attrs_ = ['fn_val', 'args']
+    _immutable_fields_ = ['fn_val', 'args']
+
+    def __init__(self, fn_val, args, next):
+        self.fn_val = fn_val
         self.args = args
         self.next = next
 
@@ -578,7 +622,10 @@ FIN_DIRECT = 2
 
 
 class CLam(CodeNode):
-    _attrs_ = ['body', 'closed_val', 'uses_arg', 'memo_eligible', 'memo_fin', 'lam_hot']
+    _attrs_ = [
+        'body', 'closed_val', 'uses_arg', 'memo_eligible', 'memo_fin',
+        'lam_hot', 'brec_pprod_id', 'brec_linear_extra', 'strict_mode',
+    ]
     _immutable_fields_ = [
         'body', 'closed_val', 'uses_arg', 'memo_eligible', 'memo_fin?', 'lam_hot?',
     ]
@@ -587,6 +634,9 @@ class CLam(CodeNode):
         self.tag = TAG_LAM
         self.body = body
         self.lam_hot = False
+        self.brec_pprod_id = -1
+        self.brec_linear_extra = -2
+        self.strict_mode = -2
         bm = body._bvar_mask
         uses = _bvar_uses_zero(bm)
         self.uses_arg = uses
@@ -801,6 +851,32 @@ class CRec(CodeNode):
                 return i
             i += 1
         return -1
+
+
+class CBrecOn(CodeNode):
+    """Structurally verified `T.brecOn` body for linear deforestation, with
+    exact fallback to `fallback_body` (`T.brecOn.go`) for course-of-values,
+    non-linear, or under-applied callers."""
+
+    _attrs_ = [
+        'rec_node', 'pprod_id', 'punit_val', 'num_args',
+        'rules_rec_field', 'fallback_body',
+    ]
+    _immutable_fields_ = [
+        'rec_node', 'pprod_id', 'punit_val', 'num_args',
+        'rules_rec_field[*]', 'fallback_body',
+    ]
+
+    def __init__(self, rec_node, pprod_id, punit_val, num_args,
+                 rules_rec_field, fallback_body):
+        self.tag = TAG_BREC_ON
+        self._bvar_mask = 0
+        self.rec_node = rec_node
+        self.pprod_id = pprod_id
+        self.punit_val = punit_val
+        self.num_args = num_args
+        self.rules_rec_field = rules_rec_field
+        self.fallback_body = fallback_body
 
 
 class CInduct(CodeNode):
