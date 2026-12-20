@@ -13,14 +13,41 @@ permissions: {}
 
 jobs:
   ci:
-    runs-on: ${{ matrix.os }}
+    name: ci (${{ matrix.os }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        arch: [x64, arm64]
+        include:
+          - os: Linux
+            arch: x64
+            runner: ubuntu-latest
+            expected_uname_m: x86_64
+          - os: Linux
+            arch: arm64
+            runner: ubuntu-26.04-arm
+            expected_uname_m: aarch64
+          - os: macOS
+            arch: x64
+            runner: macos-15-intel
+            expected_uname_m: x86_64
+          - os: macOS
+            arch: arm64
+            runner: macos-latest
+            expected_uname_m: arm64
 
     steps:
+      - name: Verify Runner Architecture
+        env:
+          EXPECTED_ARCH: ${{ matrix.expected_uname_m }}
+        run: |
+          set -euo pipefail
+          actual_arch="$(uname -m)"
+          if [ "$actual_arch" != "$EXPECTED_ARCH" ]; then
+            echo "Runner architecture mismatch: got $actual_arch, expected $EXPECTED_ARCH" >&2
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -39,7 +66,7 @@ jobs:
           persist-credentials: false
       - run: pypy --version
 
-      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 #v4.0.0
+      - uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4.0.0
 
       - name: Create .env file
         run: |
@@ -51,7 +78,29 @@ jobs:
         run: just test
 
       - name: Translate
-        run: just translate
+        run: just translate-pgo --no-native
+
+      - name: Verify Translated Binary
+        env:
+          EXPECTED_ARCH: ${{ matrix.expected_uname_m }}
+        run: |
+          set -euo pipefail
+          file_out="$(file ./rpylean-c)"
+          echo "$file_out"
+          case "$EXPECTED_ARCH" in
+            x86_64)  echo "$file_out" | grep -qE 'x86[-_]64' ;;
+            aarch64) echo "$file_out" | grep -qE 'ARM aarch64|aarch64' ;;
+            arm64)   echo "$file_out" | grep -qE 'arm64|aarch64' ;;
+          esac
+          version_out="$(./rpylean-c --version)"
+          echo "$version_out"
+          case "$version_out" in
+            *+dirty*|*unknown*)
+              echo "Unexpected binary version in CI build: $version_out" >&2
+              git status --short >&2
+              exit 1
+              ;;
+          esac
 
       - name: Run Post-Translation Tests
         run: just test-translated
@@ -59,5 +108,62 @@ jobs:
       - name: Upload Translated Binary
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: rpylean-${{ runner.os }}-${{ matrix.arch }}
+          name: rpylean-${{ matrix.os }}-${{ matrix.arch }}
           path: ./rpylean-c
+
+  release:
+    name: Publish Release
+    needs: ci
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      attestations: write # Required by actions/attest-build-provenance.
+      contents: write # Required to create GitHub Releases and upload release assets.
+      id-token: write # Required by actions/attest-build-provenance to sign with Sigstore OIDC.
+
+    steps:
+      - name: Download Translated Binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: rpylean-*
+          path: dist
+
+      - name: Package Release Assets
+        run: |
+          set -euo pipefail
+          mkdir -p release binaries
+          for target in Linux-x64 Linux-arm64 macOS-x64 macOS-arm64; do
+            bin="dist/rpylean-${target}/rpylean-c"
+            if [ ! -f "$bin" ]; then
+              echo "Missing expected binary: $bin" >&2
+              exit 1
+            fi
+            install -m 0755 "$bin" "binaries/rpylean-${target}"
+            stage="$(mktemp -d)"
+            install -m 0755 "$bin" "$stage/rpylean"
+            tar -czf "release/rpylean-${target}.tar.gz" -C "$stage" rpylean
+            rm -rf "$stage"
+          done
+          (cd release && sha256sum rpylean-*.tar.gz > SHA256SUMS)
+          cat release/SHA256SUMS
+
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            release/rpylean-*.tar.gz
+            release/SHA256SUMS
+            binaries/rpylean-*
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/* --clobber
+          else
+            gh release create "$TAG" release/* --title "$TAG" --generate-notes
+          fi
