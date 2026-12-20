@@ -52,12 +52,18 @@ from os.path import join
 import os
 
 from rpython.rlib.objectmodel import specialize
-from rpython.rlib.rdynload import RTLD_LAZY, dlclose, dlopen, dlsym
-from rpython.rlib.rfile import create_popen_file
+from rpython.rlib.rdynload import RTLD_LAZY
 from rpython.rtyper.lltypesystem import lltype, rffi
 
-from rpylean._rlib.rdynload import shared_library_name
-from rpylean._rlib.rposix import redirect_fd
+from rpylean._rlib.rdynload import (
+    dlclose_all,
+    dlopen_all,
+    dlsym_as,
+    dlsym_global,
+    has_symbol,
+    shared_library_name,
+)
+from rpylean._rlib.rposix import popen_first_line, redirect_fd
 from rpylean.ffi import _lltypes as _lean, _runtime
 from rpylean.ffi._lltypes import FFIError
 from rpylean.objects import NumName, StrName
@@ -82,20 +88,7 @@ def detect_prefix():
     env = os.environ.get("LEAN_PREFIX")
     if env:
         return env
-    try:
-        # `2>/dev/null` so a missing `lean` doesn't spam stderr; we
-        # rely on the empty-stdout case to detect failure.
-        pipe = create_popen_file("lean --print-prefix 2>/dev/null", "r")
-    except OSError:
-        return None
-    try:
-        line = pipe.readline()
-    finally:
-        pipe.close()
-    line = line.strip()
-    if not line:
-        return None
-    return line
+    return popen_first_line("lean --print-prefix", quiet_stderr=True)
 
 
 # Magic numbers used when calling into Lean's compiled APIs. Named here
@@ -147,16 +140,8 @@ class FFI(object):
         Talk to a Lean interpreter via FFI.
         """
         lib = join(prefix, "lib/lean")
-        opened = []
-        try:
-            for name in _LEAN_LIBS:
-                opened.append(
-                    dlopen(join(lib, shared_library_name(name)), RTLD_LAZY),
-                )
-        except Exception:
-            while opened:
-                dlclose(opened.pop())
-            raise
+        paths = [join(lib, shared_library_name(name)) for name in _LEAN_LIBS]
+        opened = dlopen_all(paths, RTLD_LAZY)
         return FFI(
             prefix=prefix,
             Init_shared=opened[0],
@@ -272,22 +257,18 @@ class FFI(object):
             self._tm_started = False
         if self._close:
             self._close = False
-            dlclose(self.leanshared_1)
-            dlclose(self.leanshared)
-            dlclose(self.Init_shared)
+            dlclose_all([self.Init_shared, self.leanshared, self.leanshared_1])
 
     # ---- helpers --------------------------------------------------------
 
     @specialize.arg(1)
     def _sym(self, fn_type, name):
         """Resolve a Lean function symbol from ``leanshared``."""
-        return rffi.cast(fn_type, dlsym(self.leanshared, name))
+        return dlsym_as(self.leanshared, fn_type, name)
 
     def _global_obj(self, name):
         """Dereference a static ``lean_object *`` data slot in ``leanshared``."""
-        return rffi.cast(
-            rffi.CArrayPtr(_lean.Object), dlsym(self.leanshared, name),
-        )[0]
+        return dlsym_global(self.leanshared, _lean.Object, name)
 
     def _layout_self_test(self):
         """
@@ -301,9 +282,7 @@ class FFI(object):
         Loaded-env shapes (ConstantInfo, forallE) are probed separately
         in `_deep_self_test` on the first `import_modules` call.
         """
-        try:
-            dlsym(self.leanshared, "lean_inductive_val_is_impredicative")
-        except KeyError:
+        if not has_symbol(self.leanshared, "lean_inductive_val_is_impredicative"):
             raise FFIError(
                 "Lean %s predates 4.38 (InductiveVal lacks isImpredicative); "
                 "rpylean requires Lean >= 4.38" % self.lean_version,

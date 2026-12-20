@@ -1,11 +1,14 @@
 """
-GC-free open-addressed integer hash tables and sets in unmanaged memory.
+Open-addressed integer hash tables, sets, packed-key helpers, and epoch caches
+for RPython.
 
-Provides :class:`IntMap`, :class:`IntSet`, :class:`U32Map`, and
-:class:`PairMap` backed by raw C arrays with sparse dirty-list clearing
-(avoiding ``memset`` churn on small resets) and optional capacity limits for
-bounded caches. :func:`mix_int` and :class:`U32Map` assume 64-bit
-``lltype.Signed``.
+Provides unmanaged raw-memory tables (:class:`IntMap`, :class:`IntSet`,
+:class:`U32Map`, :class:`PairMap`, :class:`TripleMap`) with sparse dirty-list
+clearing and optional capacity limits for bounded caches, plus the GC-managed
+pointer-free :class:`OpenIndexTable` for interned object pools and 2-way epoch
+cache helpers (:func:`epoch_cache2_get`, :func:`epoch_cache2_put`). The 64-bit
+mixers, packed-key helpers, :class:`U32Map`, :class:`TripleMap`, and
+:class:`OpenIndexTable` assume 64-bit ``lltype.Signed``.
 """
 
 from __future__ import absolute_import
@@ -13,9 +16,12 @@ from __future__ import absolute_import
 from rpython.rlib.objectmodel import always_inline, dont_inline, we_are_translated
 from rpython.rlib.rarithmetic import intmask, r_uint
 
+from rpylean._rlib import new_fixed_list
 from rpylean._rlib.rraw import (
+    IS_64BIT as _IS_64BIT,
     alloc_words as _alloc_words,
     free_words as _free_words,
+    s32 as _s32,
     zero_words as _zero_words,
 )
 
@@ -24,6 +30,9 @@ from rpylean._rlib.rraw import (
 _DIRTY_CAP = 4096
 _U32_KEY_LIMIT = 1 << 31
 _U32_VAL_MASK = 0xFFFFFFFF
+_WIDE_TRIPLE_C_BITS = 24
+_WIDE_TRIPLE_C = 1 << _WIDE_TRIPLE_C_BITS
+_WIDE_TRIPLE_B = (r_uint(1) << 39) if _IS_64BIT else (r_uint(1) << 7)
 
 
 @always_inline
@@ -33,6 +42,126 @@ def mix_int(k):
     x = (x ^ (x >> 30)) * r_uint(0xbf58476d1ce4e5b9)
     x ^= x >> 27
     return intmask(x)
+
+
+@always_inline
+def mix_int_fast(k):
+    """Lighter single-multiply mixer for compact (<= 42-bit) packed keys."""
+    x = r_uint(k) * r_uint(0xbf58476d1ce4e5b9)
+    return intmask(x ^ (x >> 27))
+
+
+@always_inline
+def mix_3ints(a, b, c):
+    """64-bit SplitMix64 mixer for an integer triple ``(a, b, c)``."""
+    x = (
+        (r_uint(a) * r_uint(0x9e3779b97f4a7c15))
+        ^ (r_uint(b) * r_uint(0xbf58476d1ce4e5b9))
+        ^ (r_uint(c) * r_uint(0x94d049bb133111eb))
+    )
+    x ^= x >> 32
+    return intmask(x)
+
+
+@always_inline
+def hash_u32_slice(seed, buf, start, n):
+    """64-bit hash of ``(seed, buf[start:start + n])`` over a raw ``U32_ARRAY``."""
+    if n == 2:
+        x = (r_uint(seed) * r_uint(0x9e3779b97f4a7c15)) ^ (
+            (r_uint(_s32(buf[start])) << 32) | r_uint(_s32(buf[start + 1]))
+        )
+        x *= r_uint(0xbf58476d1ce4e5b9)
+    elif n == 3:
+        x = (r_uint(seed) * r_uint(0x9e3779b97f4a7c15)) ^ (
+            (r_uint(_s32(buf[start])) << 32) | r_uint(_s32(buf[start + 1]))
+        )
+        x = (x * r_uint(0xbf58476d1ce4e5b9)) ^ r_uint(_s32(buf[start + 2]))
+        x *= r_uint(0x94d049bb133111eb)
+    else:
+        x = (r_uint(seed) * r_uint(0x9e3779b97f4a7c15)) ^ r_uint(n)
+        k = 0
+        limit = n - 1
+        while k < limit:
+            pair = (
+                (r_uint(_s32(buf[start + k])) << 32)
+                | r_uint(_s32(buf[start + k + 1]))
+            )
+            x = (x ^ pair) * r_uint(0xbf58476d1ce4e5b9)
+            k += 2
+        if k < n:
+            x = (x ^ r_uint(_s32(buf[start + k]))) * r_uint(0x94d049bb133111eb)
+    x ^= x >> 32
+    return intmask(x)
+
+
+@always_inline
+def pack_pair_31(a, b):
+    """Pack two non-negative 31-bit ints into one 62-bit key, or ``0`` on
+    overflow (or when ``a == b == 0``; callers passing ``(0, 0)`` should handle
+    ``0`` as uncacheable/miss)."""
+    if r_uint(a | b) >= r_uint(1 << 31):
+        return 0
+    return (a << 31) | b
+
+
+@always_inline
+def pack_sym_pair_31(a, b):
+    """Pack an unordered pair of non-negative 31-bit ints, or ``0`` on
+    overflow (or when ``a == b == 0``)."""
+    if r_uint(a | b) >= r_uint(1 << 31):
+        return 0
+    return ((a << 31) | b) if a < b else ((b << 31) | a)
+
+
+@always_inline
+def pack_triple(a, b, c):
+    """Pack non-negative ``(a, b, c)`` with ``a > 0``, ``a < 2^25``,
+    ``b < 2^25``, ``c < 2^13`` into one non-zero 63-bit key, or ``0`` on
+    overflow (signalling :class:`TripleMap` wide fallback)."""
+    if r_uint(a | b) >= r_uint(1 << 25) or r_uint(c) >= r_uint(1 << 13):
+        return 0
+    return (a << 38) | (b << 13) | c
+
+
+@always_inline
+def epoch_cache2_get(table, slot_base, key):
+    """2-way set-associative lookup in a 4-word/set raw ``SIGNED_ARRAY`` cache.
+
+    Each set holds ``[k0, v0, k1, v1]`` starting at ``slot_base``. Returns ``0``
+    on miss.
+    """
+    if table[slot_base] == key:
+        return table[slot_base + 1]
+    if table[slot_base + 2] == key:
+        return table[slot_base + 3]
+    return 0
+
+
+@always_inline
+def epoch_cache2_put(table, slot_base, key, base_gen, val):
+    """2-way set-associative insert with O(1) epoch invalidation in a 4-word/set
+    raw ``SIGNED_ARRAY`` cache (keys pack ``(gen << 32) | id``). Stale entries
+    with ``(k >> 32) < base_gen`` are overwritten before evicting live slots."""
+    k0 = table[slot_base]
+    k1 = table[slot_base + 2]
+    if k0 == key:
+        table[slot_base + 1] = val
+        return
+    if k1 == key:
+        table[slot_base + 3] = val
+        return
+    if (k0 >> 32) < base_gen:
+        table[slot_base] = key
+        table[slot_base + 1] = val
+        return
+    if (k1 >> 32) < base_gen:
+        table[slot_base + 2] = key
+        table[slot_base + 3] = val
+        return
+    table[slot_base + 2] = k0
+    table[slot_base + 3] = table[slot_base + 1]
+    table[slot_base] = key
+    table[slot_base + 1] = val
 
 
 class _RawOpenTable(object):
@@ -449,3 +578,127 @@ class PairMap(_BoundedOpenTable):
                 entries[off + 2] = old_entries[i + 2]
             i += 3
         self._commit_grow(entries, mask, old_entries)
+
+
+class TripleMap(IntMap):
+    """
+    Bounded open-addressed ``(a, b, c) -> val`` integer cache (``a > 0``, ``0``
+    marks absent). Triples fitting in :func:`pack_triple` live directly in the
+    underlying 2-word/slot :class:`IntMap`; wider triples with non-negative
+    ``b < 2^39`` and ``c < 2^24`` spill lazily into a :class:`PairMap` keyed on
+    ``(a, (b << 24) | c)``. Triples exceeding those wide bounds are skipped
+    (pure cache semantics: ``get_wide`` returns ``0``, ``set_wide`` is a no-op).
+    """
+
+    _attrs_ = ['wide']
+
+    def __init__(self, capacity=1 << 10, keep_cap=1 << 15, limit=0):
+        IntMap.__init__(self, capacity, keep_cap=keep_cap, limit=limit)
+        self.wide = None
+
+    @always_inline
+    def get_packed(self, key, a, b, c):
+        if key != 0:
+            return self.get(key, 0)
+        return self.get_wide(a, b, c)
+
+    @always_inline
+    def set_packed(self, key, a, b, c, val):
+        if key != 0:
+            self.set(key, val)
+        else:
+            self.set_wide(a, b, c, val)
+
+    def get_wide(self, a, b, c):
+        wide = self.wide
+        if (
+            wide is None
+            or a == 0
+            or r_uint(b) >= _WIDE_TRIPLE_B
+            or r_uint(c) >= r_uint(_WIDE_TRIPLE_C)
+        ):
+            return 0
+        return wide.get(a, (b << _WIDE_TRIPLE_C_BITS) | c, 0)
+
+    def set_wide(self, a, b, c, val):
+        if (
+            a == 0
+            or r_uint(b) >= _WIDE_TRIPLE_B
+            or r_uint(c) >= r_uint(_WIDE_TRIPLE_C)
+        ):
+            return
+        wide = self.wide
+        if wide is None:
+            wcap = self.limit if (0 < self.limit < (1 << 10)) else (1 << 10)
+            wide = self.wide = PairMap(wcap, keep_cap=wcap, limit=self.limit)
+        wide.set(a, (b << _WIDE_TRIPLE_C_BITS) | c, val)
+
+    def clear(self):
+        IntMap.clear(self)
+        if self.wide is not None:
+            self.wide.free()
+            self.wide = None
+
+    def count(self):
+        wide = self.wide
+        if wide is None:
+            return self.size
+        return self.size + wide.size
+
+    def free(self):
+        IntMap.free(self)
+        if self.wide is not None:
+            self.wide.free()
+            self.wide = None
+
+
+class OpenIndexTable(object):
+    """Pointer-free GC open-addressed index table for interned object pools.
+
+    Stores ``(hash31 << 32) | (entry_idx + 1)`` in a fixed-size ``list[int]``
+    while subclasses hold a typed dense append-only ``entries`` list
+    (``insert_index`` expects dense ``0, 1, 2, ...`` indices and non-negative
+    31-bit hashes ``0 <= h <= 0x7FFFFFFF``), avoiding GC card-marking storms on
+    random inserts and pointer chasing on misses and resizes. Assumes 64-bit
+    ``lltype.Signed``.
+    """
+
+    _attrs_ = ['indexes', 'mask']
+
+    def __init__(self, initial_cap):
+        cap = 2
+        while cap < initial_cap:
+            cap <<= 1
+        self.indexes = new_fixed_list(cap, 0)
+        self.mask = cap - 1
+
+    @dont_inline
+    def _grow(self):
+        old = self.indexes
+        new_cap = (self.mask + 1) * 2
+        new_mask = new_cap - 1
+        ni = new_fixed_list(new_cap, 0)
+        for v in old:
+            if v != 0:
+                h = intmask(r_uint(v) >> 32)
+                slot = (h ^ (h >> 15)) & new_mask
+                while ni[slot] != 0:
+                    slot = (slot + 1) & new_mask
+                ni[slot] = v
+        self.indexes = ni
+        self.mask = new_mask
+
+    def insert_index(self, h, idx):
+        if not we_are_translated():
+            assert 0 <= h <= 0x7FFFFFFF
+            assert idx >= 0
+        indexes = self.indexes
+        mask = self.mask
+        if (idx + 1) * 2 > mask + 1:
+            self._grow()
+            indexes = self.indexes
+            mask = self.mask
+        slot = (h ^ (h >> 15)) & mask
+        while indexes[slot] != 0:
+            slot = (slot + 1) & mask
+        indexes[slot] = (h << 32) | (idx + 1)

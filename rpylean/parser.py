@@ -99,6 +99,8 @@ class EnvironmentBuilder(object):
             if env is None else env
         )
         self._refcount = None
+        if not we_are_translated():
+            self._refcount_len = 0
         if materialize_decls is None:
             materialize_decls = keep_binder_names
         self._materialize_decls = materialize_decls
@@ -134,8 +136,13 @@ class EnvironmentBuilder(object):
             max_eidx -= 1
         if max_eidx < 0:
             return []
-        if self._refcount is not None and self._refcount.length - 1 > max_eidx:
-            max_eidx = self._refcount.length - 1
+        rc_len = (
+            self._refcount.length
+            if (self._refcount is not None and self._refcount.length > 0)
+            else getattr(self, '_refcount_len', 0)
+        )
+        if rc_len - 1 > max_eidx:
+            max_eidx = rc_len - 1
         out = []
         for i in range(max_eidx + 1):
             nid = dag.resolve_nid(i)
@@ -180,6 +187,8 @@ class EnvironmentBuilder(object):
             self.dag.free_prop_scratch()
             self.dag.finish_compacting()
         self._refcount = None
+        if not we_are_translated():
+            self._refcount_len = 0
         self.names = []
         self.levels = []
         self.declarations = []
@@ -208,6 +217,8 @@ class EnvironmentBuilder(object):
         if not keep_binder_names:
             self._materialize_decls = False
         n = counts.length
+        if not we_are_translated():
+            self._refcount_len = n
         self._presize_names(n)
         old_dag = self.dag
         if compact_proofs and not keep_binder_names and (
@@ -329,6 +340,8 @@ class EnvironmentBuilder(object):
         `lit`, and declarations) in exact file order."""
         counts = preparse.refcount
         self._refcount = counts
+        if not we_are_translated():
+            self._refcount_len = counts.length
         self._materialize_decls = False
         self._presize_names(counts.length)
         old_dag = self.dag

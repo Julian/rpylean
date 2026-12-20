@@ -5,7 +5,6 @@ Direct `FlatDAG` -> `ExprArena` import and generation-cache mixin.
 from rpython.rlib.objectmodel import (
     always_inline,
     dont_inline,
-    specialize,
     try_inline,
 )
 from rpython.rlib.rarithmetic import intmask
@@ -16,7 +15,7 @@ from rpylean._kernel._ll import (
     _LGEN_SIZE,
     _alloc_u32_uninit,
     _alloc_words,
-    _grow_u32_uninit,
+    _grow_u32_to,
     _next_cache_gen,
     _s32,
     _subst_lvl_inline,
@@ -40,6 +39,11 @@ from rpylean._objects._dag import (
     DAG_SUB_SHIFT,
     DAG_TAG_MASK,
 )
+from rpylean._rlib import fill_fixed_list as _clear_fixed_list
+from rpylean._rlib.rrawmap import (
+    epoch_cache2_get as _epoch_cache2_get,
+    epoch_cache2_put as _epoch_cache2_put,
+)
 from rpylean.exceptions import IncorrectLevelCount
 from rpylean.objects import (
     Const,
@@ -58,14 +62,6 @@ _DAG_T_SETS = 1 << _DAG_T_BITS
 _DAG_T_WORDS = _DAG_T_SETS << 2
 _DAG_T_BASE_MASK = (_DAG_T_SETS - 1) << 2
 _DAG_T_SHIFT = 30 - _DAG_T_BITS
-
-
-@specialize.call_location()
-def _clear_fixed_list(lst, size):
-    i = 0
-    while i < size:
-        lst[i] = None
-        i += 1
 
 
 @always_inline
@@ -131,16 +127,10 @@ class _ImportDagMixin(object):
             gens[depth] = g
         return g
 
-    def _clear_depth_gens(self, gens, n):
-        i = 0
-        while i < n:
-            gens[i] = 0
-            i += 1
-
     def clear_fvar_gens(self):
         n = self._fvar_gens_len
         if n > 0:
-            self._clear_depth_gens(self._fvar_gens, n)
+            _clear_fixed_list(self._fvar_gens, n, 0)
             self._fvar_gens_len = 0
 
     def _fvar_gen_for_depth(self, depth):
@@ -239,7 +229,7 @@ class _ImportDagMixin(object):
     def _clear_cs_state(self):
         n = self._cs_gens_len
         if n > 0:
-            self._clear_depth_gens(self._cs_gens, n)
+            _clear_fixed_list(self._cs_gens, n, 0)
             self._cs_gens_len = 0
         if self._cs_params is not None:
             self._cs_params = None
@@ -269,44 +259,22 @@ class _ImportDagMixin(object):
 
     @dont_inline
     def _grow_dag_spine(self, needed):
-        old_cap = self._dag_spine_cap
-        new_cap = old_cap << 1
-        while new_cap < needed:
-            new_cap <<= 1
-        self._dag_spine = _grow_u32_uninit(self._dag_spine, old_cap, new_cap)
-        self._dag_spine_cap = new_cap
+        self._dag_spine, self._dag_spine_cap = _grow_u32_to(
+            self._dag_spine, self._dag_spine_cap, self._dag_spine_cap, needed,
+        )
         return self._dag_spine
 
     @always_inline
     def _dag_p_get(self, eidx, gen):
         key = (gen << 32) | eidx
         base = (intmask(eidx * 2654435761) >> _DAG_P_SHIFT) & _DAG_P_BASE_MASK
-        p = self._dag_p
-        if p[base] == key:
-            return p[base + 1]
-        if p[base + 2] == key:
-            return p[base + 3]
-        return 0
+        return _epoch_cache2_get(self._dag_p, base, key)
 
     @always_inline
     def _dag_p_put(self, eidx, gen, h):
         key = (gen << 32) | eidx
         base = (intmask(eidx * 2654435761) >> _DAG_P_SHIFT) & _DAG_P_BASE_MASK
-        p = self._dag_p
-        k0 = p[base]
-        if (k0 >> 32) < self._arena_gen or k0 == key:
-            p[base] = key
-            p[base + 1] = h
-            return
-        k1 = p[base + 2]
-        if (k1 >> 32) < self._arena_gen or k1 == key:
-            p[base + 2] = key
-            p[base + 3] = h
-            return
-        p[base + 2] = k0
-        p[base + 3] = p[base + 1]
-        p[base] = key
-        p[base + 1] = h
+        _epoch_cache2_put(self._dag_p, base, key, self._arena_gen, h)
 
     @always_inline
     def _dag_t_get(self, eidx, dgen):
@@ -314,12 +282,7 @@ class _ImportDagMixin(object):
         base = (
             intmask((eidx + (dgen << 13)) * 2654435761) >> _DAG_T_SHIFT
         ) & _DAG_T_BASE_MASK
-        t = self._dag_t
-        if t[base] == key:
-            return t[base + 1]
-        if t[base + 2] == key:
-            return t[base + 3]
-        return 0
+        return _epoch_cache2_get(self._dag_t, base, key)
 
     @always_inline
     def _dag_t_put(self, eidx, dgen, h):
@@ -329,22 +292,7 @@ class _ImportDagMixin(object):
         base = (
             intmask((eidx + (dgen << 13)) * 2654435761) >> _DAG_T_SHIFT
         ) & _DAG_T_BASE_MASK
-        t = self._dag_t
-        base_gen = self._dag_t_base_gen
-        k0 = t[base]
-        if (k0 >> 32) < base_gen or k0 == key:
-            t[base] = key
-            t[base + 1] = h
-            return
-        k1 = t[base + 2]
-        if (k1 >> 32) < base_gen or k1 == key:
-            t[base + 2] = key
-            t[base + 3] = h
-            return
-        t[base + 2] = k0
-        t[base + 3] = t[base + 1]
-        t[base] = key
-        t[base + 1] = h
+        _epoch_cache2_put(self._dag_t, base, key, self._dag_t_base_gen, h)
 
     @dont_inline
     def _import_dag_leaf(self, dag, eidx, hdr, base):

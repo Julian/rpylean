@@ -94,8 +94,10 @@ from rpylean._rlib.rraw import (
     free_u32_mmap as _free_u32_mmap,
     grow_u32 as _grow_u32,
     grow_u32_mmap as _grow_u32_mmap,
+    grow_u32_to as _grow_u32_to,
     grow_u32_uninit as _grow_u32_uninit,
     s32 as _s32,
+    trim_mmap_raw as _trim_mmap_raw,
     u32 as _u32,
 )
 
@@ -352,13 +354,10 @@ class FlatDAG(object):
             aligned = align
         if aligned >= self.cap:
             return
-        keep_bytes = aligned * 3 * rffi.sizeof(rffi.UINT)
-        tail_bytes = self._mmap_bytes - keep_bytes
-        if tail_bytes > 0:
-            tail_ptr = rffi.ptradd(self.nodes, aligned * 3)
-            if rposix.munmap_raw(rffi.cast(rffi.VOIDP, tail_ptr), tail_bytes) == 0:
-                self._mmap_bytes = keep_bytes
-                self.cap = aligned
+        new_bytes = _trim_mmap_raw(self.nodes, aligned * 3, self._mmap_bytes)
+        if new_bytes != self._mmap_bytes:
+            self._mmap_bytes = new_bytes
+            self.cap = aligned
 
     @dont_inline
     def _grow_let_pairs(self):
@@ -382,13 +381,9 @@ class FlatDAG(object):
             self.level_ids = _alloc_u32_uninit(new_cap)
             self.level_ids_cap = new_cap
             return
-        new_cap = old_cap
-        while new_cap < needed:
-            new_cap <<= 1
-        self.level_ids = _grow_u32_uninit(
-            self.level_ids, self.level_ids_len, new_cap,
+        self.level_ids, self.level_ids_cap = _grow_u32_to(
+            self.level_ids, self.level_ids_len, old_cap, needed,
         )
-        self.level_ids_cap = new_cap
 
     @always_inline
     def ensure(self, eidx):

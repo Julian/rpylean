@@ -23,10 +23,8 @@ from rpylean._kernel._leaves import (
     _C2_CACHE_SIZE,
     _LIT_CACHE_SIZE,
     _SORT_CACHE_SIZE,
-    _grow_fixed_list,
     _install_const_leaf_probes,
     _LeavesMixin,
-    _new_fixed_list,
 )
 from rpylean._kernel._ll import (
     _ANON_BINDER,
@@ -61,6 +59,7 @@ from rpylean._kernel._ll import (
     _free_u32,
     _free_words,
     _grow_u32,
+    _grow_u32_to,
     _grow_u32_uninit,
     _grow_words,
     _next_cache_gen,
@@ -80,6 +79,11 @@ from rpylean._kernel._subst import (
     _install_bind_fvar_family,
     _install_inst_family,
     _SubstMixin,
+)
+from rpylean._rlib import (
+    fill_fixed_list as _fill_fixed_list,
+    grow_fixed_list as _grow_fixed_list,
+    new_fixed_list as _new_fixed_list,
 )
 from rpylean.objects import (
     PROP,
@@ -371,10 +375,7 @@ class ExprArena(object):
         if len(infos) > 16384 and ninfos * 8 < len(infos):
             self.infos = _new_fixed_list(2048, None)
         else:
-            i = 0
-            while i < ninfos:
-                infos[i] = None
-                i += 1
+            _fill_fixed_list(infos, ninfos, None)
         self.ninfos = 0
         nnames = self.nnames
         if nnames > 1:
@@ -382,10 +383,7 @@ class ExprArena(object):
             if len(names) > 4096 and nnames * 8 < len(names):
                 self.names = _new_fixed_list(256, Name.ANONYMOUS)
             else:
-                i = 1
-                while i < nnames:
-                    names[i] = Name.ANONYMOUS
-                    i += 1
+                _fill_fixed_list(names, nnames, Name.ANONYMOUS, start=1)
             self.nnames = 1
             self._name_ids.clear()
         if self._proj_overflow:
@@ -653,12 +651,9 @@ class ExprArena(object):
 
     @dont_inline
     def _grow_fvar_buf(self, need):
-        old_cap = self._fvar_buf_cap
-        cap = old_cap * 2
-        while cap < need:
-            cap *= 2
-        self._fvar_buf = _grow_u32_uninit(self._fvar_buf, old_cap, cap)
-        self._fvar_buf_cap = cap
+        self._fvar_buf, self._fvar_buf_cap = _grow_u32_to(
+            self._fvar_buf, self._fvar_buf_cap, self._fvar_buf_cap, need,
+        )
         return self._fvar_buf
 
     def _info_index(self, binder):

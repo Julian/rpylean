@@ -1,10 +1,10 @@
 """
 Streaming container reader for Lean `.ltar` archives (`LTAR`/`LTR2`/`LTR3`/`LTR4`).
 
-Orchestrates `.ltar` framing (`_FdReader`), Zstandard dictionary discovery
-(`rpylean._parser._ltar_dict`), and embedded `LGZ` `.olean` decoding
-(`rpylean._parser._lgz`) directly into `FlatDAG` expression nodes and
-`Declaration` objects.
+Orchestrates `.ltar` framing (`rpylean._rlib.rbufio.BufferedFdReader`),
+Zstandard dictionary discovery (`rpylean._parser._ltar_dict`), and embedded
+`LGZ` `.olean` decoding (`rpylean._parser._lgz`) directly into `FlatDAG`
+expression nodes and `Declaration` objects.
 """
 
 from __future__ import absolute_import
@@ -16,25 +16,20 @@ import sys
 from rpython.rlib import rstackovf
 from rpython.rlib.objectmodel import we_are_translated
 from rpython.rlib.rarithmetic import intmask, r_uint, r_ulonglong
-from rpython.rlib.rstring import StringBuilder
-from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean._objects._dag import FlatDAG
 from rpylean._objects._levels import LEVEL_ZERO
 from rpylean._objects._names import Name, name_dict
 from rpylean._parser._lgz import (
     _SPECULATIVE_FALLBACK_MAX,
-    _unpack_u32_le_uint,
     decode_lgz_stream,
     read_lgz_header,
 )
 from rpylean._parser._ltar_dict import load_zstd_dict
-from rpylean._rlib import rposix, rraw, rzstd
+from rpylean._rlib import rbufio, rposix, rzstd
 from rpylean.exceptions import LtarError
 
-_O_BINARY = getattr(os, "O_BINARY", 0)
 _MAX_SIGNED = r_ulonglong(sys.maxint)
-_SB_HINT_MAX = 65536
 
 
 def is_ltar_magic(head):
@@ -54,7 +49,7 @@ def is_ltar_file(path):
     if not stat.S_ISREG(st.st_mode):
         return False
     try:
-        fd = os.open(path, os.O_RDONLY | _O_BINARY, 0o644)
+        fd = os.open(path, os.O_RDONLY | rposix.O_BINARY, 0o644)
     except OSError:
         return False
     try:
@@ -67,138 +62,6 @@ def is_ltar_file(path):
 
 
 # ---- Container reader (`LTAR`/`LTR2`/`LTR3`/`LTR4`) -----------------------
-
-class _FdReader(object):
-    """Buffered raw-fd reader for `.ltar` framing headers."""
-
-    _attrs_ = ['fd', 'buf', 'cap', 'pos', 'end', '_file_size', '_freed']
-
-    def __init__(self, fd, cap=65536):
-        self._freed = True
-        self.fd = fd
-        self.cap = cap
-        self.buf = lltype.nullptr(rffi.CCHARP.TO)
-        self.pos = 0
-        self.end = 0
-        self._file_size = -1
-        try:
-            st = os.fstat(fd)
-            if stat.S_ISREG(st.st_mode):
-                self._file_size = st.st_size
-        except OSError:
-            pass
-        self.buf = lltype.malloc(rffi.CCHARP.TO, cap, flavor='raw')
-        self._freed = False
-
-    def free(self):
-        if self._freed:
-            return
-        self._freed = True
-        if self.buf:
-            lltype.free(self.buf, flavor='raw')
-            self.buf = lltype.nullptr(rffi.CCHARP.TO)
-
-    def _refill(self):
-        self.pos = 0
-        self.end = 0
-        got = rposix.raw_read(self.fd, self.buf, self.cap)
-        self.end = got
-        return got
-
-    def read_u8_or_eof(self):
-        if self.pos >= self.end and self._refill() == 0:
-            return -1
-        b = ord(self.buf[self.pos])
-        self.pos += 1
-        return b
-
-    def read_u8(self):
-        b = self.read_u8_or_eof()
-        if b < 0:
-            raise LtarError("unexpected EOF in .ltar header")
-        return b
-
-    def read_bytes(self, n):
-        if n < 0:
-            raise LtarError("negative byte count %d in .ltar header" % n)
-        if n == 0:
-            return ""
-        avail = self.end - self.pos
-        if avail >= n:
-            s = rraw.slice_buf(self.buf, self.pos, self.pos + n)
-            self.pos += n
-            return s
-        hint = n if n < _SB_HINT_MAX else _SB_HINT_MAX
-        sb = StringBuilder(hint)
-        rem = n
-        while rem > 0:
-            if self.pos >= self.end and self._refill() == 0:
-                raise LtarError("unexpected EOF in .ltar header")
-            avail = self.end - self.pos
-            take = rem if rem < avail else avail
-            sb.append(rraw.slice_buf(self.buf, self.pos, self.pos + take))
-            self.pos += take
-            rem -= take
-        return sb.build()
-
-    def read_u64_le(self):
-        s = self.read_bytes(8)
-        lo = r_ulonglong(_unpack_u32_le_uint(s, 0))
-        hi = r_ulonglong(_unpack_u32_le_uint(s, 4))
-        return lo | (hi << 32)
-
-    def read_cstr_or_eof(self):
-        """Return a NUL-terminated string, or ``None`` on clean EOF before byte 0."""
-        b = self.read_u8_or_eof()
-        if b < 0:
-            return None
-        sb = StringBuilder()
-        while b != 0:
-            sb.append(chr(b))
-            b = self.read_u8_or_eof()
-            if b < 0:
-                raise LtarError("unexpected EOF reading .ltar entry name")
-        return sb.build()
-
-    def skip(self, n):
-        if n < 0:
-            raise LtarError("negative skip count %d in .ltar" % n)
-        rem = n
-        avail = self.end - self.pos
-        if avail >= rem:
-            self.pos += rem
-            return
-        rem -= avail
-        self.pos = 0
-        self.end = 0
-        if rem > 0 and self._file_size >= 0:
-            try:
-                cur = os.lseek(self.fd, 0, os.SEEK_CUR)
-                if rem > self._file_size - cur:
-                    raise LtarError("unexpected EOF skipping .ltar entry")
-                os.lseek(self.fd, cur + rem, os.SEEK_SET)
-                return
-            except OSError:
-                pass
-        while rem > 0:
-            if self._refill() == 0:
-                raise LtarError("unexpected EOF skipping .ltar entry")
-            take = rem if rem < self.end else self.end
-            self.pos = take
-            rem -= take
-
-    def open_zstd_stream(self, comp_size):
-        """Open a bounded `ZstdStreamReader` for the next ``comp_size`` bytes,
-        handing off any already-buffered bytes without seeking."""
-        avail = self.end - self.pos
-        take = avail if avail < comp_size else comp_size
-        zr = rzstd.ZstdStreamReader(
-            self.fd, comp_size=comp_size - take, env_var="RPYLEAN_LIBZSTD",
-        )
-        if take > 0:
-            zr.prefill_raw(self.buf, self.pos, take)
-            self.pos += take
-        return zr
 
 
 def _read_entry_name(fr, version, is_trace):
@@ -278,7 +141,7 @@ def load_ltar_fd(fd, keep_binder_names=False):
     ``result.dag`` and is responsible for calling ``result.dag.free()`` (or
     transferring it to an `Environment`).
     """
-    fr = _FdReader(fd)
+    fr = rbufio.BufferedFdReader(fd)
     ddicts = {}
     dag = None
     decls = []
@@ -344,7 +207,9 @@ def load_ltar_fd(fd, keep_binder_names=False):
                     found_olean = True
                     zr = None
                     try:
-                        zr = fr.open_zstd_stream(comp_size)
+                        zr = rzstd.ZstdStreamReader.from_fd_reader(
+                            fr, comp_size, env_var="RPYLEAN_LIBZSTD",
+                        )
                         dict_id = zr.peek_dict_id()
                         if dict_id != r_uint(0):
                             dd = ddicts.get(dict_id, None)
@@ -385,6 +250,8 @@ def load_ltar_fd(fd, keep_binder_names=False):
             result = LtarResult(dag, decls, next_nid)
             dag = None  # ownership transferred to caller
             return result
+        except rbufio.StreamError as e:
+            raise LtarError(e.msg)
         except rstackovf.StackOverflow:
             rstackovf.check_stack_overflow()
             raise LtarError("LGZ nesting depth exceeded")
@@ -402,7 +269,7 @@ def load_ltar_fd(fd, keep_binder_names=False):
 
 def load_ltar_path(path, keep_binder_names=False):
     """Stream-decode an `.ltar` file at ``path`` into an `LtarResult`."""
-    fd = os.open(path, os.O_RDONLY | _O_BINARY, 0o644)
+    fd = os.open(path, os.O_RDONLY | rposix.O_BINARY, 0o644)
     try:
         return load_ltar_fd(fd, keep_binder_names=keep_binder_names)
     finally:

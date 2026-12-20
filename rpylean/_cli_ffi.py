@@ -8,6 +8,7 @@ from __future__ import absolute_import
 from rpython.rlib.objectmodel import not_rpython
 from rpython.rlib.rdynload import DLOpenError
 
+from rpylean._rlib.rcli import read_input_stream
 from rpylean._runner._ffi import (
     _ffi_check_files,
     _ffi_check_modules,
@@ -62,8 +63,6 @@ FFI_CHECK_EXTRA_FLAGS = [
 # mutated during translated execution, so RPython treats them as constants).
 _prepare_check_run = None
 _run_repl = None
-_open_export = None
-_raise_read_error = None
 
 
 def _resolve_ffi_targets(
@@ -127,22 +126,9 @@ def _read_lean_source(path, stdin):
 
     Returns ``(source, file_name, module_name)``.
     """
-    stream = _open_export(path, stdin)
-    try:
-        chunks = []
-        try:
-            while True:
-                chunk = stream.read(65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-        except OSError as err:
-            _raise_read_error(path, err)
-    finally:
-        if path != "-":
-            stream.close()
+    source = read_input_stream(path, stdin)
     file_name = "<stdin>" if path == "-" else path
-    return "".join(chunks), file_name, _module_name_from_path(path)
+    return source, file_name, _module_name_from_path(path)
 
 
 def _read_optional_source(is_module, targets, stdin):
@@ -243,14 +229,12 @@ def ffi_export(self, args, stdin, stdout, stderr):
 @not_rpython
 def register_ffi(
     cli, check_options, check_flags, repl_options,
-    prepare_check_run, run_repl, open_export, raise_read_error,
+    prepare_check_run, run_repl,
 ):
     """Attach the ``ffi`` subcommand group to ``cli`` and wire shared helpers."""
-    global _prepare_check_run, _run_repl, _open_export, _raise_read_error
+    global _prepare_check_run, _run_repl
     _prepare_check_run = prepare_check_run
     _run_repl = run_repl
-    _open_export = open_export
-    _raise_read_error = raise_read_error
 
     ffi = cli.subcli(
         "ffi",

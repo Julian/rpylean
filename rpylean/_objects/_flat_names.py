@@ -11,13 +11,18 @@ from rpylean._objects._names import (
     _mk_num_name_int,
     _mk_str_name,
 )
-from rpylean._rlib import rposix
+from rpylean._rlib import rposix, set_padded as _set_padded
 from rpylean._rlib.rraw import (
     U32_ARRAY as _U32_ARRAY,
+    alloc_raw_buf as _alloc_raw_buf,
     alloc_u32_mmap as _alloc_u32_mmap,
+    copy_slice_to_raw_buf as _copy_slice_to_raw_buf,
+    free_raw_buf as _free_raw_buf,
     free_u32_mmap as _free_u32_mmap,
+    grow_raw_buf as _grow_raw_buf,
     grow_u32_mmap as _grow_u32_mmap,
     s32 as _s32,
+    slice_buf as _slice_buf,
     u32 as _u32,
 )
 
@@ -64,7 +69,7 @@ class FlatNames(object):
                 cap * 3, _MMAP_MIN_BYTES,
             )
             self.cap = cap
-            sbuf = lltype.malloc(rffi.CCHARP.TO, scap, flavor='raw')
+            sbuf = _alloc_raw_buf(scap)
             self.str_bufs = [sbuf]
             self.str_caps = [scap]
             self._freed = False
@@ -101,7 +106,7 @@ class FlatNames(object):
                 if self._str_mmap:
                     rposix.munmap_raw(rffi.cast(rffi.VOIDP, b), caps[i])
                 else:
-                    lltype.free(b, flavor='raw')
+                    _free_raw_buf(b)
         self.str_bufs = []
         self.str_caps = []
         self._mmap_bytes = 0
@@ -138,15 +143,9 @@ class FlatNames(object):
                 new_cap = _MAX_FLAT_STR_CAP
                 break
             new_cap <<= 1
-        new_buf = lltype.malloc(rffi.CCHARP.TO, new_cap, flavor='raw')
-        if self.str_len > 0:
-            rffi.c_memcpy(
-                rffi.cast(rffi.VOIDP, new_buf),
-                rffi.cast(rffi.CONST_VOIDP, self.str_bufs[0]),
-                rffi.cast(rffi.SIZE_T, self.str_len),
-            )
-        lltype.free(self.str_bufs[0], flavor='raw')
-        self.str_bufs[0] = new_buf
+        self.str_bufs[0] = _grow_raw_buf(
+            self.str_bufs[0], self.str_len, new_cap,
+        )
         self.str_caps[0] = new_cap
 
     @specialize.argtype(3)
@@ -158,18 +157,9 @@ class FlatNames(object):
         if needed > self.str_caps[0]:
             self._grow_str_buf(needed)
         if slen > 0:
-            dst = self.str_bufs[0]
-            if isinstance(src_buf, str):
-                i = 0
-                while i < slen:
-                    dst[off + i] = src_buf[start + i]
-                    i += 1
-            else:
-                rffi.c_memcpy(
-                    rffi.cast(rffi.VOIDP, rffi.ptradd(dst, off)),
-                    rffi.cast(rffi.CONST_VOIDP, rffi.ptradd(src_buf, start)),
-                    rffi.cast(rffi.SIZE_T, slen),
-                )
+            _copy_slice_to_raw_buf(
+                self.str_bufs[0], off, src_buf, start, slen,
+            )
         self.str_len = needed
         base = nidx * 3
         nodes = self.nodes
@@ -205,7 +195,7 @@ class FlatNames(object):
             sidx = (w1 >> 28) & 0xF
             slen = w1 & 0x0FFFFFFF
             soff = _s32(nodes[base + 2])
-            s = rffi.charpsize2str(rffi.ptradd(self.str_bufs[sidx], soff), slen)
+            s = _slice_buf(self.str_bufs[sidx], soff, soff + slen)
             return _mk_str_name(parent, s)
         hi = _s32(nodes[base + 1])
         lo = _s32(nodes[base + 2])
@@ -234,9 +224,7 @@ class FlatNames(object):
             parent = None
         if parent is not None:
             nm = self.build_from_parent(nidx, parent)
-            while len(names) <= nidx:
-                names.append(Name.ANONYMOUS)
-            names[nidx] = nm
+            _set_padded(names, nidx, nm, Name.ANONYMOUS)
             return nm
         # Iterative ancestor walk so arbitrarily deep name chains cannot
         # overflow the C stack (and cyclic corrupt inputs fail cleanly).

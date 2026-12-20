@@ -7,10 +7,12 @@ from __future__ import absolute_import
 
 import errno
 import os
+import stat
 import sys
 
 from rpython.rlib import rposix as _rposix
 from rpython.rlib.objectmodel import specialize
+from rpython.rlib.rfile import create_popen_file
 from rpython.rlib.rstring import StringBuilder
 from rpython.rtyper.lltypesystem import lltype, rffi
 from rpython.translator.tool.cbuild import ExternalCompilationInfo
@@ -37,6 +39,9 @@ _c_flush_stdio = rffi.llexternal(
 )
 
 HAVE_MMAP_SHARED = sys.platform != "win32"
+HAVE_FORK = hasattr(os, "fork")
+O_BINARY = getattr(os, "O_BINARY", 0)
+_IS_WIN32 = sys.platform == "win32"
 
 if HAVE_MMAP_SHARED:
     _mmap_pread_eci = ExternalCompilationInfo(
@@ -370,6 +375,120 @@ def waitpid(pid, options=0):
             if err.errno == errno.EINTR:
                 continue
             raise
+
+
+if HAVE_FORK:
+    def describe_wait_status(status, label="worker"):
+        """Return a diagnostic message for a non-zero ``waitpid`` status, or ``None``."""
+        if os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0:
+            return None
+        if os.WIFSIGNALED(status):
+            return "%s killed by signal %d" % (label, os.WTERMSIG(status))
+        if os.WIFEXITED(status):
+            return "%s exited with code %d" % (label, os.WEXITSTATUS(status))
+        return "%s terminated abnormally (status=%d)" % (label, status)
+else:
+    def describe_wait_status(status, label="worker"):
+        """Return a diagnostic message for a non-zero wait status, or ``None``."""
+        if status == 0:
+            return None
+        return "%s terminated abnormally (status=%d)" % (label, status)
+
+
+def read_file_bytes(path):
+    """Read a regular file at ``path`` into a ``str``, or return ``None`` on error."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | O_BINARY, 0o644)
+    except OSError:
+        return None
+    try:
+        return read_all(fd)
+    except OSError:
+        return None
+    finally:
+        close_quiet(fd)
+
+
+def write_file_atomic(path, data, mode=0o644):
+    """Write ``data`` to a sibling temp file and rename to ``path``.
+
+    On POSIX, ``os.rename`` atomically replaces an existing ``path``; on
+    Windows it raises ``OSError(EEXIST)`` if ``path`` already exists.
+    """
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    fd = -1
+    created = False
+    renamed = False
+    try:
+        fd = os.open(
+            tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_BINARY, mode,
+        )
+        created = True
+        write_all(fd, data)
+        cur = fd
+        fd = -1
+        os.close(cur)
+        os.rename(tmp, path)
+        renamed = True
+    finally:
+        if fd >= 0:
+            close_quiet(fd)
+        if created and not renamed:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def write_file_atomic_quiet(path, data, mode=0o644):
+    """Best-effort :func:`write_file_atomic`, ignoring ``OSError``."""
+    try:
+        write_file_atomic(path, data, mode)
+        return True
+    except OSError:
+        return False
+
+
+def popen_first_line(cmd, quiet_stderr=False):
+    """Run ``cmd`` via ``popen`` and return its stripped first stdout line, or
+    ``None`` on error or empty output."""
+    full_cmd = cmd
+    if quiet_stderr:
+        full_cmd = cmd + (" 2>NUL" if _IS_WIN32 else " 2>/dev/null")
+    try:
+        pipe = create_popen_file(full_cmd, "r")
+    except OSError:
+        return None
+    line = ""
+    try:
+        try:
+            line = pipe.readline().strip()
+        except OSError:
+            line = ""
+    finally:
+        try:
+            pipe.close()
+        except OSError:
+            pass
+    if not line:
+        return None
+    return line
+
+
+def probe_seekable_stream(stream):
+    """Return ``(start_pos, total_end, remaining_size)`` for a seekable stream,
+    restoring its original offset."""
+    start_pos = stream.tell()
+    stream.seek(0, 2)
+    total_end = stream.tell()
+    stream.seek(start_pos, 0)
+    return start_pos, total_end, total_end - start_pos
 
 
 _HAVE_KILL = hasattr(os, "kill")

@@ -59,24 +59,11 @@ print(
 # `env.estimate_best_nursery_size` dynamically at call time, so replacing
 # the module attribute here (before translation) takes effect in the
 # translated binary.
-from rpython.memory.gc import env as _gc_env
-
-from rpylean._rlib import rstack
+from rpylean._rlib import rgcstats, rstack
 from rpylean._scalar._vm import configure_jit_defaults
 from rpylean.cli import cli
 
-_RPYLEAN_NURSERY_FLOOR = 32 * 1024 * 1024
-_unfloored_estimate = _gc_env.estimate_best_nursery_size
-
-
-def _floored_estimate_best_nursery_size():
-    n = _unfloored_estimate()
-    if n > 0 and n < _RPYLEAN_NURSERY_FLOOR:
-        return _RPYLEAN_NURSERY_FLOOR
-    return n
-
-
-_gc_env.estimate_best_nursery_size = _floored_estimate_best_nursery_size
+rgcstats.floor_nursery_size(32 * 1024 * 1024)
 
 
 #: How much of the stack the machine may use before a check reports

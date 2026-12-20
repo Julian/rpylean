@@ -51,9 +51,9 @@ from __future__ import print_function
 from rpython.rlib.rarithmetic import intmask, r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 from rpython.rtyper.lltypesystem.lltype import FuncType, Ptr, Struct, Void
-from rpython.translator.tool.cbuild import ExternalCompilationInfo
 
-from rpylean._rlib.rraw import load_u32
+from rpylean._rlib import ratomic
+from rpylean._rlib.rraw import load_u8, load_u32, slice_buf
 
 
 class FFIError(Exception):
@@ -126,12 +126,12 @@ def unbox(o):
 
 def ptr_other(o):
     """The auxiliary header byte (`m_other`, byte 6 of the header)."""
-    return rffi.cast(lltype.Signed, rffi.cast(rffi.UCHARP, o)[6])
+    return load_u8(rffi.cast(rffi.CCHARP, o), 6)
 
 
 def ptr_tag(o):
     """The constructor tag of a heap object (byte 7 of the header)."""
-    return rffi.cast(lltype.Signed, rffi.cast(rffi.UCHARP, o)[7])
+    return load_u8(rffi.cast(rffi.CCHARP, o), 7)
 
 
 def obj_tag(o):
@@ -163,15 +163,9 @@ def ctor_get_byte(o, num_objs, byte_offset):
     ctors, the first 8 scalar bytes hold Lean's cached `data` hash so
     user-level scalar fields (`binderInfo`, `nondep`) start at offset 8.
     """
-    return rffi.cast(
-        lltype.Signed,
-        rffi.cast(
-            rffi.UCHARP,
-            rffi.ptradd(
-                rffi.cast(rffi.CCHARP, o),
-                OBJ_HDR_SIZE + 8 * num_objs,
-            ),
-        )[byte_offset],
+    return load_u8(
+        rffi.cast(rffi.CCHARP, o),
+        OBJ_HDR_SIZE + 8 * num_objs + byte_offset,
     )
 
 
@@ -212,13 +206,7 @@ def string_cstr(o):
     n = array_size(o)
     if n <= 1:
         return ""
-    return rffi.charpsize2str(
-        rffi.cast(
-            rffi.CCHARP,
-            rffi.ptradd(rffi.cast(rffi.CCHARP, o), STRING_HDR_SIZE),
-        ),
-        n - 1,
-    )
+    return slice_buf(rffi.cast(rffi.CCHARP, o), STRING_HDR_SIZE, STRING_HDR_SIZE + n - 1)
 
 
 def sarray_bytes(o):
@@ -234,55 +222,25 @@ def sarray_bytes(o):
     n = array_size(o)
     if n <= 0:
         return ""
-    return rffi.charpsize2str(
-        rffi.cast(
-            rffi.CCHARP,
-            rffi.ptradd(rffi.cast(rffi.CCHARP, o), ARRAY_HDR_SIZE),
-        ),
-        n,
-    )
+    return slice_buf(rffi.cast(rffi.CCHARP, o), ARRAY_HDR_SIZE, ARRAY_HDR_SIZE + n)
 
 
-# Small C helpers for operations requiring C11 atomics:
-# - `rpylean_lean_inc_mt`: mirrors `lean_inc_ref_n` in lean.h (atomic relaxed
-#   decrement of negative `m_rc`, respecting Lean 4.37's `LEAN_RC_STICKY` band).
-# - `rpylean_lean_thunk_get_val`: atomic acquire load of `lean_thunk_object.m_value`
-#   (offset 8), pairing with `lean_thunk_get_core`'s atomic store on ARM64.
-_ffi_helpers_eci = ExternalCompilationInfo(
-    post_include_bits=[
-        "RPY_EXTERN void rpylean_lean_inc_mt(void *o);",
-        "RPY_EXTERN void *rpylean_lean_thunk_get_val(void *o);",
-    ],
-    separate_module_sources=["""
-#include <limits.h>
-
-RPY_EXTERN void rpylean_lean_inc_mt(void *o) {
-    int rc = __atomic_load_n((int *)o, __ATOMIC_RELAXED);
-    if ((unsigned)rc > (unsigned)(INT_MIN + 0x10000000)) {
-        __atomic_fetch_sub((int *)o, 1, __ATOMIC_RELAXED);
-    }
-}
-
-RPY_EXTERN void *rpylean_lean_thunk_get_val(void *o) {
-    return __atomic_load_n((void * const *)((char *)o + 8), __ATOMIC_ACQUIRE);
-}
-"""],
-)
-_c_inc_mt = rffi.llexternal(
-    "rpylean_lean_inc_mt", [rffi.VOIDP], lltype.Void,
-    compilation_info=_ffi_helpers_eci, _nowrapper=True,
-)
-_c_thunk_get_val = rffi.llexternal(
-    "rpylean_lean_thunk_get_val", [rffi.VOIDP], rffi.VOIDP,
-    compilation_info=_ffi_helpers_eci, _nowrapper=True,
-)
+# Lean 4.37 sticky-RC threshold: `(uint32_t)(INT_MIN + 0x10000000)`.
+_LEAN_RC_STICKY_U32 = r_uint(0x90000000)
 
 
 def inc_mt(o):
     """Atomically increment the refcount of a multi-threaded Lean object (`m_rc < 0`)."""
-    _c_inc_mt(rffi.cast(rffi.VOIDP, o))
+    rc = ratomic.atomic_load_i32_relaxed(o)
+    if (r_uint(rc) & r_uint(0xFFFFFFFF)) > _LEAN_RC_STICKY_U32:
+        ratomic.atomic_fetch_sub_i32_relaxed(o, 1)
 
 
 def thunk_get_val(o):
     """Atomically load `lean_thunk_object.m_value` with acquire ordering."""
-    return rffi.cast(Object, _c_thunk_get_val(rffi.cast(rffi.VOIDP, o)))
+    return rffi.cast(
+        Object,
+        ratomic.atomic_load_ptr_acquire(
+            rffi.ptradd(rffi.cast(rffi.CCHARP, o), OBJ_HDR_SIZE),
+        ),
+    )

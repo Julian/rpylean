@@ -12,7 +12,7 @@ import os
 
 from rpython.rlib import rgc
 from rpython.rlib.jit import dont_look_inside
-from rpython.rlib.objectmodel import specialize, we_are_translated
+from rpython.rlib.objectmodel import not_rpython, specialize, we_are_translated
 
 from rpylean._rlib.rposix import close_quiet, write_all
 
@@ -100,3 +100,25 @@ def dump_heap(heap_path, typeids_path):
         os.close(cur)
     finally:
         close_quiet(fd)
+
+
+@not_rpython
+def floor_nursery_size(min_bytes):
+    """Install a translation-time floor on ``rpython.memory.gc.env``'s
+    auto-estimated nursery size while preserving larger cache estimates,
+    ``PYPY_GC_NURSERY`` overrides, and estimate-failure fallbacks.
+
+    Returns the previous estimator function (useful for restoration in tests).
+    """
+    from rpython.memory.gc import env as gc_env
+
+    unfloored = gc_env.estimate_best_nursery_size
+
+    def _floored_estimate():
+        n = unfloored()
+        if n > 0 and n < min_bytes:
+            return min_bytes
+        return n
+
+    gc_env.estimate_best_nursery_size = _floored_estimate
+    return unfloored

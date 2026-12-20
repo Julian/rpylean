@@ -2,7 +2,6 @@
 Structure projection and `_CtorBody` lazy/fused projection mixin for `KernelChecker`.
 """
 
-from rpython.rlib.debug import make_sure_not_resized
 from rpython.rlib.objectmodel import always_inline, dont_inline
 
 from rpylean._env._analyses import (
@@ -34,6 +33,7 @@ from rpylean._objects._dag import (
     DAG_TAG_MASK,
 )
 from rpylean._objects._exprs import _mk_litbytearray
+from rpylean._rlib import grow_fixed_list as _grow_fixed_list
 from rpylean.objects import (
     Const,
     Constructor,
@@ -464,13 +464,7 @@ class _ProjMixin(object):
     @dont_inline
     def _grow_proj_fidxs(self):
         old = self._proj_fidxs
-        n = len(old)
-        new = [0] * (n * 2)
-        make_sure_not_resized(new)
-        i = 0
-        while i < n:
-            new[i] = old[i]
-            i += 1
+        new = _grow_fixed_list(old, len(old), 0)
         self._proj_fidxs = new
         return new
 

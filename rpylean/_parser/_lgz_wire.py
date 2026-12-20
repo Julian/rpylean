@@ -12,23 +12,20 @@ import sys
 
 from rpython.rlib.objectmodel import always_inline, dont_inline, specialize
 from rpython.rlib.rarithmetic import intmask, r_uint, r_ulonglong
-from rpython.rtyper.lltypesystem import lltype, rffi
+from rpython.rtyper.lltypesystem import lltype
 
 from rpylean._objects._flat_names import FlatNames
 from rpylean._objects._names import Name
 from rpylean._rlib import rraw
 from rpylean._rlib.rraw import (
-    U8_ARRAY as _U8_ARRAY,
     U32_ARRAY as _U32_ARRAY,
-    alloc_u8_mmap as _alloc_u8_mmap,
     alloc_u32_mmap as _alloc_u32_mmap,
-    free_u8_mmap as _free_u8_mmap,
     free_u32_mmap as _free_u32_mmap,
-    grow_u8_mmap as _grow_u8_mmap,
     grow_u32_mmap as _grow_u32_mmap,
     s32 as _s32,
     u32 as _u32,
 )
+from rpylean._rlib.rrawvec import TaggedU32Vec
 from rpylean.exceptions import LtarError
 
 _MAX_SIGNED = r_ulonglong(sys.maxint)
@@ -120,17 +117,6 @@ def _unbox_scalar_nat(val):
 
 
 @always_inline
-def _unpack_u32_le_uint(s, pos):
-    """Unpack a little-endian unsigned 32-bit word as `r_uint` (32-bit safe)."""
-    return (
-        r_uint(ord(s[pos]))
-        | (r_uint(ord(s[pos + 1])) << 8)
-        | (r_uint(ord(s[pos + 2])) << 16)
-        | (r_uint(ord(s[pos + 3])) << 24)
-    )
-
-
-@always_inline
 def _sc_byte(sc0, shift):
     return intmask((sc0 >> shift) & r_ulonglong(0xFF))
 
@@ -163,87 +149,20 @@ def read_lgz_header(zr):
 
 # ---- Unmanaged 5 B/entry backref table (`0xff` objects) -------------------
 
-class _BackrefTable(object):
+class _BackrefTable(TaggedU32Vec):
     """Flat unmanaged table of `0xff`-shared LGZ objects (5 bytes/entry)."""
 
-    _attrs_ = ['kinds', 'vals', 'length', 'cap', '_k_mmap', '_v_mmap', '_freed']
-
-    def __init__(self, initial_cap, max_fallback_bytes=0):
-        self._freed = True
-        self.kinds = lltype.nullptr(_U8_ARRAY)
-        self.vals = lltype.nullptr(_U32_ARRAY)
-        self.length = 0
-        self.cap = 0
-        self._k_mmap = 0
-        self._v_mmap = 0
-        cap = initial_cap if initial_cap >= 1024 else 1024
-        try:
-            self.kinds, self._k_mmap = _alloc_u8_mmap(
-                cap, max_fallback_bytes=max_fallback_bytes,
-            )
-            self.vals, self._v_mmap = _alloc_u32_mmap(
-                cap, max_fallback_bytes=max_fallback_bytes,
-            )
-            self.cap = cap
-            self._freed = False
-        except BaseException:
-            self._freed = False
-            self.free()
-            raise
-
-    def free(self):
-        if self._freed:
-            return
-        self._freed = True
-        if self.kinds:
-            _free_u8_mmap(self.kinds, self._k_mmap)
-            self.kinds = lltype.nullptr(_U8_ARRAY)
-            self._k_mmap = 0
-        if self.vals:
-            _free_u32_mmap(self.vals, self._v_mmap)
-            self.vals = lltype.nullptr(_U32_ARRAY)
-            self._v_mmap = 0
-        self.cap = 0
-        self.length = 0
+    _attrs_ = []
 
     @dont_inline
-    def _grow(self):
-        old_cap = self.cap
-        if old_cap >= (1 << 30):
-            raise LtarError("LGZ backref table overflow")
-        new_cap = old_cap << 1
-        self.kinds, self._k_mmap = _grow_u8_mmap(
-            self.kinds, old_cap, self._k_mmap, new_cap,
-        )
-        self.vals, self._v_mmap = _grow_u32_mmap(
-            self.vals, old_cap, self._v_mmap, new_cap,
-        )
-        self.cap = new_cap
-
-    @always_inline
-    def push(self, kind, val):
-        idx = self.length
-        if idx >= self.cap:
-            self._grow()
-        self.kinds[idx] = rffi.cast(rffi.UCHAR, kind)
-        self.vals[idx] = _u32(val)
-        self.length = idx + 1
+    def _on_overflow(self):
+        raise LtarError("LGZ backref table overflow")
 
     @dont_inline
-    def _raise_bref_oob(self, idx):
+    def _on_oob(self, idx):
         raise LtarError(
             "LGZ backref index %d out of range (%d)" % (idx, self.length)
         )
-
-    @always_inline
-    def get_kind(self, idx):
-        if r_uint(idx) >= r_uint(self.length):
-            self._raise_bref_oob(idx)
-        return rffi.cast(lltype.Signed, self.kinds[idx])
-
-    @always_inline
-    def get_val(self, idx):
-        return _s32(self.vals[idx])
 
 
 # ---- Lazy LGZ name pool backed by FlatNames -------------------------------

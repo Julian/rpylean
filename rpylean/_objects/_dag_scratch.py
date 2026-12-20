@@ -16,6 +16,7 @@ from rpylean._rlib.rraw import (
     alloc_words as _alloc_words,
     free_words as _free_words,
     s32 as _s32,
+    trim_mmap_raw as _trim_mmap_raw,
     u32 as _u32,
     zero_u32 as _zero_u32,
 )
@@ -392,10 +393,9 @@ class _FlatDAGScratchMixin(object):
         self.compacting = False
         self._free_compacting_tables()
         self.clear_mat_cache()
-        live_bytes = self.scratch_base * 3 * rffi.sizeof(rffi.UINT)
-        tail_bytes = self._mmap_bytes - live_bytes
-        if tail_bytes > 0 and self.nodes:
-            tail_ptr = rffi.ptradd(self.nodes, self.scratch_base * 3)
-            if rposix.munmap_raw(rffi.cast(rffi.VOIDP, tail_ptr), tail_bytes) == 0:
-                self._mmap_bytes = live_bytes
-                self.cap = self.scratch_base
+        new_bytes = _trim_mmap_raw(
+            self.nodes, self.scratch_base * 3, self._mmap_bytes,
+        )
+        if new_bytes != self._mmap_bytes:
+            self._mmap_bytes = new_bytes
+            self.cap = self.scratch_base

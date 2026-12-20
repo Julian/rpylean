@@ -24,14 +24,14 @@ from rpylean._objects._levels import (
 from rpylean._objects._names import (
     Name,
     StrName,
-    _attach_methods,
     _Item,
     _mix1,
     _next_uid,
     name_dict,
     syntactic_eq,
 )
-from rpylean._rlib import count
+from rpylean._rlib import attach_methods as _attach_methods, count
+from rpylean._rlib.rhex import HEX_LOWER as _HEX_LOWER
 
 _EMPTY_LEVELS = []         # shared empty list[Level] for monomorphic Const
 _LEVEL_PAIR_SIZE = 1 << 12
@@ -84,7 +84,6 @@ def _mk_bvar(idx):
 
 _LITSTR_TABLE = {}  # str -> LitStr
 _LITBYTEARRAY_TABLE = {}  # str -> LitByteArray
-_HEX_LOWER = "0123456789abcdef"
 
 
 def _mk_litstr(val):

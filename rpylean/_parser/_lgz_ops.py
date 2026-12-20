@@ -13,7 +13,7 @@ from rpython.rlib.rarithmetic import intmask, ovfcheck, r_ulonglong
 from rpython.rlib.rbigint import rbigint
 
 from rpylean._objects._dag import DAG_SHARED_BIT
-from rpylean._objects._lean_abi import LIST_TAG_CONS, limbs_to_bigint
+from rpylean._objects._lean_abi import LIST_TAG_CONS
 from rpylean._parser._lgz_wire import (
     _BK_BYTES,
     _BK_EXPR,
@@ -78,6 +78,7 @@ from rpylean._parser._lgz_wire import (
     _LgzObj,
     _unbox_scalar_nat,
 )
+from rpylean._rlib.rbigint import limbs_to_bigint
 from rpylean._rlib.rraw import s32 as _s32, u32 as _u32
 from rpylean.exceptions import LtarError
 
@@ -358,8 +359,7 @@ class _LgzWireMixin(object):
                 self._read_i64(op)
                 return
             if op == _OP_CSTR:
-                while zr.read_u8() != 0:
-                    pass
+                zr.skip_cstr()
                 return
             if op == _OP_BYTE_ARRAY or op == _OP_STR:
                 zr.skip(self._read_nonneg_i64(zr.read_u8(), "ByteArray/String"))

@@ -5,7 +5,6 @@ Parallel POSIX ``fork()`` + ``pread()`` + ``MAP_SHARED`` prescanning and
 
 import os
 
-from rpython.rlib import streamio
 from rpython.rlib.rarithmetic import intmask
 from rpython.rtyper.lltypesystem import lltype, rffi
 
@@ -17,31 +16,21 @@ from rpylean._parser._refcount import (
     _PrescanOverflow,
 )
 from rpylean._parser._stream import (
-    _grow_if_full,
     _make_raw_chunk_ops,
     _prescan_stream,
 )
-from rpylean._parser._swar import (
-    _STREAM_BUF_CAP,
-    _find_nl,
-    _rfind_nl,
-)
-from rpylean._rlib import rposix
+from rpylean._rlib import rbufio, rposix
 from rpylean._rlib.rjson import Cursor
 from rpylean._rlib.rraw import (
     U8_ARRAY as _U8_ARRAY,
     U32_ARRAY as _U32_ARRAY,
-    load_u8 as _load_u8,
-    move_raw_buf as _move_raw_buf,
     pack_u32_le as _pack_u32,
     pack_u64_le as _pack_u64,
-    sat_add_u8 as _sat_add_u8,
     unpack_u32_le as _unpack_u32,
     unpack_u64_le as _unpack_u64,
 )
 from rpylean.exceptions import ExportError, MalformedLine
 
-_HAVE_FORK = hasattr(os, "fork")
 _MIN_PARALLEL_PRESCAN_BYTES = 16 * 1024 * 1024
 _MAX_PRESCAN_WORKERS = 4
 # Above 8 GiB (or when `--max-memory-per-decl` is set), fall back to parallel
@@ -60,14 +49,12 @@ def _merge_child_refcounts(counts, child_bufs, child_lens):
     for clen in child_lens:
         if clen > max_len:
             max_len = clen
-    if max_len > counts.cap:
-        counts._grow(max_len)
-    counts.length = max_len
-    dst = counts.data
+    if max_len > 0:
+        counts.ensure(max_len - 1)
     for i in range(len(child_lens)):
         clen = child_lens[i]
         if clen > 0:
-            _sat_add_u8(dst, child_bufs[i], clen)
+            counts.merge_from(child_bufs[i], clen)
 
 
 def _make_prescan_fd_range(is_dag):
@@ -75,39 +62,22 @@ def _make_prescan_fd_range(is_dag):
     `_prescan_dag_fd_range` (fused refcount + `MAP_SHARED` `FlatDAG.nodes`)."""
     _run_eof, _run_lines = _make_raw_chunk_ops(True, is_dag)
 
+    def _on_lines(buf, last_nl, state):
+        target, cursor = state
+        pos, _ = _run_lines(buf, last_nl, target, cursor, None, 0)
+        return pos
+
+    def _on_eof(buf, rem, state):
+        target, cursor = state
+        _run_eof(buf, rem, target, cursor, None, 0)
+
+    _read_range = rbufio.make_raw_fd_range_reader(_on_lines, _on_eof)
+
     def _fd_range(fd, start_off, end_off, target, cursor):
-        if start_off >= end_off:
-            return
-        cap = _STREAM_BUF_CAP
-        buf = lltype.malloc(rffi.CCHARP.TO, cap, flavor='raw')
-        off = start_off
-        rem = 0
         try:
-            while True:
-                want = end_off - off
-                if want > cap - rem:
-                    want = cap - rem
-                if want > 0:
-                    got = rposix.raw_pread(fd, rffi.ptradd(buf, rem), want, off)
-                    off += got
-                else:
-                    got = 0
-                if got == 0:
-                    if rem > 0:
-                        _run_eof(buf, rem, target, cursor, None, 0)
-                    return
-                clen = rem + got
-                last_nl = _rfind_nl(buf, rem, clen)
-                if last_nl < 0:
-                    buf, cap = _grow_if_full(buf, clen, cap)
-                    rem = clen
-                    continue
-                pos, _ = _run_lines(buf, last_nl, target, cursor, None, 0)
-                rem = clen - pos
-                if rem > 0:
-                    _move_raw_buf(buf, 0, pos, rem)
-        finally:
-            lltype.free(buf, flavor='raw')
+            _read_range(fd, start_off, end_off, (target, cursor))
+        except OverflowError:
+            raise MalformedLine("line buffer overflow")
 
     _fd_range.__name__ = (
         "_prescan_dag_fd_range" if is_dag else "_prescan_fd_range"
@@ -117,52 +87,6 @@ def _make_prescan_fd_range(is_dag):
 
 _prescan_fd_range = _make_prescan_fd_range(False)
 _prescan_dag_fd_range = _make_prescan_fd_range(True)
-
-
-def _find_line_splits(fd, body_start, total_end, nchunks):
-    """Partition ``[body_start, total_end)`` into up to ``nchunks``
-    newline-aligned byte slices ``(starts, ends)``."""
-    if body_start >= total_end or nchunks <= 1:
-        return [body_start], [total_end]
-    span = total_end - body_start
-    probe_cap = 65536
-    probe = lltype.malloc(rffi.CCHARP.TO, probe_cap, flavor='raw')
-    starts = []
-    ends = []
-    prev = body_start
-    try:
-        k = 1
-        while k < nchunks:
-            guess = body_start + (span * k) // nchunks
-            k += 1
-            if guess <= prev:
-                continue
-            p = guess
-            split = total_end
-            while p < total_end:
-                want = total_end - p
-                if want > probe_cap:
-                    want = probe_cap
-                got = rposix.raw_pread(fd, probe, want, p)
-                if got <= 0:
-                    break
-                nxt = _find_nl(probe, 0, got)
-                if nxt < got or _load_u8(probe, got - 1) == 10:
-                    split = p + nxt
-                    break
-                p += got
-            if split > prev:
-                starts.append(prev)
-                ends.append(split)
-                prev = split
-            if prev >= total_end:
-                break
-        if prev < total_end:
-            starts.append(prev)
-            ends.append(total_end)
-    finally:
-        lltype.free(probe, flavor='raw')
-    return starts, ends
 
 
 class ParallelDagPreparse(object):
@@ -268,7 +192,7 @@ def _make_prescan_parallel(is_dag):
         nworkers = jobs if jobs < _MAX_PRESCAN_WORKERS else _MAX_PRESCAN_WORKERS
         if nworkers <= 1 or body_start >= total_end:
             return None
-        starts, ends = _find_line_splits(fd, body_start, total_end, nworkers)
+        starts, ends = rbufio.find_line_splits(fd, body_start, total_end, nworkers)
         nslices = len(starts)
         if nslices <= 1:
             return None
@@ -552,23 +476,15 @@ def prescan_refcounts(stream, size_hint=65536):
 def _parallel_disk_fd(stream, jobs):
     """Return ``stream.fd`` when ``stream`` is eligible for parallel fork/mmap
     prescan with ``jobs > 1``, or ``-1`` otherwise."""
-    if (jobs > 1
-            and _HAVE_FORK
-            and rposix.HAVE_MMAP_SHARED
-            and isinstance(stream, streamio.DiskFile)
-            and stream.signal_checker is None):
-        return stream.fd
+    if jobs > 1 and rposix.HAVE_FORK and rposix.HAVE_MMAP_SHARED:
+        return rbufio.disk_file_fd(stream)
     return -1
 
 
 def _probe_seekable_stream(stream):
     """Measure seekable ``stream`` from its current offset to EOF and restore
     the original offset. Raises ``OSError`` if ``stream`` is not seekable."""
-    start_pos = stream.tell()
-    stream.seek(0, 2)
-    total_end = stream.tell()
-    file_size = total_end - start_pos
-    stream.seek(start_pos, 0)
+    start_pos, total_end, file_size = rposix.probe_seekable_stream(stream)
     est = intmask(file_size // 50) + 1024
     size_hint = est if est > 4096 else 4096
     return start_pos, total_end, file_size, size_hint

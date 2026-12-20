@@ -4,9 +4,19 @@ A mini-framework for CLIs in RPython.
 
 from __future__ import absolute_import
 
+import errno
+import os
+import sys
+
 from rpython.rlib import jit
-from rpython.rlib.objectmodel import not_rpython
+from rpython.rlib.objectmodel import not_rpython, we_are_translated
+from rpython.rlib.rarithmetic import ovfcheck
 from rpython.rlib.rfile import create_stdio
+from rpython.rlib.rstring import StringBuilder
+from rpython.rlib.streamio import fdopen_as_stream, open_file_as_stream
+
+from rpylean._rlib import rposix
+from rpylean._rlib.rterminal import terminal_width
 
 
 class UsageError(Exception):
@@ -532,3 +542,141 @@ class Args(object):
         if self.__class__ is not other.__class__:
             return NotImplemented
         return vars(self) == vars(other)
+
+
+# ---- Option value parsers & path-or-stdin helpers -------------------------
+
+def parse_int(s, label="value", min_value=0, orig=None):
+    """Parse an integer CLI argument >= ``min_value`` or raise :class:`UsageError`."""
+    display = s if orig is None else orig
+    try:
+        value = int(s)
+    except (ValueError, OverflowError):
+        raise UsageError("Invalid %s: %s" % (label, display))
+    if value < min_value or (not we_are_translated() and value > sys.maxint):
+        raise UsageError("Invalid %s: %s" % (label, display))
+    return value
+
+
+def parse_seconds(s, label="threshold"):
+    """Parse a wall-clock duration (``ms``/``s``/``m`` or plain seconds) into
+    ``float`` seconds. Returns ``0.0`` for ``None``."""
+    if s is None:
+        return 0.0
+    length = len(s)
+    if s.endswith("ms"):
+        end = length - 2
+        assert end >= 0
+        return parse_int(s[:end], label=label, min_value=0, orig=s) * 0.001
+    if s.endswith("s"):
+        end = length - 1
+        assert end >= 0
+        return float(parse_int(s[:end], label=label, min_value=0, orig=s))
+    if s.endswith("m"):
+        end = length - 1
+        assert end >= 0
+        return parse_int(s[:end], label=label, min_value=0, orig=s) * 60.0
+    return float(parse_int(s, label=label, min_value=0, orig=s))
+
+
+def parse_bytes(s, label="threshold"):
+    """Parse a byte size (optional trailing ``B``, ``K``/``M``/``G`` binary
+    multipliers) into an integer byte count. Returns ``0`` for ``None``."""
+    if s is None:
+        return 0
+    scaled = s
+    if scaled.endswith("B"):
+        end = len(scaled) - 1
+        assert end >= 0
+        scaled = scaled[:end]
+    multiplier = 1
+    if scaled.endswith("K"):
+        multiplier = 1024
+    elif scaled.endswith("M"):
+        multiplier = 1024 * 1024
+    elif scaled.endswith("G"):
+        multiplier = 1024 * 1024 * 1024
+    if multiplier > 1:
+        end = len(scaled) - 1
+        assert end >= 0
+        scaled = scaled[:end]
+    base = parse_int(scaled, label=label, min_value=0, orig=s)
+    try:
+        return ovfcheck(base * multiplier)
+    except OverflowError:
+        raise UsageError("Invalid %s: %s" % (label, s))
+
+
+def parse_jobs_spec(jobs_arg):
+    """Parse ``-j`` / ``--jobs`` into ``(worker_count, is_auto)``.
+
+    ``None``, ``"auto"``, or zero (``"0"``, ``"00"``, ``"+0"``) selects the
+    online CPU count with ``is_auto=True``.
+    """
+    if jobs_arg is None or jobs_arg == "auto":
+        return rposix.cpu_count(), True
+    n = parse_int(jobs_arg, label="--jobs", min_value=0)
+    if n == 0:
+        return rposix.cpu_count(), True
+    return n, False
+
+
+def parse_jobs(jobs_arg):
+    """Parse ``-j`` / ``--jobs`` into a positive worker count."""
+    jobs, _ = parse_jobs_spec(jobs_arg)
+    return jobs
+
+
+def resolve_width(width_arg, stream, default):
+    """Resolve an output column width from ``--width``, a TTY ``stream``'s
+    terminal width, or ``default``."""
+    if width_arg is not None:
+        return parse_int(width_arg, label="--width", min_value=1)
+    if stream.isatty():
+        width = terminal_width(stream.fileno())
+        if width > 0:
+            return width
+    return default
+
+
+def raise_read_error(path, err):
+    """Raise :class:`UsageError` describing a failed read from ``path``."""
+    raise UsageError("Could not read `%s`: %s" % (path, os.strerror(err.errno)))
+
+
+def open_input_stream(path, stdin, buffering=0):
+    """Open ``path`` (or ``stdin`` when ``path == "-"``) as a ``streamio`` stream."""
+    if path == "-":
+        try:
+            return fdopen_as_stream(stdin.fileno(), "rb", buffering)
+        except OSError as err:
+            raise UsageError(
+                "Could not open `-`: %s" % (os.strerror(err.errno),)
+            )
+    try:
+        return open_file_as_stream(path, "rb", buffering)
+    except OSError as err:
+        if err.errno == errno.ENOENT:
+            raise UsageError("`%s` does not exist." % (path,))
+        raise UsageError(
+            "Could not open `%s`: %s" % (path, os.strerror(err.errno))
+        )
+
+
+def read_input_stream(path, stdin, buffering=0):
+    """Read all bytes from ``path`` (or ``stdin`` when ``path == "-"``)."""
+    stream = open_input_stream(path, stdin, buffering)
+    try:
+        sb = StringBuilder()
+        try:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                sb.append(chunk)
+        except OSError as err:
+            raise_read_error(path, err)
+        return sb.build()
+    finally:
+        if path != "-":
+            stream.close()

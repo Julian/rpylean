@@ -1,76 +1,29 @@
 """
-Interactive REPL for rpylean.
+Interactive REPL for rpylean, built on ``rpylean._rlib.rrepl``.
 """
 
-from __future__ import print_function
-
-from rpython.rlib.rfile import create_stdio
-
-from rpylean._rlib import rlineedit
-from rpylean._rlib.rterminal import ANSI_RESET
+from rpylean._rlib.rlineedit import Completer
+from rpylean._rlib.rrepl import OPTIONAL, REPL, Quit  # noqa: F401
 from rpylean.display import (
-    DEFAULT_THEME,
     ERROR,
     FORMAT_COLOR,
     PROMPT,
     StreamTracer,
     decl_tokens,
     name_tokens,
-    writer_from_arg,
 )
 from rpylean.exceptions import KernelError
 from rpylean.objects import Name
 
-COMMANDS, HELP = {}, {}
+PROMPT_TEXT = "L∃∀N> "
 
-
-class Quit(Exception):
-    """Raised by a command to unwind out of the REPL loop with an exit code."""
-
-    _attrs_ = ['exit_code']
-
-    def __init__(self, exit_code=0):
-        self.exit_code = exit_code
-
-#: Either 0 or 1 arguments.
-OPTIONAL = -2
-
-
-def command(names, nargs=0, help=None):
-    assert help is not None, "No help given for command %r" % names
-
-    def _command(fn):
-        assert names, "No names given for command %r" % fn.__name__
-        HELP[names[0]] = help
-
-        def wrapper(env, args, stdin, stdoutw, stderrw):
-            """
-            Run the command after checking the number of arguments.
-            """
-            if nargs != OPTIONAL and len(args) != nargs:
-                stderrw.write(
-                    [
-                        ERROR.emit(
-                            "%s takes %s arguments, got %d.\n"
-                            % (
-                                names[0],
-                                nargs if nargs else "no",
-                                len(args),
-                            ),
-                        ),
-                    ],
-                )
-                return None
-
-            return fn(env, args, stdin, stdoutw, stderrw)
-
-        for name in names:
-            assert name not in COMMANDS, "Duplicate command name: %r" % name
-            COMMANDS[name] = wrapper
-
-        return wrapper
-
-    return _command
+_repl = REPL(
+    prompt=PROMPT_TEXT,
+    app_name="rpylean",
+    prompt_token=PROMPT,
+    error_token=ERROR,
+    color_formatter=FORMAT_COLOR,
+)
 
 
 def _lookup_decl(env, name_str, stderrw):
@@ -81,13 +34,13 @@ def _lookup_decl(env, name_str, stderrw):
     return declaration
 
 
-@command(["dump", "d"], help="Dump the current environment.")
+@_repl.command(["dump", "d"], help="Dump the current environment.")
 def dump(env, _, __, stdoutw, ___):
     for each in env.public():
         stdoutw.writeline(decl_tokens(each, env.declarations, dag=env.dag))
 
 
-@command(
+@_repl.command(
     ["check", "c"],
     nargs=OPTIONAL,
     help=("Type check a declaration by name, or all declarations if no name is given."),
@@ -118,7 +71,7 @@ def check(env, args, _, stdoutw, stderrw):
         error.write_to(stdoutw)
 
 
-@command(
+@_repl.command(
     ["first", "f"],
     help="Find the first declaration which does not type check.",
 )
@@ -141,7 +94,7 @@ def first(env, _, __, stdoutw, stderrw):
     stdoutw.write_plain("All declarations type check.\n")
 
 
-@command(["print", "p"], nargs=1, help="Pretty print a declaration by name.")
+@_repl.command(["print", "p"], nargs=1, help="Pretty print a declaration by name.")
 def print_decl(env, args, _, stdoutw, stderrw):
     declaration = _lookup_decl(env, args[0], stderrw)
     if declaration is None:
@@ -149,7 +102,7 @@ def print_decl(env, args, _, stdoutw, stderrw):
     stdoutw.writeline(decl_tokens(declaration, env.declarations, dag=env.dag))
 
 
-@command(
+@_repl.command(
     ["reduce", "r"],
     nargs=1,
     help="Step through WHNF reduction of a declaration's value.",
@@ -178,7 +131,7 @@ def reduce_decl(env, args, _, stdoutw, stderrw):
         env.tracer = prev_tracer
 
 
-@command(
+@_repl.command(
     ["names", "n"],
     nargs=OPTIONAL,
     help=(
@@ -206,92 +159,13 @@ def names(env, args, stdin, stdoutw, stderrw):
         stdoutw.writeline(name_tokens(name, env.declarations))
 
 
-@command(["help", "commands", "?"], help="Show the available REPL commands.")
-def help(_, __, ___, stdoutw, ____):
-    for command, doc in HELP.items():
-        stdoutw.write_plain(command)
-        stdoutw.write_plain(": ")
-        stdoutw.write_plain(doc)
-        stdoutw.write_plain("\n")
-
-
-@command(["exit", "quit"], help="Quit the REPL.")
-def quit(*args):
-    raise Quit()
-
-
-def dispatch(env, input, stdin, stdoutw, stderrw):
-    """
-    Run a single REPL command line, returning its exit code.
-
-    The exit code is ``0`` if the command ran (regardless of what it did) or
-    ``1`` if the command name was unknown. A ``quit``/``exit`` command instead
-    raises ``Quit``, whose ``exit_code`` carries the status to leave with.
-    """
-    stripped = input.strip()
-    if not stripped:
-        return 0
-    i = 0
-    n = len(stripped)
-    while i < n and stripped[i] not in " \t\r\n":
-        i += 1
-    command = stripped[:i]
-    fn = COMMANDS.get(command, None)
-    if fn is None:
-        stderrw.write_plain("Unknown command: %s\n" % command)
-        return 1
-    args = []
-    if i < n:
-        rest = stripped[i:].strip()
-        if rest:
-            args = [rest]
-    fn(env, args, stdin, stdoutw, stderrw)
-    return 0
-
-
-PROMPT_TEXT = "L∃∀N> "
-
-
-def _editor_prompt(editor, use_color=True):
-    """
-    Build the REPL prompt string for the line editor.
-
-    Coloured the way the editor's library renders correctly: the editor
-    injects the assembler (markers for GNU readline, inline escapes for libedit).
-    """
-    if not use_color:
-        return PROMPT_TEXT
-    return editor.format_prompt(
-        DEFAULT_THEME.get("prompt", ""), PROMPT_TEXT, ANSI_RESET,
-    )
-
-
-class _ReplState(object):
-    """Holds the active environment for the completion matcher.
-
-    The matcher runs inside readline's C callback, which is a bare function,
-    so the environment it completes against lives on this prebuilt singleton.
-    """
-
-    _attrs_ = ['env']
-
-    def __init__(self):
-        self.env = None
-
-
-_state = _ReplState()
-
-
 def _matching_completions(env, prefix):
     """Command names and public declaration names that start with ``prefix``.
 
     Computed lazily per TAB rather than materialised up front, so opening a
     REPL on a large environment (e.g. Mathlib) stays cheap.
     """
-    result = []
-    for name in COMMANDS:
-        if name.startswith(prefix):
-            result.append(name)
+    result = _repl.matching_commands(prefix)
     for decl_name in env.declarations:
         if not decl_name.is_private:
             name_str = decl_name.str()
@@ -300,68 +174,23 @@ def _matching_completions(env, prefix):
     return result
 
 
-def _complete(prefix):
-    """The matcher injected into the line editor; reads the active env."""
-    env = _state.env
-    if env is None:
-        return []
-    return _matching_completions(env, prefix)
+class _EnvCompleter(Completer):
+    """Stateful TAB completer for REPL commands and public Lean declarations."""
+
+    _attrs_ = ['env']
+
+    def __init__(self, env):
+        self.env = env
+
+    def complete(self, prefix):
+        return _matching_completions(self.env, prefix)
+
+
+def dispatch(env, input, stdin, stdoutw, stderrw):
+    """Run a single REPL command line, returning its exit code."""
+    return _repl.dispatch(env, input, stdin, stdoutw, stderrw)
 
 
 def interact(env, color="auto"):
-    stdin, stdout, stderr = create_stdio()
-    stdoutw = writer_from_arg(color, stdout)
-    stderrw = writer_from_arg(color, stderr)
-
-    editor = rlineedit.try_open(app_name="rpylean") if stdin.isatty() else None
-    prompt = ""
-    if editor is not None:
-        prompt = _editor_prompt(editor, stdoutw.formatter is FORMAT_COLOR)
-        _state.env = env
-        editor.enable_completion(_complete)
-        editor.load_history()
-
-    last = "help"
-
-    try:
-        while True:
-            if editor is None:
-                stdoutw.write([PROMPT.emit(PROMPT_TEXT)])
-                stdoutw.flush()
-                try:
-                    line = stdin.readline()
-                except KeyboardInterrupt:
-                    continue
-                if not line:
-                    return
-            else:
-                stdoutw.flush()
-                stderrw.flush()
-                try:
-                    maybe = editor.readline(prompt)
-                except KeyboardInterrupt:
-                    continue
-                if maybe is None:
-                    stdoutw.write_plain("\n")
-                    stdoutw.flush()
-                    return
-                line = maybe
-                if line.strip():
-                    editor.add_history(line)
-
-            input = line.strip()
-            if not input:
-                input = last
-
-            last = input
-            try:
-                dispatch(env, input, stdin, stdoutw, stderrw)
-            except Quit:
-                return
-    finally:
-        _state.env = None
-        if editor is not None:
-            try:
-                editor.save_history()
-            finally:
-                editor.close()
+    """Start an interactive rpylean REPL session for ``env``."""
+    _repl.interact(env, color=color, completer=_EnvCompleter(env))

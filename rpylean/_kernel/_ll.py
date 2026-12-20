@@ -4,7 +4,6 @@ and open-addressed hash tables for `rpylean._kernel`.
 """
 
 from rpython.rlib.objectmodel import always_inline
-from rpython.rlib.rarithmetic import intmask, r_uint
 from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean._objects._exprs import (  # noqa: F401
@@ -30,6 +29,7 @@ from rpylean._objects._levels import (
     _LVL_PARAM,
     _LVL_SUCC_PARAM,
 )
+from rpylean._rlib import count as _count
 from rpylean._rlib.rraw import (  # noqa: F401
     I32_ARRAY as _I32_ARRAY,
     SIGNED_ARRAY as _SIGNED_ARRAY,
@@ -43,6 +43,7 @@ from rpylean._rlib.rraw import (  # noqa: F401
     free_words as _free_words,
     grow_i32 as _grow_i32,
     grow_u32 as _grow_u32,
+    grow_u32_to as _grow_u32_to,
     grow_u32_uninit as _grow_u32_uninit,
     grow_words as _grow_words,
     i32 as _i32,
@@ -57,8 +58,11 @@ from rpylean._rlib.rrawmap import (  # noqa: F401
     IntMap,
     IntSet,
     PairMap,
+    TripleMap,
     U32Map,
+    mix_3ints as _mix_3ints,
     mix_int as _spread,
+    pack_triple as _pack_key,
 )
 from rpylean.objects import (
     PROP,
@@ -122,13 +126,7 @@ _NO_INFO = 0
 def _hash_rec(kind, a, b):
     """64-bit hash for a record ``(kind, a, b)``. Low bits index `table`,
     upper 31 bits form the collision-filtering tag packed into `table[i]`."""
-    x = (
-        (r_uint(a) * r_uint(0x9e3779b97f4a7c15))
-        ^ (r_uint(b) * r_uint(0xbf58476d1ce4e5b9))
-        ^ (r_uint(kind) * r_uint(0x94d049bb133111eb))
-    )
-    x ^= x >> 32
-    return intmask(x)
+    return _mix_3ints(a, b, kind)
 
 
 _TABLE_SLOT_MASK = 0xFFFFFFFF
@@ -144,25 +142,12 @@ _LGEN_MASK = _LGEN_SIZE - 1
 # 30-bit cap: keeps `(gen << 32) | id` non-negative in 64-bit signed words
 # (used by `_import_dag.py` and `_leaves.py` caches).
 _CACHE_GEN_LIMIT = 1 << 30
-
-
-class _CacheGen(object):
-    _attrs_ = ['count']
-
-    def __init__(self):
-        self.count = 0
-
-
-_CACHE_GEN = _CacheGen()
+_CACHE_GEN = _count(1)
 
 
 @always_inline
 def _next_cache_gen():
-    g = _CACHE_GEN.count + 1
-    if g < _CACHE_GEN_LIMIT:
-        _CACHE_GEN.count = g
-        return g
-    return -1
+    return _CACHE_GEN.next_bounded(_CACHE_GEN_LIMIT)
 
 
 _LVL_TAG_CLOSED = rffi.cast(lltype.Signed, _LVL_CLOSED)
@@ -334,93 +319,18 @@ def _inst_fvars_rev(arena, h, fvars, nf):
     return h
 
 
-@always_inline
-def _pack_key(h, other, depth):
-    """
-    ``(h, other, depth)`` as one map key, or 0 when a component is too
-    large to pack (the caller then falls back to `get_wide`/`set_wide`).
-    Handles get 25 bits each, the depth 13; ``h`` is never 0, so the
-    key is never 0.
-    """
-    if h >= (1 << 25) or other >= (1 << 25) or depth >= (1 << 13):
-        return 0
-    return (h << 38) | (other << 13) | depth
-
-
 #: How many records a declaration's arena holds before the types of
 #: heavy terms under binders are inferred without substituting into
 #: them. Few declarations get there, and those that don't are spared
 #: finding out what is heavy.
 _OPEN_RECORDS = 1 << 17
 
-#: How many slots a `SubstMemo` may have. A substitution memo only
+#: How many slots a substitution memo may have. A substitution memo only
 #: pays for itself while a lookup is cheaper than redoing the work,
 #: which it stops being once the table has outgrown the caches.
 _MEMO_LIMIT = 1 << 18
 
-#: The depths a `SubstMemo` remembers beyond what packs into a word.
-_WIDE_DEPTH_BITS = 24
-_WIDE_DEPTH = 1 << _WIDE_DEPTH_BITS
 
-
-class SubstMemo(IntMap):
-    """
-    What a substitution made of a record: ``(h, other, depth)`` to the
-    result, with ``other`` whatever the substitution is of (a handle,
-    or a count) and 0 for a triple not yet seen. Triples small enough
-    to pack into one word, which nearly all are, are the `IntMap`'s own
-    entries; the rest go to a map keyed on two words.
-    """
-
-    _attrs_ = ['wide']
-
-    def __init__(self, capacity):
-        IntMap.__init__(self, capacity)
-        self.limit = _MEMO_LIMIT
-        self.wide = None
-
-    @always_inline
-    def get_packed(self, key, h, other, depth):
-        if key != 0:
-            return self.get(key, 0)
-        return self.get_wide(h, other, depth)
-
-    @always_inline
-    def set_packed(self, key, h, other, depth, val):
-        if key != 0:
-            self.set(key, val)
-        else:
-            self.set_wide(h, other, depth, val)
-
-    def get_wide(self, h, other, depth):
-        wide = self.wide
-        if wide is None or depth >= _WIDE_DEPTH:
-            return 0
-        return wide.get(h, (other << _WIDE_DEPTH_BITS) | depth, 0)
-
-    def set_wide(self, h, other, depth, val):
-        if depth >= _WIDE_DEPTH:
-            return
-        wide = self.wide
-        if wide is None:
-            wide = self.wide = PairMap(1 << 10)
-            wide.limit = _MEMO_LIMIT
-        wide.set(h, (other << _WIDE_DEPTH_BITS) | depth, val)
-
-    def clear(self):
-        IntMap.clear(self)
-        if self.wide is not None:
-            self.wide.free()
-            self.wide = None
-
-    def count(self):
-        wide = self.wide
-        if wide is None:
-            return self.size
-        return self.size + wide.size
-
-    def free(self):
-        IntMap.free(self)
-        if self.wide is not None:
-            self.wide.free()
-            self.wide = None
+def SubstMemo(capacity):
+    """Build a bounded substitution :class:`TripleMap`."""
+    return TripleMap(capacity, limit=_MEMO_LIMIT)

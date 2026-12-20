@@ -17,7 +17,7 @@ from rpython.rlib.objectmodel import (
     specialize,
     we_are_translated,
 )
-from rpython.rlib.rarithmetic import intmask, ovfcheck, r_uint
+from rpython.rlib.rarithmetic import intmask, ovfcheck, r_uint, r_ulonglong
 from rpython.rtyper.lltypesystem import llmemory, lltype, rffi
 from rpython.rtyper.lltypesystem.lloperation import llop
 from rpython.translator.tool.cbuild import ExternalCompilationInfo
@@ -227,7 +227,10 @@ def make_mmap_array_ops(arr_type, elem_type, alloc_fn, free_fn, grow_fn, suffix)
             free_fn(arr)
 
     @dont_inline
-    def grow_mmap(arr, old_count, old_mmap_bytes, new_count, min_mmap_bytes=262144):
+    def grow_mmap(
+        arr, old_count, old_mmap_bytes, new_count,
+        min_mmap_bytes=262144, max_fallback_bytes=0,
+    ):
         if new_count <= old_count:
             return arr, old_mmap_bytes
         try:
@@ -235,7 +238,9 @@ def make_mmap_array_ops(arr_type, elem_type, alloc_fn, free_fn, grow_fn, suffix)
         except OverflowError:
             raise MemoryError()
         if old_mmap_bytes > 0 or new_nbytes >= min_mmap_bytes:
-            new_arr, new_mmap = alloc_mmap(new_count, min_mmap_bytes)
+            new_arr, new_mmap = alloc_mmap(
+                new_count, min_mmap_bytes, max_fallback_bytes=max_fallback_bytes,
+            )
             _copy_raw_elems(
                 new_arr, arr, old_count, elem_size,
                 force_memcpy=(old_mmap_bytes > 0 and new_mmap > 0),
@@ -250,15 +255,17 @@ def make_mmap_array_ops(arr_type, elem_type, alloc_fn, free_fn, grow_fn, suffix)
     return alloc_mmap, free_mmap, grow_mmap
 
 
-def _alloc_raw_buf(n):
+def alloc_raw_buf(n):
+    """Allocate an unmanaged raw ``CCHARP`` buffer of ``n`` bytes."""
     return lltype.malloc(rffi.CCHARP.TO, n, flavor='raw')
 
 
-def _free_raw_buf(buf):
+def free_raw_buf(buf):
+    """Free an unmanaged raw ``CCHARP`` buffer."""
     lltype.free(buf, flavor='raw')
 
 
-grow_raw_buf = _make_grow(_alloc_raw_buf, _free_raw_buf, 1, "grow_raw_buf")
+grow_raw_buf = _make_grow(alloc_raw_buf, free_raw_buf, 1, "grow_raw_buf")
 grow_raw_buf.__doc__ = (
     "Allocate a new raw ``CCHARP`` buffer of ``cap`` bytes, copy ``used``\n"
     "bytes from ``buf``, free ``buf``, and return the new buffer."
@@ -289,6 +296,7 @@ def move_raw_buf(buf, dst_off, src_off, count):
             i -= 1
 
 
+@always_inline
 def copy_str_to_raw_buf(dst, dst_off, src):
     """Copy all bytes of Python ``str`` ``src`` into raw ``CCHARP`` ``dst``
     starting at byte offset ``dst_off``."""
@@ -296,17 +304,83 @@ def copy_str_to_raw_buf(dst, dst_off, src):
     if n <= 0:
         return
     if we_are_translated():
-        with rffi.scoped_nonmovingbuffer(src) as ptr:
-            rffi.c_memcpy(
-                rffi.cast(rffi.VOIDP, rffi.ptradd(dst, dst_off)),
-                rffi.cast(rffi.CONST_VOIDP, ptr),
-                n,
-            )
+        rffi.str2rawmem(src, rffi.ptradd(dst, dst_off), 0, n)
     else:
         i = 0
         while i < n:
             dst[dst_off + i] = src[i]
             i += 1
+
+
+@always_inline
+@specialize.argtype(2)
+def copy_slice_to_raw_buf(dst, dst_off, src, src_off, count):
+    """Copy ``count`` bytes from ``src[src_off:src_off + count]`` (a Python
+    ``str`` or raw ``CCHARP``) into raw ``CCHARP`` ``dst`` at ``dst_off``."""
+    if count <= 0:
+        return
+    if isinstance(src, str):
+        if we_are_translated():
+            rffi.str2rawmem(src, rffi.ptradd(dst, dst_off), src_off, count)
+        else:
+            i = 0
+            while i < count:
+                dst[dst_off + i] = src[src_off + i]
+                i += 1
+    elif we_are_translated():
+        rffi.c_memcpy(
+            rffi.cast(rffi.VOIDP, rffi.ptradd(dst, dst_off)),
+            rffi.cast(rffi.CONST_VOIDP, rffi.ptradd(src, src_off)),
+            rffi.cast(rffi.SIZE_T, count),
+        )
+    else:
+        i = 0
+        while i < count:
+            dst[dst_off + i] = src[src_off + i]
+            i += 1
+
+
+@specialize.ll()
+def trim_mmap_raw(arr, keep_elems, mmap_bytes):
+    """Unmap the virtual tail of an ``mmap``-backed raw array beyond
+    ``keep_elems`` elements.
+
+    ``keep_elems`` must be positive and ``keep_elems * sizeof(elem)`` must be
+    a multiple of the OS page size (unmapping ``keep_elems <= 0`` is refused
+    so ``free_*_mmap`` never receives a dangling non-null pointer with
+    ``mmap_bytes == 0``). Returns the new ``mmap_bytes`` (or the original
+    ``mmap_bytes`` if nothing was unmapped or ``munmap`` failed).
+    """
+    if mmap_bytes <= 0 or keep_elems <= 0 or not arr:
+        return mmap_bytes
+    elem_size = rffi.sizeof(lltype.typeOf(arr).TO.OF)
+    try:
+        keep_bytes = ovfcheck(keep_elems * elem_size)
+    except OverflowError:
+        return mmap_bytes
+    tail_bytes = mmap_bytes - keep_bytes
+    if tail_bytes > 0:
+        tail_ptr = rffi.ptradd(arr, keep_elems)
+        if rposix.munmap_raw(rffi.cast(rffi.VOIDP, tail_ptr), tail_bytes) == 0:
+            return keep_bytes
+    return mmap_bytes
+
+
+@always_inline
+def get_2bit(arr, idx):
+    """Read the 2-bit unsigned value (``0..3``) at slot ``idx`` in a raw ``U8_ARRAY``."""
+    byte = rffi.cast(lltype.Signed, arr[idx >> 2])
+    return (byte >> ((idx & 3) << 1)) & 3
+
+
+@always_inline
+def set_2bit(arr, idx, val):
+    """Write a 2-bit unsigned value (``0..3``) to slot ``idx`` in a raw ``U8_ARRAY``."""
+    byte_idx = idx >> 2
+    shift = (idx & 3) << 1
+    byte = rffi.cast(lltype.Signed, arr[byte_idx])
+    byte = (byte & ~(3 << shift)) | ((val & 3) << shift)
+    arr[byte_idx] = rffi.cast(rffi.UCHAR, byte)
 
 
 def _make_load_uint(ll_type, nbytes, name, doc, require_64bit=False):
@@ -403,6 +477,26 @@ def unpack_u32_le(buf, pos=0):
     )
 
 
+@always_inline
+def unpack_u32_le_uint(buf, pos=0):
+    """Unpack a 4-byte little-endian unsigned 32-bit integer as ``r_uint``
+    (32-bit safe)."""
+    assert pos >= 0
+    return (
+        r_uint(ord(buf[pos]))
+        | (r_uint(ord(buf[pos + 1])) << 8)
+        | (r_uint(ord(buf[pos + 2])) << 16)
+        | (r_uint(ord(buf[pos + 3])) << 24)
+    )
+
+
+def unpack_u64_le_u64(buf, pos=0):
+    """Unpack an 8-byte little-endian unsigned 64-bit integer as ``r_ulonglong``."""
+    lo = r_ulonglong(unpack_u32_le_uint(buf, pos))
+    hi = r_ulonglong(unpack_u32_le_uint(buf, pos + 4))
+    return lo | (hi << 32)
+
+
 def pack_u64_le(v):
     """Pack a 64-bit integer word into an 8-byte little-endian ``str``."""
     lo = intmask(v)
@@ -476,3 +570,25 @@ alloc_u32_mmap, free_u32_mmap, grow_u32_mmap = make_mmap_array_ops(
 alloc_u8_mmap, free_u8_mmap, grow_u8_mmap = make_mmap_array_ops(
     U8_ARRAY, rffi.UCHAR, alloc_u8, free_u8, grow_u8, "u8",
 )
+
+
+_HALF_MAXINT = sys.maxint >> 1
+
+
+@dont_inline
+def _raise_memory_error():
+    raise MemoryError()
+
+
+@always_inline
+def grow_u32_to(arr, used, cap, need):
+    """Grow an uninitialized ``U32_ARRAY`` by powers of two until ``>= need``,
+    preserving ``arr[:used]``, and return ``(new_arr, new_cap)``."""
+    if cap > 0 and need <= cap:
+        return arr, cap
+    new_cap = cap if cap > 0 else 8
+    while new_cap < need:
+        if new_cap > _HALF_MAXINT:
+            _raise_memory_error()
+        new_cap <<= 1
+    return grow_u32_uninit(arr, used, new_cap), new_cap

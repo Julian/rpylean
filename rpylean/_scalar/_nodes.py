@@ -11,6 +11,10 @@ from rpython.rlib.rarithmetic import LONG_BIT, ovfcheck
 from rpython.rlib.rbigint import rbigint
 
 from rpylean._objects._exprs import _BIG_ZERO, _mk_litnat
+from rpylean._rlib.rarithmetic import (
+    gcd as _small_gcd,
+    pow_nonneg_ovf as _small_pow,
+)
 from rpylean.objects import (
     NAT_OP_ADD as OP_ADD,
     NAT_OP_BEQ as OP_BEQ,
@@ -948,38 +952,6 @@ def _to_bigint(v):
         return rbigint.fromint(v.n)
     assert isinstance(v, VBigNat)
     return v.big
-
-
-@jit.dont_look_inside
-def _small_gcd(a, b):
-    while b != 0:
-        a, b = b, a % b
-    return a
-
-
-@jit.dont_look_inside
-def _small_pow(base, exp):
-    if exp == 0:
-        return 1
-    if base == 0:
-        return 0
-    if base == 1:
-        return 1
-    if exp > LONG_BIT - 2:
-        return -1
-    res = 1
-    b = base
-    e = exp
-    try:
-        while e > 0:
-            if e & 1:
-                res = ovfcheck(res * b)
-            e >>= 1
-            if e > 0:
-                b = ovfcheck(b * b)
-    except OverflowError:
-        return -1
-    return res
 
 
 @always_inline

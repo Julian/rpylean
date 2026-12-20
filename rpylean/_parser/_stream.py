@@ -3,25 +3,28 @@
 lean4export NDJSON streams without per-chunk GC string allocations.
 """
 
-from rpython.rlib import streamio
 from rpython.rlib.objectmodel import we_are_translated
-from rpython.rtyper.lltypesystem import lltype, rffi
+from rpython.rtyper.lltypesystem import rffi
 
 from rpylean._parser._general import parse_cursor_general
 from rpylean._parser._prescan import _prescan_line_general
-from rpylean._parser._refcount import _MAX_CAP
 from rpylean._parser._swar import (
-    _STREAM_BUF_CAP,
-    _find_nl,
     _parse_chunk_fast_raw,
     _prescan_chunk_fast_raw,
     _prescan_dag_chunk_fast_raw,
     _rfind_nl,
 )
+from rpylean._rlib import rbufio
+from rpylean._rlib.rbufio import (
+    DEFAULT_STREAM_BUF_CAP as _STREAM_BUF_CAP,
+    MAX_RAW_BUF_CAP as _MAX_CAP,
+)
 from rpylean._rlib.rjson import Cursor
 from rpylean._rlib.rposix import raw_read as _raw_read_fd
 from rpylean._rlib.rraw import (
+    alloc_raw_buf as _alloc_raw_buf,
     copy_str_to_raw_buf as _copy_str_to_raw_buf,
+    free_raw_buf as _free_raw_buf,
     grow_raw_buf as _grow_raw_buf,
     load_u8 as _load_u8,
     move_raw_buf as _move_raw_buf,
@@ -48,26 +51,16 @@ def _drain_hook(target, hook, n):
 def _slice_raw_line(buf, pos, limit, cursor):
     """Slice one line starting at ``pos`` in raw ``buf[:limit]``, strip
     trailing ``\\n``/``\\r``, load it into ``cursor``, and return ``nl_next``."""
-    nl_next = _find_nl(buf, pos, limit)
-    end = (
-        nl_next - 1
-        if nl_next > pos and _load_u8(buf, nl_next - 1) == 10
-        else nl_next
-    )
-    if end > pos and _load_u8(buf, end - 1) == 13:
-        end -= 1
-    line = _slice_buf(buf, pos, end)
+    line, nl_next = rbufio.slice_raw_line(buf, pos, limit)
     cursor.reset(line, 0, len(line))
     return nl_next
 
 
 def _grow_if_full(buf, clen, cap):
-    if clen == cap:
-        if cap >= _MAX_CAP:
-            raise MalformedLine("line buffer overflow")
-        buf = _grow_raw_buf(buf, clen, cap * 2)
-        cap *= 2
-    return buf, cap
+    try:
+        return rbufio.grow_raw_buf_if_full(buf, clen, cap, _MAX_CAP)
+    except OverflowError:
+        raise MalformedLine("line buffer overflow")
 
 
 def _make_raw_chunk_ops(prescan, is_dag):
@@ -205,11 +198,9 @@ def _make_stream_driver(prescan):
                             return
                 if pos < clen:
                     tail = chunk[pos:]
-        fd = -1
-        if isinstance(stream, streamio.DiskFile) and stream.signal_checker is None:
-            fd = stream.fd
+        fd = rbufio.disk_file_fd(stream)
         cap = _STREAM_BUF_CAP
-        buf = lltype.malloc(rffi.CCHARP.TO, cap, flavor='raw')
+        buf = _alloc_raw_buf(cap)
         rem = 0
         try:
             while True:
@@ -239,7 +230,8 @@ def _make_stream_driver(prescan):
                 clen = rem + got
                 last_nl = _rfind_nl(buf, rem, clen)
                 if last_nl < 0:
-                    buf, cap = _grow_if_full(buf, clen, cap)
+                    if clen == cap:
+                        buf, cap = _grow_if_full(buf, clen, cap)
                     rem = clen
                     continue
                 pos, n = _run_lines(buf, last_nl, target, cursor, hook, n)
@@ -249,7 +241,7 @@ def _make_stream_driver(prescan):
                 if rem > 0:
                     _move_raw_buf(buf, 0, pos, rem)
         finally:
-            lltype.free(buf, flavor='raw')
+            _free_raw_buf(buf)
 
     _stream_lines.__name__ = (
         "_prescan_stream" if prescan else "_consume_stream"

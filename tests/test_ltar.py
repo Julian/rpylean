@@ -896,9 +896,10 @@ class TestLtarDecoder(object):
         from rpython.rlib.rarithmetic import r_ulonglong
 
         from rpylean._objects import _lean_abi
+        from rpylean._rlib.rbigint import limbs_to_bigint
         from rpylean.objects import SAFETY_PARTIAL
 
-        assert _lean_abi.limbs_to_bigint([], 0, 0).str() == "0"
+        assert limbs_to_bigint([], 0, 0).str() == "0"
         cases = [
             [0],
             [42],
@@ -913,7 +914,7 @@ class TestLtarDecoder(object):
             expected = 0
             for idx in range(len(vals) - 1, -1, -1):
                 expected = (expected << 64) | vals[idx]
-            assert _lean_abi.limbs_to_bigint(limbs, 0, len(limbs)).str() == str(expected)
+            assert limbs_to_bigint(limbs, 0, len(limbs)).str() == str(expected)
 
         # Sub-range slicing [2, 7)
         sub_vals = cases[-1]
@@ -921,7 +922,7 @@ class TestLtarDecoder(object):
         sub_expected = 0
         for idx in range(6, 1, -1):
             sub_expected = (sub_expected << 64) | sub_vals[idx]
-        assert _lean_abi.limbs_to_bigint(sub_limbs, 2, 7).str() == str(sub_expected)
+        assert limbs_to_bigint(sub_limbs, 2, 7).str() == str(sub_expected)
 
         # Binder style and safety tables
         for i in range(len(_lean_abi.BINDER_STYLES)):

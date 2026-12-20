@@ -5,7 +5,6 @@ lifecycle, reference/limit enforcement, and `Expr`/`ExprId` boundaries.
 
 from time import clock
 
-from rpython.rlib.debug import make_sure_not_resized
 from rpython.rlib.objectmodel import dont_inline, import_from_mixin
 
 from rpylean._env._analyses import (
@@ -82,7 +81,7 @@ from rpylean._objects._exprs import (
     _QUOT_LIFT_NAME,
     _QUOT_MK_NAME,
 )
-from rpylean._rlib import rgcstats
+from rpylean._rlib import new_fixed_list as _new_fixed_list, rgcstats
 from rpylean._scalar._vm import eval_closed_scalar
 from rpylean.exceptions import (
     IncorrectLevelCount,
@@ -187,9 +186,7 @@ class KernelChecker(object):
         #: (const leaf index, depth, fidx chain) -> imported raw field handle
         self._proj_field_cache = IntMap(1 << 8, keep_cap=1 << 12)
         #: Re-entrant stack of pending projection field indices for `try_proj`.
-        fidxs = [0] * 32
-        make_sure_not_resized(fidxs)
-        self._proj_fidxs = fidxs
+        self._proj_fidxs = _new_fixed_list(32, 0)
         self._proj_fidx_top = 0
         self._proj_popped = 0
         self._proj_raw_id = -1

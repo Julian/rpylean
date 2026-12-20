@@ -16,7 +16,8 @@ from rpython.rlib.rbigint import rbigint
 from rpython.rlib.rstring import StringBuilder
 from rpython.rlib.rutf8 import CheckError, check_utf8, unichr_as_utf8_append
 
-_HEX = "0123456789abcdef"
+from rpylean._rlib.rhex import HEX_LOWER as _HEX
+
 _MAX_DIV10 = sys.maxint // 10
 _MAX_MOD10 = sys.maxint % 10
 _MIN_LAST_DIGIT = _MAX_MOD10 + 1  # |sys.minint| == sys.maxint + 1 (two's complement)
@@ -288,6 +289,18 @@ class JsonObject(JsonValue):
         val = self.fields.get(key, None)
         return None if val is None else val.as_obj()
 
+    def require_nonempty(self, what):
+        """Raise :class:`JSONError` if this object has no keys."""
+        if len(self.fields) == 0:
+            raise JSONError("empty %s" % what)
+
+    def check_keys(self, allowed, what):
+        """Require non-empty object whose keys are all in ``allowed``."""
+        self.require_nonempty(what)
+        for key in self.fields:
+            if key not in allowed:
+                raise JSONError("unexpected key %s in %s" % (key, what))
+
 
 JSON_NULL = JsonNull()
 JSON_TRUE = JsonBool(True)
@@ -432,6 +445,24 @@ class Cursor(object):
         if start >= 0:
             self.expect(':')
         return start, end
+
+    def read_key_span_or_str(self):
+        """Read an object key + ``:``. Returns ``(ks, ke, decoded)`` where
+        ``ks >= 0`` indicates an unescaped span in ``self.line``, otherwise
+        ``decoded`` holds the unescaped key string."""
+        ks, ke = self.read_key_span()
+        if ks >= 0:
+            return ks, ke, ""
+        key = self.read_string()
+        self.expect(':')
+        return -1, -1, key
+
+    @always_inline
+    def key_eq(self, ks, ke, decoded, literal):
+        """Compare a key returned by :meth:`read_key_span_or_str` to ``literal``."""
+        if ks >= 0:
+            return self.span_eq(ks, ke, literal)
+        return decoded == literal
 
     def read_string(self):
         self.skip_ws()

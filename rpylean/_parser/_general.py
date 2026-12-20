@@ -5,17 +5,16 @@ General ``rjson.Cursor`` NDJSON record decoder for lean4export streams.
 from __future__ import absolute_import
 
 from rpython.rlib.rbigint import rbigint
-from rpython.rlib.rstring import StringBuilder
 
 from rpylean import objects
 from rpylean._objects import _dag, _exprs
 from rpylean._parser._inductive import (
-    _check_nonempty,
     _level_names,
     parse_inductive,
     parse_recursor,
 )
 from rpylean._parser._refcount import _get_level
+from rpylean._rlib import rhex
 from rpylean._rlib.rjson import Cursor, JSONError, JsonObject, JsonStr
 from rpylean.exceptions import ExportVersionError, MalformedLine
 
@@ -31,13 +30,6 @@ _LET_KEYS = {
 }
 _PROJ_KEYS = {"idx": None, "struct": None, "typeName": None}
 _MDATA_KEYS = {"expr": None, "data": None}
-
-
-def _check_strict_keys(obj, allowed, what):
-    _check_nonempty(obj, what)
-    for key in obj.fields:
-        if key not in allowed:
-            raise MalformedLine("unexpected key %s in %s" % (key, what))
 
 
 def validate_export_metadata(stream):
@@ -106,12 +98,12 @@ def _parse_name(obj, builder):
     nidx = obj.get_uint("in")
     if "str" in fields:
         inner = obj.get_obj("str")
-        _check_strict_keys(inner, _NAME_STR_KEYS, "name str")
+        inner.check_keys(_NAME_STR_KEYS, "name str")
         parent = builder.get_name(inner.get_uint("pre"))
         builder.register_name(nidx, parent.child(inner.get_str("str")))
     elif "num" in fields:
         inner = obj.get_obj("num")
-        _check_strict_keys(inner, _NAME_NUM_KEYS, "name num")
+        inner.check_keys(_NAME_NUM_KEYS, "name num")
         parent = builder.get_name(inner.get_uint("pre"))
         ival = inner.get("i")
         if ival is None:
@@ -199,7 +191,7 @@ def _parse_expr(obj, builder):
         return
     if disc == "app":
         app = val.as_obj()
-        _check_strict_keys(app, _APP_KEYS, "app")
+        app.check_keys(_APP_KEYS, "app")
         fn_nid = builder.ref_dag_id(app.get_int("fn"))
         arg_nid = builder.ref_dag_id(app.get_int("arg"))
         sbit = builder._dag_sbit(eidx)
@@ -208,7 +200,7 @@ def _parse_expr(obj, builder):
         return
     if disc == "const":
         c = val.as_obj()
-        _check_strict_keys(c, _CONST_KEYS, "const")
+        c.check_keys(_CONST_KEYS, "const")
         nidx = c.get_int("name")
         level_idxs = c.get_opt_uint_list("us")
         builder.get_name(nidx)
@@ -227,7 +219,7 @@ def _parse_expr(obj, builder):
         return
     if disc == "lam" or disc == "forallE":
         b = val.as_obj()
-        _check_strict_keys(b, _BINDER_KEYS, "binder")
+        b.check_keys(_BINDER_KEYS, "binder")
         bcode = _binder_style_code(b.get_str("binderInfo"))
         name_idx = b.get_int("name")
         builder.check_name_exists(name_idx)
@@ -243,7 +235,7 @@ def _parse_expr(obj, builder):
         return
     if disc == "letE":
         lt = val.as_obj()
-        _check_strict_keys(lt, _LET_KEYS, "letE")
+        lt.check_keys(_LET_KEYS, "letE")
         name_idx = lt.get_int("name")
         builder.check_name_exists(name_idx)
         type_nid = builder.ref_dag_id(lt.get_int("type"))
@@ -276,7 +268,7 @@ def _parse_expr(obj, builder):
         return
     if disc == "proj":
         p = val.as_obj()
-        _check_strict_keys(p, _PROJ_KEYS, "proj")
+        p.check_keys(_PROJ_KEYS, "proj")
         idx = p.get_uint("idx")
         if idx >= (1 << 31):
             raise MalformedLine("projection field index out of range: %d" % idx)
@@ -291,7 +283,7 @@ def _parse_expr(obj, builder):
         return
     if disc == "mdata":
         m = val.as_obj()
-        _check_strict_keys(m, _MDATA_KEYS, "mdata")
+        m.check_keys(_MDATA_KEYS, "mdata")
         expr_val = m.get("expr")
         if expr_val is None:
             raise MalformedLine("mdata missing `expr`")
@@ -303,33 +295,13 @@ def _parse_expr(obj, builder):
     raise MalformedLine("unknown expr discriminator: %s" % disc)
 
 
-def _hex_nibble_lower(ch):
-    c = ord(ch)
-    if 48 <= c <= 57:        # '0'..'9'
-        return c - 48
-    if 97 <= c <= 102:       # 'a'..'f'
-        return c - 87
-    return -1
-
-
 def _decode_byte_array_hex(raw):
     """Decode a lowercase hexadecimal `byteArrayVal` string into raw bytes
     (Lean PR #16917). Rejects odd length, uppercase hex, or non-hex chars."""
-    n = len(raw)
-    if (n & 1) != 0:
-        raise MalformedLine("byteArrayVal has odd hex length")
-    if n == 0:
-        return ""
-    sb = StringBuilder(n >> 1)
-    i = 0
-    while i < n:
-        hi = _hex_nibble_lower(raw[i])
-        lo = _hex_nibble_lower(raw[i + 1])
-        if hi < 0 or lo < 0:
-            raise MalformedLine("invalid lowercase hex in byteArrayVal")
-        sb.append(chr((hi << 4) | lo))
-        i += 2
-    return sb.build()
+    try:
+        return rhex.unhexlify(raw, lowercase_only=True)
+    except ValueError as err:
+        raise MalformedLine("invalid byteArrayVal: %s" % str(err))
 
 
 def _binder_style_code(info):
@@ -348,7 +320,7 @@ def _binder_style_code(info):
 
 def _parse_simple_decl(rec, builder, decl_kind):
     """Parse ``axiom``, ``quot``, ``thm``, ``opaque``, or ``def``."""
-    _check_nonempty(rec, decl_kind)
+    rec.require_nonempty(decl_kind)
     level_names = _level_names(builder, rec)
     name = builder.get_name(rec.get_int("name"))
     type_eidx = rec.get_int("type")

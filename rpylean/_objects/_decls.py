@@ -15,10 +15,13 @@ from rpylean._objects._names import (
     SAFETY_SAFE,
     SAFETY_UNSAFE,
     Name,
-    _attach_methods,
     _Item,
     _safety_of,
     name_dict,
+)
+from rpylean._rlib import (
+    attach_methods as _attach_methods,
+    new_fixed_list as _new_fixed_list,
 )
 
 _EMPTY_LEVEL_NAMES = []    # shared empty list[Name] for monomorphic Declaration
@@ -62,12 +65,11 @@ def _freeze_level_names(levels):
         return _level_name1(levels[0])
     if n == 2:
         return _level_name2(levels[0], levels[1])
-    out = [Name.ANONYMOUS] * n
+    out = _new_fixed_list(n, Name.ANONYMOUS)
     i = 0
     while i < n:
         out[i] = levels[i]
         i += 1
-    make_sure_not_resized(out)
     return out
 
 

@@ -4,51 +4,32 @@ parsing primitives for compact lean4export NDJSON streams.
 """
 
 from rpython.rlib.objectmodel import always_inline, dont_inline
-from rpython.rlib.rarithmetic import intmask, r_uint
+from rpython.rlib.rarithmetic import r_uint
 
 from rpylean._objects import _decls, _exprs
-from rpylean._parser._refcount import (
-    _MAX_DIV10,
-    _MAX_MOD10,
-)
 from rpylean._rlib.rraw import (
-    IS_64BIT as _IS_64BIT,
-    IS_LITTLE_ENDIAN as _IS_LITTLE_ENDIAN,
-    ctz64 as _ctz64,
     load_u8 as _load_u8,
     load_u16 as _load_u16,
     load_u32 as _load_u32,
     load_u64 as _load_u64,
 )
+from rpylean._rlib.rswar import (  # noqa: F401
+    MASK48 as _MASK48,
+    MASK56 as _MASK56,
+    USE_FAST_WORDS as _USE_FAST_WORDS,
+    at_eol_pos as _at_eol_pos,
+    find_nl as _find_nl,
+    pack_word as _w,
+    read_uint as _read_uint,
+    read_uint_u64 as _read_uint_swar_u64,
+    rfind_nl as _rfind_nl,
+    scan_plain_str as _scan_plain_str,
+    skip_uint as _skip_uint,
+)
 
 # ---- SWAR word-at-a-time compact record parsing & prescanning ------------
 
-_USE_FAST_WORDS = _IS_LITTLE_ENDIAN and _IS_64BIT
-_STREAM_BUF_CAP = 262144
-
-
-def _w(s):
-    if len(s) > 4 and not _IS_64BIT:
-        return r_uint(0)
-    val = r_uint(0)
-    for i, ch in enumerate(s):
-        val |= r_uint(ord(ch)) << (8 * i)
-    return val
-
-
 _w2 = _w4 = _w6 = _w8 = _w
-
-
-_MASK48 = r_uint(0xffffffffffff) if _IS_64BIT else r_uint(0)
-_MASK56 = r_uint(0xffffffffffffff) if _IS_64BIT else r_uint(0)
-_U64_NL = r_uint(0x0a0a0a0a0a0a0a0a) if _IS_64BIT else r_uint(0)
-_U64_01 = r_uint(0x0101010101010101) if _IS_64BIT else r_uint(0)
-_U64_06 = r_uint(0x0606060606060606) if _IS_64BIT else r_uint(0)
-_U64_30 = r_uint(0x3030303030303030) if _IS_64BIT else r_uint(0)
-_U64_80 = r_uint(0x8080808080808080) if _IS_64BIT else r_uint(0)
-_U64_F0 = r_uint(0xf0f0f0f0f0f0f0f0) if _IS_64BIT else r_uint(0)
-_U64_00FF = r_uint(0x00ff00ff00ff00ff) if _IS_64BIT else r_uint(0)
-_U64_0000FFFF = r_uint(0x0000ffff0000ffff) if _IS_64BIT else r_uint(0)
 
 # Compile-time packed little-endian word literals for canonical compact lines.
 _W8_APP_0 = _w8('{"app":{')
@@ -150,158 +131,6 @@ _W8_IMAX_0 = _w8(',"imax":')
 
 
 @always_inline
-def _rfind_nl(buf, start, end):
-    """Return index of the last '\\n' in buf[start:end], or ``-1``."""
-    p = end - 1
-    while p >= start:
-        if _load_u8(buf, p) == 10:
-            return p
-        p -= 1
-    return -1
-
-
-@always_inline
-def _first_msb_byte_idx(mask):
-    """Return byte index ``0..7`` of the lowest byte with bit 7 set in ``mask``."""
-    return _ctz64(mask) >> 3
-
-
-def _find_nl(line, p, end):
-    """Return the index right after the next '\\n' in line[p:end], or ``end``."""
-    if _USE_FAST_WORDS:
-        while p + 8 <= end:
-            x = _load_u64(line, p) ^ _U64_NL
-            m = (x - _U64_01) & (~x) & _U64_80
-            if m != r_uint(0):
-                return p + _first_msb_byte_idx(m) + 1
-            p += 8
-    while p < end:
-        if _load_u8(line, p) == 10:
-            return p + 1
-        p += 1
-    return end
-
-
-@dont_inline
-def _read_uint_tail_val(line, p, end):
-    """Scalar fallback returning the parsed uint (or ``-1``) for the last 7
-    bytes of a buffer or >=9-digit integers. Returning a bare scalar keeps
-    `_read_uint`'s 2-tuple return 100% unboxed by RPython malloc_removal."""
-    if p >= end:
-        return -1
-    d = _load_u8(line, p) - 48
-    if r_uint(d) > r_uint(9):
-        return -1
-    val = d
-    p += 1
-    while p < end:
-        d = _load_u8(line, p) - 48
-        if r_uint(d) > r_uint(9):
-            break
-        if val > _MAX_DIV10 or (val == _MAX_DIV10 and d > _MAX_MOD10):
-            return -1
-        val = val * 10 + d
-        p += 1
-    return val
-
-
-@always_inline
-def _swar_parse_8(a):
-    v = ((a * r_uint(0x0A01)) >> 8) & _U64_00FF
-    v = ((v * r_uint(0x00640001)) >> 16) & _U64_0000FFFF
-    return intmask((v & r_uint(0xFFFF)) * r_uint(10000) + (v >> 32))
-
-
-@dont_inline
-def _read_uint_swar_u64_9_10(line, p, a, d8):
-    """Outlined 9..10-digit tail (`>= 10^8`) for `_read_uint` / `_read_uint_swar_u64`
-    (returns bare packed `(val << 1) | is_10_digit`, or `-1` on >=11 digits)."""
-    val = _swar_parse_8(a) * 10 + d8
-    d9 = _load_u8(line, p) - 48
-    if r_uint(d9) > r_uint(9):
-        return val << 1
-    val = val * 10 + d9
-    if r_uint(_load_u8(line, p + 1) - 48) <= r_uint(9):
-        return -1
-    return (val << 1) | 1
-
-
-@always_inline
-def _read_uint(line, p, end):
-    """Parse an unsigned ASCII decimal integer starting at ``p``.
-
-    On 64-bit little-endian targets with >= 8 bytes remaining, uses a
-    branchless SWAR 8-byte detector and parallel decimal multiply-add
-    conversion (eliminating variable-length loop exit mispredictions).
-    """
-    if _USE_FAST_WORDS and p + 8 <= end:
-        w = _load_u64(line, p)
-        a = w ^ _U64_30
-        non_digit = (a | (a + _U64_06)) & _U64_F0
-        if non_digit != r_uint(0):
-            if (non_digit & r_uint(0xF0)) != r_uint(0):
-                return -1, p
-            k = _first_msb_byte_idx(non_digit)
-            a = a << ((8 - k) << 3)
-            return _swar_parse_8(a), p + k
-        p8 = p + 8
-        if p8 == end:
-            return _swar_parse_8(a), p8
-        d8 = _load_u8(line, p8) - 48
-        if r_uint(d8) > r_uint(9):
-            return _swar_parse_8(a), p8
-        if p8 + 3 <= end:
-            r = _read_uint_swar_u64_9_10(line, p8 + 1, a, d8)
-            if r >= 0:
-                return r >> 1, p8 + 1 + (r & 1)
-    val = _read_uint_tail_val(line, p, end)
-    if val < 0:
-        return -1, p
-    return val, _skip_uint_tail(line, p, end)
-
-
-@dont_inline
-def _skip_uint_tail(line, p, end):
-    if p >= end or r_uint(_load_u8(line, p) - 48) > r_uint(9):
-        return -1
-    p += 1
-    while p < end and r_uint(_load_u8(line, p) - 48) <= r_uint(9):
-        p += 1
-    return p
-
-
-@always_inline
-def _skip_uint(line, p, end):
-    """Skip one or more ASCII decimal digits starting at ``p``.
-    Returns the new position, or ``-1`` if ``p`` is not a digit."""
-    if _USE_FAST_WORDS and p + 8 <= end:
-        w = _load_u64(line, p)
-        a = w ^ _U64_30
-        non_digit = (a | (a + _U64_06)) & _U64_F0
-        if non_digit != r_uint(0):
-            if (non_digit & r_uint(0xF0)) != r_uint(0):
-                return -1
-            return p + _first_msb_byte_idx(non_digit)
-        p8 = p + 8
-        if p8 == end or r_uint(_load_u8(line, p8) - 48) > r_uint(9):
-            return p8
-        return _skip_uint_tail(line, p8, end)
-    return _skip_uint_tail(line, p, end)
-
-
-@always_inline
-def _at_eol_pos(line, p, end):
-    if p < end:
-        c = _load_u8(line, p)
-        if c == 10:
-            return p + 1
-        if c == 13 and p + 1 < end and _load_u8(line, p + 1) == 10:
-            return p + 2
-        return -1
-    return p
-
-
-@always_inline
 def _match_close2_eol(line, q, end):
     """Match ``}}\\n`` (or ``}}\\r\\n`` / ``}}`` at EOF) starting at ``q``."""
     if q + 4 <= end and (_load_u32(line, q) & r_uint(0xffffff)) == _W3_CLOSE2_NL:
@@ -345,28 +174,6 @@ def _match_close_ie_eol(line, q, end):
     # Include dynamic `q` so RPython doesn't constant-fold the failure tuple
     # (merging a static constant tuple with a fresh one defeats malloc_removal).
     return q, -1
-
-
-@always_inline
-def _read_uint_swar_u64(line, p):
-    """Unchecked 1..10-digit SWAR uint parser for callers guaranteeing
-    ``p + 11 <= end`` (inside the ``pos + 64 <= end`` `App` hot loop)."""
-    w = _load_u64(line, p)
-    a = w ^ _U64_30
-    non_digit = (a | (a + _U64_06)) & _U64_F0
-    if non_digit != r_uint(0):
-        if (non_digit & r_uint(0xF0)) != r_uint(0):
-            return -1, p
-        k = _first_msb_byte_idx(non_digit)
-        a = a << ((8 - k) << 3)
-        return _swar_parse_8(a), p + k
-    d8 = _load_u8(line, p + 8) - 48
-    if r_uint(d8) > r_uint(9):
-        return _swar_parse_8(a), p + 8
-    r = _read_uint_swar_u64_9_10(line, p + 9, a, d8)
-    if r < 0:
-        return -1, p
-    return r >> 1, p + 9 + (r & 1)
 
 
 @always_inline
@@ -544,18 +351,3 @@ def _read_level_names(line, q, end, builder):
         builder.get_name(l0),
         builder.get_name(l1),
     )
-
-
-@always_inline
-def _scan_plain_str(line, start, end):
-    """Scan an unescaped ASCII single-line JSON string body starting at ``start``.
-    Returns the index of the closing ``"``, or ``-1`` on escape/control/non-ASCII/EOF."""
-    p = start
-    while p < end:
-        c = _load_u8(line, p)
-        if c == 34:
-            return p
-        if c == 92 or c < 0x20 or c >= 0x80:
-            return -1
-        p += 1
-    return -1

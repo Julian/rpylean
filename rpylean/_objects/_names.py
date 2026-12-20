@@ -3,18 +3,17 @@ Core Lean `Name` representation, global hash-consed name tables, base
 `_Item` class, safety flags, and `syntactic_eq`.
 """
 
-from rpython.rlib.debug import make_sure_not_resized
 from rpython.rlib.jit import elidable
 from rpython.rlib.objectmodel import (
     always_inline,
     compute_hash,
-    dont_inline,
     not_rpython,
     specialize,
 )
 from rpython.rlib.rbigint import rbigint
 
 from rpylean._rlib import count
+from rpylean._rlib.rrawmap import OpenIndexTable as _OpenNameTable
 
 #: A declaration's `DefinitionSafety`. Ordered by how much a declaration
 #: is trusted to do: one may use exactly the constants whose safety is
@@ -168,59 +167,7 @@ def syntactic_eq(expr1, expr2):
     return expr1.syntactic_eq(expr2)
 
 
-def _attach_methods(cls, holder):
-    for k, v in holder.__dict__.iteritems():
-        if not k.startswith("__"):
-            setattr(cls, k, v)
-
-
 # ---- Globally-interned content-keyed tables -----------------------------
-
-class _OpenNameTable(object):
-    """Shared open-addressed index array for globally interned `Name` tables.
-
-    Stores `(hash:31 << 32) | (entry_idx + 1)` in a pointer-free `list[int]`
-    while each subclass holds its typed dense `entries` list, avoiding GC
-    card-marking storms on random inserts and pointer chasing on misses/resizes.
-    """
-
-    _attrs_ = ['indexes', 'mask']
-
-    def __init__(self, initial_cap):
-        indexes = [0] * initial_cap
-        make_sure_not_resized(indexes)
-        self.indexes = indexes
-        self.mask = initial_cap - 1
-
-    @dont_inline
-    def _grow(self):
-        old = self.indexes
-        new_cap = (self.mask + 1) * 2
-        new_mask = new_cap - 1
-        ni = [0] * new_cap
-        make_sure_not_resized(ni)
-        for v in old:
-            if v != 0:
-                h = v >> 32
-                slot = (h ^ (h >> 15)) & new_mask
-                while ni[slot] != 0:
-                    slot = (slot + 1) & new_mask
-                ni[slot] = v
-        self.indexes = ni
-        self.mask = new_mask
-
-    def _insert_index(self, h, idx):
-        indexes = self.indexes
-        mask = self.mask
-        if (idx + 1) * 2 > mask + 1:
-            self._grow()
-            indexes = self.indexes
-            mask = self.mask
-        slot = (h ^ (h >> 15)) & mask
-        while indexes[slot] != 0:
-            slot = (slot + 1) & mask
-        indexes[slot] = (h << 32) | (idx + 1)
-
 
 class _StrNameTable(_OpenNameTable):
     """Compact open-addressed hash table for globally interned `StrName`s."""
@@ -279,7 +226,7 @@ def _mk_str_name(parent, suffix):
     e = StrName(parent, suffix, h)
     idx = len(entries)
     entries.append(e)
-    table._insert_index(h, idx)
+    table.insert_index(h, idx)
     return e
 
 
@@ -305,7 +252,7 @@ def _mk_num_name_int(parent, idx):
     e = NumName(parent, idx, h)
     entry_idx = len(entries)
     entries.append(e)
-    table._insert_index(h, entry_idx)
+    table.insert_index(h, entry_idx)
     return e
 
 
@@ -338,7 +285,7 @@ def _mk_num_name(parent, idx):
     e = _BigNumName(parent, idx, h)
     entry_idx = len(entries)
     entries.append(e)
-    table._insert_index(h, entry_idx)
+    table.insert_index(h, entry_idx)
     return e
 
 

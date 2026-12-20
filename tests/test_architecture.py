@@ -184,7 +184,7 @@ def test_layer_boundaries():
             "environment", "exporter", "ffi", "kernel",
         },
         "_cli_ffi": {
-            "_runner", "objects", "exporter", "ffi",
+            "_rlib", "_runner", "objects", "exporter", "ffi",
         },
         "cli": {
             "_rlib", "display", "_runner", "objects", "exceptions",

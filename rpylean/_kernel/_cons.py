@@ -8,7 +8,6 @@ from rpython.rlib.objectmodel import (
     dont_inline,
     try_inline,
 )
-from rpython.rlib.rarithmetic import intmask, r_uint
 from rpython.rtyper.lltypesystem import lltype
 
 from rpylean._kernel._ll import (
@@ -40,7 +39,7 @@ from rpylean._kernel._ll import (
     KIND_PROJ,
     _alloc_words,
     _free_words,
-    _grow_u32_uninit,
+    _grow_u32_to,
     _hash_rec,
     _s32,
     _spread,
@@ -51,44 +50,10 @@ from rpylean._kernel._ll import (
     rec_id,
     rec_index,
 )
-
-
-@always_inline
-def _spread_app(k):
-    """Single-multiply hash for 42-bit packed `(fn << 21) | arg` keys."""
-    x = r_uint(k) * r_uint(0xbf58476d1ce4e5b9)
-    return intmask(x ^ (x >> 27))
-
-
-@always_inline
-def _hash_apps(head, buf, start, n):
-    """64-bit hash for a flat-spine `KIND_APPS(head, buf[start:start+n])`."""
-    if n == 2:
-        x = (r_uint(head) * r_uint(0x9e3779b97f4a7c15)) ^ (
-            (r_uint(_s32(buf[start])) << 32) | r_uint(_s32(buf[start + 1]))
-        )
-        x *= r_uint(0xbf58476d1ce4e5b9)
-    elif n == 3:
-        x = (r_uint(head) * r_uint(0x9e3779b97f4a7c15)) ^ (
-            (r_uint(_s32(buf[start])) << 32) | r_uint(_s32(buf[start + 1]))
-        )
-        x = (x * r_uint(0xbf58476d1ce4e5b9)) ^ r_uint(_s32(buf[start + 2]))
-        x *= r_uint(0x94d049bb133111eb)
-    else:
-        x = (r_uint(head) * r_uint(0x9e3779b97f4a7c15)) ^ r_uint(n)
-        k = 0
-        limit = n - 1
-        while k < limit:
-            pair = (
-                (r_uint(_s32(buf[start + k])) << 32)
-                | r_uint(_s32(buf[start + k + 1]))
-            )
-            x = (x ^ pair) * r_uint(0xbf58476d1ce4e5b9)
-            k += 2
-        if k < n:
-            x = (x ^ r_uint(_s32(buf[start + k]))) * r_uint(0x94d049bb133111eb)
-    x ^= x >> 32
-    return intmask(x)
+from rpylean._rlib.rrawmap import (
+    hash_u32_slice as _hash_apps,
+    mix_int_fast as _spread_app,
+)
 
 
 class _ConsMixin(object):
@@ -347,12 +312,9 @@ class _ConsMixin(object):
 
     @dont_inline
     def _grow_app_args(self, need):
-        old_cap = self.app_args_cap
-        cap = old_cap * 2
-        while cap < need:
-            cap *= 2
-        self.app_args = _grow_u32_uninit(self.app_args, self.app_args_len, cap)
-        self.app_args_cap = cap
+        self.app_args, self.app_args_cap = _grow_u32_to(
+            self.app_args, self.app_args_len, self.app_args_cap, need,
+        )
         return self.app_args
 
     @dont_inline

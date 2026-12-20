@@ -22,6 +22,10 @@ from rpylean._kernel._ll import (
     leaf_index,
 )
 from rpylean._objects._exprs import _LitExpr
+from rpylean._rlib.rrawmap import (
+    pack_pair_31 as _pack_pair_31,
+    pack_sym_pair_31 as _pack_sym_pair_31,
+)
 from rpylean.objects import (
     Const,
     Constructor,
@@ -69,16 +73,12 @@ class _DefEqMixin(object):
     @staticmethod
     @always_inline
     def _pair_key(h1, h2):
-        if (h1 | h2) >= (1 << 31):
-            return 0
-        return (h1 << 31) | h2
+        return _pack_pair_31(h1, h2)
 
     @staticmethod
     @always_inline
     def _sym_pair_key(h1, h2):
-        if (h1 | h2) >= (1 << 31):
-            return 0
-        return ((h1 << 31) | h2) if h1 < h2 else ((h2 << 31) | h1)
+        return _pack_sym_pair_31(h1, h2)
 
     @try_inline
     def def_eq(self, h1, h2):

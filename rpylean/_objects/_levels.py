@@ -10,13 +10,13 @@ from rpython.rtyper.lltypesystem import rffi
 
 from rpylean._objects._names import (
     Name,
-    _attach_methods,
     _Item,
     _mix1,
     _mix2,
     name_dict,
     syntactic_eq,
 )
+from rpylean._rlib import attach_methods as _attach_methods
 
 # 1-byte substitution fast-path tag packed alongside `has_param` in `Level`
 # struct padding (zero object growth):

@@ -46,6 +46,7 @@ from rpylean._objects._dag import (
     FlatDAG,
 )
 from rpylean._objects._exprs import _BINDER_INFO_NAMES
+from rpylean._rlib.rhex import hexlify as _encode_hex_bytes
 from rpylean._rlib.rjson import (
     encode_bool as _json_bool,
     encode_str as json_string,
@@ -78,19 +79,6 @@ from rpylean.objects import (
 )
 
 EXPORT_VERSION = "3.2.0"
-_HEX_DIGITS = "0123456789abcdef"
-
-
-def _encode_hex_bytes(data):
-    n = len(data)
-    out = [''] * (n * 2)
-    i = 0
-    while i < n:
-        b = ord(data[i])
-        out[i * 2] = _HEX_DIGITS[b >> 4]
-        out[i * 2 + 1] = _HEX_DIGITS[b & 0xF]
-        i += 1
-    return "".join(out)
 
 
 def _level_eq(a, b):

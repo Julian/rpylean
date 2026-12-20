@@ -16,13 +16,13 @@ from rpython.rlib.rdynload import (
     DLOpenError,
     dlclose,
     dlopen,
-    dlsym,
 )
 from rpython.rtyper.annlowlevel import llhelper
 from rpython.rtyper.lltypesystem import lltype, rffi
 from rpython.rtyper.lltypesystem.lltype import FuncType, Ptr, Void
 from rpython.translator.tool.cbuild import ExternalCompilationInfo
 
+from rpylean._rlib.rdynload import dlsym_as, dlsym_slot, has_symbol
 from rpylean._rlib.rposix import user_cache_dir
 
 #: ``char *readline(const char *prompt)``
@@ -54,6 +54,15 @@ c_strdup = rffi.llexternal(
 )
 
 
+class Completer(object):
+    """Base class for stateful TAB-completion providers."""
+
+    _attrs_ = []
+
+    def complete(self, prefix):
+        return []
+
+
 def _no_matches(prefix):
     """The default matcher: complete nothing."""
     return []
@@ -62,10 +71,11 @@ def _no_matches(prefix):
 class _Completion(object):
     """Mutable state shared with the C completion callback."""
 
-    _attrs_ = ['matcher', 'matches']
+    _attrs_ = ['matcher', 'completer', 'matches']
 
     def __init__(self):
         self.matcher = _no_matches
+        self.completer = None
         self.matches = []
 
 
@@ -80,13 +90,17 @@ def _completion_generator(text, state):
     Yield successive completions of ``text`` — the ``readline`` generator ABI.
 
     Called with ``state`` 0, 1, 2, ..., it computes the matches once (lazily,
-    via the injected matcher) on the first call and returns one per call as a
-    fresh ``malloc``'d string ``readline`` takes ownership of, or NULL once
-    the matches are exhausted.
+    via the injected completer or matcher) on the first call and returns one
+    per call as a fresh ``malloc``'d string ``readline`` takes ownership of, or
+    NULL once the matches are exhausted.
     """
     i = intmask(state)
     if i == 0:
-        _completion.matches = _completion.matcher(rffi.charp2str(text))
+        prefix = rffi.charp2str(text)
+        if _completion.completer is not None:
+            _completion.matches = _completion.completer.complete(prefix)
+        else:
+            _completion.matches = _completion.matcher(prefix)
     if i < 0 or i >= len(_completion.matches):
         _completion.matches = []
         return lltype.nullptr(rffi.CCHARP.TO)
@@ -228,6 +242,7 @@ class LineEditor(object):
             self._compentry_slot[0] = lltype.nullptr(RL_COMPENTRY.TO)
             self._compentry_slot = lltype.nullptr(_COMPENTRY_SLOT.TO)
         _completion.matcher = _no_matches
+        _completion.completer = None
         _completion.matches = []
         dlclose(self._handle)
 
@@ -245,18 +260,32 @@ class LineEditor(object):
         c_free(rffi.cast(rffi.VOIDP, ll_line))
         return line
 
-    def enable_completion(self, matcher):
-        """Install TAB completion driven by ``matcher(prefix) -> [str]``."""
+    def _install_compentry(self):
         try:
-            slot = rffi.cast(
-                _COMPENTRY_SLOT,
-                dlsym(self._handle, "rl_completion_entry_function"),
+            slot = dlsym_slot(
+                self._handle, RL_COMPENTRY, "rl_completion_entry_function",
             )
         except KeyError:
-            return
-        _completion.matcher = matcher
+            return False
         self._compentry_slot = slot
         slot[0] = llhelper(RL_COMPENTRY, _completion_generator)
+        return True
+
+    def enable_completion(self, matcher):
+        """Install TAB completion driven by bare function ``matcher(prefix) -> [str]``."""
+        if not self._install_compentry():
+            return
+        _completion.completer = None
+        _completion.matches = []
+        _completion.matcher = matcher
+
+    def enable_completer(self, completer):
+        """Install TAB completion driven by a stateful :class:`Completer`."""
+        if not self._install_compentry():
+            return
+        _completion.matcher = _no_matches
+        _completion.matches = []
+        _completion.completer = completer
 
     def add_history(self, line):
         if line == self._last_history:
@@ -297,8 +326,8 @@ def try_open(history_path="", app_name=None):
             continue
 
         try:
-            readline = rffi.cast(RL_READLINE, dlsym(handle, "readline"))
-            add_history = rffi.cast(RL_ADD_HISTORY, dlsym(handle, "add_history"))
+            readline = dlsym_as(handle, RL_READLINE, "readline")
+            add_history = dlsym_as(handle, RL_ADD_HISTORY, "add_history")
         except KeyError:
             dlclose(handle)
             continue
@@ -307,18 +336,14 @@ def try_open(history_path="", app_name=None):
         write_history = null_history
         truncate_history = null_truncate
         try:
-            read_history = rffi.cast(
-                RL_HISTORY_FILE, dlsym(handle, "read_history"),
-            )
-            write_history = rffi.cast(
-                RL_HISTORY_FILE, dlsym(handle, "write_history"),
-            )
+            read_history = dlsym_as(handle, RL_HISTORY_FILE, "read_history")
+            write_history = dlsym_as(handle, RL_HISTORY_FILE, "write_history")
         except KeyError:
             read_history = null_history
             write_history = null_history
         try:
-            truncate_history = rffi.cast(
-                RL_TRUNCATE_FILE, dlsym(handle, "history_truncate_file"),
+            truncate_history = dlsym_as(
+                handle, RL_TRUNCATE_FILE, "history_truncate_file",
             )
         except KeyError:
             truncate_history = null_truncate
@@ -326,11 +351,9 @@ def try_open(history_path="", app_name=None):
         # libedit emulates the readline API but provides the native editline
         # entry points too; GNU readline does not. The two disagree on prompt
         # escape handling, so pick the matching prompt assembler here.
-        try:
-            dlsym(handle, "el_init")
-            format_prompt = _bare_prompt
-        except KeyError:
-            format_prompt = _marked_prompt
+        format_prompt = (
+            _bare_prompt if has_symbol(handle, "el_init") else _marked_prompt
+        )
 
         _set_ctype_locale()
         return LineEditor(

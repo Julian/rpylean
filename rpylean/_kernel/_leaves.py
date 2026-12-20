@@ -4,12 +4,10 @@ application spine helpers, and `_install_const_leaf_probes` mixin for
 `ExprArena`.
 """
 
-from rpython.rlib.debug import make_sure_not_resized
 from rpython.rlib.objectmodel import (
     always_inline,
     dont_inline,
     newlist_hint,
-    specialize,
     try_inline,
 )
 from rpython.rtyper.lltypesystem import lltype
@@ -39,6 +37,7 @@ from rpylean._kernel._ll import (
     _free_words,
     _grow_i32,
     _grow_u32,
+    _grow_u32_to,
     _grow_u32_uninit,
     _grow_words,
     _s32,
@@ -55,6 +54,10 @@ from rpylean._objects._exprs import (
     _LitExpr,
     _mk_const1,
     _mk_const2,
+)
+from rpylean._rlib import (
+    grow_fixed_list as _grow_fixed_list,
+    new_fixed_list as _new_fixed_list,
 )
 from rpylean.objects import (
     PROP,
@@ -75,29 +78,6 @@ _C2_CACHE_SIZE = 512
 _C2_CACHE_MASK = _C2_CACHE_SIZE - 1
 _LIT_CACHE_SIZE = 64
 _LIT_CACHE_MASK = _LIT_CACHE_SIZE - 1
-
-
-@always_inline
-@specialize.call_location()
-def _new_fixed_list(size, fill):
-    """Allocate a fixed-size GC list pre-filled with ``fill``."""
-    res = [fill] * size
-    make_sure_not_resized(res)
-    return res
-
-
-@dont_inline
-@specialize.call_location()
-def _grow_fixed_list(old, count, fill):
-    """Double a fixed-size GC list, preserving ``old[:count]``."""
-    new_cap = len(old) * 2
-    new = [fill] * new_cap
-    make_sure_not_resized(new)
-    i = 0
-    while i < count:
-        new[i] = old[i]
-        i += 1
-    return new
 
 
 class _LeavesMixin(object):
@@ -393,11 +373,10 @@ class _LeavesMixin(object):
         return h, []
 
     @dont_inline
-    def _grow_spine(self, top):
-        new_cap = self._spine_cap * 2
-        buf = _grow_u32_uninit(self._spine_buf, top, new_cap)
+    def _grow_spine(self, top, need):
+        buf, cap = _grow_u32_to(self._spine_buf, top, self._spine_cap, need)
         self._spine_buf = buf
-        self._spine_cap = new_cap
+        self._spine_cap = cap
         return buf
 
     @dont_inline
@@ -405,9 +384,7 @@ class _LeavesMixin(object):
         recs = self.recs
         off = _s32(recs[base + F_B])
         n = _s32(recs[base + F_INFO]) & _INFO_MASK
-        while top + n > self._spine_cap:
-            self._grow_spine(top)
-        buf = self._spine_buf
+        buf = self._grow_spine(top, top + n)
         app_args = self.app_args
         i = 0
         while i < n:
@@ -444,7 +421,7 @@ class _LeavesMixin(object):
         if k == KIND_APP:
             top = self._spine_top
             if top == self._spine_cap:
-                buf = self._grow_spine(top)
+                buf = self._grow_spine(top, top + 1)
             else:
                 buf = self._spine_buf
             buf[top] = recs[base + F_B]
@@ -458,8 +435,8 @@ class _LeavesMixin(object):
 
     def ensure_spine_room(self, count):
         top = self._spine_top
-        while top + count > self._spine_cap:
-            self._grow_spine(top)
+        if top + count > self._spine_cap:
+            self._grow_spine(top, top + count)
 
     @always_inline
     def spine_arg(self, idx):
@@ -468,7 +445,7 @@ class _LeavesMixin(object):
     def spine_push(self, h):
         top = self._spine_top
         if top == self._spine_cap:
-            buf = self._grow_spine(top)
+            buf = self._grow_spine(top, top + 1)
         else:
             buf = self._spine_buf
         buf[top] = _u32(h)

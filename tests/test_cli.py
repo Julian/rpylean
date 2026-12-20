@@ -995,10 +995,10 @@ class TestCheckCLI(object):
         from rpython.rlib.rarithmetic import r_uint
         from rpython.rtyper.lltypesystem import lltype, rffi
 
-        from rpylean._objects._lean_abi import (
+        from rpylean._rlib import rraw
+        from rpylean._rlib.rbigint import (
             limbs_to_bigint as _mpz_limbs_to_bigint,
         )
-        from rpylean._rlib import rraw
         from rpylean.ffi._lltypes import OBJ_HDR_SIZE, Object, ctor_get_uint32
 
         # 1. Divide-and-conquer GMP limb assembly across 1..10 limbs (64-bit ABI).
@@ -1343,8 +1343,8 @@ class TestShortOptionsAndJobs(object):
         assert "-j, --jobs:" in err
 
     def test_parse_jobs_values(self):
+        from rpylean._rlib.rcli import parse_jobs, parse_jobs_spec
         from rpylean._rlib.rposix import cpu_count
-        from rpylean._runner._parallel import parse_jobs, parse_jobs_spec
 
         assert parse_jobs(None) == cpu_count()
         assert parse_jobs("1") == 1
@@ -1392,7 +1392,7 @@ class TestShortOptionsAndJobs(object):
         assert runner.print_mode is None
 
     def test_parallel_child_base_exception_exits_nonzero(self):
-        from rpylean._runner._parallel import (
+        from rpylean._rlib.rforkpool import (
             ChunkRunner,
             finish_parallel_batch,
             start_parallel_batch,
@@ -1403,13 +1403,12 @@ class TestShortOptionsAndJobs(object):
                 if os.getpid() != parent_pid:
                     raise KeyboardInterrupt()
                 for _ in range(start, end):
-                    sink.record_checked()
+                    sink.record_done()
 
         parent_pid = os.getpid()
-        batch = [Name.simple("K%d" % i).axiom(type=PROP) for i in range(6)]
         import time
 
-        inflight = start_parallel_batch(batch, 2, _RaiseKeyboardInterrupt())
+        inflight = start_parallel_batch(6, 2, _RaiseKeyboardInterrupt())
         # Give the forked worker time to claim a chunk before parent drains.
         time.sleep(0.05)
         res = finish_parallel_batch(inflight)
@@ -1436,7 +1435,7 @@ class TestShortOptionsAndJobs(object):
         assert "--break-at cannot be combined with --jobs > 1" in err
 
     def test_auto_default_skips_fork_for_tiny_batches(self, tmpdir):
-        from rpylean._runner._parallel import (
+        from rpylean._rlib.rforkpool import (
             finish_parallel_batch,
             start_parallel_batch,
         )
@@ -1455,10 +1454,10 @@ class TestShortOptionsAndJobs(object):
         ]
         env = Environment.having(tiny)
         runner = DeclChunkRunner(env, tiny, FORMAT_PLAIN, FORMAT_PLAIN, None, -1.0)
-        inflight = start_parallel_batch(tiny, 4, runner, min_fork_decls=MIN_FORK_DECLS)
+        inflight = start_parallel_batch(len(tiny), 4, runner, min_fork_items=MIN_FORK_DECLS)
         assert inflight.work_r == -1
         res = finish_parallel_batch(inflight)
-        assert res.total_checked == 2
+        assert res.total_done == 2
         assert res.errors is None
 
     def _write_multi_export(self, tmpdir, bad_indices=()):

@@ -12,7 +12,7 @@ from rpylean._parser._compact import (
     _prescan_dag_in_raw,
     _try_prescan_compact_rare,
 )
-from rpylean._parser._refcount import _RC_SAT, _PrescanOverflow
+from rpylean._parser._refcount import _PrescanOverflow
 from rpylean._parser._swar_ops import (
     _MASK48,
     _W4_US_0,
@@ -33,6 +33,7 @@ from rpylean._rlib.rraw import (
     load_u32 as _load_u32,
     load_u64 as _load_u64,
 )
+from rpylean._rlib.rrawvec import U8_SAT as _RC_SAT
 
 
 @always_inline

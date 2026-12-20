@@ -36,13 +36,8 @@ _REC_LISTS = ["all", "levelParams"]
 _REC_RULE_UINTS = ["ctor", "nfields", "rhs"]
 
 
-def _check_nonempty(obj, what):
-    if len(obj.fields) == 0:
-        raise MalformedLine("empty %s" % what)
-
-
 def _validate_fields(obj, what, uint_keys, bool_keys=None, list_keys=None):
-    _check_nonempty(obj, what)
+    obj.require_nonempty(what)
     if list_keys is not None:
         for k in list_keys:
             obj.get_opt_uint_list(k)
@@ -153,7 +148,7 @@ def _check_inductive_names(builder, types, type_names, first_all):
 
 def parse_inductive(ind, builder):
     """Parse `{"inductive":{...}}`."""
-    _check_nonempty(ind, "inductive")
+    ind.require_nonempty("inductive")
     types = [v.as_obj() for v in ind.get_list("types")]
     ctors = [v.as_obj() for v in ind.get_list("ctors")]
     recs = [v.as_obj() for v in ind.get_list("recs")]

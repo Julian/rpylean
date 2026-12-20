@@ -3,6 +3,7 @@ Tests for ``rpylean._rlib`` extra RPython standard library modules.
 """
 
 from io import BytesIO
+import errno
 import os
 import signal
 import sys
@@ -11,21 +12,37 @@ from rpython.rtyper.lltypesystem import lltype, rffi
 import pytest
 
 from rpylean._rlib import (
+    attach_methods,
     count,
+    fill_fixed_list,
+    grow_fixed_list,
+    new_fixed_list,
     r_dict_eq,
+    rarithmetic,
+    ratomic,
+    rbigint,
+    rbufio,
     rcli,
     rdynload,
+    rforkpool,
+    rformat,
     rgcstats,
+    rhex,
     rjson,
     rlineedit,
     rposix,
     rraw,
     rrawmap,
+    rrawvec,
+    rrepl,
     rsignal,
     rstack,
+    rswar,
     rterminal,
+    rtokens,
     rutf8,
     rzstd,
+    set_padded,
 )
 from rpylean._rlib.rjson import (
     JSON_FALSE,
@@ -889,7 +906,9 @@ class TestRUtf8(object):
 # ---- rsignal, rgcstats, rterminal, rdynload, rstack, rcli, core -----------
 
 class TestMiscRlib(object):
-    def test_rgcstats_untranslated_zeros(self):
+    def test_rgcstats_untranslated_zeros_and_floor_nursery(self):
+        from rpython.memory.gc import env as gc_env
+
         assert rgcstats.gc_time_seconds() == 0.0
         assert rgcstats.bytes_allocated() == 0
         assert rgcstats.peak_allocated_memory() == 0
@@ -897,6 +916,25 @@ class TestMiscRlib(object):
         assert rgcstats.arena_memory() == 0
         assert rgcstats.rawmalloced_memory() == 0
         assert rgcstats.peak_memory() == 0
+
+        samples = [4 * 1024 * 1024]
+        orig = gc_env.estimate_best_nursery_size
+        try:
+            gc_env.estimate_best_nursery_size = lambda: samples[0]
+            prev = rgcstats.floor_nursery_size(32 * 1024 * 1024)
+            assert prev is not None
+            # Small positive estimate is floored
+            assert gc_env.estimate_best_nursery_size() == 32 * 1024 * 1024
+            # Larger estimate is preserved
+            samples[0] = 64 * 1024 * 1024
+            assert gc_env.estimate_best_nursery_size() == 64 * 1024 * 1024
+            # Estimate failure (<= 0) is preserved
+            samples[0] = -1
+            assert gc_env.estimate_best_nursery_size() == -1
+            samples[0] = 0
+            assert gc_env.estimate_best_nursery_size() == 0
+        finally:
+            gc_env.estimate_best_nursery_size = orig
 
     def test_rsignal_install_poll_and_multi_signal_preservation(self):
         assert rsignal.poll_flag(-1) is False
@@ -1155,3 +1193,984 @@ class TestRZstd(object):
         assert "/should/not/be/read" not in rzstd._candidate_library_paths()
         paths = rzstd._candidate_library_paths(env_var="CUSTOM_LIBZSTD_PATH")
         assert paths[0] == "/custom/libzstd.so"
+
+    def test_skip_cstr_and_from_fd_reader(self, tmpdir):
+        payload = "prefix\x00" + ("a" * 300) + "\x00TAIL"
+        comp = rzstd.compress_bytes(payload)
+        with rzstd.ZstdStreamReader.from_bytes(comp, out_cap=64) as zr:
+            assert zr.read_cstr() == "prefix"
+            zr.skip_cstr()
+            assert zr.read_bytes(4) == "TAIL"
+
+        path = str(tmpdir.join("handoff.bin"))
+        with open(path, "wb") as f:
+            f.write("HDR!" + comp + "END")
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            with rbufio.BufferedFdReader(fd, cap=64) as fr:
+                assert fr.read_bytes(4) == "HDR!"
+                # Negative comp_size raises without mutating reader position
+                saved_pos = fr.pos
+                with pytest.raises(rzstd.ZstdError):
+                    rzstd.ZstdStreamReader.from_fd_reader(fr, -1)
+                assert fr.pos == saved_pos
+                with rzstd.ZstdStreamReader.from_fd_reader(fr, len(comp)) as zr:
+                    assert zr.read_all() == payload
+                assert fr.read_bytes(3) == "END"
+        finally:
+            os.close(fd)
+
+        # Failed prefill_raw closes zr and leaves reader.pos untouched
+        fd2 = os.open(path, os.O_RDONLY)
+        try:
+            with rbufio.BufferedFdReader(fd2, cap=64) as fr2:
+                assert fr2.read_bytes(4) == "HDR!"
+                saved_pos = fr2.pos
+                orig_prefill = rzstd.ZstdStreamReader.prefill_raw
+
+                def _boom(self, src, src_off, n):
+                    raise RuntimeError("prefill failed")
+
+                rzstd.ZstdStreamReader.prefill_raw = _boom
+                try:
+                    with pytest.raises(RuntimeError):
+                        rzstd.ZstdStreamReader.from_fd_reader(fr2, len(comp))
+                finally:
+                    rzstd.ZstdStreamReader.prefill_raw = orig_prefill
+                assert fr2.pos == saved_pos
+        finally:
+            os.close(fd2)
+
+
+# ---- core _rlib helpers ---------------------------------------------------
+
+class TestCoreRlibHelpers(object):
+    def test_count_next_bounded(self):
+        c = count(1)
+        assert c.next_bounded(3) == 1
+        assert c.next_bounded(3) == 2
+        assert c.next_bounded(3) == -1
+        assert c.next_bounded(3) == -1
+
+    def test_fixed_list_helpers(self):
+        lst = new_fixed_list(4, 0)
+        assert lst == [0, 0, 0, 0]
+        lst[0] = 10
+        lst[1] = 20
+        grown = grow_fixed_list(lst, 2, -1)
+        assert grown == [10, 20, -1, -1, -1, -1, -1, -1]
+        assert grow_fixed_list([], 0, None) == [None]
+        fill_fixed_list(grown, 4, 7, start=1)
+        assert grown[:5] == [10, 7, 7, 7, -1]
+
+    def test_set_padded(self):
+        tbl = []
+        set_padded(tbl, 0, "a", "")
+        set_padded(tbl, 3, "d", "")
+        set_padded(tbl, 1, "b", "")
+        assert tbl == ["a", "b", "", "d"]
+        with pytest.raises(IndexError):
+            set_padded(tbl, -1, "x", "")
+
+    def test_attach_methods(self):
+        class Target(object):
+            _attrs_ = ['x']
+
+        class Methods(object):
+            _attrs_ = ['bad']
+            _immutable_fields_ = ['bad']
+
+            def greet(self):
+                return "hi"
+
+        attach_methods(Target, Methods)
+        assert Target().greet() == "hi"
+        assert Target._attrs_ == ['x']
+        assert not hasattr(Target, '_immutable_fields_')
+
+
+# ---- rtokens & rformat ----------------------------------------------------
+
+class TestRTokensAndRFormat(object):
+    def test_tokens_theme_and_diagnostic(self):
+        kw = rtokens.Token("kw", default_color="ff0000", bold=True)
+        theme = rtokens.build_theme([kw, rtokens.PLAIN])
+        assert "kw" in theme and "plain" not in theme
+        fmt_color = rtokens.make_color_formatter(theme)
+        assert fmt_color([kw.emit("x"), rtokens.PLAIN.emit("y")]) == (
+            "\033[1;38;2;255;0;0mx\033[0my"
+        )
+        d = rtokens.Diagnostic(
+            [rtokens.PLAIN.emit("a "), kw.emit("bad"), rtokens.PLAIN.emit(" b")],
+            (1, 2),
+            [rtokens.PLAIN.emit("\nmsg")],
+        )
+        assert str(d) == "a bad b\n  ^^^\n  msg"
+        buf = rtokens.BufferTokenWriter(fmt_color)
+        buf.writeline_diagnostic(d)
+        assert "^^^" in buf.getvalue()
+
+        out = BytesIO()
+        w_no = rtokens.writer_from_arg("no", out, fmt_color)
+        assert w_no.formatter is rtokens.FORMAT_PLAIN
+        w_yes = rtokens.writer_from_arg("yes", out, fmt_color)
+        assert w_yes.formatter is fmt_color
+        with pytest.raises(rcli.UsageError):
+            rtokens.writer_from_arg("bogus", out, fmt_color)
+
+        # Inverted span (end < start) must not emit bogus extents
+        d_inv = rtokens.Diagnostic(
+            [rtokens.PLAIN.emit("a"), rtokens.PLAIN.emit("b")],
+            (2, 1),
+            [rtokens.PLAIN.emit("m")],
+        )
+        assert str(d_inv) == "abm"
+
+    def test_rformat_layout_and_tags(self):
+        kw = rtokens.Token("kw", default_color="569cd6")
+        doc = rformat.group(
+            rformat.nest(
+                2,
+                rformat.join(
+                    rformat.LINE,
+                    [
+                        rformat.text(kw, "let"),
+                        rformat.tag(rformat.text_tag("id", "alpha")),
+                        rformat.text(rtokens.PLAIN, "beta"),
+                    ],
+                ),
+            ),
+        )
+        assert rformat.pretty(doc, width=80) == "let alpha beta"
+        assert rformat.pretty(doc, width=6) == "let\n  alpha\n  beta"
+        toks, span = rformat.render(doc, width=80)
+        assert rtokens.FORMAT_PLAIN(toks[span[0]:span[1]]) == "alpha"
+        # Negative nest indent clamps cleanly to 0
+        neg_doc = rformat.nest(-5, rformat.append(rformat.text(rtokens.PLAIN, "a"), rformat.append(rformat.LINE, rformat.text(rtokens.PLAIN, "b"))))
+        assert rformat.pretty(neg_doc, width=1) == "a\nb"
+
+
+# ---- rforkpool, rposix extensions & rcli extensions -----------------------
+
+class TestRForkPoolAndRPosixRCli(object):
+    def test_build_chunks_grouped_and_parallel_batch(self):
+        # jobs == 0 must not ZeroDivisionError
+        s0, e0 = rforkpool.build_chunks(10, 0)
+        assert s0[0] == 0 and e0[-1] == 10
+
+        grp = [-1, 1, 1, 1, 1, -1, 2, 2, -1, -1]
+        starts, ends = rforkpool.build_chunks(10, 4, groups=grp)
+        # Group 1 (indices 1..4) and group 2 (indices 6..7) must not be split.
+        for s, e in zip(starts, ends):
+            if s <= 1 < e:
+                assert e >= 5
+            if s <= 6 < e:
+                assert e >= 8
+
+        class _EchoRunner(rforkpool.ChunkRunner):
+            def group_of(self, idx):
+                return grp[idx]
+
+            def run_chunk(self, start, end, sink):
+                for i in range(start, end):
+                    sink.record_done()
+                    if i % 3 == 0:
+                        sink.record_output(i, "out:%d" % i)
+                    if i == 7:
+                        sink.record_error(i, "err:7")
+
+        # group_source callback produces identical chunks with zero list alloc
+        s_cb, e_cb = rforkpool.build_chunks(10, 4, group_source=_EchoRunner())
+        assert (s_cb, e_cb) == (starts, ends)
+
+        # Serial fallback when below min_fork_items
+        inf_s = rforkpool.start_parallel_batch(
+            10, 2, _EchoRunner(), min_fork_items=100,
+        )
+        assert inf_s.work_r == -1
+        res_s = rforkpool.finish_parallel_batch(inf_s)
+        assert res_s.total_done == 10
+        assert res_s.worker_errors is None
+        assert res_s.outputs[0] == "out:0" and res_s.outputs[9] == "out:9"
+        assert res_s.errors[7] == "err:7"
+        # Double finish is a safe no-op
+        res_dup = rforkpool.finish_parallel_batch(inf_s)
+        assert res_dup.total_done == 0
+
+        # Forked execution matches serial output exactly (both parent_participates modes)
+        for pp in (True, False):
+            inf_p = rforkpool.start_parallel_batch(
+                10, 2, _EchoRunner(), has_groups=True, parent_participates=pp,
+            )
+            res_p = rforkpool.finish_parallel_batch(inf_p)
+            assert res_p.total_done == 10
+            assert res_p.worker_errors is None
+            assert res_p.outputs == res_s.outputs
+            assert res_p.errors == res_s.errors
+
+        # Abort followed by finish must not re-run chunks
+        inf_a = rforkpool.start_parallel_batch(10, 2, _EchoRunner())
+        rforkpool.abort_parallel_batch(inf_a)
+        res_a = rforkpool.finish_parallel_batch(inf_a)
+        assert res_a.total_done == 0
+
+        # Worker raising an exception reports worker_errors
+        if rforkpool.HAVE_FORK:
+            class _FailRunner(rforkpool.ChunkRunner):
+                def run_chunk(self, start, end, sink):
+                    raise RuntimeError("boom")
+
+            inf_f = rforkpool.start_parallel_batch(
+                4, 2, _FailRunner(), parent_participates=False,
+            )
+            res_f = rforkpool.finish_parallel_batch(inf_f)
+            assert res_f.worker_errors is not None and len(res_f.worker_errors) >= 1
+
+        # Malformed child payload decoding
+        sink = rforkpool.WorkerSink(False, 5)
+        _, err_hdr = rforkpool._merge_child_payload("ab", sink, 5)
+        assert "truncated" in err_hdr
+        _, err_rec = rforkpool._merge_child_payload(rraw.pack_u32_le(1) + "E123", sink, 5)
+        assert "truncated" in err_rec
+        bad_len = rraw.pack_u32_le(1) + "O" + rraw.pack_u32_le(0) + rraw.pack_u32_le(99) + "hi"
+        _, err_len = rforkpool._merge_child_payload(bad_len, sink, 5)
+        assert "malformed" in err_len
+        bad_idx = rraw.pack_u32_le(1) + "O" + rraw.pack_u32_le(9) + rraw.pack_u32_le(1) + "x"
+        _, err_idx = rforkpool._merge_child_payload(bad_idx, sink, 5)
+        assert "malformed" in err_idx
+        bad_tag = rraw.pack_u32_le(1) + "Z" + rraw.pack_u32_le(0) + rraw.pack_u32_le(1) + "x"
+        _, err_tag = rforkpool._merge_child_payload(bad_tag, sink, 5)
+        assert "unknown" in err_tag
+
+    def test_rposix_file_popen_wait_status_and_probe(self, tmpdir, monkeypatch):
+        p = str(tmpdir.join("atomic.bin"))
+        rposix.write_file_atomic(p, "hello\x00world")
+        assert rposix.read_file_bytes(p) == "hello\x00world"
+        assert rposix.write_file_atomic_quiet(p, "updated") is True
+        assert rposix.read_file_bytes(p) == "updated"
+        assert rposix.read_file_bytes(str(tmpdir)) is None
+        assert rposix.read_file_bytes(str(tmpdir.join("missing"))) is None
+
+        # Failure during write_file_atomic cleans up sibling .tmp.<pid>
+        fail_path = str(tmpdir.join("fail.bin"))
+        tmp_path = "%s.tmp.%d" % (fail_path, os.getpid())
+
+        def _fail_write(fd, data):
+            raise OSError(errno.ENOSPC, "no space")
+
+        monkeypatch.setattr(rposix, "write_all", _fail_write)
+        with pytest.raises(OSError):
+            rposix.write_file_atomic(fail_path, "abc")
+        assert not os.path.exists(tmp_path)
+        assert not os.path.exists(fail_path)
+        monkeypatch.undo()
+
+        assert rposix.popen_first_line("echo rlib_ok", quiet_stderr=True) == "rlib_ok"
+        assert rposix.popen_first_line("false", quiet_stderr=True) is None
+
+        if rposix.HAVE_FORK:
+            assert rposix.describe_wait_status(0) is None
+            assert "exited with code 3" in rposix.describe_wait_status(3 << 8)
+            assert "killed by signal 9" in rposix.describe_wait_status(9)
+
+        from rpython.rlib import streamio
+        s = streamio.open_file_as_stream(p, "r", 0)
+        try:
+            s.read(2)
+            start_pos, total_end, rem = rposix.probe_seekable_stream(s)
+            assert (start_pos, total_end, rem) == (2, 7, 5)
+            assert s.tell() == 2
+        finally:
+            s.close()
+
+    def test_rcli_parsers_and_input_stream(self, tmpdir):
+        assert rcli.parse_int("42", label="--n", min_value=1) == 42
+        with pytest.raises(rcli.UsageError):
+            rcli.parse_int("0", label="--n", min_value=1)
+        assert rcli.parse_seconds("250ms") == 0.25
+        assert rcli.parse_seconds("2m") == 120.0
+        assert rcli.parse_bytes("4KB") == 4096
+        assert rcli.parse_bytes("2M") == 2 * 1024 * 1024
+        with pytest.raises(rcli.UsageError):
+            rcli.parse_bytes("99999999999999999G")
+        assert rcli.parse_jobs("auto") == rposix.cpu_count()
+        assert rcli.parse_jobs_spec("3") == (3, False)
+
+        # resolve_width
+        class _FakeStream(object):
+            def __init__(self, tty, fd=-1):
+                self._tty = tty
+                self._fd = fd
+
+            def isatty(self):
+                return self._tty
+
+            def fileno(self):
+                return self._fd
+
+        assert rcli.resolve_width("80", _FakeStream(False), 120) == 80
+        assert rcli.resolve_width(None, _FakeStream(False), 120) == 120
+        with pytest.raises(rcli.UsageError):
+            rcli.resolve_width("", _FakeStream(False), 120)
+
+        p = str(tmpdir.join("in.txt"))
+        with open(p, "wb") as f:
+            f.write("stream payload")
+        assert rcli.read_input_stream(p, BytesIO()) == "stream payload"
+        with pytest.raises(rcli.UsageError):
+            rcli.open_input_stream(str(tmpdir.join("nope.txt")), BytesIO())
+
+        # "-" reads from stdin fd
+        rfd, wfd = os.pipe()
+        try:
+            rposix.write_all(wfd, "from-stdin")
+            rposix.close_quiet(wfd)
+            wfd = -1
+            assert rcli.read_input_stream("-", _FakeStream(False, rfd)) == "from-stdin"
+        finally:
+            rposix.close_quiet(rfd)
+            rposix.close_quiet(wfd)
+
+
+# ---- rrepl & rlineedit stateful Completer ---------------------------------
+
+class TestRReplAndCompleter(object):
+    def test_rlineedit_stateful_completer(self):
+        class _PrefixCompleter(rlineedit.Completer):
+            def __init__(self, items):
+                self.items = items
+
+            def complete(self, prefix):
+                return [x for x in self.items if x.startswith(prefix)]
+
+        editor = rlineedit.try_open()
+        if editor is not None:
+            comp = _PrefixCompleter(["alpha", "beta", "apricot"])
+            editor.enable_completer(comp)
+            assert rlineedit._completion.completer is comp
+            # Drive the C completion generator directly for state 0, 1, 2
+            with rffi.scoped_str2charp("a") as ll_pref:
+                got = []
+                state = 0
+                while True:
+                    res = rlineedit._completion_generator(
+                        ll_pref, rffi.cast(rffi.INT, state),
+                    )
+                    if not res:
+                        break
+                    got.append(rffi.charp2str(res))
+                    rlineedit.c_free(rffi.cast(rffi.VOIDP, res))
+                    state += 1
+            assert got == ["alpha", "apricot"]
+            assert rlineedit._completion.matches == []
+            editor.close()
+            assert rlineedit._completion.completer is None
+
+    def test_rrepl_commands_dispatch_and_interact(self):
+        repl = rrepl.REPL(prompt=">> ")
+        log = []
+
+        @repl.command(["echo", "e"], nargs=1, help="Echo argument.")
+        def echo_cmd(ctx, args, stdin, stdoutw, stderrw):
+            ctx.append(args[0])
+            stdoutw.write_plain("ECHO:" + args[0] + "\n")
+
+        @repl.command(["opt"], nargs=rrepl.OPTIONAL, help="Optional arg.")
+        def opt_cmd(ctx, args, stdin, stdoutw, stderrw):
+            stdoutw.write_plain("OPT:%d\n" % len(args))
+
+        @repl.command(["bye"], nargs=0, help="Quit with code 7.")
+        def bye_cmd(ctx, args, stdin, stdoutw, stderrw):
+            raise rrepl.Quit(7)
+
+        with pytest.raises(AssertionError):
+            repl.command(["bad"], nargs=2, help="Too many args.")
+
+        out = rtokens.BufferTokenWriter()
+        err = rtokens.BufferTokenWriter()
+        assert repl.dispatch(log, "echo hello", BytesIO(), out, err) == 0
+        assert out.getvalue() == "ECHO:hello\n"
+        assert log == ["hello"]
+
+        assert repl.dispatch(log, "echo", BytesIO(), out, err) == 0
+        assert "echo takes 1 arguments, got 0." in err.getvalue()
+
+        assert repl.dispatch(log, "unknown", BytesIO(), out, err) == 1
+        assert "Unknown command: unknown" in err.getvalue()
+
+        # help prints sorted primary commands
+        hout = rtokens.BufferTokenWriter()
+        assert repl.dispatch(log, "help", BytesIO(), hout, err) == 0
+        hkeys = [line.split(":", 1)[0] for line in hout.getvalue().splitlines()]
+        assert hkeys == sorted(hkeys)
+
+        assert sorted(repl.matching_commands("e")) == ["e", "echo", "exit"]
+
+        # Interactive pipe loop (stdin.isatty() is False)
+        class _PipeStream(BytesIO):
+            def isatty(self):
+                return False
+
+        pin = _PipeStream("opt\nopt x\n\nquit\n")
+        pout = _PipeStream()
+        perr = _PipeStream()
+        assert repl.interact(log, color="no", stdio=(pin, pout, perr)) == 0
+        assert "OPT:0\n" in pout.getvalue()
+        assert pout.getvalue().count("OPT:1\n") == 2  # repeated on blank line
+
+        # Quit exit_code propagates from interact(), and default_command=None skips blanks
+        repl2 = rrepl.REPL(prompt="> ", default_command=None)
+
+        @repl2.command(["q7"], help="Exit 7.")
+        def _q7(ctx, args, stdin, stdoutw, stderrw):
+            raise rrepl.Quit(7)
+
+        assert repl2.interact(
+            None, color="no",
+            stdio=(_PipeStream("\n\nq7\n"), _PipeStream(), _PipeStream()),
+        ) == 7
+        assert repl2.interact(
+            None, color="no",
+            stdio=(_PipeStream(""), _PipeStream(), _PipeStream()),
+        ) == 0
+
+
+# ---- rswar & rbufio -------------------------------------------------------
+
+class TestRSwarAndRBufio(object):
+    def test_rswar_on_str_and_raw_buf(self):
+        from rpython.rlib.rarithmetic import r_uint
+
+        assert rswar.pack_word("A") == r_uint(0x41)
+        assert rswar.pack_word("ABCD") == r_uint(0x44434241)
+        if rswar.USE_FAST_WORDS:
+            assert rswar.pack_word("12345678") == r_uint(0x3837363534333231)
+        with pytest.raises(AssertionError):
+            rswar.pack_word("")
+        with pytest.raises(AssertionError):
+            rswar.pack_word("123456789")
+
+        sample = '12345,9876543210,"plain"\r\nnext\n'
+        raw = rraw.alloc_raw_buf(len(sample))
+        try:
+            rraw.copy_str_to_raw_buf(raw, 0, sample)
+            for buf in (sample, raw):
+                n = len(sample)
+                assert rswar.find_nl(buf, 0, n) == sample.index('\n') + 1
+                assert rswar.rfind_nl(buf, 0, n) == n - 1
+                v1, p1 = rswar.read_uint(buf, 0, n)
+                assert v1 == 12345 and p1 == 5
+                assert rswar.skip_uint(buf, 0, n) == 5
+                v2, p2 = rswar.read_uint(buf, 6, n)
+                assert v2 == 9876543210 and p2 == 16
+                if rswar.USE_FAST_WORDS:
+                    v3, p3 = rswar.read_uint_u64(buf, 6)
+                    assert v3 == 9876543210 and p3 == 16
+                assert rswar.scan_plain_str(buf, 18, n) == 23
+                assert rswar.at_eol_pos(buf, 24, n) == 26
+                assert rswar.at_eol_pos(buf, n, n) == n
+        finally:
+            rraw.free_raw_buf(raw)
+
+        # Edge cases: 0, 11+ digits, overflow, non-digit, escapes/control/non-ASCII, bare \r
+        assert rswar.read_uint("0 ", 0, 2) == (0, 1)
+        assert rswar.read_uint("12345678901x", 0, 12) == (12345678901, 11)
+        assert rswar.read_uint("999999999999999999999999", 0, 24) == (-1, 0)
+        assert rswar.read_uint("abc", 0, 3) == (-1, 0)
+        assert rswar.skip_uint("abc", 0, 3) == -1
+        assert rswar.scan_plain_str('a\\b"', 0, 4) == -1
+        assert rswar.scan_plain_str('a\x01"', 0, 3) == -1
+        assert rswar.scan_plain_str('a\x80"', 0, 3) == -1
+        assert rswar.scan_plain_str('unterminated', 0, 12) == -1
+        assert rswar.at_eol_pos("\rx", 0, 2) == -1
+        assert rswar.at_eol_pos("x", 0, 1) == -1
+
+    def test_rbufio_reader_splits_and_range_reader(self, tmpdir):
+        import struct
+
+        from rpython.rlib import streamio
+        from rpython.rlib.rarithmetic import r_uint, r_ulonglong
+
+        # 1. BufferedFdReader binary primitives + skip + take_buffered guards
+        bin_path = str(tmpdir.join("data.bin"))
+        with open(bin_path, "wb") as f:
+            f.write(
+                struct.pack("<BHIQ", 0x7F, 0x1234, 0x89ABCDEF, 0x0102030405060708)
+                + "hello\x00"
+                + ("X" * 200)
+                + "END"
+            )
+        fd = os.open(bin_path, os.O_RDONLY)
+        try:
+            with rbufio.BufferedFdReader(fd, cap=64) as fr:
+                assert fr.read_u8() == 0x7F
+                saved_pos = fr.pos
+                _, p0, c0 = fr.take_buffered(-5)
+                assert c0 == 0 and p0 == saved_pos and fr.pos == saved_pos
+                _, p0, c0 = fr.take_buffered(0)
+                assert c0 == 0 and fr.pos == saved_pos
+                assert fr.read_u16_le() == 0x1234
+                assert fr.read_u32_le() == r_uint(0x89ABCDEF)
+                assert fr.read_u64_le() == r_ulonglong(0x0102030405060708)
+                assert fr.read_cstr_or_eof() == "hello"
+                with pytest.raises(rbufio.StreamError):
+                    fr.read_bytes(-1)
+                with pytest.raises(rbufio.StreamError):
+                    fr.skip(-1)
+                fr.skip(200)
+                assert fr.read_bytes(3) == "END"
+                assert fr.read_u8_or_eof() == -1
+                assert fr.read_cstr_or_eof() is None
+                with pytest.raises(rbufio.StreamError):
+                    fr.read_u8()
+            assert fr.pos == 0 and fr.end == 0
+            fr.free()  # double-free safe
+        finally:
+            os.close(fd)
+
+        # Non-seekable pipe skip + EOF & unterminated cstr
+        rfd, wfd = os.pipe()
+        try:
+            rposix.write_all(wfd, "0123456789abc")
+            rposix.close_quiet(wfd)
+            wfd = -1
+            with rbufio.BufferedFdReader(rfd, cap=64) as pr:
+                pr.skip(10)
+                assert pr.read_bytes(3) == "abc"
+                with pytest.raises(rbufio.StreamError):
+                    pr.skip(1)
+        finally:
+            rposix.close_quiet(rfd)
+            rposix.close_quiet(wfd)
+
+        rfd2, wfd2 = os.pipe()
+        try:
+            rposix.write_all(wfd2, "no_nul")
+            rposix.close_quiet(wfd2)
+            wfd2 = -1
+            with rbufio.BufferedFdReader(rfd2, cap=64) as pr2, pytest.raises(rbufio.StreamError):
+                pr2.read_cstr_or_eof()
+        finally:
+            rposix.close_quiet(rfd2)
+            rposix.close_quiet(wfd2)
+
+        # disk_file_fd on unbuffered vs buffered streamio
+        s_unbuf = streamio.open_file_as_stream(bin_path, "rb", 0)
+        s_buf = streamio.open_file_as_stream(bin_path, "rb", 4096)
+        try:
+            assert rbufio.disk_file_fd(s_unbuf) >= 0
+            assert rbufio.disk_file_fd(s_buf) == -1
+        finally:
+            s_unbuf.close()
+            s_buf.close()
+
+        # 2. find_line_splits + make_raw_fd_range_reader + slice_raw_line (LF + CRLF)
+        txt_path = str(tmpdir.join("lines.txt"))
+        expected = ["line-%03d" % i for i in range(40)]
+        with open(txt_path, "wb") as f:
+            f.write("\r\n".join(expected))  # CRLF + last line without newline
+        size = os.path.getsize(txt_path)
+        fd = os.open(txt_path, os.O_RDONLY)
+        try:
+            starts, ends = rbufio.find_line_splits(fd, 0, size, 4)
+            assert starts[0] == 0 and ends[-1] == size
+            got = []
+
+            def on_lines(buf, last_nl, state):
+                limit = last_nl + 1
+                pos = 0
+                while pos <= last_nl:
+                    line, pos = rbufio.slice_raw_line(buf, pos, limit)
+                    state.append(line)
+                return pos
+
+            def on_eof(buf, rem, state):
+                line, _ = rbufio.slice_raw_line(buf, 0, rem)
+                state.append(line)
+
+            reader = rbufio.make_raw_fd_range_reader(on_lines, on_eof, buf_cap=32)
+            for s, e in zip(starts, ends):
+                reader(fd, s, e, got)
+            assert got == expected
+
+            # Early stop when on_lines returns -1
+            seen = []
+
+            def stop_early(buf, last_nl, state):
+                state.append(1)
+                return -1
+
+            early_reader = rbufio.make_raw_fd_range_reader(stop_early, on_eof, buf_cap=64)
+            early_reader(fd, 0, size, seen)
+            assert seen == [1]
+
+            # OverflowError on single line exceeding max_cap
+            long_path = str(tmpdir.join("long.txt"))
+            with open(long_path, "wb") as lf:
+                lf.write("x" * 200 + "\n")
+            lfd = os.open(long_path, os.O_RDONLY)
+            try:
+                ovf_reader = rbufio.make_raw_fd_range_reader(
+                    on_lines, on_eof, buf_cap=64, max_cap=128,
+                )
+                with pytest.raises(OverflowError):
+                    ovf_reader(lfd, 0, 201, [])
+            finally:
+                os.close(lfd)
+        finally:
+            os.close(fd)
+
+
+# ---- rjson extensions -----------------------------------------------------
+
+class TestRJsonExtensions(object):
+    def test_key_span_or_str_and_object_validation(self):
+        c = Cursor(r'{"plain":1,"esc\n":2}')
+        c.expect('{')
+        ks, ke, dec = c.read_key_span_or_str()
+        assert ks >= 0 and c.key_eq(ks, ke, dec, "plain")
+        assert c.read_int() == 1
+        c.expect(',')
+        ks2, ke2, dec2 = c.read_key_span_or_str()
+        assert ks2 == -1 and c.key_eq(ks2, ke2, dec2, "esc\n")
+        assert c.read_int() == 2
+
+        empty = loads("{}").as_obj()
+        with pytest.raises(JSONError):
+            empty.require_nonempty("obj")
+        obj = loads('{"a":1,"b":2}').as_obj()
+        obj.check_keys({"a": None, "b": None}, "pair")
+        with pytest.raises(JSONError):
+            obj.check_keys({"a": None}, "pair")
+
+
+# ---- rhex, rbigint, rarithmetic, ratomic, rdynload ------------------------
+
+class TestRHexRBigintRArithmeticRAtomicRDynload(object):
+    def test_rhex(self):
+        assert rhex.hexlify("") == ""
+        assert rhex.hexlify("\x00\xab\xff") == "00abff"
+        assert rhex.unhexlify("00ABff") == "\x00\xab\xff"
+        assert rhex.unhexlify("00abff", lowercase_only=True) == "\x00\xab\xff"
+        assert rhex.hex_u32(0x005F4737) == "005f4737"
+        with pytest.raises(ValueError):
+            rhex.unhexlify("abc")
+        with pytest.raises(ValueError):
+            rhex.unhexlify("AB", lowercase_only=True)
+        with pytest.raises(ValueError):
+            rhex.unhexlify("zz")
+
+    def test_rbigint_limbs_to_bigint(self):
+        from rpython.rlib.rarithmetic import r_ulonglong
+
+        assert rbigint.limbs_to_bigint([], 0, 0).str() == "0"
+        limbs = [r_ulonglong(0xFFFFFFFFFFFFFFFF), r_ulonglong(1), r_ulonglong(3)]
+        expected = ((1 << 64) - 1) + (1 << 64) + (3 << 128)
+        assert rbigint.limbs_to_bigint(limbs, 0, 3).str() == str(expected)
+        assert rbigint.limbs_to_bigint(limbs, 1, 3).str() == str(1 + (3 << 64))
+
+        # Raw C array specialization
+        raw = lltype.malloc(rffi.ULONGLONGP.TO, 3, flavor='raw')
+        try:
+            for i in range(3):
+                raw[i] = limbs[i]
+            assert rbigint.limbs_to_bigint(raw, 0, 3).str() == str(expected)
+        finally:
+            lltype.free(raw, flavor='raw')
+
+    def test_rarithmetic(self):
+        assert rarithmetic.gcd(48, 18) == 6
+        assert rarithmetic.gcd(0, 7) == 7
+        assert rarithmetic.pow_nonneg_ovf(2, 10) == 1024
+        assert rarithmetic.pow_nonneg_ovf(5, 0) == 1
+        assert rarithmetic.pow_nonneg_ovf(0, 5) == 0
+        assert rarithmetic.pow_nonneg_ovf(2, 100) == -1
+
+    def test_ratomic(self):
+        iarr = lltype.malloc(rffi.CArray(rffi.INT), 1, flavor='raw')
+        parr = lltype.malloc(rffi.CArray(rffi.VOIDP), 1, flavor='raw')
+        try:
+            iarr[0] = rffi.cast(rffi.INT, -5)
+            assert ratomic.atomic_load_i32_relaxed(iarr) == -5
+            prev = ratomic.atomic_fetch_sub_i32_relaxed(iarr, 1)
+            assert prev == -5
+            assert ratomic.atomic_load_i32_relaxed(iarr) == -6
+
+            sentinel = rffi.cast(rffi.VOIDP, iarr)
+            parr[0] = sentinel
+            assert ratomic.atomic_load_ptr_acquire(parr) == sentinel
+        finally:
+            lltype.free(iarr, flavor='raw')
+            lltype.free(parr, flavor='raw')
+
+    def test_rdynload_helpers_and_rollback(self, monkeypatch):
+        from rpython.rlib.rdynload import DLOpenError
+
+        # Verify transactional rollback closes previously opened handles in reverse
+        opened = []
+        closed = []
+
+        def _fake_dlopen(path, mode):
+            if path == "fail":
+                raise DLOpenError("boom")
+            h = "handle:" + path
+            opened.append(h)
+            return h
+
+        def _fake_dlclose(handle):
+            closed.append(handle)
+
+        monkeypatch.setattr(rdynload, "dlopen", _fake_dlopen)
+        monkeypatch.setattr(rdynload, "dlclose", _fake_dlclose)
+        with pytest.raises(DLOpenError):
+            rdynload.dlopen_all(["a", "b", "fail", "c"])
+        assert opened == ["handle:a", "handle:b"]
+        assert closed == ["handle:b", "handle:a"]
+
+        # Verify dlclose_all reverse order on success
+        del opened[:]
+        del closed[:]
+        handles = rdynload.dlopen_all(["x", "y"])
+        rdynload.dlclose_all(handles)
+        assert closed == ["handle:y", "handle:x"]
+        monkeypatch.undo()
+
+        # Verify has_symbol / dlsym_as / dlsym_slot / dlsym_global against real lib
+        lib = rzstd.get_lib()
+        assert rdynload.has_symbol(lib.handle, "ZSTD_versionNumber") is True
+        assert rdynload.has_symbol(lib.handle, "ZSTD_definitely_not_a_symbol") is False
+        ver_fn = rdynload.dlsym_as(
+            lib.handle,
+            lltype.Ptr(lltype.FuncType([], rffi.UINT)),
+            "ZSTD_versionNumber",
+        )
+        assert rffi.cast(lltype.Signed, ver_fn()) > 0
+
+        slot_arr = lltype.malloc(rffi.CArray(rffi.INT), 1, flavor='raw')
+        try:
+            slot_arr[0] = rffi.cast(rffi.INT, 12345)
+            monkeypatch.setattr(
+                rdynload, "dlsym",
+                lambda h, name: rffi.cast(rffi.VOIDP, slot_arr),
+            )
+            slot = rdynload.dlsym_slot(lib.handle, rffi.INT, "fake_global")
+            assert rffi.cast(lltype.Signed, slot[0]) == 12345
+            assert rffi.cast(
+                lltype.Signed,
+                rdynload.dlsym_global(lib.handle, rffi.INT, "fake_global"),
+            ) == 12345
+        finally:
+            monkeypatch.undo()
+            lltype.free(slot_arr, flavor='raw')
+
+
+# ---- rraw extensions, rrawvec, and rrawmap extensions ---------------------
+
+class TestRRawRRawVecAndRRawMapExtensions(object):
+    def test_rraw_2bit_slice_copy_grow_and_trim_mmap(self):
+        arr = rraw.alloc_u8(4)
+        try:
+            for i in range(16):
+                rraw.set_2bit(arr, i, i & 3)
+            for i in range(16):
+                assert rraw.get_2bit(arr, i) == (i & 3)
+            # Values > 3 are masked so adjacent 2-bit slots are never clobbered
+            rraw.set_2bit(arr, 1, 7)
+            assert rraw.get_2bit(arr, 1) == 3
+            assert rraw.get_2bit(arr, 2) == 2
+        finally:
+            rraw.free_u8(arr)
+
+        dst = rraw.alloc_raw_buf(16)
+        src = rraw.alloc_raw_buf(8)
+        try:
+            rraw.copy_slice_to_raw_buf(dst, 2, "xxHELLOyy", 2, 5)
+            assert rraw.slice_buf(dst, 2, 7) == "HELLO"
+            rraw.copy_str_to_raw_buf(src, 0, "abcdefgh")
+            rraw.copy_slice_to_raw_buf(dst, 7, src, 3, 4)
+            assert rraw.slice_buf(dst, 2, 11) == "HELLOdefg"
+        finally:
+            rraw.free_raw_buf(dst)
+            rraw.free_raw_buf(src)
+
+        u = rraw.alloc_u32_uninit(4)
+        try:
+            u[0] = rraw.u32(11)
+            u[1] = rraw.u32(22)
+            # need <= cap is a safe no-op
+            u_same, cap_same = rraw.grow_u32_to(u, 2, 4, 4)
+            assert u_same == u and cap_same == 4
+            u, cap = rraw.grow_u32_to(u, 2, 4, 20)
+            assert cap == 32
+            assert rraw.s32(u[0]) == 11 and rraw.s32(u[1]) == 22
+            with pytest.raises(MemoryError):
+                rraw.grow_u32_to(u, 2, cap, (sys.maxint >> 1) + 10)
+        finally:
+            rraw.free_u32(u)
+
+        # trim_mmap_raw: valid tail trim + safety guards (keep_elems <= 0, overflow)
+        if rposix.HAVE_MMAP_SHARED:
+            m_arr, m_bytes = rraw.alloc_u32_mmap(131072, min_mmap_bytes=262144)
+            assert m_bytes == 131072 * 4
+            try:
+                m_arr[0] = rraw.u32(99)
+                m_arr[65535] = rraw.u32(77)
+                # Guard: keep_elems == 0, < 0, >= cap, overflow must NOT unmap
+                assert rraw.trim_mmap_raw(m_arr, 0, m_bytes) == m_bytes
+                assert rraw.trim_mmap_raw(m_arr, -1, m_bytes) == m_bytes
+                assert rraw.trim_mmap_raw(m_arr, 131072, m_bytes) == m_bytes
+                assert rraw.trim_mmap_raw(m_arr, sys.maxint, m_bytes) == m_bytes
+                # Valid page-aligned trim from 512 KiB -> 256 KiB
+                m_bytes = rraw.trim_mmap_raw(m_arr, 65536, m_bytes)
+                assert m_bytes == 65536 * 4
+                assert rraw.s32(m_arr[0]) == 99 and rraw.s32(m_arr[65535]) == 77
+            finally:
+                rraw.free_u32_mmap(m_arr, m_bytes)
+
+        packed = rraw.pack_u64_le(0x0102030405060708)
+        assert int(rraw.unpack_u32_le_uint(packed, 0)) == 0x05060708
+        assert int(rraw.unpack_u64_le_u64(packed, 0)) == 0x0102030405060708
+
+    def test_rrawvec_containers(self):
+        with rrawvec.SatU8Table(64) as t1, rrawvec.SatU8Table(64) as t2:
+            for _ in range(300):
+                t1.bump(5)
+            assert t1.get(5) == rrawvec.U8_SAT
+            # Grow past initial cap
+            t1.bump(200)
+            assert t1.get(200) == 1
+            t2.bump(5)
+            t2.bump(10)
+            t1.merge_from(t2.data, t2.length)
+            assert t1.get(5) == rrawvec.U8_SAT and t1.get(10) == 1
+            assert t1 != t2
+            with pytest.raises(ValueError):
+                t1.bump(-1)
+        assert t1.length == 0 and t1.cap == 0 and not t1.data
+        t1.free()  # double-free safe
+
+        raw = rraw.alloc_u8(4)
+        try:
+            fixed = rrawvec.SatU8Table.from_fixed_buffer(raw, 4)
+            fixed.bump(3)
+            assert fixed.get(3) == 1
+            with pytest.raises(rrawvec.BufferOverflowError):
+                fixed.bump(4)
+            fixed.free()  # no-op on fixed buffer
+        finally:
+            rraw.free_u8(raw)
+
+        with rrawvec.RawWordStack(16) as st:
+            with pytest.raises(AssertionError):
+                st.pop()
+            for i in range(40):
+                st.push(i * 3)
+            assert st.top == 40
+            for i in range(39, -1, -1):
+                assert st.pop() == i * 3
+        st.free()  # double-free safe
+
+        with rrawvec.TaggedU32Vec(1024, max_fallback_bytes=4096) as vec:
+            assert vec._max_fallback_bytes == 4096
+            for i in range(1100):
+                vec.push(i & 0xFF, i * 7)
+            assert vec.length == 1100
+            assert vec.get_kind(1099) == (1099 & 0xFF)
+            assert vec.get_val(1099) == 1099 * 7
+            with pytest.raises(IndexError):
+                vec.get_kind(1100)
+            with pytest.raises(AssertionError):
+                vec.get_val(1100)
+        vec.free()  # double-free safe
+
+    def test_rrawmap_triple_epoch_hash_and_open_index(self):
+        assert rrawmap.pack_pair_31(3, 5) == (3 << 31) | 5
+        assert rrawmap.pack_sym_pair_31(5, 3) == rrawmap.pack_sym_pair_31(3, 5)
+        assert rrawmap.pack_pair_31(1 << 31, 0) == 0
+        # Negative inputs rejected by unsigned range checks
+        assert rrawmap.pack_pair_31(-1, 5) == 0
+        assert rrawmap.pack_sym_pair_31(5, -1) == 0
+        assert rrawmap.pack_triple(-1, 2, 3) == 0
+        assert rrawmap.pack_triple(1, -2, 3) == 0
+        assert rrawmap.pack_triple(1, 2, -3) == 0
+
+        with rrawmap.TripleMap(capacity=4, keep_cap=4, limit=16) as tm:
+            k = rrawmap.pack_triple(7, 9, 2)
+            assert k != 0
+            tm.set_packed(k, 7, 9, 2, 123)
+            assert tm.get_packed(k, 7, 9, 2) == 123
+            # Wide spill when component exceeds packed bits
+            kw = rrawmap.pack_triple(1 << 26, 5, 3)
+            assert kw == 0
+            tm.set_packed(kw, 1 << 26, 5, 3, 456)
+            assert tm.get_packed(kw, 1 << 26, 5, 3) == 456
+            assert tm.wide.mask + 1 <= 16
+            assert tm.count() == 2
+            # Out-of-bounds wide triples are safely skipped (cache semantics)
+            tm.set_wide(1 << 26, -1, 3, 999)
+            assert tm.get_wide(1 << 26, -1, 3) == 0
+            tm.set_wide(1 << 26, 5, 1 << 24, 999)
+            assert tm.get_wide(1 << 26, 5, 1 << 24) == 0
+            if rraw.IS_64BIT:
+                tm.set_wide(1 << 26, 1 << 39, 3, 999)
+                assert tm.get_wide(1 << 26, 1 << 39, 3) == 0
+            tm.clear()
+            assert tm.count() == 0
+
+        tbl = rraw.alloc_words(16)
+        try:
+            k1 = (1 << 32) | 10
+            k2 = (2 << 32) | 20
+            k3 = (2 << 32) | 30
+            k4 = (2 << 32) | 40
+            rrawmap.epoch_cache2_put(tbl, 0, k1, 1, 100)
+            rrawmap.epoch_cache2_put(tbl, 0, k2, 1, 200)
+            assert rrawmap.epoch_cache2_get(tbl, 0, k1) == 100
+            assert rrawmap.epoch_cache2_get(tbl, 0, k2) == 200
+            # Updating k2 in slot 1 while slot 0 (k1) is stale must update slot 1
+            # in place (never duplicating k2 into slot 0)
+            rrawmap.epoch_cache2_put(tbl, 0, k2, 2, 250)
+            assert rrawmap.epoch_cache2_get(tbl, 0, k2) == 250
+            assert tbl[0] == k1 and tbl[2] == k2 and tbl[3] == 250
+            # Inserting k3 overwrites stale k1 in slot 0
+            rrawmap.epoch_cache2_put(tbl, 0, k3, 2, 300)
+            assert rrawmap.epoch_cache2_get(tbl, 0, k3) == 300
+            assert rrawmap.epoch_cache2_get(tbl, 0, k2) == 250
+            # Inserting k4 with both slots live evicts slot 1 (k2) and shifts k3 -> slot 1
+            rrawmap.epoch_cache2_put(tbl, 0, k4, 2, 400)
+            assert rrawmap.epoch_cache2_get(tbl, 0, k4) == 400
+            assert rrawmap.epoch_cache2_get(tbl, 0, k3) == 300
+            assert rrawmap.epoch_cache2_get(tbl, 0, k2) == 0
+        finally:
+            rraw.free_words(tbl)
+
+        u = rraw.alloc_u32_uninit(5)
+        try:
+            for i in range(5):
+                u[i] = rraw.u32(i + 1)
+            h2 = rrawmap.hash_u32_slice(7, u, 0, 2)
+            h3 = rrawmap.hash_u32_slice(7, u, 0, 3)
+            h5 = rrawmap.hash_u32_slice(7, u, 0, 5)
+            assert len({h2, h3, h5}) == 3
+            assert rrawmap.mix_3ints(1, 2, 3) != rrawmap.mix_3ints(1, 2, 4)
+            assert rrawmap.mix_int_fast(42) != 0
+        finally:
+            rraw.free_u32(u)
+
+        ot = rrawmap.OpenIndexTable(4)
+        pairs = [((idx * 2654435761) & 0x7FFFFFFF, idx) for idx in range(20)]
+        pairs.append((0x7FFFFFFF, 20))
+        for h, idx in pairs:
+            ot.insert_index(h, idx)
+        assert ot.mask + 1 >= 64
+        # Verify every inserted entry is discoverable by probing after resizes
+        for h, idx in pairs:
+            slot = (h ^ (h >> 15)) & ot.mask
+            expected = (h << 32) | (idx + 1)
+            found = False
+            while ot.indexes[slot] != 0:
+                if ot.indexes[slot] == expected:
+                    found = True
+                    break
+                slot = (slot + 1) & ot.mask
+            assert found

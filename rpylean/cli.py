@@ -2,15 +2,9 @@
 CLI for rpylean.
 """
 
-from __future__ import print_function
-
 from time import time
-import errno
-import os
 
 from rpython.rlib.objectmodel import we_are_translated
-from rpython.rlib.rarithmetic import ovfcheck
-from rpython.rlib.streamio import fdopen_as_stream, open_file_as_stream
 
 from rpylean import __version__ as _VERSION, display, parser
 from rpylean._cli_ffi import (  # noqa: F401
@@ -18,9 +12,17 @@ from rpylean._cli_ffi import (  # noqa: F401
     register_ffi,
 )
 from rpylean._rlib import rgcstats, rsignal
-from rpylean._rlib.rcli import CLI, UsageError
-from rpylean._rlib.rterminal import terminal_width
-from rpylean._runner import _parallel
+from rpylean._rlib.rcli import (
+    CLI,
+    UsageError,
+    open_input_stream as _open_export,
+    parse_bytes as _parse_bytes,
+    parse_int as _parse_int,
+    parse_jobs_spec as _parse_jobs_spec,
+    parse_seconds as _parse_seconds,
+    raise_read_error as _raise_read_error,
+    resolve_width as _resolve_width,
+)
 from rpylean._runner._batch import MIN_FORK_DECLS, CheckRun
 from rpylean._runner._ffi import _FFICollector  # noqa: F401
 from rpylean.display import Printer, decl_tokens, writer_from_arg
@@ -54,85 +56,16 @@ def apply_width(width_arg, stdout):
     ``stdout`` is a terminal, falling back to the default width (which keeps
     piped/redirected output stable and reproducible).
     """
-    if width_arg:
-        try:
-            width = int(width_arg)
-        except (ValueError, OverflowError):
-            raise UsageError("Invalid --width: %s" % (width_arg,))
-        if width <= 0:
-            raise UsageError("Invalid --width: %s" % (width_arg,))
-        display.set_render_width(width)
-        return
-    if stdout.isatty():
-        width = terminal_width(stdout.fileno())
-        if width > 0:
-            display.set_render_width(width)
-            return
-    display.set_render_width(display.DEFAULT_WIDTH)
-
-
-def _pos_int(orig, n):
-    try:
-        value = int(n)
-    except (ValueError, OverflowError):
-        raise UsageError("Invalid threshold: %s" % (orig,))
-    if value < 0:
-        raise UsageError("Invalid threshold: %s" % (orig,))
-    return value
-
-
-def _parse_seconds(s):
-    """Parse a wall-clock duration into seconds. Returns 0.0 for ``None``."""
-    if s is None:
-        return 0.0
-    length = len(s)
-    if s.endswith("ms"):
-        end = length - 2
-        assert end >= 0
-        return _pos_int(s, s[:end]) * 0.001
-    if s.endswith("s"):
-        end = length - 1
-        assert end >= 0
-        return float(_pos_int(s, s[:end]))
-    if s.endswith("m"):
-        end = length - 1
-        assert end >= 0
-        return _pos_int(s, s[:end]) * 60.0
-    return float(_pos_int(s, s))
-
-
-def _parse_bytes(s):
-    """Parse a memory size into bytes. Returns 0 for ``None``."""
-    if s is None:
-        return 0
-    scaled = s
-    if scaled.endswith("B"):
-        end = len(scaled) - 1
-        assert end >= 0
-        scaled = scaled[:end]
-    multiplier = 1
-    if scaled.endswith("K"):
-        multiplier = 1024
-    elif scaled.endswith("M"):
-        multiplier = 1024 * 1024
-    elif scaled.endswith("G"):
-        multiplier = 1024 * 1024 * 1024
-    if multiplier > 1:
-        end = len(scaled) - 1
-        assert end >= 0
-        scaled = scaled[:end]
-    base = _pos_int(s, scaled)
-    try:
-        return ovfcheck(base * multiplier)
-    except OverflowError:
-        raise UsageError("Invalid threshold: %s" % (s,))
+    display.set_render_width(
+        _resolve_width(width_arg, stdout, display.DEFAULT_WIDTH),
+    )
 
 
 def _make_check_run(args, stdoutw, stderrw):
     """Parse CLI check options into a `CheckRun`."""
     raw_max_fail = args.options["max-fail"]
     max_fail = (
-        _pos_int(raw_max_fail, raw_max_fail)
+        _parse_int(raw_max_fail, label="threshold", min_value=0)
         if raw_max_fail is not None else 0
     )
     max_wall_time = _parse_seconds(args.options["max-wall-time-per-decl"])
@@ -166,7 +99,7 @@ def _make_check_run(args, stdoutw, stderrw):
             jobs = 1
             min_fork_decls = 0
         else:
-            jobs, is_auto = _parallel.parse_jobs_spec(raw_jobs)
+            jobs, is_auto = _parse_jobs_spec(raw_jobs)
             if jobs > 1 and break_at is not None:
                 raise UsageError("--break-at cannot be combined with --jobs > 1")
             min_fork_decls = MIN_FORK_DECLS if is_auto else 0
@@ -273,26 +206,9 @@ def _prepare_check_run(args, stdout, stderr):
     return _make_check_run(args, stdoutw, stderrw)
 
 
-def _raise_read_error(path, err):
-    raise UsageError("Could not read `%s`: %s" % (path, os.strerror(err.errno)))
-
-
 def _write_export_error(stderrw, err):
     stderrw.writeline(err.tokens())
     stderrw.write_plain("\n")
-
-
-def _open_export(path, stdin):
-    if path == "-":
-        return fdopen_as_stream(stdin.fileno(), "r", 0)
-    try:
-        return open_file_as_stream(path, "r", 0)
-    except OSError as err:
-        if err.errno == errno.ENOENT:
-            raise UsageError("`%s` does not exist." % (path,))
-        raise UsageError(
-            "Could not open `%s`: %s" % (path, os.strerror(err.errno))
-        )
 
 
 def environment_from(path, stdin):
@@ -576,7 +492,7 @@ def repl(self, args, stdin, stdout, stderr):
 
 ffi = register_ffi(
     cli, CHECK_OPTIONS, CHECK_FLAGS, REPL_OPTIONS,
-    _prepare_check_run, _run_repl, _open_export, _raise_read_error,
+    _prepare_check_run, _run_repl,
 )
 
 

@@ -11,8 +11,7 @@ warm-checker reuse.
 from __future__ import absolute_import
 
 from rpython.rlib.listsort import make_timsort_class
-from rpython.rlib.objectmodel import always_inline, dont_inline, try_inline
-from rpython.rtyper.lltypesystem import lltype, rffi
+from rpython.rlib.objectmodel import always_inline, try_inline
 
 from rpylean._objects._dag import (
     DAG_APP,
@@ -44,14 +43,13 @@ from rpylean._objects._names import (
     name_dict,
 )
 from rpylean._rlib.rraw import (
-    SIGNED_ARRAY as _SIGNED_ARRAY,
     alloc_u8_mmap as _alloc_u8_mmap,
-    alloc_words as _alloc_words,
     free_u8_mmap as _free_u8_mmap,
-    free_words as _free_words,
-    grow_words as _grow_words,
+    get_2bit as _get_node_color,
     s32 as _s32,
+    set_2bit as _set_node_color,
 )
+from rpylean._rlib.rrawvec import RawWordStack as _TopoStack
 from rpylean.exceptions import CyclicDeclarations
 
 _WHITE = 0
@@ -215,58 +213,6 @@ def _name_in_list(target, names):
         if nm.syntactic_eq(target):
             return True
     return False
-
-
-class _TopoStack(object):
-    """Unmanaged 64-bit DFS frame stack for `_topo_dfs` (zero GC list churn)."""
-
-    _attrs_ = ['buf', 'top', 'cap']
-
-    def __init__(self, initial_cap=1 << 14):
-        if initial_cap < 16:
-            initial_cap = 16
-        self.buf = _alloc_words(initial_cap)
-        self.top = 0
-        self.cap = initial_cap
-
-    def free(self):
-        if self.buf:
-            _free_words(self.buf)
-            self.buf = lltype.nullptr(_SIGNED_ARRAY)
-            self.top = 0
-            self.cap = 0
-
-    @dont_inline
-    def grow(self, stop):
-        ncap = self.cap * 2
-        self.buf = _grow_words(self.buf, stop, ncap)
-        self.cap = ncap
-        return self.buf
-
-    @always_inline
-    def push(self, val):
-        stop = self.top
-        if stop == self.cap:
-            buf = self.grow(stop)
-        else:
-            buf = self.buf
-        buf[stop] = val
-        self.top = stop + 1
-
-
-@always_inline
-def _get_node_color(arr, nid):
-    byte = rffi.cast(lltype.Signed, arr[nid >> 2])
-    return (byte >> ((nid & 3) << 1)) & 3
-
-
-@always_inline
-def _set_node_color(arr, nid, color):
-    idx = nid >> 2
-    shift = (nid & 3) << 1
-    byte = rffi.cast(lltype.Signed, arr[idx])
-    byte = (byte & ~(3 << shift)) | (color << shift)
-    arr[idx] = rffi.cast(rffi.UCHAR, byte)
 
 
 @always_inline
@@ -583,20 +529,16 @@ def order_declarations(decls, dag, num_nodes):
     if color_bytes < 16:
         color_bytes = 16
     node_color, color_mmap = _alloc_u8_mmap(color_bytes)
-    stk = None
     try:
-        stk = _TopoStack()
-        res = _topo_dfs(
-            decls, dag, num_nodes, node_color, stk, n_groups,
-            group_head, decl_next, name_to_decl, decl_to_group,
-            group_is_block, group_rep_name, dag_name_to_group,
-            nat_group, string_group, ba_group,
-        )
+        with _TopoStack() as stk:
+            return _topo_dfs(
+                decls, dag, num_nodes, node_color, stk, n_groups,
+                group_head, decl_next, name_to_decl, decl_to_group,
+                group_is_block, group_rep_name, dag_name_to_group,
+                nat_group, string_group, ba_group,
+            )
     finally:
-        if stk is not None:
-            stk.free()
         _free_u8_mmap(node_color, color_mmap)
-    return res
 
 
 @try_inline

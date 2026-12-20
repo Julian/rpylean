@@ -52,10 +52,10 @@ from rpylean._parser._lgz_wire import (
     _LgzObj,
     _NamePool,
     _sc_byte,
-    _unpack_u32_le_uint,
     read_lgz_header,  # noqa: F401
 )
 from rpylean._rlib import rposix
+from rpylean._rlib.rraw import unpack_u32_le_uint as _unpack_u32_le_uint
 from rpylean.exceptions import LtarError
 
 # ---- Streaming LGZ bytecode decoder ---------------------------------------

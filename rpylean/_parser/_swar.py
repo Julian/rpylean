@@ -29,7 +29,6 @@ from rpylean._parser._swar_dag import (
 from rpylean._parser._swar_ops import (  # noqa: F401
     _MASK48,
     _MASK56,
-    _STREAM_BUF_CAP,
     _USE_FAST_WORDS,
     _W2_CLOSE_NL,
     _W6_FN,

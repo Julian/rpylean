@@ -15,19 +15,6 @@ _PROJ_KEYS = {"idx": None, "struct": None, "typeName": None}
 _MDATA_KEYS = {"expr": None, "data": None}
 
 
-def _check_nonempty(obj, what):
-    if len(obj.fields) == 0:
-        raise MalformedLine("empty %s" % what)
-
-
-def _check_strict_keys(obj, allowed, what):
-    if len(obj.fields) == 0:
-        raise MalformedLine("empty %s" % what)
-    for key in obj.fields:
-        if key not in allowed:
-            raise MalformedLine("unexpected key in %s" % what)
-
-
 # ---- General expression refcount pre-scanner -----------------------------
 
 def _prescan_expr_value(counts, disc, val):
@@ -41,7 +28,7 @@ def _prescan_expr_value(counts, disc, val):
         return
     if disc == "app":
         app = val.as_obj()
-        _check_strict_keys(app, _APP_KEYS, "app")
+        app.check_keys(_APP_KEYS, "app")
         fn_eidx = app.get_int("fn")
         arg_eidx = app.get_int("arg")
         counts.bump(fn_eidx)
@@ -49,7 +36,7 @@ def _prescan_expr_value(counts, disc, val):
         return
     if disc == "lam" or disc == "forallE":
         b = val.as_obj()
-        _check_strict_keys(b, _BINDER_KEYS, "binder")
+        b.check_keys(_BINDER_KEYS, "binder")
         b.get_str("binderInfo")
         b.get_int("name")
         type_eidx = b.get_int("type")
@@ -59,7 +46,7 @@ def _prescan_expr_value(counts, disc, val):
         return
     if disc == "letE":
         lt = val.as_obj()
-        _check_strict_keys(lt, _LET_KEYS, "letE")
+        lt.check_keys(_LET_KEYS, "letE")
         lt.get_int("name")
         type_eidx = lt.get_int("type")
         value_eidx = lt.get_int("value")
@@ -70,14 +57,14 @@ def _prescan_expr_value(counts, disc, val):
         return
     if disc == "proj":
         p = val.as_obj()
-        _check_strict_keys(p, _PROJ_KEYS, "proj")
+        p.check_keys(_PROJ_KEYS, "proj")
         p.get_int("idx")
         p.get_int("typeName")
         counts.bump(p.get_int("struct"))
         return
     if disc == "mdata":
         m = val.as_obj()
-        _check_strict_keys(m, _MDATA_KEYS, "mdata")
+        m.check_keys(_MDATA_KEYS, "mdata")
         expr_val = m.get("expr")
         if expr_val is None:
             raise MalformedLine("mdata missing `expr`")
@@ -87,7 +74,7 @@ def _prescan_expr_value(counts, disc, val):
 
 
 def _prescan_decl(counts, rec, has_value):
-    _check_nonempty(rec, "decl")
+    rec.require_nonempty("decl")
     type_eidx = rec.get_int("type")
     value_eidx = rec.get_int("value") if has_value else 0
     counts.bump(type_eidx)
@@ -96,11 +83,11 @@ def _prescan_decl(counts, rec, has_value):
 
 
 def _prescan_recursor_record(counts, rec):
-    _check_nonempty(rec, "rec")
+    rec.require_nonempty("rec")
     type_eidx = rec.get_int("type")
     for rule_val in rec.get_list("rules"):
         rule = rule_val.as_obj()
-        _check_nonempty(rule, "rec rule")
+        rule.require_nonempty("rec rule")
         counts.bump(rule.get_int("rhs"))
     counts.bump(type_eidx)
 
@@ -108,33 +95,16 @@ def _prescan_recursor_record(counts, rec):
 def _prescan_type_array(counts, items):
     for item_val in items:
         item = item_val.as_obj()
-        _check_nonempty(item, "inductive entry")
+        item.require_nonempty("inductive entry")
         counts.bump(item.get_int("type"))
 
 
 def _prescan_inductive(counts, ind):
-    _check_nonempty(ind, "inductive")
+    ind.require_nonempty("inductive")
     _prescan_type_array(counts, ind.get_list("types"))
     _prescan_type_array(counts, ind.get_list("ctors"))
     for rec_val in ind.get_list("recs"):
         _prescan_recursor_record(counts, rec_val.as_obj())
-
-
-def _read_key_match(cursor):
-    """Read an object key + ``:``. Returns ``(ks, ke, decoded)`` where
-    ``ks >= 0`` means unescaped span in ``cursor.line``, else ``decoded``."""
-    ks, ke = cursor.read_key_span()
-    if ks >= 0:
-        return ks, ke, ""
-    key = cursor.read_string()
-    cursor.expect(':')
-    return -1, -1, key
-
-
-def _key_is(cursor, ks, ke, decoded, literal):
-    if ks >= 0:
-        return cursor.span_eq(ks, ke, literal)
-    return decoded == literal
 
 
 def _prescan_obj_array_stream(cursor, counts, field_key, skip_depth, empty_msg):
@@ -148,8 +118,8 @@ def _prescan_obj_array_stream(cursor, counts, field_key, skip_depth, empty_msg):
         eidx = 0
         seen_field = False
         while True:
-            ks, ke, decoded = _read_key_match(cursor)
-            if _key_is(cursor, ks, ke, decoded, field_key):
+            ks, ke, decoded = cursor.read_key_span_or_str()
+            if cursor.key_eq(ks, ke, decoded, field_key):
                 if seen_field:
                     raise MalformedLine("duplicate key %s" % field_key)
                 seen_field = True
@@ -173,13 +143,13 @@ def _prescan_rec_stream(cursor, counts):
     seen_type = False
     seen_rules = False
     while True:
-        ks, ke, decoded = _read_key_match(cursor)
-        if _key_is(cursor, ks, ke, decoded, "type"):
+        ks, ke, decoded = cursor.read_key_span_or_str()
+        if cursor.key_eq(ks, ke, decoded, "type"):
             if seen_type:
                 raise MalformedLine("duplicate key type")
             seen_type = True
             type_eidx = cursor.read_int()
-        elif _key_is(cursor, ks, ke, decoded, "rules"):
+        elif cursor.key_eq(ks, ke, decoded, "rules"):
             if seen_rules:
                 raise MalformedLine("duplicate key rules")
             seen_rules = True
@@ -198,22 +168,22 @@ def _prescan_inductive_stream(cursor, counts):
         raise MalformedLine("empty inductive")
     seen = 0
     while True:
-        ks, ke, decoded = _read_key_match(cursor)
-        if _key_is(cursor, ks, ke, decoded, "types"):
+        ks, ke, decoded = cursor.read_key_span_or_str()
+        if cursor.key_eq(ks, ke, decoded, "types"):
             if seen & 1:
                 raise MalformedLine("duplicate key types")
             seen |= 1
             _prescan_obj_array_stream(
                 cursor, counts, "type", 4, "empty inductive entry",
             )
-        elif _key_is(cursor, ks, ke, decoded, "ctors"):
+        elif cursor.key_eq(ks, ke, decoded, "ctors"):
             if seen & 2:
                 raise MalformedLine("duplicate key ctors")
             seen |= 2
             _prescan_obj_array_stream(
                 cursor, counts, "type", 4, "empty inductive entry",
             )
-        elif _key_is(cursor, ks, ke, decoded, "recs"):
+        elif cursor.key_eq(ks, ke, decoded, "recs"):
             if seen & 4:
                 raise MalformedLine("duplicate key recs")
             seen |= 4

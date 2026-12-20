@@ -9,8 +9,8 @@ import os
 from rpython.rlib import debug, rgc
 from rpython.rlib.objectmodel import we_are_translated
 
-from rpylean._rlib import rgcstats, rsignal
-from rpylean._runner import _parallel
+from rpylean._rlib import rforkpool, rgcstats, rsignal
+from rpylean._rlib.rcli import UsageError
 from rpylean.display import BufferTokenWriter, Printer, StreamTracer, name_tokens
 from rpylean.environment import DeclarationHook, Environment
 from rpylean.kernel import reset_spare
@@ -212,7 +212,7 @@ class StreamingRunner(BaseRunner):
             pdb.set_trace()  # noqa: T100
 
 
-class DeclChunkRunner(_parallel.ChunkRunner):
+class DeclChunkRunner(rforkpool.ChunkRunner):
     """Per-worker declaration checker for ``ParallelRunner``."""
 
     _attrs_ = [
@@ -230,6 +230,9 @@ class DeclChunkRunner(_parallel.ChunkRunner):
         self.stderr_formatter = stderr_formatter
         self.print_mode = None if print_mode == "none" else print_mode
         self.slow_secs = slow_secs
+
+    def group_of(self, idx):
+        return self.batch[idx].group
 
     def run_chunk(self, start, end, sink):
         env = self.env
@@ -249,7 +252,7 @@ class DeclChunkRunner(_parallel.ChunkRunner):
             if out_buf is not None:
                 out_buf.reset()
             result = _check_one_traced(env, decl, w_printer, measure)
-            sink.record_checked()
+            sink.record_done()
             if slow_secs >= 0.0 and result.elapsed > slow_secs:
                 assert out_buf is not None
                 _write_slow_row(out_buf, decl, env, result)
@@ -271,10 +274,9 @@ class ParallelRunner(BaseRunner):
     """Pipelined batched fork-pool runner preserving deterministic order."""
 
     _attrs_ = [
-        'jobs', 'min_fork_decls', 'print_mode', '_batch', '_batch_size',
-        '_max_batch_size', '_batch_start_live', '_inflight', '_inflight_batch',
-        '_gc_paused', '_gc_next_collect',
-        '_preparsed_single_wave',
+        'jobs', 'min_fork_decls', 'print_mode', '_batch', '_batch_has_groups',
+        '_batch_size', '_max_batch_size', '_batch_start_live', '_inflight',
+        '_inflight_batch', '_gc_next_collect', '_preparsed_single_wave',
     ]
 
     def __init__(
@@ -290,6 +292,7 @@ class ParallelRunner(BaseRunner):
         self.min_fork_decls = min_fork_decls
         self.print_mode = None if print_mode == "none" else print_mode
         self._batch = []
+        self._batch_has_groups = False
         if batch_size > 0:
             self._batch_size = batch_size
             self._max_batch_size = batch_size
@@ -301,7 +304,6 @@ class ParallelRunner(BaseRunner):
         self._batch_start_live = rgcstats.live_memory()
         self._inflight = None
         self._inflight_batch = None
-        self._gc_paused = False
         self._gc_next_collect = GC_INITIAL_COLLECT_THRESHOLD
         self._preparsed_single_wave = False
 
@@ -337,6 +339,8 @@ class ParallelRunner(BaseRunner):
             return False
         batch = self._batch
         batch.append(decl)
+        if decl.group >= 0:
+            self._batch_has_groups = True
         if self._preparsed_single_wave:
             return False
         dag = self.env.dag
@@ -369,6 +373,7 @@ class ParallelRunner(BaseRunner):
         # Harvest any previously launched batch before starting the next wave.
         if self._inflight is not None and self._finish_inflight():
             self._batch = []
+            self._batch_has_groups = False
             return True
         if not self._batch:
             return False
@@ -388,41 +393,34 @@ class ParallelRunner(BaseRunner):
         return False
 
     def finish(self):
-        try:
-            if self._inflight is not None:
-                is_last = len(self._batch) == 0
-                if self._finish_inflight(is_final=is_last):
-                    self._batch = []
-                    return True
-            if self._batch:
-                self._start_batch(is_final=True)
-                return self._finish_inflight(is_final=True)
-            return False
-        finally:
-            self._resume_parent_gc()
-
-    def _resume_parent_gc(self):
-        if self._gc_paused:
-            self._gc_paused = False
-            rgc.enable()
+        if self._inflight is not None:
+            is_last = len(self._batch) == 0
+            if self._finish_inflight(is_final=is_last):
+                self._batch = []
+                self._batch_has_groups = False
+                return True
+        if self._batch:
+            self._start_batch(is_final=True)
+            return self._finish_inflight(is_final=True)
+        return False
 
     def abort(self):
-        try:
-            if self._inflight is not None:
-                _parallel.abort_parallel_batch(self._inflight)
-                self._inflight = None
-                self._inflight_batch = None
-            self._batch = []
-        finally:
-            self._resume_parent_gc()
+        if self._inflight is not None:
+            rforkpool.abort_parallel_batch(self._inflight)
+            self._inflight = None
+            self._inflight_batch = None
+        self._batch = []
+        self._batch_has_groups = False
 
     def _start_batch(self, is_final=False):
         batch = self._batch
+        has_groups = self._batch_has_groups
         self._batch = []
+        self._batch_has_groups = False
         self.stdoutw.flush()
         self.stderrw.flush()
         will_fork = (
-            _parallel.HAVE_FORK
+            rforkpool.HAVE_FORK
             and self.jobs > 1
             and len(batch) >= self.min_fork_decls
             and len(batch) > 0
@@ -436,13 +434,7 @@ class ParallelRunner(BaseRunner):
         )
         if will_fork:
             self.env.prewarm_batch(batch)
-        # Pause incremental major GC in the parent while forked children share
-        # COW pages (minor nursery collections remain active), avoiding
-        # parent-side mark/sweep writes across the entire COW heap.
         pause_gc = will_fork and we_are_translated() and self.env.max_memory == 0
-        if pause_gc and not self._gc_paused and rgc.isenabled():
-            rgc.disable()
-            self._gc_paused = True
         runner = DeclChunkRunner(
             env=self.env,
             batch=batch,
@@ -452,17 +444,23 @@ class ParallelRunner(BaseRunner):
             slow_secs=self.slow_secs,
         )
         self._inflight_batch = batch
-        inflight = _parallel.start_parallel_batch(
-            batch,
-            self.jobs,
-            runner,
-            disable_major_gc_in_child=pause_gc,
-            min_fork_decls=self.min_fork_decls,
-            parent_participates=parent_participates,
-        )
+        try:
+            inflight = rforkpool.start_parallel_batch(
+                len(batch),
+                self.jobs,
+                runner,
+                has_groups=has_groups,
+                disable_major_gc_in_child=pause_gc,
+                pause_parent_gc=pause_gc,
+                min_fork_items=self.min_fork_decls,
+                parent_participates=parent_participates,
+            )
+        except OSError as err:
+            self._inflight_batch = None
+            raise UsageError(
+                "Parallel worker setup failed: %s" % (os.strerror(err.errno),)
+            )
         self._inflight = inflight
-        if inflight.work_r < 0:
-            self._resume_parent_gc()
         self._batch_start_live = rgcstats.live_memory()
 
     def _finish_inflight(self, is_final=False):
@@ -471,14 +469,9 @@ class ParallelRunner(BaseRunner):
         self._inflight = None
         self._inflight_batch = None
         if inflight is None or batch is None:
-            self._resume_parent_gc()
             return False
         n = len(batch)
-        try:
-            res = _parallel.finish_parallel_batch(inflight)
-        finally:
-            # All children have exited and been reaped; COW sharing is over.
-            self._resume_parent_gc()
+        res = rforkpool.finish_parallel_batch(inflight)
         errors = res.errors
         outputs = res.outputs
         worker_errors = res.worker_errors
@@ -486,7 +479,7 @@ class ParallelRunner(BaseRunner):
         had_error = False
         flush_stdout = self.print_mode is not None or self.slow_secs >= 0.0
 
-        all_ok = worker_errors is None and res.total_checked == n
+        all_ok = worker_errors is None and res.total_done == n
         if errors is None and outputs is None and all_ok:
             self.n_checked += n
             for decl in batch:
@@ -513,7 +506,7 @@ class ParallelRunner(BaseRunner):
                     batch[i].drop_checked_value()
             if wrote_stdout and flush_stdout:
                 self.stdoutw.flush()
-            self.n_checked += checked_in_batch if all_ok else res.total_checked
+            self.n_checked += checked_in_batch if all_ok else res.total_done
 
         if worker_errors is not None:
             had_error = True
@@ -523,11 +516,11 @@ class ParallelRunner(BaseRunner):
                     break
                 self.stderrw.write_plain("Error: %s\n" % msg)
                 self.failures += 1
-        elif res.total_checked != n and not aborted:
+        elif res.total_done != n and not aborted:
             had_error = True
             self.stderrw.write_plain(
                 "Error: parallel batch checked %d/%d declarations\n" % (
-                    res.total_checked, n,
+                    res.total_done, n,
                 ),
             )
             self.failures += 1
@@ -627,7 +620,7 @@ class CheckRun(object):
             env.tracer = tracer
         effective_jobs = (
             self.jobs
-            if (_parallel.HAVE_FORK and tracer is None)
+            if (rforkpool.HAVE_FORK and tracer is None)
             else 1
         )
         if effective_jobs > 1:

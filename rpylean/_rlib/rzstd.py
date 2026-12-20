@@ -15,12 +15,12 @@ import sys
 
 from rpython.rlib.objectmodel import always_inline, dont_inline, not_rpython
 from rpython.rlib.rarithmetic import intmask, r_uint, r_ulonglong
-from rpython.rlib.rdynload import RTLD_LAZY, DLOpenError, dlclose, dlopen, dlsym
+from rpython.rlib.rdynload import RTLD_LAZY, DLOpenError, dlclose, dlopen
 from rpython.rlib.rstring import StringBuilder
 from rpython.rtyper.lltypesystem import lltype, rffi
 
 from rpylean._rlib import rposix, rraw
-from rpylean._rlib.rdynload import shared_library_name
+from rpylean._rlib.rdynload import dlsym_as, shared_library_name
 
 DEFAULT_IN_BUF_SIZE = 128 * 1024
 DEFAULT_OUT_BUF_SIZE = 256 * 1024
@@ -116,40 +116,38 @@ class ZstdLib(object):
 
     def __init__(self, handle):
         self.handle = handle
-        self.create_dstream = rffi.cast(
-            _CREATE_DSTREAM, dlsym(handle, "ZSTD_createDStream"),
+        self.create_dstream = dlsym_as(
+            handle, _CREATE_DSTREAM, "ZSTD_createDStream",
         )
-        self.free_dstream = rffi.cast(
-            _FREE_DSTREAM, dlsym(handle, "ZSTD_freeDStream"),
+        self.free_dstream = dlsym_as(
+            handle, _FREE_DSTREAM, "ZSTD_freeDStream",
         )
-        self.init_dstream = rffi.cast(
-            _INIT_DSTREAM, dlsym(handle, "ZSTD_initDStream"),
+        self.init_dstream = dlsym_as(
+            handle, _INIT_DSTREAM, "ZSTD_initDStream",
         )
-        self.decompress_stream = rffi.cast(
-            _DECOMPRESS_STREAM, dlsym(handle, "ZSTD_decompressStream"),
+        self.decompress_stream = dlsym_as(
+            handle, _DECOMPRESS_STREAM, "ZSTD_decompressStream",
         )
-        self.create_ddict = rffi.cast(
-            _CREATE_DDICT, dlsym(handle, "ZSTD_createDDict"),
+        self.create_ddict = dlsym_as(
+            handle, _CREATE_DDICT, "ZSTD_createDDict",
         )
-        self.free_ddict = rffi.cast(
-            _FREE_DDICT, dlsym(handle, "ZSTD_freeDDict"),
+        self.free_ddict = dlsym_as(
+            handle, _FREE_DDICT, "ZSTD_freeDDict",
         )
-        self.ref_ddict = rffi.cast(
-            _REF_DDICT, dlsym(handle, "ZSTD_DCtx_refDDict"),
+        self.ref_ddict = dlsym_as(
+            handle, _REF_DDICT, "ZSTD_DCtx_refDDict",
         )
-        self.is_error = rffi.cast(
-            _IS_ERROR, dlsym(handle, "ZSTD_isError"),
+        self.is_error = dlsym_as(
+            handle, _IS_ERROR, "ZSTD_isError",
         )
-        self.get_error_name = rffi.cast(
-            _GET_ERROR_NAME, dlsym(handle, "ZSTD_getErrorName"),
+        self.get_error_name = dlsym_as(
+            handle, _GET_ERROR_NAME, "ZSTD_getErrorName",
         )
-        self.get_dict_id_from_frame = rffi.cast(
-            _GET_DICT_ID_FROM_FRAME,
-            dlsym(handle, "ZSTD_getDictID_fromFrame"),
+        self.get_dict_id_from_frame = dlsym_as(
+            handle, _GET_DICT_ID_FROM_FRAME, "ZSTD_getDictID_fromFrame",
         )
-        self.get_dict_id_from_dict = rffi.cast(
-            _GET_DICT_ID_FROM_DICT,
-            dlsym(handle, "ZSTD_getDictID_fromDict"),
+        self.get_dict_id_from_dict = dlsym_as(
+            handle, _GET_DICT_ID_FROM_DICT, "ZSTD_getDictID_fromDict",
         )
 
     def check(self, code):
@@ -215,7 +213,7 @@ class ZstdDDict(object):
     def from_bytes(data, env_var=None):
         lib = get_lib(env_var)
         n = len(data)
-        raw = lltype.malloc(rffi.CCHARP.TO, n if n > 0 else 1, flavor='raw')
+        raw = rraw.alloc_raw_buf(n if n > 0 else 1)
         try:
             if n > 0:
                 rraw.copy_str_to_raw_buf(raw, 0, data)
@@ -227,7 +225,7 @@ class ZstdDDict(object):
             did = rffi.cast(lltype.Unsigned, lib.get_dict_id_from_dict(vptr, sz))
             return ZstdDDict(lib, ptr, did)
         finally:
-            lltype.free(raw, flavor='raw')
+            rraw.free_raw_buf(raw)
 
     def free(self):
         if self._freed:
@@ -308,8 +306,8 @@ class ZstdStreamReader(object):
                 out_cap = 64
             self.in_cap = in_cap
             self.out_cap = out_cap
-            self.in_buf = lltype.malloc(rffi.CCHARP.TO, in_cap, flavor='raw')
-            self.out_buf = lltype.malloc(rffi.CCHARP.TO, out_cap, flavor='raw')
+            self.in_buf = rraw.alloc_raw_buf(in_cap)
+            self.out_buf = rraw.alloc_raw_buf(out_cap)
             self._zin = lltype.malloc(_ZSTD_IN_BUFFER, flavor='raw')
             self._zout = lltype.malloc(_ZSTD_OUT_BUFFER, flavor='raw')
             self._zin.c_src = rffi.cast(rffi.VOIDP, self.in_buf)
@@ -321,6 +319,28 @@ class ZstdStreamReader(object):
         except BaseException:
             self.close()
             raise
+
+    @staticmethod
+    def from_fd_reader(reader, comp_size, ddict=None, env_var=None):
+        """Open a bounded ``ZstdStreamReader`` for the next ``comp_size`` bytes
+        from a buffered fd reader (e.g. :class:`rbufio.BufferedFdReader`),
+        handing off any already-buffered bytes without seeking."""
+        if comp_size < 0:
+            raise ZstdError("negative compressed size %d" % comp_size)
+        buf, pos, take = reader.peek_buffered(comp_size)
+        in_cap = take if take > DEFAULT_IN_BUF_SIZE else DEFAULT_IN_BUF_SIZE
+        zr = ZstdStreamReader(
+            reader.fd, comp_size=comp_size - take, ddict=ddict,
+            in_cap=in_cap, env_var=env_var,
+        )
+        try:
+            if take > 0:
+                zr.prefill_raw(buf, pos, take)
+        except BaseException:
+            zr.close()
+            raise
+        reader.consume_buffered(take)
+        return zr
 
     @staticmethod
     @not_rpython
@@ -348,10 +368,10 @@ class ZstdStreamReader(object):
             self.dstream = lltype.nullptr(rffi.VOIDP.TO)
         self._ddict_ref = None
         if self.in_buf:
-            lltype.free(self.in_buf, flavor='raw')
+            rraw.free_raw_buf(self.in_buf)
             self.in_buf = lltype.nullptr(rffi.CCHARP.TO)
         if self.out_buf:
-            lltype.free(self.out_buf, flavor='raw')
+            rraw.free_raw_buf(self.out_buf)
             self.out_buf = lltype.nullptr(rffi.CCHARP.TO)
         if self._zin:
             lltype.free(self._zin, flavor='raw')
@@ -379,11 +399,7 @@ class ZstdStreamReader(object):
             return
         if n > self.in_cap:
             raise ZstdError("prefill exceeds zstd input buffer capacity")
-        rffi.c_memcpy(
-            rffi.cast(rffi.VOIDP, self.in_buf),
-            rffi.cast(rffi.CONST_VOIDP, rffi.ptradd(src, src_off)),
-            rffi.cast(rffi.SIZE_T, n),
-        )
+        rraw.copy_slice_to_raw_buf(self.in_buf, 0, src, src_off, n)
         self._zin.c_src = rffi.cast(rffi.VOIDP, self.in_buf)
         self._zin.c_size = rffi.cast(rffi.SIZE_T, n)
         self._zin.c_pos = rffi.cast(rffi.SIZE_T, 0)
@@ -580,6 +596,21 @@ class ZstdStreamReader(object):
                 return sb.build()
             self.out_pos = end
 
+    def skip_cstr(self):
+        """Discard a NUL-terminated byte string (consuming the trailing NUL)."""
+        while True:
+            if self.out_pos >= self.out_len:
+                self._ensure_data()
+            buf = self.out_buf
+            end = self.out_len
+            i = self.out_pos
+            while i < end and buf[i] != '\x00':
+                i += 1
+            if i < end:
+                self.out_pos = i + 1
+                return
+            self.out_pos = end
+
     @always_inline
     def read_u16_le(self):
         pos = self.out_pos
@@ -663,19 +694,20 @@ def compress_bytes(data, level=3, dict_bytes=None, env_var=None):
     """Compress ``data`` into a Zstandard frame (optionally with ``dict_bytes``)."""
     lib = get_lib(env_var)
     h = lib.handle
-    c_bound = rffi.cast(
-        lltype.Ptr(lltype.FuncType([rffi.SIZE_T], rffi.SIZE_T)),
-        dlsym(h, "ZSTD_compressBound"),
+    c_bound = dlsym_as(
+        h, lltype.Ptr(lltype.FuncType([rffi.SIZE_T], rffi.SIZE_T)),
+        "ZSTD_compressBound",
     )
-    c_create = rffi.cast(
-        lltype.Ptr(lltype.FuncType([], rffi.VOIDP)),
-        dlsym(h, "ZSTD_createCCtx"),
+    c_create = dlsym_as(
+        h, lltype.Ptr(lltype.FuncType([], rffi.VOIDP)),
+        "ZSTD_createCCtx",
     )
-    c_free = rffi.cast(
-        lltype.Ptr(lltype.FuncType([rffi.VOIDP], rffi.SIZE_T)),
-        dlsym(h, "ZSTD_freeCCtx"),
+    c_free = dlsym_as(
+        h, lltype.Ptr(lltype.FuncType([rffi.VOIDP], rffi.SIZE_T)),
+        "ZSTD_freeCCtx",
     )
-    c_dict = rffi.cast(
+    c_dict = dlsym_as(
+        h,
         lltype.Ptr(lltype.FuncType(
             [
                 rffi.VOIDP, rffi.VOIDP, rffi.SIZE_T,
@@ -683,7 +715,7 @@ def compress_bytes(data, level=3, dict_bytes=None, env_var=None):
             ],
             rffi.SIZE_T,
         )),
-        dlsym(h, "ZSTD_compress_usingDict"),
+        "ZSTD_compress_usingDict",
     )
     n = len(data)
     bound_sz = c_bound(rffi.cast(rffi.SIZE_T, n))
@@ -696,13 +728,13 @@ def compress_bytes(data, level=3, dict_bytes=None, env_var=None):
     dbuf = lltype.nullptr(rffi.CCHARP.TO)
     cctx = lltype.nullptr(rffi.VOIDP.TO)
     try:
-        src = lltype.malloc(rffi.CCHARP.TO, n if n > 0 else 1, flavor='raw')
-        dst = lltype.malloc(rffi.CCHARP.TO, bound, flavor='raw')
+        src = rraw.alloc_raw_buf(n if n > 0 else 1)
+        dst = rraw.alloc_raw_buf(bound)
         if n > 0:
             rraw.copy_str_to_raw_buf(src, 0, data)
         if dict_bytes is not None and len(dict_bytes) > 0:
             dn = len(dict_bytes)
-            dbuf = lltype.malloc(rffi.CCHARP.TO, dn, flavor='raw')
+            dbuf = rraw.alloc_raw_buf(dn)
             rraw.copy_str_to_raw_buf(dbuf, 0, dict_bytes)
             dptr = rffi.cast(rffi.VOIDP, dbuf)
         else:
@@ -724,11 +756,11 @@ def compress_bytes(data, level=3, dict_bytes=None, env_var=None):
         if cctx:
             c_free(cctx)
         if dbuf:
-            lltype.free(dbuf, flavor='raw')
+            rraw.free_raw_buf(dbuf)
         if src:
-            lltype.free(src, flavor='raw')
+            rraw.free_raw_buf(src)
         if dst:
-            lltype.free(dst, flavor='raw')
+            rraw.free_raw_buf(dst)
 
 
 @not_rpython
