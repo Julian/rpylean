@@ -27,6 +27,7 @@ from rpylean.exceptions import (
     DeepRecursion,
     ExportError,
     InvalidProjection,
+    TypeMismatch,
     UniverseTooHigh,
 )
 from rpylean.objects import (
@@ -36,6 +37,10 @@ from rpylean.objects import (
     LEVEL_ONE,
     LEVEL_ZERO,
     NAT,
+    NAT_ADD,
+    NAT_POW,
+    NAT_SHIFT_LEFT,
+    NAT_SUCC,
     NAT_ZERO,
     PROP,
     STRING,
@@ -943,8 +948,6 @@ class TestReviewerSoundnessRegressions(object):
             env.close()
 
     def test_byte_array_size_def_eq_prefers_same_const_and_reduces_lazy(self):
-        from rpylean.objects import NAT_ADD
-
         env = _byte_array_env()
         try:
             ba_size = BYTE_ARRAY.name.child("size")
@@ -1014,3 +1017,418 @@ class TestReviewerSoundnessRegressions(object):
             )
         finally:
             env2.close()
+
+    def test_partial_ctor_eta_no_recursion_on_same_arity_or_alias(self):
+        """Regression tests for partial constructor eta (`_try_partial_struct_eta`):
+        1. `bugs/eta-ctor-alias` (`f : BoxFn` vs `Box.mk` where `BoxFn := Bool -> Box`)
+           must reject with `TypeMismatch` (not `DeepRecursion`).
+        2. Valid same-arity structure eta `Box.mk (f x).0 = f x` must succeed
+           without looping in `_def_eq_app(Box.mk, f)`.
+        3. Multi-field (`missing >= 2` with dependent binders), `n < num_params`,
+           domain mismatch, phantom-param mismatch, and forged `has_eta` flags."""
+        b_ind = _bool_ind()
+        nat_ind = _nat_ind()
+        eq_n, eq_refl, eq_ind = _eq_ind()
+
+        # structure Unit where mk : Unit
+        u_n = Name.simple("MyUnit")
+        u_mk = u_n.child("mk").constructor(type=u_n.const())
+        u_ind = u_n.inductive(
+            type=TYPE, constructors=[u_mk],
+            has_projections=True, has_eta=True, has_large_elim=True,
+        )
+
+        # structure Box where val : Bool
+        box_n = Name.simple("Box")
+        box_mk = box_n.child("mk").constructor(type=arrow(BOOL, box_n.const()))
+        box_ind = box_n.inductive(
+            type=TYPE, constructors=[box_mk],
+            has_projections=True, has_eta=True, has_large_elim=True,
+        )
+        box_fn = Name.simple("BoxFn").definition(
+            type=TYPE, value=arrow(BOOL, box_n.const()),
+        )
+
+        # structure Pair (α β : Type) where fst : α; snd : β
+        alpha_fv = Name.simple("alpha").binder(TYPE).fvar()
+        beta_fv = Name.simple("beta").binder(TYPE).fvar()
+        pair_n = Name.simple("Pair")
+        pair_mk = pair_n.child("mk").constructor(
+            type=forall(alpha_fv, beta_fv)(
+                arrow(alpha_fv, beta_fv, pair_n.app(alpha_fv, beta_fv)),
+            ),
+            num_params=2,
+        )
+        pair_ind = pair_n.inductive(
+            type=arrow(TYPE, TYPE, TYPE), constructors=[pair_mk],
+            num_params=2, has_projections=True, has_eta=True, has_large_elim=True,
+        )
+
+        # structure Phantom (α : Type) where val : Bool
+        ph_n = Name.simple("Phantom")
+        ph_mk = ph_n.child("mk").constructor(
+            type=forall(alpha_fv)(arrow(BOOL, ph_n.app(alpha_fv))),
+            num_params=1,
+        )
+        ph_ind = ph_n.inductive(
+            type=arrow(TYPE, TYPE), constructors=[ph_mk],
+            num_params=1, has_projections=True, has_eta=True, has_large_elim=True,
+        )
+
+        # structure Dep2 where val : Bool; u : MyUnit; pf : Eq MyUnit u u
+        # Non-unit-like (field 0 is Bool), so `def_eq_unit` cannot fire;
+        # leaving 2 missing binders exercises `missing >= 2`, `apply_buf_rev`,
+        # and dependent binder instantiation (`loose_bvar_range > 0`).
+        du_fv = Name.simple("u").binder(u_n.const()).fvar()
+        dep2_n = Name.simple("Dep2")
+        dep2_mk = dep2_n.child("mk").constructor(
+            type=arrow(
+                BOOL,
+                forall(du_fv)(
+                    arrow(
+                        eq_n.const([LEVEL_ONE]).app(u_n.const(), du_fv, du_fv),
+                        dep2_n.const(),
+                    ),
+                ),
+            ),
+        )
+        dep2_ind = dep2_n.inductive(
+            type=TYPE, constructors=[dep2_mk],
+            has_projections=True, has_eta=True, has_large_elim=True,
+        )
+
+        # structure ParamBox (α : Type) where val : α  (tests n=0 < num_params=1)
+        pbox_n = Name.simple("ParamBox")
+        pbox_mk = pbox_n.child("mk").constructor(
+            type=forall(alpha_fv)(arrow(alpha_fv, pbox_n.app(alpha_fv))),
+            num_params=1,
+        )
+        pbox_ind = pbox_n.inductive(
+            type=arrow(TYPE, TYPE), constructors=[pbox_mk],
+            num_params=1, has_projections=True, has_eta=True, has_large_elim=True,
+        )
+
+        # Forged inductives with bogus `has_eta=True` flags
+        noproj_n = Name.simple("ForgedNoProj")
+        noproj_mk = noproj_n.child("mk").constructor(
+            type=arrow(BOOL, noproj_n.const()),
+        )
+        noproj_ind = noproj_n.inductive(
+            type=TYPE, constructors=[noproj_mk],
+            has_projections=False, has_eta=True, has_large_elim=True,
+        )
+        noproj0_n = Name.simple("ForgedNoProj0")
+        noproj0_mk = noproj0_n.child("mk").constructor(type=noproj0_n.const())
+        noproj0_ind = noproj0_n.inductive(
+            type=TYPE, constructors=[noproj0_mk],
+            has_projections=False, has_eta=True, has_large_elim=True,
+        )
+        twoctor_n = Name.simple("ForgedTwoCtor")
+        twoctor_c0 = twoctor_n.child("c0").constructor(
+            type=twoctor_n.const(), cidx=0,
+        )
+        twoctor_c1 = twoctor_n.child("c1").constructor(
+            type=twoctor_n.const(), cidx=1,
+        )
+        twoctor_ind = twoctor_n.inductive(
+            type=TYPE, constructors=[twoctor_c0, twoctor_c1],
+            has_projections=True, has_eta=True, has_large_elim=True,
+        )
+
+        # Invalid theorem mirroring `bugs/eta-ctor-alias`:
+        # ∀ f : BoxFn, Eq BoxFn f Box.mk := fun f => Eq.refl BoxFn f
+        f_b = Name.simple("f").binder(box_fn.const())
+        eta_alias_bad = Name.simple("etaCtorAlias").theorem(
+            type=forall(f_b)(
+                eq_n.const([LEVEL_ONE]).app(box_fn.const(), BVar(0), box_mk.const()),
+            ),
+            value=fun(f_b)(
+                eq_refl.const([LEVEL_ONE]).app(box_fn.const(), BVar(0)),
+            ),
+        )
+
+        # Valid same-arity structure eta theorem:
+        # ∀ (f : Bool → Box) (x : Bool), Eq Box (Box.mk (f x).0) (f x) := fun f x => rfl
+        f_b2 = Name.simple("f").binder(arrow(BOOL, box_n.const()))
+        x_b = Name.simple("x").binder(BOOL)
+        fx = BVar(1).app(BVar(0))
+        valid_struct_eta = Name.simple("validStructEta").theorem(
+            type=forall(f_b2, x_b)(
+                eq_n.const([LEVEL_ONE]).app(
+                    box_n.const(), box_mk.app(box_n.proj(0, fx)), fx,
+                ),
+            ),
+            value=fun(f_b2, x_b)(
+                eq_refl.const([LEVEL_ONE]).app(box_n.const(), fx),
+            ),
+        )
+
+        f_ax = Name.simple("f_ax").axiom(type=box_fn.const())
+        h_nat = Name.simple("h_nat").axiom(type=arrow(NAT, box_n.const()))
+        g_pair = Name.simple("g_pair").axiom(
+            type=arrow(NAT, BOOL, pair_n.app(NAT, BOOL)),
+        )
+        g_dep2 = Name.simple("g_dep2").axiom(
+            type=forall(du_fv)(
+                arrow(
+                    eq_n.const([LEVEL_ONE]).app(u_n.const(), du_fv, du_fv),
+                    dep2_n.const(),
+                ),
+            ),
+        )
+        g_pbox = Name.simple("g_pbox").axiom(
+            type=forall(alpha_fv)(arrow(alpha_fv, pbox_n.app(alpha_fv))),
+        )
+        x_noproj = Name.simple("x_noproj").axiom(type=noproj_n.const())
+        f_noproj = Name.simple("f_noproj").axiom(
+            type=arrow(BOOL, noproj_n.const()),
+        )
+        x_noproj0 = Name.simple("x_noproj0").axiom(type=noproj0_n.const())
+
+        valid_inds = [
+            b_ind, nat_ind, eq_ind, u_ind,
+            box_ind, pair_ind, ph_ind, dep2_ind, pbox_ind,
+        ]
+        forged_inds = [noproj_ind, noproj0_ind, twoctor_ind]
+        env = Environment.having(valid_inds + forged_inds + [
+            box_fn, f_ax, h_nat, g_pair, g_dep2, g_pbox,
+            x_noproj, f_noproj, x_noproj0,
+            eta_alias_bad, valid_struct_eta,
+        ])
+        for ind in valid_inds:
+            env.add_recursors(ind)
+        try:
+            # 1. `etaCtorAlias` rejects cleanly with TypeMismatch (never DeepRecursion)
+            bad_errs = list(env.type_check([eta_alias_bad]))
+            assert len(bad_errs) == 1
+            assert isinstance(bad_errs[0], TypeMismatch)
+            assert not env.def_eq(f_ax.const(), box_mk.const())
+            assert not env.def_eq(box_mk.const(), f_ax.const())
+            assert not env.def_eq(
+                box_mk.const(),
+                fun(Name.simple("b").binder(BOOL))(f_ax.app(BVar(0))),
+            )
+
+            # 2. Valid same-arity structure eta passes cleanly
+            assert list(env.type_check([valid_struct_eta])) == []
+            assert env.def_eq(
+                box_mk.app(box_n.proj(0, f_ax.app(BOOL_TRUE))),
+                f_ax.app(BOOL_TRUE),
+            )
+            assert env.def_eq(
+                f_ax.app(BOOL_TRUE),
+                box_mk.app(box_n.proj(0, f_ax.app(BOOL_TRUE))),
+            )
+            assert env.def_eq(
+                box_mk.const(),
+                fun(Name.simple("b").binder(BOOL))(box_mk.app(BVar(0))),
+            )
+
+            # 3. Domain mismatch, phantom param mismatch, multi-field & n<np non-equal
+            assert not env.def_eq(box_mk.const(), h_nat.const())
+            assert not env.def_eq(ph_mk.app(NAT), ph_mk.app(BOOL))
+            assert not env.def_eq(pair_mk.app(NAT, BOOL), g_pair.const())
+            assert not env.def_eq(g_pair.const(), pair_mk.app(NAT, BOOL))
+            assert not env.def_eq(pbox_mk.const(), g_pbox.const())
+            assert not env.def_eq(g_pbox.const(), pbox_mk.const())
+
+            # 4. Positive missing=2 with dependent binder (non-unit-like Dep2)
+            dep2_sample = g_dep2.app(
+                u_mk.const(), eq_refl.const([LEVEL_ONE]).app(u_n.const(), u_mk.const()),
+            )
+            dep2_lhs = dep2_mk.app(dep2_n.proj(0, dep2_sample))
+            assert env.def_eq(dep2_lhs, g_dep2.const())
+            assert env.def_eq(g_dep2.const(), dep2_lhs)
+
+            # 5. Forged has_eta inductives never raise InvalidProjection or equate falsely
+            assert not env.def_eq(noproj_mk.app(BOOL_TRUE), x_noproj.const())
+            assert not env.def_eq(noproj_mk.const(), f_noproj.const())
+            assert not env.def_eq(noproj0_mk.const(), x_noproj0.const())
+            assert not env.def_eq(twoctor_c0.const(), twoctor_c1.const())
+        finally:
+            env.close()
+
+    def test_nat_pow_and_shift_huge_exponent_stay_stuck_not_hanging(self):
+        """Oversized `Nat.pow` / `Nat.shiftLeft` decline native reduction and
+        stay stuck instead of unfolding into unary `Nat.rec` over 2^64 steps,
+        while speculative `def_eq`, non-strict ops, trivial bases/exponents,
+        and fallback delta unfolding all remain complete."""
+        eq_n, eq_refl, eq_ind = _eq_ind()
+        nat_ind = _nat_ind()
+        u_n = Name.simple("U")
+        u_mk = u_n.child("mk").constructor(type=u_n.const())
+        u_ind = u_n.inductive(
+            type=TYPE, constructors=[u_mk],
+            has_projections=True, has_eta=True, has_large_elim=True,
+        )
+
+        m_b = Name.simple("m").binder(NAT)
+        n_b = Name.simple("n").binder(NAT)
+        nat_rec = NAT.name.child("rec").const([LEVEL_ONE])
+        nat_add_def = NAT_ADD.name.definition(
+            type=arrow(NAT, NAT, NAT),
+            value=fun(m_b, n_b)(
+                nat_rec.app(
+                    fun(Name.simple("_").binder(NAT))(NAT),
+                    BVar(1),
+                    fun(Name.simple("_").binder(NAT), Name.simple("ih").binder(NAT))(
+                        NAT_SUCC.app(BVar(0)),
+                    ),
+                    BVar(0),
+                ),
+            ),
+        )
+        # Define Nat.pow and Nat.shiftLeft via Nat.rec with high hint (10) so
+        # unfolding them on 2^64 would hang and `myPow` (hint 1) tests fallback.
+        nat_pow_def = NAT_POW.name.definition(
+            type=arrow(NAT, NAT, NAT),
+            value=fun(m_b, n_b)(
+                nat_rec.app(
+                    fun(Name.simple("_").binder(NAT))(NAT),
+                    LitNat.int(1),
+                    fun(Name.simple("_").binder(NAT), Name.simple("ih").binder(NAT))(
+                        BVar(0),
+                    ),
+                    BVar(0),
+                ),
+            ),
+            hint=10,
+        )
+        nat_shl_def = NAT_SHIFT_LEFT.name.definition(
+            type=arrow(NAT, NAT, NAT),
+            value=fun(m_b, n_b)(
+                nat_rec.app(
+                    fun(Name.simple("_").binder(NAT))(NAT),
+                    BVar(1),
+                    fun(Name.simple("_").binder(NAT), Name.simple("ih").binder(NAT))(
+                        BVar(0),
+                    ),
+                    BVar(0),
+                ),
+            ),
+            hint=10,
+        )
+        huge = LitNat.long(1 << 64)
+        pow_huge = NAT_POW.app(LitNat.int(2), huge)
+        shl_huge = NAT_SHIFT_LEFT.app(LitNat.int(1), huge)
+
+        # Regular def that discards its argument (tests speculative same-head def_eq)
+        discard_f = Name.simple("discardF").definition(
+            type=arrow(NAT, NAT),
+            value=fun(Name.simple("k").binder(NAT))(LitNat.int(0)),
+            hint=1,
+        )
+        # Lower-hint alias of `Nat.pow 2 (2^64)` (tests fallback to other delta side)
+        my_pow = Name.simple("myPow").definition(
+            type=NAT, value=pow_huge, hint=1,
+        )
+        g_unit = Name.simple("gUnit").axiom(type=arrow(NAT, u_n.const()))
+
+        bad_pow = Name.simple("natPowTwoHuge").theorem(
+            type=eq_n.const([LEVEL_ONE]).app(NAT, pow_huge, LitNat.int(0)),
+            value=eq_refl.const([LEVEL_ONE]).app(NAT, LitNat.int(0)),
+        )
+        bad_shl = Name.simple("natShlOneHuge").theorem(
+            type=eq_n.const([LEVEL_ONE]).app(NAT, shl_huge, LitNat.int(0)),
+            value=eq_refl.const([LEVEL_ONE]).app(NAT, LitNat.int(0)),
+        )
+        # Open term with FVar: ∀ x : Nat, Nat.pow ((fun _ => 2) x) (2^64) = 0
+        x_b = Name.simple("x").binder(NAT)
+        open_pow = NAT_POW.app(
+            fun(Name.simple("_").binder(NAT))(LitNat.int(2)).app(BVar(0)),
+            huge,
+        )
+        bad_open = Name.simple("natPowOpenHuge").theorem(
+            type=forall(x_b)(
+                eq_n.const([LEVEL_ONE]).app(NAT, open_pow, LitNat.int(0)),
+            ),
+            value=fun(x_b)(eq_refl.const([LEVEL_ONE]).app(NAT, LitNat.int(0))),
+        )
+
+        env = Environment.having([
+            eq_ind, nat_ind, u_ind,
+            nat_add_def, nat_pow_def, nat_shl_def,
+            discard_f, my_pow, g_unit,
+            bad_pow, bad_shl, bad_open,
+        ])
+        env.add_recursors(eq_ind)
+        env.add_recursors(nat_ind)
+        env.add_recursors(u_ind)
+        try:
+            # 1. Trivial bases/exponents reduce natively even for huge exponents
+            assert env.def_eq(NAT_POW.app(LitNat.int(0), huge), LitNat.int(0))
+            assert env.def_eq(NAT_POW.app(LitNat.int(1), huge), LitNat.int(1))
+            assert env.def_eq(NAT_POW.app(huge, LitNat.int(0)), LitNat.int(1))
+            assert env.def_eq(NAT_SHIFT_LEFT.app(LitNat.int(0), huge), LitNat.int(0))
+            assert env.def_eq(NAT_SHIFT_LEFT.app(LitNat.int(42), LitNat.int(0)), LitNat.int(42))
+
+            # 2. Same-head & lower-hint alias equalities succeed
+            assert env.def_eq(pow_huge, pow_huge)
+            assert env.def_eq(
+                NAT_POW.app(NAT_ADD.app(LitNat.int(1), LitNat.int(1)), huge),
+                pow_huge,
+            )
+            assert env.def_eq(pow_huge, my_pow.const())
+            assert env.def_eq(my_pow.const(), pow_huge)
+            # Both heads are Nat binops with hint(Nat.pow) > hint(Nat.add):
+            # exercises `_try_lazy_delta` fallback to the other delta side.
+            assert env.def_eq(pow_huge, NAT_ADD.app(pow_huge, LitNat.int(0)))
+            assert env.def_eq(NAT_ADD.app(pow_huge, LitNat.int(0)), pow_huge)
+
+            # 3. Speculative def_eq & non-strict Nat ops succeed without aborting
+            assert env.def_eq(discard_f.app(pow_huge), discard_f.app(LitNat.int(0)))
+            assert env.def_eq(g_unit.app(pow_huge), g_unit.app(LitNat.int(0)))
+            assert env.def_eq(NAT_POW.app(pow_huge, LitNat.int(0)), LitNat.int(1))
+            assert env.def_eq(
+                NAT_ADD.app(pow_huge, LitNat.int(1)),
+                NAT_SUCC.app(pow_huge),
+            )
+
+            # 4. Unequal huge Nat.pow / Nat.shiftLeft (closed and open) reject cleanly
+            assert not env.def_eq(pow_huge, LitNat.int(0))
+            assert not env.def_eq(shl_huge, LitNat.int(0))
+            for thm in (bad_pow, bad_shl, bad_open):
+                errs = list(env.type_check([thm]))
+                assert len(errs) == 1
+                assert isinstance(errs[0], TypeMismatch)
+        finally:
+            env.close()
+
+
+def _bool_ind():
+    b_f = BOOL.name.child("false").constructor(type=BOOL, cidx=0)
+    b_t = BOOL.name.child("true").constructor(type=BOOL, cidx=1)
+    return BOOL.name.inductive(
+        type=TYPE, constructors=[b_f, b_t], has_large_elim=True,
+    )
+
+
+def _nat_ind():
+    return NAT.name.inductive(
+        type=TYPE,
+        constructors=[
+            NAT.name.child("zero").constructor(type=NAT, cidx=0),
+            NAT.name.child("succ").constructor(type=arrow(NAT, NAT), cidx=1),
+        ],
+        is_recursive=True,
+    )
+
+
+def _eq_ind():
+    u = Name.simple("u")
+    u_l = u.level()
+    a_fv = Name.simple("a").binder(u_l.sort()).fvar()
+    x_fv = Name.simple("x").binder(a_fv).fvar()
+    y_fv = Name.simple("y").binder(a_fv).fvar()
+    eq_n = Name.simple("Eq")
+    eq_refl = eq_n.child("refl").constructor(
+        levels=[u],
+        type=forall(a_fv, x_fv)(eq_n.const([u_l]).app(a_fv, x_fv, x_fv)),
+        num_params=2,
+    )
+    eq_ind = eq_n.inductive(
+        levels=[u], type=forall(a_fv, x_fv, y_fv)(PROP),
+        constructors=[eq_refl], num_params=2, num_indices=1,
+        is_k=True, has_large_elim=True,
+    )
+    return eq_n, eq_refl, eq_ind

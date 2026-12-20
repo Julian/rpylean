@@ -274,6 +274,8 @@ class _WhnfMixin(object):
             if hk == KIND_APPS:
                 reduced = self.try_reduce_nat(h)
                 if reduced != 0:
+                    if reduced < 0:
+                        break
                     h = reduced
                     continue
             if ((hk == KIND_APP or hk == KIND_APPS)

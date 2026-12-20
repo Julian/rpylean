@@ -11,6 +11,8 @@ build-test NAME``); a built export is picked up from there when present.
 
 import json
 import os
+import subprocess
+import threading
 
 import py
 
@@ -93,3 +95,73 @@ def cases():
         if outcome in ("accept", "reject", "either"):
             cases.append((name, ndjson, outcome))
     return cases
+
+
+def suite_paths(suite_dir):
+    """Return ``(good_paths, bad_paths)`` for a cached LKA suite directory."""
+    good = sorted(suite_dir.join("good").listdir("*.ndjson"))
+    bad = sorted(suite_dir.join("bad").listdir("*.ndjson"))
+    assert good and bad, "expected non-empty cached suite in %s" % suite_dir
+    return good, bad
+
+
+def stem_id(path):
+    """Pytest parameter id for an NDJSON path (its filename stem)."""
+    return path.purebasename
+
+
+def case_id(case):
+    """Pytest parameter id for a ``(name, path, outcome)`` triple."""
+    name, _, outcome = case
+    return "%s[%s]" % (name, outcome)
+
+
+def assert_export_outcome(path, outcome):
+    """Load and type-check ``path`` untranslated and assert ``outcome``
+    (``'accept'``, ``'reject'``, or ``'either'``), forbidding ``DeepRecursion``
+    from masking a rejection."""
+    from rpylean.exceptions import DeepRecursion, ExportError
+    from rpylean.parser import from_export
+
+    try:
+        with path.open() as fh:
+            environment = from_export(fh)
+    except ExportError:
+        assert outcome != "accept"
+        return
+    try:
+        errors = list(environment.type_check())
+    finally:
+        environment.close()
+    if outcome == "accept":
+        assert not errors, "expected accept but got %d errors" % len(errors)
+    elif outcome == "reject":
+        assert errors, "expected reject but checker accepted clean"
+        assert not any(isinstance(e, DeepRecursion) for e in errors), (
+            "rejected via stack overflow instead of type error: %r" % (errors,)
+        )
+
+
+def run_translated_check(path, outcome, timeout=300):
+    """Run ``rpylean-c check`` on ``path`` with a watchdog timer and assert
+    ``outcome``, forbidding ``deep recursion detected`` on ``'reject'``."""
+    process = subprocess.Popen(
+        ["rpylean-c", "check", str(path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=dict(os.environ, PATH=".:" + os.environ.get("PATH", "")),
+    )
+    watchdog = threading.Timer(timeout, process.kill)
+    watchdog.start()
+    try:
+        stdout, stderr = process.communicate()
+    finally:
+        watchdog.cancel()
+    code = process.returncode
+    if outcome == "accept":
+        assert code == 0, (stdout, stderr)
+    elif outcome == "reject":
+        assert code == 1, (stdout, stderr)
+        assert "deep recursion detected" not in stderr, (stdout, stderr)
+    else:
+        assert code in (0, 1), (stdout, stderr)

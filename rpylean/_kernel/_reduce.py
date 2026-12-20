@@ -744,7 +744,10 @@ def _install_nat_reducers(checker_cls):
                 return 0
             result = nat_binop_value(const.name, v1, v2)
             if result is None:
-                return 0
+                # Declined due to an oversized exponent/shift: return -1 on
+                # full reduction so callers keep the term stuck instead of
+                # falling through to unary `Nat.rec` over 2^64 steps.
+                return -1 if eval_args else 0
             if self.tracer.recording:
                 self.tracer.nat_reduce(const.name)
             return arena.leaf_for(result)

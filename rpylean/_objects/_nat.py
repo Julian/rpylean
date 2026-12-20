@@ -3,6 +3,7 @@ Kernel-native binary `Nat` arithmetic op dispatch and `rbigint` evaluation.
 """
 
 from rpylean._objects._exprs import (
+    _BIG_ONE,
     _BIG_ZERO,
     _REDUCE_POW_MAX_EXP,
     BOOL_FALSE,
@@ -94,6 +95,10 @@ def nat_op_bigint(op_id, v1, v2):
     if op_id == NAT_OP_MUL:
         return v1.mul(v2)
     if op_id == NAT_OP_POW:
+        if v2.eq(_BIG_ZERO) or v1.eq(_BIG_ONE):
+            return _BIG_ONE
+        if v1.eq(_BIG_ZERO):
+            return _BIG_ZERO
         if v2.gt(_REDUCE_POW_MAX_EXP):
             return None
         return v1.pow(v2)
@@ -116,6 +121,8 @@ def nat_op_bigint(op_id, v1, v2):
     if op_id == NAT_OP_SHL:
         if v1.eq(_BIG_ZERO):
             return _BIG_ZERO
+        if v2.eq(_BIG_ZERO):
+            return v1
         if v2.gt(_REDUCE_POW_MAX_EXP):
             return None
         return v1.lshift(v2.toint())

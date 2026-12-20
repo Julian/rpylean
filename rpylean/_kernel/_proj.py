@@ -553,6 +553,8 @@ class _ProjMixin(object):
                             elif (flags & _LF_NAT_BINOP) != 0:
                                 reduced = self.try_reduce_nat(cur)
                                 if reduced != 0:
+                                    if reduced < 0:
+                                        return 0
                                     cur = reduced
                                     continue
                             elif (flags & _LF_BYTEARRAY_OP) != 0:

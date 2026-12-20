@@ -1,11 +1,11 @@
 """
-Download and cache the Lean Kernel Arena tutorial and renovation NDJSON tests.
+Download and cache the Lean Kernel Arena tutorial, renovation, and bugs
+NDJSON tests.
 
-On first run, fetches the archive from the arena and extracts the tutorial
-tests into ``<repo>/.cache/tutorial/{good,bad}/`` and the renovation tests
-into ``<repo>/.cache/renovation/{good,bad}/``.
-Subsequent runs send a conditional GET (``If-None-Match``) and skip
-extraction when the server returns ``304 Not Modified``.
+On first run, fetches the archive from the arena and extracts each suite into
+``<repo>/.cache/<suite>/{good,bad}/``. Subsequent runs send a conditional GET
+(``If-None-Match``) and skip extraction when the server returns ``304 Not
+Modified`` (or reuse the on-disk cache if offline).
 
 Run as a script to ensure the cache is populated and print the tutorial
 cache directory:
@@ -22,9 +22,8 @@ import py
 
 _ARENA_URL = "https://arena.lean-lang.org/lean-arena-tests.tar.gz"
 _CACHE_ROOT = py.path.local(__file__).dirpath().dirpath().join(".cache")
-_CACHE_DIR = _CACHE_ROOT.join("tutorial")
-_RENOVATION_DIR = _CACHE_ROOT.join("renovation")
-_ETAG_FILE = _CACHE_DIR.join("etag")
+_SUITES = ("tutorial", "renovation", "bugs")
+_ETAG_FILE = _CACHE_ROOT.join("tutorial", "etag")
 _SYNCED = False
 
 
@@ -42,13 +41,13 @@ def _ensure_suites_downloaded():
     global _SYNCED
     if _SYNCED:
         return
-    tut_good = _CACHE_DIR.join("good")
-    tut_bad = _CACHE_DIR.join("bad")
-    ren_good = _RENOVATION_DIR.join("good")
-    ren_bad = _RENOVATION_DIR.join("bad")
-    cached = (
-        _has_ndjson(tut_good) and _has_ndjson(tut_bad)
-        and _has_ndjson(ren_good) and _has_ndjson(ren_bad)
+    suite_dirs = [
+        (suite, _CACHE_ROOT.join(suite, "good"), _CACHE_ROOT.join(suite, "bad"))
+        for suite in _SUITES
+    ]
+    cached = all(
+        _has_ndjson(good) and _has_ndjson(bad)
+        for _, good, bad in suite_dirs
     )
 
     headers = {}
@@ -62,25 +61,29 @@ def _ensure_suites_downloaded():
         if e.code == 304:
             _SYNCED = True
             return
+        if cached:
+            _SYNCED = True
+            return
         raise RuntimeError(
             "Failed to download lean-kernel-arena test archive: HTTP %d" % e.code
         )
     except Exception as e:  # noqa: BLE001
+        if cached:
+            _SYNCED = True
+            return
         raise RuntimeError("Failed to download lean-kernel-arena test archive: %s" % e)
+
+    prefixes = []
+    for suite, good, bad in suite_dirs:
+        good.ensure(dir=True)
+        bad.ensure(dir=True)
+        _clear_ndjson(good)
+        _clear_ndjson(bad)
+        prefixes.append(("good/%s/" % suite, good))
+        prefixes.append(("bad/%s/" % suite, bad))
 
     if _ETAG_FILE.isfile():
         _ETAG_FILE.remove()
-    for d in (_CACHE_DIR, tut_good, tut_bad, _RENOVATION_DIR, ren_good, ren_bad):
-        d.ensure(dir=True)
-    for d in (tut_good, tut_bad, ren_good, ren_bad):
-        _clear_ndjson(d)
-
-    prefixes = (
-        ("good/tutorial/", tut_good),
-        ("bad/tutorial/", tut_bad),
-        ("good/renovation/", ren_good),
-        ("bad/renovation/", ren_bad),
-    )
 
     with tarfile.open(fileobj=response, mode="r|gz") as tar:
         for member in tar:
@@ -100,24 +103,26 @@ def _ensure_suites_downloaded():
     _SYNCED = True
 
 
-def ensure_downloaded():
-    """
-    Ensure tutorial NDJSON files are cached locally, downloading if needed.
-
-    Returns the tutorial cache directory as a ``py.path.local``.
-    """
+def ensure_suite_downloaded(suite):
+    """Ensure ``suite`` (one of ``_SUITES``) is cached locally and return its
+    directory as a ``py.path.local``."""
     _ensure_suites_downloaded()
-    return _CACHE_DIR
+    return _CACHE_ROOT.join(suite)
+
+
+def ensure_downloaded():
+    """Ensure tutorial NDJSON files are cached locally."""
+    return ensure_suite_downloaded("tutorial")
 
 
 def ensure_renovation_downloaded():
-    """
-    Ensure kernel renovation NDJSON files are cached locally, downloading if needed.
+    """Ensure kernel renovation NDJSON files are cached locally."""
+    return ensure_suite_downloaded("renovation")
 
-    Returns the renovation cache directory as a ``py.path.local``.
-    """
-    _ensure_suites_downloaded()
-    return _RENOVATION_DIR
+
+def ensure_bugs_downloaded():
+    """Ensure arena bug-regression NDJSON files are cached locally."""
+    return ensure_suite_downloaded("bugs")
 
 
 if __name__ == "__main__":

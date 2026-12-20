@@ -274,10 +274,10 @@ class _DefEqMixin(object):
             if eta1 != 0:
                 return self.def_eq(eta1, h2)
         elif kind1 != KIND_LAMBDA and kind2 != KIND_LAMBDA:
-            peta1 = self.try_partial_eta_expand(h1)
+            peta1 = self.try_partial_rec_eta_expand(h1)
             if peta1 != 0:
                 return self.def_eq(peta1, h2)
-            peta2 = self.try_partial_eta_expand(h2)
+            peta2 = self.try_partial_rec_eta_expand(h2)
             if peta2 != 0:
                 return self.def_eq(h1, peta2)
 
@@ -433,45 +433,149 @@ class _DefEqMixin(object):
         body = arena.cons_app(arena.shift(h, 1, 0), arena.bvar(0))
         return arena.cons(KIND_LAMBDA, arena.field_a(t), body, arena.info(t))
 
-    def try_partial_eta_expand(self, h):
-        """``fun x => h x`` when ``h`` is a partially applied constructor of a
-        structure with eta (Lean PR #15373), or a recursor of a structure with
-        eta or with rule K that is missing its major premise (Lean PR #15374);
+    def try_partial_rec_eta_expand(self, h):
+        """``fun x => h x`` when ``h`` is a recursor of a structure with eta
+        or with rule K that is missing its major premise (Lean PR #15374);
         0 otherwise."""
         arena = self.arena
         head = arena.head(h)
-        flags = self._leaf_flags(head)
-        if (flags & (_LF_CTOR | _LF_RECURSOR)) == 0:
+        if (self._leaf_flags(head) & _LF_RECURSOR) == 0:
             return 0
         decl = arena.leaf_decl[leaf_index(head)]
         if decl is None:
             return 0
-        if (flags & _LF_CTOR) != 0:
-            ctor_kind = decl.kind
-            assert isinstance(ctor_kind, Constructor)
-            if arena.app_arity(h) >= ctor_kind.num_params + ctor_kind.num_fields:
-                return 0
-            ind_decl = find_decl(self.declarations, ctor_kind.induct)
-        else:
-            rec = decl.kind
-            assert isinstance(rec, Recursor)
-            major_pos = (
-                rec.num_params + rec.num_motives + rec.num_minors + rec.num_indices
-            )
-            if not rec.rules or arena.app_arity(h) != major_pos:
-                return 0
-            if rec.k != 0:
-                return self._eta_expand_term(h)
-            ind_decl = major_induct_decl(rec, decl, self.declarations, self.env.dag)
+        rec = decl.kind
+        assert isinstance(rec, Recursor)
+        major_pos = (
+            rec.num_params + rec.num_motives + rec.num_minors + rec.num_indices
+        )
+        if not rec.rules or major_pos == 0 or arena.app_arity(h) != major_pos:
+            return 0
+        if rec.k != 0:
+            return self._eta_expand_term(h)
+        ind_decl = major_induct_decl(rec, decl, self.declarations, self.env.dag)
         if ind_decl is None:
             return 0
         ind = ind_decl.kind
-        if not isinstance(ind, Inductive) or not ind.has_eta:
+        if (not isinstance(ind, Inductive)
+                or not ind.has_eta
+                or not ind.has_projections
+                or ind.num_indices != 0
+                or len(ind.ctor_names) != 1):
             return 0
         return self._eta_expand_term(h)
 
+    def _struct_eta_ok(self, ind_decl, ctor_decl):
+        """Whether ``ind_decl`` / ``ctor_decl`` is a valid, visible single-ctor
+        non-indexed `hasEta` structure supporting projection-based eta."""
+        if ind_decl is None:
+            return False
+        ind = ind_decl.kind
+        if (not isinstance(ind, Inductive)
+                or not ind.has_eta
+                or not ind.has_projections
+                or ind.num_indices != 0
+                or len(ind.ctor_names) != 1):
+            return False
+        if (not _decl_visible(self.decl, ind_decl)
+                or not _decl_visible(self.decl, ctor_decl)):
+            return False
+        return not (
+            self.stage_block is not None and self.decl is not None
+            and self.decl.group >= 0 and ind_decl.group == self.decl.group
+        )
+
+    @dont_inline
+    def _try_partial_struct_eta(
+        self, ctor_side, other_side, ctor_decl, ctor_kind, mark, n,
+    ):
+        """Structure eta for a partially applied constructor ``C a₁ … aₖ``
+        (``k < num_params + num_fields``, Lean PR #15373): introduce the
+        missing binders from ``ctor_side``'s type, check matching binder
+        domains and return types, and compare fields directly via projections
+        on ``other_side`` applied to the introduced binders—avoiding a
+        recursive ``_def_eq_app`` loop back to ``C ≟ other_side``."""
+        ind_decl = find_decl(self.declarations, ctor_kind.induct)
+        if not self._struct_eta_ok(ind_decl, ctor_decl):
+            return False
+        assert ind_decl is not None
+        arena = self.arena
+        num_params = ctor_kind.num_params
+        num_fields = ctor_kind.num_fields
+        missing = (num_params + num_fields) - n
+        t_ctor = self.infer(ctor_side, False)
+        t_other = self.infer(other_side, False)
+        fvars = []
+        try:
+            m = 0
+            while m < missing:
+                t_ctor = self.whnf(t_ctor)
+                if arena.kind(t_ctor) != KIND_FORALL:
+                    return False
+                t_other = self.whnf(t_other)
+                if arena.kind(t_other) != KIND_FORALL:
+                    return False
+                dom_ctor = arena.field_a(t_ctor)
+                dom_other = arena.field_a(t_other)
+                if not self.def_eq(dom_ctor, dom_other):
+                    return False
+                fv = self._open_fvar(t_ctor, dom_ctor)
+                fvars.append(fv)
+                bc = arena.field_b(t_ctor)
+                t_ctor = (
+                    arena.instantiate(bc, fv, 0)
+                    if arena.loose_bvar_range(bc) > 0 else bc
+                )
+                bo = arena.field_b(t_other)
+                t_other = (
+                    arena.instantiate(bo, fv, 0)
+                    if arena.loose_bvar_range(bo) > 0 else bo
+                )
+                m += 1
+            t_ctor = self.whnf(t_ctor)
+            ty_head = arena.head(t_ctor)
+            result_const = arena.const_leaf(ty_head)
+            if (result_const is None
+                    or not result_const.name.syntactic_eq(ind_decl.name)):
+                return False
+            if not self.def_eq(t_ctor, t_other):
+                return False
+            n_fvars = len(fvars)
+            if n_fvars == 1:
+                full_other = arena.cons_app(other_side, fvars[0])
+            else:
+                fmark = arena._spine_top
+                arena.ensure_spine_room(n_fvars)
+                try:
+                    k = n_fvars - 1
+                    while k >= 0:
+                        arena.spine_push(fvars[k])
+                        k -= 1
+                    full_other = arena.apply_buf_rev(
+                        other_side, fmark, n_fvars - 1,
+                    )
+                finally:
+                    arena.unapp_pop(fmark)
+            struct_name = result_const.name
+            i = 0
+            while i < num_fields:
+                pos = num_params + i
+                if pos < n:
+                    field_h = arena.spine_arg(mark + n - 1 - pos)
+                else:
+                    field_h = fvars[pos - n]
+                proj = arena.proj(struct_name, i, full_other)
+                if not self.def_eq(proj, field_h):
+                    return False
+                i += 1
+            return True
+        finally:
+            if len(fvars) > 0:
+                self._close_fvars(fvars)
+
     def try_struct_eta(self, ctor_side, other_side):
-        """``S.mk (S.p₁ x) … (S.pₙ x) ≟ x``."""
+        """``S.mk (S.p₁ x) … (S.pₙ x) ≟ x``, including partially applied
+        constructors of `hasEta` structures."""
         arena = self.arena
         head = arena.head(ctor_side)
         if (self._leaf_flags(head) & _LF_CTOR) == 0:
@@ -486,7 +590,12 @@ class _DefEqMixin(object):
         arena.unapp_push(ctor_side)
         try:
             n = arena._spine_top - mark
-            if n != num_params + num_fields:
+            total = num_params + num_fields
+            if n < total:
+                return self._try_partial_struct_eta(
+                    ctor_side, other_side, ctor_decl, ctor_kind, mark, n,
+                )
+            if n != total:
                 return False
             ctor_ty = self.whnf(self.infer(ctor_side, False))
             ty_head = arena.head(ctor_ty)
@@ -495,10 +604,7 @@ class _DefEqMixin(object):
                 return False
             struct_name = result_const.name
             ind_decl = self._leaf_decl(ty_head, result_const)
-            if ind_decl is None:
-                return False
-            ind = ind_decl.kind
-            if not isinstance(ind, Inductive) or not ind.has_eta:
+            if not self._struct_eta_ok(ind_decl, ctor_decl):
                 return False
             if not self.def_eq(ctor_ty, self.infer(other_side, False)):
                 return False
@@ -565,17 +671,14 @@ class _DefEqMixin(object):
         if decl is None:
             return False
         ind = decl.kind
-        if (not isinstance(ind, Inductive) or not ind.has_eta
-                or ind.num_indices != 0 or not ind.ctor_names):
+        if not isinstance(ind, Inductive) or not ind.has_eta or len(ind.ctor_names) != 1:
             return False
         ctor_decl = ind._proj_ctor
         if ctor_decl is None:
             ctor_decl = find_decl(self.declarations, ind.ctor_names[0])
         if (ctor_decl is None
                 or len(const.levels) != len(ctor_decl.levels)
-                or not _decl_visible(self.decl, ctor_decl)
-                or (self.stage_block is not None and self.decl is not None
-                    and self.decl.group >= 0 and decl.group == self.decl.group)):
+                or not self._struct_eta_ok(decl, ctor_decl)):
             return False
         ctor_kind = ctor_decl.kind
         assert isinstance(ctor_kind, Constructor)

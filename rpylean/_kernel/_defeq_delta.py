@@ -273,9 +273,12 @@ class _DefEqDeltaMixin(object):
         """Try native Nat/ByteArray reduction before delta-unfolding."""
         arena = self.arena
         hk = arena.kind(h)
-        if hk == KIND_APPS and not arena.has_fvar(h):
+        if hk == KIND_APPS and (
+                self._leaf_flags(arena.field_a(h)) & _LF_NAT_BINOP) != 0:
             reduced = self.try_reduce_nat(h)
             if reduced != 0:
+                if reduced < 0:
+                    return 0
                 if not self.tracer.recording:
                     arena.set_memo(h, M_WHNF, reduced)
                 return reduced
@@ -596,6 +599,13 @@ class _DefEqDeltaMixin(object):
                     new1 = self._unfold_or_nat(h1)
                 if side >= 2:
                     new2 = self._unfold_or_nat(h2)
+                if new1 == 0 and new2 == 0:
+                    # If the preferred side refused to unfold (e.g. a capped
+                    # `Nat.pow`/`Nat.shiftLeft`), still try the other delta side.
+                    if side == 1 and d2:
+                        new2 = self._unfold_or_nat(h2)
+                    elif side == 2 and d1:
+                        new1 = self._unfold_or_nat(h1)
                 if new1 == 0 and new2 == 0:
                     self._ld_h1 = h1
                     self._ld_h2 = h2

@@ -6,33 +6,17 @@ from __future__ import print_function
 
 import pytest
 
-from rpylean.exceptions import ExportError
-from rpylean.parser import from_export
+from tests import lka_arena
 from tests.cache_lka_tutorial import ensure_downloaded
 
-_cache_dir = ensure_downloaded()
-
-GOOD = sorted(_cache_dir.join("good").listdir("*.ndjson"))
-BAD = sorted(_cache_dir.join("bad").listdir("*.ndjson"))
+GOOD, BAD = lka_arena.suite_paths(ensure_downloaded())
 
 
-def _name_of(path):
-    """Return the stem of a tutorial NDJSON path, e.g. ``'001_basicDef'``."""
-    return path.purebasename
-
-
-@pytest.mark.parametrize("path", GOOD, ids=_name_of)
+@pytest.mark.parametrize("path", GOOD, ids=lka_arena.stem_id)
 def test_tutorial_good(path):
-    environment = from_export(path.open())
-    errors = list(environment.type_check())
-    assert not errors
+    lka_arena.assert_export_outcome(path, "accept")
 
 
-@pytest.mark.parametrize("path", BAD, ids=_name_of)
+@pytest.mark.parametrize("path", BAD, ids=lka_arena.stem_id)
 def test_tutorial_bad(path):
-    try:
-        environment = from_export(path.open())
-    except ExportError:
-        return
-    errors = list(environment.type_check())
-    assert errors
+    lka_arena.assert_export_outcome(path, "reject")
