@@ -2,11 +2,9 @@
 
 A [Lean (4)](https://lean-lang.org/) type checker written in [(R)Python](https://rpython.readthedocs.io/).
 
-## Running
+## Installing
 
-`rpylean` isn't complete yet.
-
-Binaries are regardless currently built via GitHub Actions, so if you'd like you should be able to download and run one for your OS by visiting the latest CI run for the main branch.
+Binaries of `rpylean` are built via GitHub Actions, so you should be able to download and run one for your OS by visiting the [latest release](https://github.com/Julian/rpylean/releases/latest).
 
 ## Development
 
@@ -18,7 +16,7 @@ You'll need to install PyPy (2) and *also* to have a [checkout of PyPy](https://
 
 Any RPython interpreter (program) can be run "untranslated" -- meaning as if it were a "normal" Python program on top of another Python interpreter -- or "translated", meaning as a standalone binary.
 The former is great because it allows use of any Python tool to work on the interpreter, and critically, any Python *error handling* is propagated as normal.
-And translated binaries are of course great because they're fast and self-contained, not depending on Python at all.
+A translated binary on the other hand is fast and self-contained, and doesn't depend on a Python interpreter at all.
 So, the former is what you often use while developing, and the latter is what we build for actual use.
 The translated binary has a JIT inserted; pass `--jit off` at runtime to disable it (or `--jit help` to see other tunable parameters).
 
@@ -104,6 +102,12 @@ LEAN4EXPORT_CHECKOUT=/path/to/lean4export/checkout
 ```
 
 You can then run `just rpylean`, `just translate` and/or `just test`.
+
+## Authorship
+
+Early versions of `rpylean` were authored by Aaron Hill, Austin Letson and Julian Berman, as a learning exercise to learn about type checking in Lean.
+
+Once the [Lean Kernel Arena](https://arena.lean-lang.org/) was created, and once large language models became better and better at performance optimization, Lean and overall software engineering, `rpylean` has increasingly become the product of AI (most recently Gemini Neon, previously Claude Opus and Fable).
 
 ## Resources
 
