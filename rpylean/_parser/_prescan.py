@@ -34,7 +34,7 @@ def _prescan_expr_value(counts, disc, val):
     if disc == "bvar" or disc == "sort":
         val.as_int()
         return
-    if disc == "natVal" or disc == "strVal":
+    if disc == "natVal" or disc == "strVal" or disc == "byteArrayVal":
         val.as_str()
         return
     if disc == "const":

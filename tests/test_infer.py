@@ -251,12 +251,24 @@ class TestProj(object):
         N = Name.simple("N")
         zero_decl = N.child("zero").constructor(type=N.const())
         succ_decl = N.child("succ").constructor(type=arrow(N.const(), N.const()))
-        N_decl = N.inductive(type=TYPE, constructors=[zero_decl, succ_decl])
+        N_decl = N.inductive(
+            type=TYPE, constructors=[zero_decl, succ_decl], has_projections=True,
+        )
         env = Environment.having([N_decl])
         proj = N_decl.proj(0, zero_decl.const())
         with pytest.raises(InvalidProjection) as e:
             proj.infer(env)
         assert str(e.value) == "invalid projection N.0: N is not a structure (it has 2 constructors)"
+
+    def test_no_projections_flag_rejected(self):
+        N = Name.simple("N")
+        mk = N.child("mk").constructor(type=arrow(NAT, N.const()))
+        N_decl = N.inductive(type=TYPE, constructors=[mk], has_projections=False)
+        env = Environment.having([NAT.name.axiom(type=TYPE), N_decl])
+        proj = N_decl.proj(0, mk.app(LitNat.int(0)))
+        with pytest.raises(InvalidProjection) as e:
+            proj.infer(env)
+        assert str(e.value) == "invalid projection N.0: N does not support projections"
 
     def test_mismatched_structure(self):
         """
@@ -333,38 +345,45 @@ class TestProj(object):
         Foo = Name.simple("Foo")
         # Two independent fields; the second (TYPE-kinded) is not propositional.
         mk = Foo.child("mk").constructor(type=arrow(Foo.const(), TYPE, Foo.const()))
-        Foo_decl = Foo.structure(type=PROP, constructor=mk)
+        # Declaring `hasProjections=true` on a Prop inductive with a Type field is rejected.
+        bad_decl = Foo.structure(
+            type=PROP, constructor=mk, is_impredicative=True,
+        )
+        assert list(Environment.having([bad_decl]).type_check()) != []
+        # With `hasProjections=false`, projecting any field is rejected.
+        Foo_decl = Foo.structure(
+            type=PROP, constructor=mk, is_impredicative=True,
+            has_projections=False, has_eta=False, has_large_elim=False,
+        )
         q = Name.simple("q").axiom(type=Foo.const())
         env = Environment.having([Foo_decl, q])
         proj = Foo_decl.proj(1, mk.app(q.const(), PROP))
         with pytest.raises(InvalidProjection) as e:
             proj.infer(env)
-        assert (
-            str(e.value)
-            == "invalid projection Foo.1: cannot project a non-propositional field from a propositional structure"
-        )
+        assert str(e.value) == "invalid projection Foo.1: Foo does not support projections"
 
     def test_prop_projection_through_dependent_non_prop_field_rejected(self):
         Foo = Name.simple("Foo")
         Bar = Name.simple("Bar")
-        # Field 0: TYPE (non-Prop). Field 1: Bar applied to field 0.
-        # Projecting field 1 requires traversing field 0, which is non-Prop and depended
-        # upon -- this must be rejected even though field 1 itself could be Prop.
         a_fv = a.binder(type=TYPE).fvar()
         mk = Foo.child("mk").constructor(
             type=forall(a_fv, x.binder(type=Bar.app(a_fv)))(Foo.const()),
         )
-        Foo_decl = Foo.structure(type=PROP, constructor=mk)
         Bar_decl = Bar.axiom(type=arrow(TYPE, TYPE))
+        bad_decl = Foo.structure(
+            type=PROP, constructor=mk, is_impredicative=True,
+        )
+        assert list(Environment.having([Bar_decl, bad_decl]).type_check()) != []
+        Foo_decl = Foo.structure(
+            type=PROP, constructor=mk, is_impredicative=True,
+            has_projections=False, has_eta=False, has_large_elim=False,
+        )
         b = Name.simple("b").axiom(type=Bar.app(PROP))
         env = Environment.having([Foo_decl, Bar_decl, b])
         proj = Foo_decl.proj(1, mk.app(PROP, b.const()))
         with pytest.raises(InvalidProjection) as e:
             proj.infer(env)
-        assert (
-            str(e.value)
-            == "invalid projection Foo.1: cannot project a non-propositional field from a propositional structure"
-        )
+        assert str(e.value) == "invalid projection Foo.1: Foo does not support projections"
 
     def test_parametric_and_dependent_structure_projections(self):
         # Prod-like structure: params α β, fields (fst : α) (snd : β) (tag : α → β)
@@ -435,7 +454,16 @@ class TestProj(object):
             ),
             num_params=2,
         )
-        Ex_decl = Ex.structure(levels=[u], type=Ex_type, constructor=Ex_intro_decl)
+        bad_ex = Ex.structure(
+            levels=[u], type=Ex_type, constructor=Ex_intro_decl,
+            is_impredicative=True,
+        )
+        assert list(Environment.having([bad_ex]).type_check()) != []
+        Ex_decl = Ex.structure(
+            levels=[u], type=Ex_type, constructor=Ex_intro_decl,
+            is_impredicative=True, has_projections=False,
+            has_eta=False, has_large_elim=False,
+        )
         True_ = Name.simple("True")
         True_decl = True_.inductive(type=PROP)
         nat_decl = NAT.name.inductive(type=TYPE)
@@ -445,15 +473,14 @@ class TestProj(object):
         h_decl = Name.simple("h").axiom(type=ex_nat_true)
         env = Environment.having([nat_decl, True_decl, Ex_decl, h_decl])
 
-        # Field 0 (witness : Nat) is non-Prop -> rejected
+        # Field 0 and Field 1 both rejected because `Exists` has `hasProjections=false`.
         with pytest.raises(InvalidProjection) as e:
             Ex_decl.proj(0, h_decl.const()).infer(env)
-        assert "cannot project a non-propositional field" in str(e.value)
+        assert "does not support projections" in str(e.value)
 
-        # Field 1 (proof : p h.0) depends on non-Prop field 0 -> rejected too
         with pytest.raises(InvalidProjection) as e2:
             Ex_decl.proj(1, h_decl.const()).infer(env)
-        assert "cannot project a non-propositional field" in str(e2.value)
+        assert "does not support projections" in str(e2.value)
 
     def test_parameterized_prop_projection_prop_field_allowed(self):
         """And (parameterized Prop structure with Prop fields) still projects cleanly."""
@@ -487,13 +514,21 @@ class TestProj(object):
             type=forall(a_fv, x.binder(type=a_fv))(Box.app(a_fv)),
             num_params=1,
         )
-        Box_decl = Box.structure(type=MyPred.const(), constructor=Box_mk_decl)
+        bad_box = Box.structure(
+            type=MyPred.const(), constructor=Box_mk_decl, is_impredicative=True,
+        )
         nat_decl = NAT.name.inductive(type=TYPE)
+        assert list(Environment.having([nat_decl, MyPred, bad_box]).type_check()) != []
+        Box_decl = Box.structure(
+            type=MyPred.const(), constructor=Box_mk_decl,
+            is_impredicative=True, has_projections=False,
+            has_eta=False, has_large_elim=False,
+        )
         b_decl = Name.simple("b").axiom(type=Box.app(NAT))
         env = Environment.having([nat_decl, MyPred, Box_decl, b_decl])
         with pytest.raises(InvalidProjection) as e:
             Box_decl.proj(0, b_decl.const()).infer(env)
-        assert "cannot project a non-propositional field" in str(e.value)
+        assert "does not support projections" in str(e.value)
 
     def test_indexed_inductive_projection_rejected(self):
         """Projecting from a single-ctor indexed inductive is rejected."""
@@ -504,7 +539,8 @@ class TestProj(object):
             type=forall(x_fv)(Idx.app(x_fv)),
         )
         Idx_decl = Idx.inductive(
-            type=arrow(NAT, TYPE), constructors=[Idx_mk_decl], num_indices=1,
+            type=arrow(NAT, TYPE), constructors=[Idx_mk_decl],
+            num_indices=1, has_projections=True,
         )
         v_decl = Name.simple("v").axiom(type=Idx.app(LitNat.int(0)))
         env = Environment.having([nat_decl, Idx_decl, v_decl])
@@ -602,9 +638,9 @@ class TestProj(object):
         ) == "invalid projection S.3: S has only 2 fields"
         assert str(
             InvalidProjection.from_code(
-                InvalidProjection.NON_PROP_FIELD, S, 0, NAT,
+                InvalidProjection.NO_PROJECTIONS, S, 0, NAT,
             ),
-        ) == "invalid projection S.0: cannot project a non-propositional field from a propositional structure"
+        ) == "invalid projection S.0: S does not support projections"
 
 
 class TestInferOpen(object):

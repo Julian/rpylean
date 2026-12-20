@@ -16,7 +16,12 @@ from rpython.rlib.objectmodel import (
 )
 
 from rpylean._objects._dag import DAG_FORALL, DAG_LAM, DAG_SHARED_BIT
-from rpylean._objects._exprs import _LOOSE_MASK, _mk_litnat, _mk_litstr
+from rpylean._objects._exprs import (
+    _LOOSE_MASK,
+    _mk_litbytearray,
+    _mk_litnat,
+    _mk_litstr,
+)
 from rpylean._objects._lean_abi import (
     BINDER_STYLES,
     EXPR_TAG_APP,
@@ -36,6 +41,7 @@ from rpylean._objects._lean_abi import (
     LEVEL_TAG_MVAR,
     LEVEL_TAG_PARAM,
     LEVEL_TAG_SUCC,
+    LIT_TAG_BYTE_ARRAY,
     LIT_TAG_NAT,
     LIT_TAG_STR,
     NAME_TAG_NUM,
@@ -43,6 +49,7 @@ from rpylean._objects._lean_abi import (
 )
 from rpylean._objects._levels import level_imax, level_max
 from rpylean._parser._lgz_wire import (
+    _BK_BYTES,
     _BK_EXPR,
     _BK_LEVEL,
     _BK_MPZ,
@@ -374,6 +381,10 @@ class _LgzExprMixin(object):
             if obj.field_kinds[0] != _BK_STR:
                 raise LtarError("expected String in Literal.strVal")
             return _mk_litstr(self.strings[obj.field_vals[0]])
+        if obj.tag == LIT_TAG_BYTE_ARRAY and len(obj.field_kinds) == 1:
+            if obj.field_kinds[0] != _BK_BYTES:
+                raise LtarError("expected ByteArray in Literal.byteArrayVal")
+            return _mk_litbytearray(self.strings[obj.field_vals[0]])
         raise LtarError("unexpected Literal Ctor tag %d" % obj.tag)
 
     def _dec_lit_obj(self):

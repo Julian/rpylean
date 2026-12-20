@@ -548,14 +548,14 @@ def _read_level_names(line, q, end, builder):
 
 @always_inline
 def _scan_plain_str(line, start, end):
-    """Scan an unescaped single-line JSON string body starting at ``start``.
-    Returns the index of the closing ``"``, or ``-1`` on escape/control/EOF."""
+    """Scan an unescaped ASCII single-line JSON string body starting at ``start``.
+    Returns the index of the closing ``"``, or ``-1`` on escape/control/non-ASCII/EOF."""
     p = start
     while p < end:
         c = _load_u8(line, p)
         if c == 34:
             return p
-        if c == 92 or c < 0x20:
+        if c == 92 or c < 0x20 or c >= 0x80:
             return -1
         p += 1
     return -1

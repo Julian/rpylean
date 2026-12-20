@@ -1069,6 +1069,10 @@ def test_struct_eta_does_not_expand_prop_structure():
     ex_decl = Ex.structure(
         type=arrow(arrow(NAT, PROP), PROP),
         constructor=ex_intro_decl,
+        is_impredicative=True,
+        has_projections=False,
+        has_eta=False,
+        has_large_elim=False,
     )
     pred = Name.simple("pred").axiom(type=arrow(NAT, PROP))
     stuck = Name.simple("e").axiom(type=Ex.app(pred.const()))

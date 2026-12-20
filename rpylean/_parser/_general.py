@@ -5,6 +5,7 @@ General ``rjson.Cursor`` NDJSON record decoder for lean4export streams.
 from __future__ import absolute_import
 
 from rpython.rlib.rbigint import rbigint
+from rpython.rlib.rstring import StringBuilder
 
 from rpylean import objects
 from rpylean._objects import _dag, _exprs
@@ -18,7 +19,7 @@ from rpylean._parser._refcount import _get_level
 from rpylean._rlib.rjson import Cursor, JSONError, JsonObject, JsonStr
 from rpylean.exceptions import ExportVersionError, MalformedLine
 
-EXPORT_VERSION = "3.1.0"
+EXPORT_VERSION = "3.2.0"
 
 _NAME_STR_KEYS = {"pre": None, "str": None}
 _NAME_NUM_KEYS = {"pre": None, "i": None}
@@ -255,21 +256,20 @@ def _parse_expr(obj, builder):
                 sbit,
             )
         return
-    if disc == "natVal":
+    if disc == "natVal" or disc == "strVal" or disc == "byteArrayVal":
         raw = val.as_str()
-        if not raw:
-            raise MalformedLine("empty natVal")
-        for i in range(len(raw)):
-            c = raw[i]
-            if c < '0' or c > '9':
-                raise MalformedLine("invalid natVal: %s" % raw)
-        lit = _exprs._mk_litnat(rbigint.fromstr(raw))
-        sbit = builder._dag_sbit(eidx)
-        if sbit >= 0:
-            dag.set_lit(dag.slot_for_ie(eidx), lit, sbit)
-        return
-    if disc == "strVal":
-        lit = _exprs._mk_litstr(val.as_str())
+        if disc == "natVal":
+            if not raw:
+                raise MalformedLine("empty natVal")
+            for i in range(len(raw)):
+                c = raw[i]
+                if c < '0' or c > '9':
+                    raise MalformedLine("invalid natVal: %s" % raw)
+            lit = _exprs._mk_litnat(rbigint.fromstr(raw))
+        elif disc == "strVal":
+            lit = _exprs._mk_litstr(raw)
+        else:
+            lit = _exprs._mk_litbytearray(_decode_byte_array_hex(raw))
         sbit = builder._dag_sbit(eidx)
         if sbit >= 0:
             dag.set_lit(dag.slot_for_ie(eidx), lit, sbit)
@@ -301,6 +301,35 @@ def _parse_expr(obj, builder):
             dag.copy_node(dag.slot_for_ie(eidx), src_nid, sbit)
         return
     raise MalformedLine("unknown expr discriminator: %s" % disc)
+
+
+def _hex_nibble_lower(ch):
+    c = ord(ch)
+    if 48 <= c <= 57:        # '0'..'9'
+        return c - 48
+    if 97 <= c <= 102:       # 'a'..'f'
+        return c - 87
+    return -1
+
+
+def _decode_byte_array_hex(raw):
+    """Decode a lowercase hexadecimal `byteArrayVal` string into raw bytes
+    (Lean PR #16917). Rejects odd length, uppercase hex, or non-hex chars."""
+    n = len(raw)
+    if (n & 1) != 0:
+        raise MalformedLine("byteArrayVal has odd hex length")
+    if n == 0:
+        return ""
+    sb = StringBuilder(n >> 1)
+    i = 0
+    while i < n:
+        hi = _hex_nibble_lower(raw[i])
+        lo = _hex_nibble_lower(raw[i + 1])
+        if hi < 0 or lo < 0:
+            raise MalformedLine("invalid lowercase hex in byteArrayVal")
+        sb.append(chr((hi << 4) | lo))
+        i += 2
+    return sb.build()
 
 
 def _binder_style_code(info):

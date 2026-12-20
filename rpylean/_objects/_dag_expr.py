@@ -34,10 +34,9 @@ from rpylean._objects._exprs import (
     FVar,
     Lambda,
     Let,
-    LitNat,
-    LitStr,
     Proj,
     Sort,
+    _LitExpr,
     _mk_bvar,
     _mk_const1,
     _mk_const2,
@@ -331,7 +330,7 @@ class _FlatDAGExprMixin(object):
                     emap[e] = self.intern_sort(e.level, 0)
                 elif isinstance(e, Const):
                     emap[e] = self.intern_const(e.name, e.levels, 0)
-                elif isinstance(e, LitNat) or isinstance(e, LitStr):
+                elif isinstance(e, _LitExpr):
                     nid = self.alloc_intern_slot()
                     self.set_lit(nid, e, 0)
                     emap[e] = nid

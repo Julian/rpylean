@@ -18,6 +18,7 @@ from rpylean.objects import (
     SAFETY_SAFE,
     SAFETY_UNSAFE,
     BVar,
+    LitByteArray,
     LitNat,
     LitStr,
     Name,
@@ -169,30 +170,31 @@ def test_empty():
 
 
 def test_wrong_version():
-    with pytest.raises(parser.ExportVersionError):
-        parser.validate_export_metadata(
-            StringIO('{"meta":{"format":{"version":"2.0.0"}}}\n'),
-        )
+    for v in ("2.0.0", "3.1.0"):
+        with pytest.raises(parser.ExportVersionError):
+            parser.validate_export_metadata(
+                StringIO('{"meta":{"format":{"version":"%s"}}}\n' % v),
+            )
 
 
 def test_metadata_format_takes_precedence_over_exporter():
-    # Key order must not let `exporter.version` (e.g. Lean 4.35.0) overwrite
-    # `format.version` (3.1.0), nor let a matching `exporter.version` mask a
+    # Key order must not let `exporter.version` (e.g. Lean 4.38.0) overwrite
+    # `format.version` (3.2.0), nor let a matching `exporter.version` mask a
     # mismatched `format.version`.
     for line in (
-        '{"meta":{"exporter":{"name":"leanexport","version":"4.35.0"},"format":{"version":"3.1.0"}}}\n',
-        '{"meta":{"format":{"version":"3.1.0"},"exporter":{"name":"leanexport","version":"4.35.0"}}}\n',
-        '{"meta":{"format":{},"exporter":{"name":"leanexport","version":"4.35.0"}}}\n',
-        '{"meta":{"format":{"version":"3.1.0"},"exporter":"leanexport"}}\n',
-        '{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"}}}\n',
+        '{"meta":{"exporter":{"name":"leanexport","version":"4.38.0"},"format":{"version":"3.2.0"}}}\n',
+        '{"meta":{"format":{"version":"3.2.0"},"exporter":{"name":"leanexport","version":"4.38.0"}}}\n',
+        '{"meta":{"format":{},"exporter":{"name":"leanexport","version":"4.38.0"}}}\n',
+        '{"meta":{"format":{"version":"3.2.0"},"exporter":"leanexport"}}\n',
+        '{"meta":{"exporter":{"name":"lean4export","version":"3.2.0"}}}\n',
         '{"meta":{}}\n',
         '{}\n',
     ):
         parser.validate_export_metadata(StringIO(line))
 
     for bad in (
-        '{"meta":{"format":{"version":"2.0.0"},"exporter":{"name":"lean4export","version":"3.1.0"}}}\n',
-        '{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"2.0.0"}}}\n',
+        '{"meta":{"format":{"version":"2.0.0"},"exporter":{"name":"lean4export","version":"3.2.0"}}}\n',
+        '{"meta":{"exporter":{"name":"lean4export","version":"3.2.0"},"format":{"version":"2.0.0"}}}\n',
         '{"meta":{"exporter":{"name":"lean4export","version":"2.0.0"}}}\n',
     ):
         with pytest.raises(parser.ExportVersionError) as exc:
@@ -312,7 +314,7 @@ class TestSafety(object):
             {"bvar":0,"ie":3}
             {"forallE":{"binderInfo":"default","body":3,"name":5,"type":1},"ie":4}
             {"forallE":{"binderInfo":"default","body":4,"name":4,"type":2},"ie":5}
-            {"inductive":{"ctors":[{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":2,"numFields":0,"numParams":0,"type":1}],"recs":[{"all":[1],"isUnsafe":false,"k":false,"levelParams":[],"name":3,"numIndices":0,"numMinors":0,"numMotives":1,"numParams":0,"rules":[],"type":5}],"types":[{"all":[1],"ctors":[2],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}
+            {"inductive":{"ctors":[{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":2,"numFields":0,"numParams":0,"type":1}],"recs":[{"all":[1],"isUnsafe":false,"k":false,"levelParams":[],"name":3,"numIndices":0,"numMinors":0,"numMotives":1,"numParams":0,"rules":[],"type":5}],"types":[{"all":[1],"ctors":[2],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}
             """,
         )
         env = builder.env
@@ -342,7 +344,7 @@ def test_prescan_refcounts_matches_scan_builder():
         '{"ie":9,"strVal":"hello \\"type\\":1"}',
         # Whitespace + reordered keys fallback
         ' { "ie" : 10 , "app" : { "fn" : 4 , "arg" : 5 } } ',
-        '{"inductive":{"ctors":[{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":2,"numFields":0,"numParams":0,"type":1}],"recs":[{"all":[1],"isUnsafe":false,"k":false,"levelParams":[],"name":3,"numIndices":0,"numMinors":0,"numMotives":1,"numParams":0,"rules":[{"ctor":2,"nfields":0,"rhs":4}],"type":5}],"types":[{"all":[1],"ctors":[2],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
+        '{"inductive":{"ctors":[{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":2,"numFields":0,"numParams":0,"type":1}],"recs":[{"all":[1],"isUnsafe":false,"k":false,"levelParams":[],"name":3,"numIndices":0,"numMinors":0,"numMotives":1,"numParams":0,"rules":[{"ctor":2,"nfields":0,"rhs":4}],"type":5}],"types":[{"all":[1],"ctors":[2],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
         '{"def":{"all":[5],"hints":{"regular":1},"levelParams":[],"name":5,"safety":"safe","type":5,"value":6}}',
         '{"thm":{"levelParams":[],"name":6,"type":0,"value":7}}',
     ]) + "\n"
@@ -384,8 +386,9 @@ def test_chunked_consume_and_prescan_boundary_splits():
 
 def test_compact_fast_paths_all_record_kinds():
     """Verify word-matched compact parse and prescan match general parser across
-    all canonical lean4export 3.1.0 record formats (including thm with 'all',
-    def hints/safety/mutual, opaque, strVal, in:str/num, il, letE, proj, etc.)."""
+    all canonical lean4export 3.2.0 record formats (including thm with 'all',
+    def hints/safety/mutual, opaque, strVal, byteArrayVal, in:str/num, il,
+    letE, proj, etc.)."""
     body = "\n".join([
         '{"in":1,"str":{"pre":0,"str":"T"}}',
         '{"in":2,"str":{"pre":1,"str":"x"}}',
@@ -425,6 +428,7 @@ def test_compact_fast_paths_all_record_kinds():
         '{"ie":17,"natVal":"123456"}',
         '{"ie":18,"strVal":"plain_text"}',
         '{"ie":19,"strVal":"escaped \\"quote\\""}',
+        '{"byteArrayVal":"00abff","ie":20}',
         '{"def":{"all":[4],"hints":"abbrev","levelParams":[],"name":4,"safety":"safe","type":0,"value":8}}',
         '{"def":{"all":[5,6],"hints":{"regular":42},"levelParams":[11],"name":5,"safety":"partial","type":0,"value":9}}',
         '{"def":{"all":[5,6],"hints":"opaque","levelParams":[11,12],"name":6,"safety":"unsafe","type":0,"value":10}}',
@@ -464,8 +468,12 @@ def test_compact_fast_paths_all_record_kinds():
     assert b_compact.env["op2"].is_unsafe() is True
     assert b_general.exprs[18] == LitStr("plain_text")
     assert b_general.exprs[19] == LitStr('escaped "quote"')
-    # Also verify every unescaped compact line stays on the fast path (no fallback)
-    unescaped_lines = [l for l in body.splitlines() if '\\' not in l]
+    assert b_general.exprs[20] == LitByteArray("\x00\xab\xff")
+    # Also verify every unescaped compact line (excluding rare byteArrayVal) stays on fast path
+    unescaped_lines = [
+        l for l in body.splitlines()
+        if '\\' not in l and '"byteArrayVal"' not in l
+    ]
     compact_chunk = "\n".join(unescaped_lines) + "\n"
     with parser.RefCountTable(64) as rc_fast:
         assert parser._prescan_chunk_fast(
@@ -475,6 +483,28 @@ def test_compact_fast_paths_all_record_kinds():
     assert parser._parse_chunk_fast(
         compact_chunk, 0, len(compact_chunk), b_fast, False,
     ) == len(compact_chunk)
+
+    # Also verify byteArrayVal referenced by declarations (both key orders) matches general parser
+    ba_body = "\n".join([
+        '{"in":1,"str":{"pre":0,"str":"b1"}}',
+        '{"in":2,"str":{"pre":0,"str":"b2"}}',
+        '{"ie":0,"sort":0}',
+        '{"byteArrayVal":"00abff","ie":1}',
+        '{"ie":2,"byteArrayVal":"deadbeef"}',
+        '{"thm":{"levelParams":[],"name":1,"type":0,"value":1}}',
+        '{"thm":{"levelParams":[],"name":2,"type":0,"value":2}}',
+    ]) + "\n"
+    with _reference_prescan(ba_body) as exp_rc, \
+            parser.prescan_refcounts(StringIO(ba_body)) as got_rc:
+        assert got_rc == exp_rc
+        ba_compact = EnvironmentBuilder()
+        ba_compact.set_refcount(got_rc)
+        ba_compact.consume(StringIO(ba_body))
+    ba_general = EnvironmentBuilder()
+    for line in ba_body.splitlines():
+        parser.parse_cursor_general(parser.Cursor(line), ba_general)
+    assert ba_compact.env["b1"].kind.value == ba_general.env["b1"].kind.value == LitByteArray("\x00\xab\xff")
+    assert ba_compact.env["b2"].kind.value == ba_general.env["b2"].kind.value == LitByteArray("\xde\xad\xbe\xef")
 
 
 def test_prescan_malformed_const_does_not_cross_newline():
@@ -503,7 +533,7 @@ def test_mutual_inductive_wires_recursors():
         {"ie":0,"sort":0}
         {"const":{"name":1,"us":[]},"ie":1}
         {"const":{"name":2,"us":[]},"ie":2}
-        {"inductive":{"ctors":[{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":3,"numFields":0,"numParams":0,"type":1},{"cidx":0,"induct":2,"isUnsafe":false,"levelParams":[],"name":4,"numFields":0,"numParams":0,"type":2}],"recs":[{"all":[1,2],"isUnsafe":false,"k":false,"levelParams":[],"name":5,"numIndices":0,"numMinors":0,"numMotives":2,"numParams":0,"rules":[],"type":0}],"types":[{"all":[1,2],"ctors":[3],"isRec":true,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0},{"all":[1,2],"ctors":[4],"isRec":true,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":2,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}
+        {"inductive":{"ctors":[{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":3,"numFields":0,"numParams":0,"type":1},{"cidx":0,"induct":2,"isUnsafe":false,"levelParams":[],"name":4,"numFields":0,"numParams":0,"type":2}],"recs":[{"all":[1,2],"isUnsafe":false,"k":false,"levelParams":[],"name":5,"numIndices":0,"numMinors":0,"numMotives":2,"numParams":0,"rules":[],"type":0}],"types":[{"all":[1,2],"ctors":[3],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":true,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0},{"all":[1,2],"ctors":[4],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":true,"isUnsafe":false,"levelParams":[],"name":2,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}
         """,
     )
     env = builder.env
@@ -607,7 +637,7 @@ def test_refcount_table_context_manager_frees_on_exception():
 
 def test_from_export_str():
     text = (
-        '{"meta":{"format":{"version":"3.1.0"}}}\n'
+        '{"meta":{"format":{"version":"3.2.0"}}}\n'
         '{"in":1,"str":{"pre":0,"str":"P"}}\n'
         '{"ie":0,"sort":0}\n'
         '{"axiom":{"levelParams":[],"name":1,"type":0}}\n'
@@ -692,22 +722,22 @@ def test_streaming_prescan_with_saturated_and_dead_exprs():
         # Negative regular hint height
         '{"in":1,"str":{"pre":0,"str":"d"}}\n{"ie":0,"sort":0}\n{"def":{"all":[1],"hints":{"regular":-1},"levelParams":[],"name":1,"safety":"safe","type":0,"value":0}}',
         # Negative inductive counts
-        '{"in":1,"str":{"pre":0,"str":"I"}}\n{"ie":0,"sort":0}\n{"inductive":{"ctors":[],"recs":[],"types":[{"all":[1],"ctors":[],"isNested":false,"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":-1,"numNested":0,"numParams":0,"type":0}]}}',
+        '{"in":1,"str":{"pre":0,"str":"I"}}\n{"ie":0,"sort":0}\n{"inductive":{"ctors":[],"recs":[],"types":[{"all":[1],"ctors":[],"isNested":false,"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":-1,"numNested":0,"numParams":0,"type":0}]}}',
         # Inductive record mixing separate `all` mutual blocks
-        '{"in":1,"str":{"pre":0,"str":"A"}}\n{"in":2,"str":{"pre":0,"str":"B"}}\n{"ie":0,"sort":0}\n{"inductive":{"ctors":[],"recs":[],"types":[{"all":[1],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0},{"all":[2],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":2,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
+        '{"in":1,"str":{"pre":0,"str":"A"}}\n{"in":2,"str":{"pre":0,"str":"B"}}\n{"ie":0,"sort":0}\n{"inductive":{"ctors":[],"recs":[],"types":[{"all":[1],"ctors":[],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0},{"all":[2],"ctors":[],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":2,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
         # Inductive record whose `all` length does not match `types`
-        '{"in":1,"str":{"pre":0,"str":"A"}}\n{"in":2,"str":{"pre":0,"str":"B"}}\n{"ie":0,"sort":0}\n{"inductive":{"ctors":[],"recs":[],"types":[{"all":[1,2],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
+        '{"in":1,"str":{"pre":0,"str":"A"}}\n{"in":2,"str":{"pre":0,"str":"B"}}\n{"ie":0,"sort":0}\n{"inductive":{"ctors":[],"recs":[],"types":[{"all":[1,2],"ctors":[],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
         # Inductive record with duplicate entry in `all`
-        '{"in":1,"str":{"pre":0,"str":"A"}}\n{"in":2,"str":{"pre":0,"str":"B"}}\n{"ie":0,"sort":0}\n{"inductive":{"ctors":[],"recs":[],"types":[{"all":[1,1],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0},{"all":[1,1],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":2,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
+        '{"in":1,"str":{"pre":0,"str":"A"}}\n{"in":2,"str":{"pre":0,"str":"B"}}\n{"ie":0,"sort":0}\n{"inductive":{"ctors":[],"recs":[],"types":[{"all":[1,1],"ctors":[],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0},{"all":[1,1],"ctors":[],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":2,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
         # Inductive record with empty `types`
         '{"inductive":{"ctors":[],"recs":[],"types":[]}}',
         # Inductive record with duplicate type name in `types` (via distinct name indices),
         # with a constructor attached to ensure `builder.env` is not half-mutated on error.
-        '{"in":1,"str":{"pre":0,"str":"A"}}\n{"in":2,"str":{"pre":0,"str":"B"}}\n{"in":3,"str":{"pre":0,"str":"A"}}\n{"in":4,"str":{"pre":1,"str":"mk"}}\n{"ie":0,"sort":0}\n{"const":{"name":1,"us":[]},"ie":1}\n{"inductive":{"ctors":[{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":4,"numFields":0,"numParams":0,"type":1}],"recs":[],"types":[{"all":[1,2],"ctors":[4],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0},{"all":[1,2],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":3,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
+        '{"in":1,"str":{"pre":0,"str":"A"}}\n{"in":2,"str":{"pre":0,"str":"B"}}\n{"in":3,"str":{"pre":0,"str":"A"}}\n{"in":4,"str":{"pre":1,"str":"mk"}}\n{"ie":0,"sort":0}\n{"const":{"name":1,"us":[]},"ie":1}\n{"inductive":{"ctors":[{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":4,"numFields":0,"numParams":0,"type":1}],"recs":[],"types":[{"all":[1,2],"ctors":[4],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0},{"all":[1,2],"ctors":[],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":3,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
         # Single-type inductive whose `all` names a different type
-        '{"in":1,"str":{"pre":0,"str":"A"}}\n{"in":2,"str":{"pre":0,"str":"B"}}\n{"ie":0,"sort":0}\n{"inductive":{"ctors":[],"recs":[],"types":[{"all":[2],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
+        '{"in":1,"str":{"pre":0,"str":"A"}}\n{"in":2,"str":{"pre":0,"str":"B"}}\n{"ie":0,"sort":0}\n{"inductive":{"ctors":[],"recs":[],"types":[{"all":[2],"ctors":[],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
         # Mutual inductive record with permuted `all` across types
-        '{"in":1,"str":{"pre":0,"str":"A"}}\n{"in":2,"str":{"pre":0,"str":"B"}}\n{"ie":0,"sort":0}\n{"inductive":{"ctors":[],"recs":[],"types":[{"all":[1,2],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0},{"all":[2,1],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":2,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
+        '{"in":1,"str":{"pre":0,"str":"A"}}\n{"in":2,"str":{"pre":0,"str":"B"}}\n{"ie":0,"sort":0}\n{"inductive":{"ctors":[],"recs":[],"types":[{"all":[1,2],"ctors":[],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0},{"all":[2,1],"ctors":[],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":2,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
         # Negative Name.num index (small and huge bigint)
         '{"in":1,"num":{"i":-1,"pre":0}}',
         '{"in":1,"num":{"i":-18446744073709551616,"pre":0}}',
@@ -747,7 +777,7 @@ def test_streaming_prescan_with_saturated_and_dead_exprs():
             '{"inductive":{"ctors":['
             '{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":2,"numFields":0,"numParams":0,"type":1},'
             '{"cidx":1,"induct":1,"isUnsafe":false,"levelParams":[],"name":3,"numFields":-1,"numParams":0,"type":1}'
-            '],"recs":[],"types":[{"all":[1],"ctors":[2,3],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}'
+            '],"recs":[],"types":[{"all":[1],"ctors":[2,3],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}'
         ),
         (
             '{"in":1,"str":{"pre":0,"str":"I"}}\n'
@@ -758,7 +788,7 @@ def test_streaming_prescan_with_saturated_and_dead_exprs():
             '{"inductive":{"ctors":['
             '{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":2,"numFields":0,"numParams":0,"type":1},'
             '{"cidx":1,"induct":1,"isUnsafe":false,"levelParams":[-1],"name":3,"numFields":0,"numParams":0,"type":1}'
-            '],"recs":[],"types":[{"all":[1],"ctors":[2,3],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}'
+            '],"recs":[],"types":[{"all":[1],"ctors":[2,3],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}'
         ),
         (
             '{"in":1,"str":{"pre":0,"str":"I"}}\n'
@@ -769,7 +799,7 @@ def test_streaming_prescan_with_saturated_and_dead_exprs():
             '{"inductive":{"ctors":['
             '{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":2,"numFields":0,"numParams":0,"type":1}'
             '],"recs":[{"all":[1],"isUnsafe":false,"k":false,"levelParams":[],"name":3,"numIndices":0,"numMinors":0,"numMotives":1,"numParams":0,"rules":[{"ctor":-1,"nfields":0,"rhs":0}],"type":0}],'
-            '"types":[{"all":[1],"ctors":[2],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}'
+            '"types":[{"all":[1],"ctors":[2],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}'
         ),
         (
             '{"in":1,"str":{"pre":0,"str":"I"}}\n'
@@ -778,7 +808,7 @@ def test_streaming_prescan_with_saturated_and_dead_exprs():
             '{"const":{"name":1,"us":[]},"ie":1}\n'
             '{"inductive":{"ctors":['
             '{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":2,"numFields":0,"numParams":0,"type":1}'
-            '],"recs":[],"types":[{"all":[1],"ctors":[2],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[-1],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}'
+            '],"recs":[],"types":[{"all":[1],"ctors":[2],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[-1],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}'
         ),
     ],
 )
@@ -1097,7 +1127,7 @@ def test_deep_json_nesting_and_metadata_edge_cases():
 
     # Non-object `format` and trailing garbage on metadata line are rejected.
     with pytest.raises(MalformedLine):
-        parser.validate_export_metadata(StringIO('{"meta":{"format":"3.1.0"}}\n'))
+        parser.validate_export_metadata(StringIO('{"meta":{"format":"3.2.0"}}\n'))
     with pytest.raises(MalformedLine):
         parser.validate_export_metadata(StringIO('{"meta":{}} trailing\n'))
 

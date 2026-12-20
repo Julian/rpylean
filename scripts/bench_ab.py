@@ -84,12 +84,15 @@ from _common import (
 DEFAULT_CORPORA = ("init", "std", "cedar", "cslib", "navier-stokes-euler")
 DEFAULT_PARALLEL_CORPORA = ("cslib", "navier-stokes-euler")
 JIT_PERF_FIXTURES = (
+    "gf3-matrix-product.ndjson",
+    "grind-field-kernel-cancel.ndjson",
     "grind-ring-5.ndjson",
     "magma-list-deep-n21.ndjson",
     "magma-list-deep-n36.ndjson",
     "magma-string-n4.ndjson",
     "magma-string-pair-n9.ndjson",
     "unfold-before-literal-fallback.ndjson",
+    "unit-like-eta-nested.ndjson",
 )
 
 RE_LINUX_PERF_INST = re.compile(r"^\s*([\d,]+)\s+instructions(?::\S*)?", re.MULTILINE)
@@ -866,10 +869,41 @@ def run_perf_fixtures(
             "[yellow]WARNING:[/yellow] arena tests dir not found; skipping perf fixtures."
         )
         return [], {}
-    perf_files = sorted(glob.glob(str(tests_dir / "perf" / "*.ndjson")))
-    if not perf_files:
+    perf_entries: list[tuple[str, int]] = []
+    good_perf = sorted(glob.glob(str(tests_dir / "good" / "perf" / "*.ndjson")))
+    bad_perf = sorted(glob.glob(str(tests_dir / "bad" / "perf" / "*.ndjson")))
+    if good_perf or bad_perf:
+        for f in good_perf:
+            perf_entries.append((f, 0))
+        for f in bad_perf:
+            perf_entries.append((f, 1))
+    else:
+        for f in sorted(glob.glob(str(tests_dir / "perf" / "*.ndjson"))):
+            base = os.path.basename(f)
+            stem = base.removesuffix(".ndjson")
+            yaml_path = tests_dir.parent.parent / "tests" / "perf" / f"{stem}.yaml"
+            expect: int | None = None
+            if yaml_path.is_file():
+                for line in yaml_path.read_text(errors="replace").splitlines():
+                    s = line.strip()
+                    if s.startswith("outcome:"):
+                        out = s.split(":", 1)[1].strip()
+                        if out == "reject":
+                            expect = 1
+                        elif out == "accept":
+                            expect = 0
+                        break
+            if expect is None:
+                expect = (
+                    1
+                    if base.startswith("refute-")
+                    or base.endswith(("-bad.ndjson", "-fail.ndjson"))
+                    else 0
+                )
+            perf_entries.append((f, expect))
+    if not perf_entries:
         console.print(
-            f"[yellow]WARNING:[/yellow] no perf fixtures under {tests_dir / 'perf'}"
+            f"[yellow]WARNING:[/yellow] no perf fixtures under {tests_dir / 'good' / 'perf'} or {tests_dir / 'perf'}"
         )
         return [], {}
     jit_notes: list[str] = []
@@ -897,9 +931,8 @@ def run_perf_fixtures(
         if check_cow_perf and cand_has_jobs:
             jit_table.add_column("-j 4 wall", justify="right", no_wrap=True)
 
-    for f in perf_files:
+    for f, expect in perf_entries:
         base = os.path.basename(f)
-        expect = 1 if base.startswith("refute-") else 0
         # Bare invocation (without RPYLEAN_STACK_GROWN) exercises rstack re-exec and defaults.
         t0 = time.perf_counter()
         r = subprocess.run([str(binary), "check", f], capture_output=True, check=False)
@@ -1109,7 +1142,7 @@ def run_perf_fixtures(
             jit_notes.append(note)
     extra_note = f"  [dim]({', '.join(jit_notes)})[/dim]" if jit_notes else ""
     console.print(
-        f"[green]Perf fixtures:[/green] {len(perf_files)}/{len(perf_files)} PASSED{extra_note}"
+        f"[green]Perf fixtures:[/green] {len(perf_entries)}/{len(perf_entries)} PASSED{extra_note}"
     )
     if jit_table is not None and jit_table.row_count > 0:
         console.print(jit_table)
@@ -1960,33 +1993,34 @@ def main(
             resolve_corpus(spec, resolved_tests_dir) for spec in corpus_specs
         ]
 
+        def _find_optional(rel: str) -> Path | None:
+            if resolved_tests_dir is None:
+                return None
+            for cand in (
+                resolved_tests_dir / "good" / rel,
+                resolved_tests_dir / rel,
+            ):
+                if cand.is_file():
+                    return cand
+            return None
+
+        init_path = _find_optional("init.ndjson")
+
         if (
             stats_parity or (refactor_gate and not skip_stats_parity)
         ) and resolved_corpora:
             sp_name, sp_path = resolved_corpora[0]
-            if (
-                resolved_tests_dir is not None
-                and (resolved_tests_dir / "init.ndjson").is_file()
-                and not corpora
-            ):
-                sp_name, sp_path = "init", resolved_tests_dir / "init.ndjson"
+            if init_path is not None and not corpora:
+                sp_name, sp_path = "init", init_path
             regressions.extend(
                 run_stats_parity_check(old_bin, new_bin, sp_name, sp_path)
             )
 
         if refactor_gate and not skip_perf and resolved_corpora:
             lim_name, lim_path = resolved_corpora[0]
-            if (
-                resolved_tests_dir is not None
-                and (resolved_tests_dir / "init.ndjson").is_file()
-                and not corpora
-            ):
-                lim_name, lim_path = "init", resolved_tests_dir / "init.ndjson"
-            jit_fix = (
-                (resolved_tests_dir / "perf" / "magma-list-deep-n36.ndjson")
-                if resolved_tests_dir is not None
-                else None
-            )
+            if init_path is not None and not corpora:
+                lim_name, lim_path = "init", init_path
+            jit_fix = _find_optional("perf/magma-list-deep-n36.ndjson")
             regressions.extend(
                 run_limits_check(
                     old_bin, new_bin, lim_name, lim_path, jit_fixture=jit_fix

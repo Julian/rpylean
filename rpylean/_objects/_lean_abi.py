@@ -59,9 +59,10 @@ EXPR_TAG_LIT = 9
 EXPR_TAG_MDATA = 10
 EXPR_TAG_PROJ = 11
 
-#: `Lean.Literal` (`Lean/Expr.lean`): 0=natVal, 1=strVal.
+#: `Lean.Literal` (`Lean/Expr.lean`): 0=natVal, 1=strVal, 2=byteArrayVal.
 LIT_TAG_NAT = 0
 LIT_TAG_STR = 1
+LIT_TAG_BYTE_ARRAY = 2
 
 #: `Lean.ReducibilityHints` (`Lean/Declaration.lean`): 0=opaque, 1=abbrev, 2=regular.
 HINTS_TAG_OPAQUE = 0

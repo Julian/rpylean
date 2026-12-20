@@ -12,6 +12,7 @@ from rpylean._kernel._ll import (
     _DB_SEEN_TAG,
     _DB_TAG_SHIFT,
     _KIND_MASK,
+    _LF_BYTEARRAY_OP,
     _LF_CASES,
     _LF_DELTA,
     _LF_QUOT_LIFT,
@@ -269,8 +270,15 @@ class _WhnfMixin(object):
             if has_limits:
                 self.tick_wall_time()
             h = self.whnf_core(h)
-            if arena.kind(h) == KIND_APPS:
+            hk = arena.kind(h)
+            if hk == KIND_APPS:
                 reduced = self.try_reduce_nat(h)
+                if reduced != 0:
+                    h = reduced
+                    continue
+            if ((hk == KIND_APP or hk == KIND_APPS)
+                    and (self._leaf_flags(arena.field_a(h)) & _LF_BYTEARRAY_OP) != 0):
+                reduced = self.try_reduce_byte_array(h)
                 if reduced != 0:
                     h = reduced
                     continue

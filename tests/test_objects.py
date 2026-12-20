@@ -188,7 +188,7 @@ class TestName(object):
                 num_params=0,
                 num_indices=0,
                 is_recursive=False,
-                is_reflexive=False,
+                has_large_elim=True,
             ),
         )
 
@@ -202,6 +202,9 @@ class TestName(object):
         assert struct == Point.inductive(
             type=TYPE,
             constructors=[mk],
+            has_projections=True,
+            has_eta=True,
+            has_large_elim=True,
         )
 
     def test_structure_defaults_num_params_from_constructor(self):
@@ -219,6 +222,9 @@ class TestName(object):
             type=arrow(TYPE, TYPE),
             constructors=[mk],
             num_params=1,
+            has_projections=True,
+            has_eta=True,
+            has_large_elim=True,
         )
 
     def test_structure_explicit_num_params_and_recursors(self):

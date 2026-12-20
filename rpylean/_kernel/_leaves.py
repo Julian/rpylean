@@ -52,6 +52,7 @@ from rpylean._kernel._ll import (
     rec_index,
 )
 from rpylean._objects._exprs import (
+    _LitExpr,
     _mk_const1,
     _mk_const2,
 )
@@ -61,7 +62,6 @@ from rpylean.objects import (
     Const,
     FVar,
     LitNat,
-    LitStr,
     Sort,
 )
 
@@ -324,7 +324,7 @@ class _LeavesMixin(object):
 
     @always_inline
     def lit_for(self, lit):
-        """Canonical leaf handle for a `LitNat` or `LitStr`, cached in an
+        """Canonical leaf handle for a `_LitExpr`, cached in an
         arena-local direct-mapped table."""
         idx = lit.hash() & _LIT_CACHE_MASK
         if self._lit_obj[idx] is lit:
@@ -352,7 +352,7 @@ class _LeavesMixin(object):
                 return self._const_leaf2(e.name, lvls[0], lvls[1])
         if isinstance(e, Sort):
             return self.sort_for(e.level)
-        if isinstance(e, LitNat) or isinstance(e, LitStr):
+        if isinstance(e, _LitExpr):
             return self.lit_for(e)
         return self._leaf_for_miss(e)
 

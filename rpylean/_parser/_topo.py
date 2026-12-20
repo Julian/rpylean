@@ -36,7 +36,7 @@ from rpylean._objects._decls import (
     Quotient,
     Recursor,
 )
-from rpylean._objects._exprs import LitNat
+from rpylean._objects._exprs import LitByteArray, LitNat
 from rpylean._objects._names import (
     SAFETY_PARTIAL,
     SAFETY_UNSAFE,
@@ -63,6 +63,7 @@ _QUOT_MK_NAME = _QUOT_NAME.child("mk")
 _EQ_NAME = Name.simple("Eq")
 _NAT_NAME = Name.simple("Nat")
 _STRING_NAME = Name.simple("String")
+_BYTE_ARRAY_NAME = Name.simple("ByteArray")
 
 
 class _DeclRootCollector(DeclKindWalker):
@@ -292,15 +293,22 @@ def _push_local(nid, num_nodes, node_color, local_seen, work):
 
 
 @try_inline
-def _leaf_dep_group(tag, arg, dag_name_to_group, lits, nat_group, string_group):
+def _leaf_dep_group(
+    tag, arg, dag_name_to_group, lits, nat_group, string_group, ba_group,
+):
     if tag == DAG_CONST:
         return dag_name_to_group[arg]
-    return nat_group if isinstance(lits[arg], LitNat) else string_group
+    lit = lits[arg]
+    if isinstance(lit, LitNat):
+        return nat_group
+    if isinstance(lit, LitByteArray):
+        return ba_group
+    return string_group
 
 
 def _walk_dag_local(
     start_nids, active_gid, dag, num_nodes, node_color,
-    dag_name_to_group, nat_group, string_group,
+    dag_name_to_group, nat_group, string_group, ba_group,
     group_color, group_is_block, cur_group_stack,
     group_rep_name, stack,
 ):
@@ -342,7 +350,7 @@ def _walk_dag_local(
         elif tag == DAG_CONST or tag == DAG_LIT:
             dep_g = _leaf_dep_group(
                 tag, _s32(nodes[base + 1]),
-                dag_name_to_group, lits, nat_group, string_group,
+                dag_name_to_group, lits, nat_group, string_group, ba_group,
             )
             if dep_g >= 0:
                 _check_or_push_group(
@@ -567,6 +575,8 @@ def order_declarations(decls, dag, num_nodes):
     nat_group = decl_to_group[nat_di] if nat_di >= 0 else -1
     str_di = name_to_decl.get(_STRING_NAME, -1)
     string_group = decl_to_group[str_di] if str_di >= 0 else -1
+    ba_di = name_to_decl.get(_BYTE_ARRAY_NAME, -1)
+    ba_group = decl_to_group[ba_di] if ba_di >= 0 else -1
 
     # 2-bit-per-node color table for shared FlatDAG nodes + raw DFS stack.
     color_bytes = (num_nodes >> 2) + 1
@@ -580,7 +590,7 @@ def order_declarations(decls, dag, num_nodes):
             decls, dag, num_nodes, node_color, stk, n_groups,
             group_head, decl_next, name_to_decl, decl_to_group,
             group_is_block, group_rep_name, dag_name_to_group,
-            nat_group, string_group,
+            nat_group, string_group, ba_group,
         )
     finally:
         if stk is not None:
@@ -623,7 +633,7 @@ def _topo_dfs(
     decls, dag, num_nodes, node_color, stk, n_groups,
     group_head, decl_next, name_to_decl, decl_to_group,
     group_is_block, group_rep_name, dag_name_to_group,
-    nat_group, string_group,
+    nat_group, string_group, ba_group,
 ):
     ordered_decls = []
     decl_groups = []
@@ -717,8 +727,8 @@ def _topo_dfs(
                         _walk_dag_local(
                             roots, g, dag, num_nodes, node_color,
                             dag_name_to_group, nat_group, string_group,
-                            group_color, group_is_block, cur_group_stack,
-                            group_rep_name, stk,
+                            ba_group, group_color, group_is_block,
+                            cur_group_stack, group_rep_name, stk,
                         )
                         sbuf = stk.buf
                         stop = stk.top
@@ -771,7 +781,8 @@ def _topo_dfs(
                         if tag == DAG_CONST or tag == DAG_LIT:
                             dep_g = _leaf_dep_group(
                                 tag, _s32(nodes[base + 1]),
-                                dag_name_to_group, lits, nat_group, string_group,
+                                dag_name_to_group, lits, nat_group,
+                                string_group, ba_group,
                             )
                             sbuf, stop, scap = _push_dep_group(
                                 dep_g, group_color, cur_group_stack,
@@ -818,8 +829,9 @@ def _topo_dfs(
                         _walk_dag_local(
                             [nid], cur_group_stack[-1], dag, num_nodes,
                             node_color, dag_name_to_group, nat_group,
-                            string_group, group_color, group_is_block,
-                            cur_group_stack, group_rep_name, stk,
+                            string_group, ba_group, group_color,
+                            group_is_block, cur_group_stack,
+                            group_rep_name, stk,
                         )
                         sbuf = stk.buf
                         stop = stk.top
@@ -847,6 +859,7 @@ def _topo_dfs(
                         dep_g = _leaf_dep_group(
                             tag, _s32(nodes[base + 1]),
                             dag_name_to_group, lits, nat_group, string_group,
+                            ba_group,
                         )
                         if dep_g < 0 or group_color[dep_g] == _BLACK:
                             _set_node_color(node_color, nid, _BLACK)

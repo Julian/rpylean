@@ -1138,12 +1138,15 @@ DEFAULT_JIT_CORPORA = (
     "cedar",
     "cslib",
     "navier-stokes-euler",
+    "perf/gf3-matrix-product",
+    "perf/grind-field-kernel-cancel",
     "perf/grind-ring-5",
     "perf/magma-list-deep-n21",
     "perf/magma-list-deep-n36",
     "perf/magma-string-n4",
     "perf/magma-string-pair-n9",
     "perf/unfold-before-literal-fallback",
+    "perf/unit-like-eta-nested",
 )
 
 def _measure_jit_run(

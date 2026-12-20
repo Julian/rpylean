@@ -51,6 +51,7 @@ _BK_OBJ = 7
 _BK_DECL = 8
 _BK_CVAL = 9
 _BK_CONSTANTS_ARR = 10
+_BK_BYTES = 11
 
 #: Top-level LGZ object opcodes.
 _OP_ARRAY = 0x00

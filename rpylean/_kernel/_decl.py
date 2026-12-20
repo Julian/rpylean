@@ -22,6 +22,7 @@ from rpylean.exceptions import (
     LooseBoundVariable,
 )
 from rpylean.objects import (
+    LEVEL_ONE,
     PROP,
     SAFETY_SAFE,
     Binder,
@@ -85,10 +86,10 @@ def _expected_quot_type_h(arena, prop_h, kind, u, v=None):
     sort_u_h = arena.sort_for(u)
     r_type_h = arena.cons(KIND_FORALL, b0, arena.cons(KIND_FORALL, b1, prop_h))
     if kind == Quotient.KIND_TYPE:
-        # ∀ {α : Sort u} (r : α → α → Prop), Sort u
+        # Lean PR #15023: ∀ {α : Sort u} (r : α → α → Prop), Sort (max 1 u)
         return arena.forall(
             _B_ALPHA_IMP, sort_u_h,
-            arena.forall(_B_R, r_type_h, sort_u_h),
+            arena.forall(_B_R, r_type_h, arena.sort_for(LEVEL_ONE.max(u))),
         )
     b2 = arena.bvar(2)
     quot_u_h = arena._const_leaf1(_QUOT_NAME, u)

@@ -174,13 +174,13 @@ def _load_export_closure(ffi_obj, env_obj, exporter, root_names, dag):
     """Demand-load ``root_names`` and their transitive dependencies into
     ``exporter``.
 
-    Returns extra prefix roots (e.g. `Nat`, `String.ofList`, `Char.ofNat`)
-    that must be emitted ahead of ``root_names`` whenever `LitNat` / `LitStr`
-    terms appear in the closure.
+    Returns extra prefix roots (e.g. `Nat`, `String`, `ByteArray`, `UInt8`)
+    that must be emitted ahead of ``root_names`` whenever `LitNat` / `LitStr` /
+    `LitByteArray` terms appear in the closure.
     """
     queue = []
     seen = name_dict()
-    lit_flags = [False, False]  # [has_lit_nat, has_lit_str]
+    lit_flags = [False, False, False]  # [has_lit_nat, has_lit_str, has_lit_byte_array]
     enqueuer = DeclDepEnqueuer(dag, queue, seen, lit_flags)
     for name in root_names:
         enqueue_dep(name, queue, seen)

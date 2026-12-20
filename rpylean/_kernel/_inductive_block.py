@@ -325,6 +325,14 @@ class _Block(object):
             assert decl is not None
             kind = decl.kind
             assert isinstance(kind, Inductive)
+            if kind.is_impredicative != self.first_kind.is_impredicative:
+                raise self.fail(
+                    "the types of the block must agree on isImpredicative",
+                )
+            if kind.has_large_elim != self.first_kind.has_large_elim:
+                raise self.fail(
+                    "the types of the block must agree on hasLargeElim",
+                )
             if kind.num_params != self.num_params:
                 raise self.fail(
                     "the types of the block differ in their number of "
@@ -616,6 +624,11 @@ class _Block(object):
                 "%s occurs at the wrong number of universe levels"
                 % head.name.str(),
             )
+        if len(self.members) - self.num_declared + len(kind.all) > self.first_kind.num_nested:
+            raise self.fail(
+                "the block has more nested occurrences than declared (%d)"
+                % self.first_kind.num_nested,
+            )
         declarations = checker.declarations
         for name in kind.all:
             sibling = get_decl(declarations, name)
@@ -715,7 +728,13 @@ class _Block(object):
                 type_h = _inst_multi_id(arena, cur, pending) if pending else cur
             type_h = checker.whnf(type_h)
             while not is_leaf(type_h) and arena.kind(type_h) == KIND_FORALL:
-                index = self._local_for(arena.field_a(type_h))
+                dom_h = arena.field_a(type_h)
+                if i >= self.num_declared and self.has_occurrence(dom_h):
+                    raise self.fail(
+                        "index type of nested inductive %s mentions the block"
+                        % member.name.str(),
+                    )
+                index = self._local_for(dom_h)
                 member.indices.append(index)
                 type_h = checker.whnf(
                     arena.instantiate(arena.field_b(type_h), index),
@@ -735,6 +754,11 @@ class _Block(object):
                 )
             if i == 0:
                 self.result_level = sort.level
+                if (self.first_kind.is_impredicative
+                        and not self.result_level.eq(LEVEL_ZERO)):
+                    raise self.fail(
+                        "an impredicative inductive type must live in Prop",
+                    )
             elif not sort.level.eq(self.result_level):
                 raise self.fail(
                     "the types of the block live in different universes",
@@ -796,17 +820,21 @@ class _Block(object):
                         "%s does not construct %s"
                         % (ctor.name.str(), member.name.str()),
                     )
-                if declared:
+                check_fields = not self.first_kind.is_impredicative and (
+                    declared or member.kind.is_impredicative
+                )
+                if declared or check_fields:
                     prev_block, prev_levels, prev_stage = self._enter_stage(
                         STAGE_IND_ONLY,
                     )
                     try:
-                        err = checker.ensure_sort_decl(
-                            ctor.decl, ctor.decl_type_h,
-                        )
-                        if err is not None:
-                            raise err
-                        if not self.result_level.eq(LEVEL_ZERO):
+                        if declared:
+                            err = checker.ensure_sort_decl(
+                                ctor.decl, ctor.decl_type_h,
+                            )
+                            if err is not None:
+                                raise err
+                        if check_fields:
                             for field in ctor.fields:
                                 fty_h = _local_type_id(arena, field)
                                 f_sort = checker.infer_sort(fty_h)
@@ -833,6 +861,58 @@ class _Block(object):
                     "%s is wrong about whether it is recursive"
                     % self.members[i].name.str(),
                 )
+        self.check_flags(recursive)
+
+    def check_flags(self, recursive):
+        """Verify that every explicit 3.2.0 per-inductive feature flag is
+        justified by the declaration (Lean PR #16595)."""
+        first = self.first_kind
+        is_impred = first.is_impredicative
+        is_prop = self.result_level.eq(LEVEL_ZERO)
+        single_member = len(self.members) == 1
+        for i in range(len(self.members)):
+            m = self.members[i]
+            k = m.kind
+            if k.has_projections and is_impred:
+                raise self.fail(
+                    "%s cannot be both impredicative and have projections"
+                    % m.name.str(),
+                )
+            if i >= self.num_declared:
+                continue
+            if k.has_projections and (len(m.ctors) != 1 or len(m.indices) != 0):
+                raise self.fail(
+                    "%s cannot have projections (requires 1 constructor and 0 indices)"
+                    % m.name.str(),
+                )
+            if k.has_eta and (not k.has_projections or recursive):
+                raise self.fail(
+                    "%s cannot have eta (requires non-recursive with projections)"
+                    % m.name.str(),
+                )
+            if k.is_k and (
+                not single_member or not is_prop or is_impred
+                or len(m.ctors) != 1 or len(m.ctors[0].fields) != 0
+            ):
+                raise self.fail(
+                    "%s cannot be isK (requires non-impredicative single-member Prop with 1 fieldless constructor)"
+                    % m.name.str(),
+                )
+        if first.has_large_elim:
+            if is_impred:
+                raise self.fail(
+                    "an impredicative inductive type cannot have large elimination",
+                )
+            if not self.result_level.is_not_zero():
+                m0 = self.members[0]
+                if (
+                    not single_member
+                    or len(m0.ctors) > 1
+                    or (len(m0.ctors) == 1 and not (first.is_k or first.has_eta))
+                ):
+                    raise self.fail(
+                        "%s cannot have large elimination" % m0.name.str(),
+                    )
 
     def check_field(self, ctor, field, type_h, number, declared):
         """

@@ -31,6 +31,7 @@ from rpylean._objects._dag import (
     DAG_LAM,
     DAG_SHARED_BIT,
 )
+from rpylean._objects._exprs import _LitExpr
 from rpylean.exceptions import DeepRecursion
 from rpylean.objects import (
     App,
@@ -42,8 +43,6 @@ from rpylean.objects import (
     FVar,
     Lambda,
     Let,
-    LitNat,
-    LitStr,
     Name,
     Proj,
     Sort,
@@ -175,7 +174,7 @@ class _ImportMixin(object):
             nid = dag.intern_const(e.name, e.levels, 0)
         elif isinstance(e, Sort):
             nid = dag.intern_sort(e.level, 0)
-        elif isinstance(e, LitNat) or isinstance(e, LitStr):
+        elif isinstance(e, _LitExpr):
             nid = dag.alloc_intern_slot()
             dag.set_lit(nid, e, 0)
         elif allow_fvar and isinstance(e, FVar):

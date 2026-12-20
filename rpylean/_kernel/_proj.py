@@ -12,6 +12,7 @@ from rpylean._env._analyses import (
 from rpylean._kernel._ll import (
     _DB_TAG_SHIFT,
     _LEAF_INFER_SEEN,
+    _LF_BYTEARRAY_OP,
     _LF_CTOR,
     _LF_DELTA,
     _LF_NAT_BINOP,
@@ -32,10 +33,12 @@ from rpylean._objects._dag import (
     DAG_BVAR,
     DAG_TAG_MASK,
 )
+from rpylean._objects._exprs import _mk_litbytearray
 from rpylean.objects import (
     Const,
     Constructor,
     Definition,
+    LitByteArray,
     LitStr,
 )
 
@@ -398,6 +401,17 @@ class _ProjMixin(object):
         finally:
             arena.unapp_pop(mark)
 
+    @dont_inline
+    def _proj_lit_field(self, cur, fidx):
+        if fidx != 0:
+            return 0
+        e = self.arena.leaf(cur)
+        if isinstance(e, LitByteArray):
+            return self._expand_litbytearray_data(e)
+        if isinstance(e, LitStr):
+            return self.arena.lit_for(_mk_litbytearray(e.val))
+        return 0
+
     def try_proj(self, h, cheap_proj=False):
         """Projection of a constructor application, or 0."""
         arena = self.arena
@@ -414,13 +428,8 @@ class _ProjMixin(object):
                 struct = arena.memo(raw, M_WHNF)
             if struct == 0:
                 return self._try_proj_fused(raw, arena.proj_index(h))
-        lit = None
         if is_leaf(struct):
-            e = arena.leaf(struct)
-            if isinstance(e, LitStr):
-                lit = e
-        if lit is not None:
-            struct = self.whnf(self._expand_litstr(lit))
+            return self._proj_lit_field(struct, arena.proj_index(h))
         if not arena.is_app(struct):
             return 0
         head = arena.head(struct)
@@ -475,14 +484,6 @@ class _ProjMixin(object):
             parg = arena.spine_arg(pmark + pb)
         arena.unapp_pop(pmark)
         return parg
-
-    @dont_inline
-    def _expand_litstr_whnf(self, cur):
-        arena = self.arena
-        e = arena.leaf(cur)
-        if isinstance(e, LitStr):
-            return self.whnf(self._expand_litstr(e))
-        return 0
 
     def _try_proj_fused(self, raw, fidx0):
         """Evaluate a projection (or chain of nested projections / projection
@@ -560,6 +561,11 @@ class _ProjMixin(object):
                                 if reduced != 0:
                                     cur = reduced
                                     continue
+                            elif (flags & _LF_BYTEARRAY_OP) != 0:
+                                reduced = self.try_reduce_byte_array(cur)
+                                if reduced != 0:
+                                    cur = reduced
+                                    continue
                         if (flags & _LF_CTOR) != 0:
                             if ptop == pbase + 1 and cur != raw and not expanded_str:
                                 if is_leaf(raw):
@@ -615,10 +621,14 @@ class _ProjMixin(object):
                     if cached == 0 and (self._leaf_flags(cur) & _LF_DELTA) != 0:
                         delta_head = cur
                     else:
-                        lit_whnf = self._expand_litstr_whnf(cur)
-                        if lit_whnf != 0:
+                        fld = self._proj_lit_field(cur, self._proj_fidxs[ptop - 1])
+                        if fld != 0:
                             expanded_str = True
-                            cur = lit_whnf
+                            ptop -= 1
+                            self._proj_fidx_top = ptop
+                            if ptop == pbase:
+                                return fld
+                            cur = fld
                             continue
                 if delta_head != 0:
                     if try_lazy:

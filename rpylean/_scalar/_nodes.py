@@ -286,9 +286,9 @@ class VPartialApp(Val):
         self.collected = collected
 
 
-class VLitStr(Val):
-    """A string literal, lazily expanded to its kernel `String.ofList`
-    constructor value on first projection or recursor match."""
+class VLitByteArray(Val):
+    """A byte-array literal, lazily expanded to its field 0 (`ByteArray.data`)
+    `Array.mk UInt8 [...]` constructor value on projection."""
 
     _attrs_ = ['lit', 'expanded']
     _immutable_fields_ = ['lit']
@@ -296,6 +296,18 @@ class VLitStr(Val):
     def __init__(self, lit):
         self.lit = lit
         self.expanded = None
+
+
+class VLitStr(Val):
+    """A string literal whose field 0 (`String.toByteArray`) projects in O(1)
+    to its interned `VLitByteArray`."""
+
+    _attrs_ = ['lit', 'ba_val']
+    _immutable_fields_ = ['lit', 'ba_val']
+
+    def __init__(self, lit, ba_val):
+        self.lit = lit
+        self.ba_val = ba_val
 
 
 class VBrecBelow(Val):

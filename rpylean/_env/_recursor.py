@@ -1,11 +1,12 @@
 """
 Recursor rule simple-minor detection (`simple_minor`), fused cases/recursor
-wrapper analysis (`init_cases_body`, `_CasesBody`), `major_induct_name_dag`,
+wrapper analysis (`init_cases_body`, `_CasesBody`), `major_induct_name`,
 and structure projection field-type cache (`init_proj_cache`).
 """
 
 from rpython.rlib.objectmodel import dont_inline
 
+from rpylean._env._lookup import find_decl
 from rpylean._env._proj_rule import _dag_const_decl
 from rpylean._objects._dag import (
     DAG_APP,
@@ -13,7 +14,6 @@ from rpylean._objects._dag import (
     DAG_CONST,
     DAG_FORALL,
     DAG_LAM,
-    DAG_SORT,
     DAG_SUB_MASK,
     DAG_SUB_SHIFT,
     DAG_TAG_MASK,
@@ -271,18 +271,16 @@ def init_cases_body(kind, store):
     return _NO_CASES_BODY
 
 
-def major_induct_name_dag(rec, dag, rec_type_id):
-    """Return the head inductive `Name` of a recursor's major premise domain
-    by walking past its parameter, motive, minor, and index `ForAll` binders
-    in `dag`, or `None` if malformed."""
+def major_induct_name(rec, rec_decl, dag):
+    """Cached head inductive `Name` of `rec`'s major premise domain, or `None`."""
+    name = rec._major_induct_name
+    if name is not None:
+        return name
+    if rec_decl.type_id < 0 or dag is None:
+        return None
     nodes = dag.nodes
-    n = (
-        rec.num_params
-        + rec.num_motives
-        + rec.num_minors
-        + rec.num_indices
-    )
-    cur = rec_type_id
+    n = rec.num_params + rec.num_motives + rec.num_minors + rec.num_indices
+    cur = rec_decl.type_id
     k = 0
     while k < n:
         if (_s32(nodes[cur * 3]) & DAG_TAG_MASK) != DAG_FORALL:
@@ -296,32 +294,27 @@ def major_induct_name_dag(rec, dag, rec_type_id):
         dom = _s32(nodes[dom * 3 + 1])
     if (_s32(nodes[dom * 3]) & DAG_TAG_MASK) != DAG_CONST:
         return None
-    return dag.get_name(_s32(nodes[dom * 3 + 1]))
+    name = dag.get_name(_s32(nodes[dom * 3 + 1]))
+    rec._major_induct_name = name
+    return name
+
+
+def major_induct_decl(rec, rec_decl, declarations, dag):
+    """Return the `Declaration` of `rec`'s major inductive type, or `None`."""
+    ind_name = major_induct_name(rec, rec_decl, dag)
+    if ind_name is None:
+        return None
+    return find_decl(declarations, ind_name)
 
 
 # ---- Structure projection field-type cache ---------------------------------
 
 @dont_inline
-def init_proj_cache(ind, struct_decl, ctor_decl, dag):
-    """Cache the sole constructor, pre-stripped field domain types, and
-    result sort (after peeling ``num_params`` syntactic binders) on ``ind``
-    for fast projection type inference."""
+def init_proj_cache(ind, ctor_decl, dag):
+    """Cache the sole constructor and pre-stripped field domain types on
+    ``ind`` for fast projection type inference."""
     ind._proj_ctor = ctor_decl
     np = ind.num_params
-    rsort = None
-    if ind.num_indices == 0 and struct_decl.type_id >= 0 and dag is not None:
-        nodes = dag.nodes
-        rcur_id = struct_decl.type_id
-        k = 0
-        while k < np:
-            if (_s32(nodes[rcur_id * 3]) & DAG_TAG_MASK) != DAG_FORALL:
-                rcur_id = -1
-                break
-            rcur_id = _s32(nodes[rcur_id * 3 + 2])
-            k += 1
-        if rcur_id >= 0 and (_s32(nodes[rcur_id * 3]) & DAG_TAG_MASK) == DAG_SORT:
-            rsort = dag.levels[_s32(nodes[rcur_id * 3 + 1])].sort()
-    ind._proj_result_sort = rsort
     field_ids = []
     uses = []
     if ctor_decl.type_id >= 0 and dag is not None:

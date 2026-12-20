@@ -25,6 +25,8 @@ from rpylean._kernel._infer_pat import (
     _install_infer_lambda_expected,
 )
 from rpylean._kernel._ll import (
+    _LF_BYTEARRAY_GET,
+    _LF_BYTEARRAY_SIZE,
     _LF_CLASSIFIED,
     _LF_CTOR,
     _LF_DELTA,
@@ -74,6 +76,8 @@ from rpylean._objects._dag import (
     DAG_TAG_MASK,
 )
 from rpylean._objects._exprs import (
+    _BYTE_ARRAY_GET_NAME,
+    _BYTE_ARRAY_SIZE_NAME,
     _NAT_SUCC_NAME,
     _QUOT_LIFT_NAME,
     _QUOT_MK_NAME,
@@ -95,6 +99,7 @@ from rpylean.exceptions import (
 from rpylean.objects import (
     BOOL_FALSE,
     BOOL_TRUE,
+    BYTE_ARRAY,
     LEVEL_ZERO,
     NAT,
     NAT_ZERO,
@@ -139,7 +144,7 @@ class KernelChecker(object):
         # Scratchpad arena, raw tables, and warm-cache state
         'arena', '_rule_memo', '_fvars', '_top_fvars',
         '_open_memo', '_decl_start_recs',
-        '_eqv_count', '_neq', '_failed',
+        '_eqv_count', '_neq', '_failed', '_unit_like_cache',
         '_ld_h1', '_ld_h2', '_proj_rem', '_rem_plen',
         '_nat_binop_depth', '_freed',
         'check_gen', '_last_env', '_is_clean', 'recheck_on_error',
@@ -149,10 +154,11 @@ class KernelChecker(object):
         '_proj_raw_id',
         '_decl_checker', '_scalar_memo',
         'h_prop', 'h_true', 'h_false', 'h_nat', 'h_nat_zero', 'h_string',
+        'h_byte_array',
     ]
     _immutable_fields_ = [
         'arena', '_open_memo', '_rule_memo', '_proj_field_cache',
-        '_fvars', '_top_fvars', '_neq', '_failed',
+        '_fvars', '_top_fvars', '_neq', '_failed', '_unit_like_cache',
         '_decl_checker',
     ]
 
@@ -197,6 +203,8 @@ class KernelChecker(object):
         self._neq = IntSet(1 << 10, limit=1 << 22)
         #: pairs whose same-head argument comparison failed (symmetric, 8 B/slot)
         self._failed = IntSet(1 << 8, limit=1 << 22)
+        #: type ExprId -> 1 (unit-like) or 2 (not unit-like)
+        self._unit_like_cache = IntMap(1 << 8, keep_cap=1 << 12)
         #: Out-slots for `_try_lazy_delta` and `_proj_lazy_eq` (zero-tuple return)
         self._ld_h1 = 0
         self._ld_h2 = 0
@@ -381,6 +389,7 @@ class KernelChecker(object):
             and self._eqv_count < _WARM_MAX_EQV
             and self._neq.size < _WARM_MAX_NEQ
             and self._failed.size < _WARM_MAX_FAILED
+            and self._unit_like_cache.size < _WARM_MAX_EQV
             and self.check_gen < 0x70000000
         )
 
@@ -393,6 +402,7 @@ class KernelChecker(object):
         self.h_nat = arena.leaf_for(NAT)
         self.h_nat_zero = arena.leaf_for(NAT_ZERO)
         self.h_string = arena.leaf_for(STRING)
+        self.h_byte_array = arena.leaf_for(BYTE_ARRAY)
 
     def _census(self):
         arena = self.arena
@@ -417,6 +427,7 @@ class KernelChecker(object):
         self._eqv_count = 0
         self._neq.clear()
         self._failed.clear()
+        self._unit_like_cache.clear()
         self._open_memo.clear()
         self._decl_start_recs = 0
         self.check_gen = 1
@@ -444,6 +455,7 @@ class KernelChecker(object):
         self._top_fvars.free()
         self._neq.free()
         self._failed.free()
+        self._unit_like_cache.free()
         self._open_memo.free()
 
     # ---- leaf classification and Prop argument masks ---------------------
@@ -575,6 +587,10 @@ class KernelChecker(object):
             flags |= _LF_NAT_ZERO
         elif is_nat_binop(name):
             flags |= _LF_NAT_BINOP
+        elif len(const.levels) == 0 and name.syntactic_eq(_BYTE_ARRAY_SIZE_NAME):
+            flags |= _LF_BYTEARRAY_SIZE
+        elif len(const.levels) == 0 and name.syntactic_eq(_BYTE_ARRAY_GET_NAME):
+            flags |= _LF_BYTEARRAY_GET
         decl = self._leaf_decl(h, const)
         if decl is not None:
             flags |= _LF_CLASSIFIED

@@ -97,6 +97,7 @@ from rpylean._scalar._nodes import (
     VFinClosure,
     VInduct0,
     VInductN,
+    VLitByteArray,
     VLitStr,
     VPartialApp,
     VSmallNat,
@@ -217,11 +218,8 @@ def _read_thunk_val(th):
 
 @dont_inline
 @jit.dont_look_inside
-def _expand_litstr(val, cache, checker):
-    exp = val.expanded
-    if exp is not None:
-        return exp
-    code = cache.compile_litstr(val.lit)
+def _expand_litbytearray_data(val, cache, checker):
+    code = cache.compile_litbytearray_data(val.lit)
     exp = eval_whnf(code, cache, checker)
     val.expanded = exp
     return exp
@@ -229,7 +227,7 @@ def _expand_litstr(val, cache, checker):
 
 # Pin stack checks onto the cold recursive entry helpers rather than letting
 # RPython's `break_cycles_v` insert a stack check into `eval_whnf` / `portal`.
-_expand_litstr.insert_stack_check_here = True
+_expand_litbytearray_data.insert_stack_check_here = True
 
 
 def _force_slot_for_eq(slot, cache, checker):
@@ -273,6 +271,8 @@ def _eq_rec_deep_eq_inner(v1, v2, cache, checker, depth, budget):
         return False
     if isinstance(v1, VLitStr):
         return isinstance(v2, VLitStr) and v1.lit.val == v2.lit.val
+    if isinstance(v1, VLitByteArray):
+        return isinstance(v2, VLitByteArray) and v1.lit.val == v2.lit.val
     if isinstance(v1, VInduct0):
         return isinstance(v2, VInduct0) and v1.ind_node is v2.ind_node
     if isinstance(v1, VInductN):
@@ -368,6 +368,7 @@ def _eq_rec_is_concrete_head(val):
         or isinstance(val, VInductN)
         or isinstance(val, VBigNat)
         or isinstance(val, VLitStr)
+        or isinstance(val, VLitByteArray)
     )
 
 
@@ -571,16 +572,6 @@ def _tick_limits(steps, has_limits, checker):
         if (steps & 16383) == 0:
             _check_limits(checker)
     return steps
-
-
-@always_inline
-def _ensure_expanded_litstr(val, cache, checker):
-    if isinstance(val, VLitStr):
-        exp = val.expanded
-        if exp is None:
-            exp = _expand_litstr(val, cache, checker)
-        return exp
-    return val
 
 
 @always_inline
@@ -1781,8 +1772,6 @@ def eval_whnf(root_code, cache, checker):
                     trailing = cont.args
                     next_cont = cont.next
 
-                    val = _ensure_expanded_litstr(val, cache, checker)
-
                     if rec_node.is_nat_rec:
                         if isinstance(val, VSmallNat):
                             n = val.n
@@ -1913,7 +1902,6 @@ def eval_whnf(root_code, cache, checker):
                     trailing = cont.args
                     is_step = cont.is_step
                     next_cont = cont.next
-                    val = _ensure_expanded_litstr(val, cache, checker)
                     is_rec = False
                     if rec_node.is_nat_rec:
                         if isinstance(val, VSmallNat):
@@ -1986,9 +1974,24 @@ def eval_whnf(root_code, cache, checker):
                         args = None
                         slot = val.major_slot
                         continue
-                    val = _ensure_expanded_litstr(val, cache, checker)
                     if not isinstance(val, VCtor):
-                        raise _EvalBail()
+                        if isinstance(val, VLitStr):
+                            if fidx != 0 or sid != cache.string_id:
+                                raise _EvalBail()
+                            slot = val.ba_val
+                        elif isinstance(val, VLitByteArray):
+                            if fidx != 0 or sid != cache.byte_array_id:
+                                raise _EvalBail()
+                            slot = val.expanded
+                            if slot is None:
+                                slot = _expand_litbytearray_data(
+                                    val, cache, checker,
+                                )
+                        else:
+                            raise _EvalBail()
+                        args = cont.args
+                        cont = cont.next
+                        continue
                     cnode = jit.promote(val.ctor_node)
                     if cnode.tag_kind == CTOR_QUOT_MK or cnode.induct_id != sid:
                         raise _EvalBail()

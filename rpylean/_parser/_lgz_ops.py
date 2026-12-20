@@ -15,6 +15,7 @@ from rpython.rlib.rbigint import rbigint
 from rpylean._objects._dag import DAG_SHARED_BIT
 from rpylean._objects._lean_abi import LIST_TAG_CONS, limbs_to_bigint
 from rpylean._parser._lgz_wire import (
+    _BK_BYTES,
     _BK_EXPR,
     _BK_LEVEL,
     _BK_MPZ,
@@ -484,8 +485,8 @@ class _LgzWireMixin(object):
         if op == _OP_MPZ:
             return _BK_MPZ, _append_idx(self.bigints, self._read_mpz_body())
         if op == _OP_BYTE_ARRAY:
-            zr.skip(self._read_nonneg_i64(zr.read_u8(), "ByteArray"))
-            return _BK_NONE, 0
+            blen = self._read_nonneg_i64(zr.read_u8(), "ByteArray")
+            return _BK_BYTES, _append_idx(self.strings, zr.read_bytes(blen))
         if op == _OP_SCALAR_ARRAY:
             self._skip_scalar_array()
             return _BK_NONE, 0
@@ -569,6 +570,8 @@ class _LgzWireMixin(object):
     def _nat_bigint_from_kv(self, k, v):
         if k == _BK_SCALAR:
             return rbigint.fromint(_unbox_scalar_nat(self.scalars[v]))
+        if k == _BK_BYTES:
+            return rbigint.frombytes(self.strings[v], "little", False)
         if k == _BK_MPZ:
             big = self.bigints[v]
             if big.get_sign() < 0:
@@ -579,6 +582,10 @@ class _LgzWireMixin(object):
     def _nat_int_from_kv(self, k, v):
         if k == _BK_SCALAR:
             return _unbox_scalar_nat(self.scalars[v])
+        if k == _BK_BYTES:
+            return self._bigint_to_nonneg_int(
+                rbigint.frombytes(self.strings[v], "little", False),
+            )
         if k == _BK_MPZ:
             return self._bigint_to_nonneg_int(self.bigints[v])
         raise LtarError("expected Nat backref, got kind %d" % k)
@@ -597,6 +604,9 @@ class _LgzWireMixin(object):
         if op == _OP_SHARE or self._is_backref_op(op):
             k, v = self._dec_bref_or_shared_kv(op)
             return self._nat_bigint_from_kv(k, v)
+        if op == _OP_BYTE_ARRAY:
+            blen = self._read_nonneg_i64(self.zr.read_u8(), "ByteArray")
+            return rbigint.frombytes(self.zr.read_bytes(blen), "little", False)
         if op == _OP_MPZ:
             big = self._read_mpz_body()
             if big.get_sign() < 0:

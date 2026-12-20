@@ -13,6 +13,7 @@ from rpylean._rlib import rzstd
 from rpylean.environment import Environment
 from rpylean.exceptions import CyclicDeclarations, LtarError
 from rpylean.objects import (
+    LEVEL_ONE,
     LEVEL_ZERO,
     PROP,
     SAFETY_SAFE,
@@ -380,7 +381,7 @@ class TestLtarDecoder(object):
             _cons(lambda: w.bref(brefs["MyUnit"]), _nil)  # all
             _cons(lambda: w.bref(brefs["MyUnit.mk"]), _nil)  # ctors
             w.i64(0)  # numNested
-            w.emit("\x00\x00\x00" + "\x00" * 5)  # isRec=0, isUnsafe=0, isReflexive=0
+            w.emit("\x00\x00\x00\x00\x01\x01\x01\x00")  # isRec=0, isUnsafe=0, isImpred=0, isK=0, hasProj=1, hasEta=1, hasLargeElim=1
 
             # 6: Constructor MyUnit.mk : MyUnit
             w.ctor_hdr(6, 1, 0)  # ctorInfo
@@ -479,6 +480,11 @@ class TestLtarDecoder(object):
             # Inductive / Ctor / Recursor
             d_ind = by_name["MyUnit"]
             assert [c.str() for c in d_ind.kind.ctor_names] == ["MyUnit.mk"]
+            assert d_ind.kind.has_projections is True
+            assert d_ind.kind.has_eta is True
+            assert d_ind.kind.has_large_elim is True
+            assert d_ind.kind.is_impredicative is False
+            assert d_ind.kind.is_k is False
             d_ctor = by_name["MyUnit.mk"]
             assert d_ctor.kind.induct.str() == "MyUnit"
             d_rec = by_name["MyUnit.rec"]
@@ -1192,7 +1198,7 @@ class TestTopoOrder(object):
         q_decl = q_nm.quotient(
             type=ForAll(
                 Name.simple("α").implicit_binder(su),
-                ForAll(Name.simple("r").binder(r_ty), su),
+                ForAll(Name.simple("r").binder(r_ty), LEVEL_ONE.max(lu).sort()),
             ),
             kind=Quotient.KIND_TYPE, levels=[u],
         )
@@ -1244,6 +1250,22 @@ class TestTopoOrder(object):
                 if d.name.str() in ("Nat", "Nat.zero", "Nat.succ", "Eq", "Eq.refl"):
                     continue  # minimal synthetic inductives without recursors
                 assert env.check_decl(d) is None
+        finally:
+            dag.free()
+
+    def test_litbytearray_depends_on_bytearray_not_string(self):
+        from rpylean._objects._exprs import _mk_litbytearray
+
+        ba_nm = Name.simple("ByteArray")
+        ba_decl = ba_nm.axiom(type=LEVEL_ONE.sort())
+        use_ba = Name.simple("use_ba").definition(
+            type=ba_nm.const(), value=_mk_litbytearray("\x01\x02"),
+        )
+        # No `String` in decls; `use_ba` before `ByteArray` must reorder cleanly!
+        decls, dag, n = _intern_decls([use_ba, ba_decl])
+        try:
+            ordered, _ = _topo.order_declarations(decls, dag, n)
+            assert [d.name.str() for d in ordered] == ["ByteArray", "use_ba"]
         finally:
             dag.free()
 
@@ -2184,3 +2206,61 @@ class TestLtarSoundnessAndSafety(object):
             assert len(dag.materialize(args[10]).levels) == 4
         finally:
             dag.free()
+
+    def test_lgz_byte_array_literal_and_shared_438_bignat(self, tmpdir):
+        """Decode Lean 4.38 `Literal.byteArrayVal`, `_OP_BYTE_ARRAY`-encoded
+        big `Nat` literals, and shared `_BK_BYTES` `Nat` backrefs via both
+        `_nat_bigint_from_kv` and `_nat_int_from_kv`."""
+        from rpylean.objects import LitByteArray, LitNat, Proj
+
+        w = _LgzWriter()
+
+        def _bytes_op(raw):
+            w.u8(0x20)  # _OP_BYTE_ARRAY
+            w.i64(len(raw))
+            w.emit(raw)
+
+        def _cn():
+            w.exprish()
+            w.name_str_e(lambda: w.i64(0), "B")
+
+        def _ci():
+            # TheoremVal: type = Prop; value = App (App (LitByteArray "\x00\xab") (LitNat 2^64)) (Proj B 42 (BVar 0))
+            w.ctor_hdr(2, 1, 0)  # thmInfo
+            w.ctor_hdr(0, 3, 0)  # TheoremVal
+            w.ctor_hdr(0, 3, 0)  # ConstantVal
+            _cn()
+            w.i64(0)  # levelParams = []
+            w.exprish(); w.u8(0x0A); w.i64(0)  # Prop
+            # value: App(App(lit_ba, lit_big), proj_shared_nat)
+            w.exprish()
+            w.u8(0x22)  # _EOP_APP arity 2 (fn + arg0 + arg1)
+            # fn = Lit(byteArrayVal "\x00\xab")
+            w.u8(0x0B)  # _EOP_LIT
+            w.ctor_hdr(2, 1, 0)  # LIT_TAG_BYTE_ARRAY
+            _bytes_op("\x00\xab")
+            # arg0 = Lit(natVal (shared 2^64 via _OP_BYTE_ARRAY))
+            w.u8(0x0B)  # _EOP_LIT
+            w.ctor_hdr(0, 1, 0)  # LIT_TAG_NAT
+            w.share(lambda: _bytes_op("\x00" * 8 + "\x01"))
+            # arg1 = Proj B (shared 42 via _OP_BYTE_ARRAY -> _nat_int_from_kv) (BVar 0)
+            w.u8(0x0D)  # _EOP_PROJ
+            w.name_str_e(lambda: w.i64(0), "B")
+            w.share(lambda: _bytes_op("\x2a"))
+            w.u8(0x07); w.i64(0)  # BVar 0
+            w.i64(0)  # all = []
+
+        _write_simple_module(w, [_cn], [_ci])
+        p = str(tmpdir.join("v438_bytes_nat.ltar"))
+        with open(p, "wb") as f:
+            f.write(_pack_ltar([{"name": "B.olean", "kind": 1, "payload": w.build_lgz2()}]))
+        res = _ltar.load_ltar_path(p)
+        try:
+            decl = res.declarations[0]
+            val = res.dag.materialize(decl.kind.value_id)
+            assert val.fn.fn == LitByteArray("\x00\xab")
+            assert val.fn.arg == LitNat.long(1 << 64)
+            assert isinstance(val.arg, Proj)
+            assert val.arg.field_index == 42
+        finally:
+            res.dag.free()

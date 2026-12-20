@@ -149,31 +149,6 @@ class DuplicateLevels(ExportError):
         )
 
 
-class ReflexiveKError(ExportError):
-    """
-    A reflexive inductive type has a bad recursor.
-
-    Reflexive inductive types cannot support K-like reduction, which
-    requires a single constructor with 0 arguments.
-    """
-
-    _attrs_ = ['name', 'rec_name']
-
-    def __init__(self, name, rec_name):
-        self.name = name
-        self.rec_name = rec_name
-
-    def tokens(self):
-        return _invalid_decl_tokens(
-            self.name.str(),
-            [
-                ERROR.emit("declaration is reflexive but recursor "),
-                DECL_NAME.emit(self.rec_name.str()),
-                ERROR.emit(" claims to support k-like reduction"),
-            ],
-        )
-
-
 class UnknownQuotient(ExportError):
     """
     An unknown quotient declaration was found.
@@ -344,7 +319,7 @@ class InvalidProjection(KernelError):
     INDEXED_STRUCTURE = 5
     PARAM_COUNT_MISMATCH = 6
     OUT_OF_BOUNDS = 7
-    NON_PROP_FIELD = 8
+    NO_PROJECTIONS = 8
 
     def __init__(self, struct_name, field_index, expr, suffix_tokens):
         self.struct_name = struct_name
@@ -411,12 +386,10 @@ class InvalidProjection(KernelError):
                 "only %d fields" % extra1
             )
             suffix = [ERROR.emit("%s has %s" % (struct_name.str(), info))]
-        elif code == InvalidProjection.NON_PROP_FIELD:
+        elif code == InvalidProjection.NO_PROJECTIONS:
             suffix = [
-                ERROR.emit(
-                    "cannot project a non-propositional field"
-                    " from a propositional structure"
-                ),
+                DECL_NAME.emit(struct_name.str()),
+                ERROR.emit(" does not support projections"),
             ]
         else:
             if code == InvalidProjection.NOT_AN_INDUCTIVE:

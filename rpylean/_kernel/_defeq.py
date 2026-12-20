@@ -5,10 +5,12 @@ factory for `KernelChecker`.
 
 from rpython.rlib.objectmodel import always_inline, dont_inline, specialize, try_inline
 
-from rpylean._env._lookup import constructor_decls
+from rpylean._env._analyses import major_induct_decl
+from rpylean._env._lookup import _decl_visible, find_decl
 from rpylean._kernel._defeq_delta import _LD_TRUE
 from rpylean._kernel._ll import (
     _LF_CTOR,
+    _LF_RECURSOR,
     KIND_APP,
     KIND_APPS,
     KIND_FORALL,
@@ -19,13 +21,13 @@ from rpylean._kernel._ll import (
     is_leaf,
     leaf_index,
 )
+from rpylean._objects._exprs import _LitExpr
 from rpylean.objects import (
     Const,
     Constructor,
     FlatDAG,
     Inductive,
-    LitNat,
-    LitStr,
+    Recursor,
     Sort,
 )
 
@@ -239,7 +241,7 @@ class _DefEqMixin(object):
             e2 = arena.leaf(h2)
             cls1 = e1.__class__
             if cls1 is e2.__class__:
-                if cls1 is LitNat or cls1 is LitStr:
+                if isinstance(e1, _LitExpr):
                     # Distinct canonical literal leaves are unequal.
                     return False
                 if cls1 is Sort:
@@ -263,12 +265,21 @@ class _DefEqMixin(object):
                     and self.def_eq(arena.field_a(h1), arena.field_a(h2))):
                 return True
 
-        eta2 = self.try_eta_expand(h1, h2)
-        if eta2 != 0:
-            return self.def_eq(h1, eta2)
-        eta1 = self.try_eta_expand(h2, h1)
-        if eta1 != 0:
-            return self.def_eq(eta1, h2)
+        if kind1 == KIND_LAMBDA and kind2 != KIND_LAMBDA:
+            eta2 = self._eta_expand_term(h2)
+            if eta2 != 0:
+                return self.def_eq(h1, eta2)
+        elif kind2 == KIND_LAMBDA and kind1 != KIND_LAMBDA:
+            eta1 = self._eta_expand_term(h1)
+            if eta1 != 0:
+                return self.def_eq(eta1, h2)
+        elif kind1 != KIND_LAMBDA and kind2 != KIND_LAMBDA:
+            peta1 = self.try_partial_eta_expand(h1)
+            if peta1 != 0:
+                return self.def_eq(peta1, h2)
+            peta2 = self.try_partial_eta_expand(h2)
+            if peta2 != 0:
+                return self.def_eq(h1, peta2)
 
         if self.try_struct_eta(h1, h2):
             return True
@@ -284,14 +295,6 @@ class _DefEqMixin(object):
         lit2 = arena.litnat_leaf(h2)
         if lit2 is not None:
             return self.def_eq(h1, self._expand_litnat_one_step(lit2))
-        if is_leaf(h1):
-            s1 = arena.leaf(h1)
-            if isinstance(s1, LitStr):
-                return self.def_eq(self._expand_litstr(s1), h2)
-        if is_leaf(h2):
-            s2 = arena.leaf(h2)
-            if isinstance(s2, LitStr):
-                return self.def_eq(h1, self._expand_litstr(s2))
         return False
 
     @specialize.arg(6)
@@ -349,33 +352,13 @@ class _DefEqMixin(object):
         arena = self.arena
         n1 = 1 if kind1 == KIND_APP else arena.info(h1)
         n2 = 1 if kind2 == KIND_APP else arena.info(h2)
-        if n1 == n2:
-            head1 = arena.field_a(h1)
-            head2 = arena.field_a(h2)
-            if not self.def_eq(head1, head2):
-                return False
-            return self._same_arity_args_eq(head1, head2, h1, h2, n1, False, 0)
-        m = n1 if n1 < n2 else n2
-        if n1 > m:
-            p1 = arena.cons_apps_buf(
-                arena.field_a(h1), arena.app_args, arena.field_b(h1) + m, n1 - m,
-            )
-            p2 = arena.field_a(h2)
-        else:
-            p1 = arena.field_a(h1)
-            p2 = arena.cons_apps_buf(
-                arena.field_a(h2), arena.app_args, arena.field_b(h2) + m, n2 - m,
-            )
-        if not self.def_eq(p1, p2):
+        if n1 != n2:
             return False
-        j = m - 1
-        while j >= 0:
-            a1 = arena.field_b(h1) if kind1 == KIND_APP else _s32(arena.app_args[arena.field_b(h1) + j])
-            a2 = arena.field_b(h2) if kind2 == KIND_APP else _s32(arena.app_args[arena.field_b(h2) + j])
-            if (a1 != a2 or self.def_eq_hooked) and not self.def_eq(a1, a2):
-                return False
-            j -= 1
-        return True
+        head1 = arena.field_a(h1)
+        head2 = arena.field_a(h2)
+        if not self.def_eq(head1, head2):
+            return False
+        return self._same_arity_args_eq(head1, head2, h1, h2, n1, False, 0)
 
     def _def_eq_binders(self, h1, h2):
         arena = self.arena
@@ -441,17 +424,51 @@ class _DefEqMixin(object):
             return res
         return self.def_eq(h1, h2)
 
-    def try_eta_expand(self, h1, h2):
-        """``fun x => h2 x`` when ``h1`` is a lambda and ``h2`` is not
-        but has a function type; 0 otherwise."""
+    def _eta_expand_term(self, h):
+        """``fun x => h x`` when ``h`` has a function type; 0 otherwise."""
         arena = self.arena
-        if arena.kind(h1) != KIND_LAMBDA or arena.kind(h2) == KIND_LAMBDA:
+        t = self.whnf(self.infer(h, False))
+        if arena.kind(t) != KIND_FORALL:
             return 0
-        t2 = self.whnf(self.infer(h2, False))
-        if arena.kind(t2) != KIND_FORALL:
+        body = arena.cons_app(arena.shift(h, 1, 0), arena.bvar(0))
+        return arena.cons(KIND_LAMBDA, arena.field_a(t), body, arena.info(t))
+
+    def try_partial_eta_expand(self, h):
+        """``fun x => h x`` when ``h`` is a partially applied constructor of a
+        structure with eta (Lean PR #15373), or a recursor of a structure with
+        eta or with rule K that is missing its major premise (Lean PR #15374);
+        0 otherwise."""
+        arena = self.arena
+        head = arena.head(h)
+        flags = self._leaf_flags(head)
+        if (flags & (_LF_CTOR | _LF_RECURSOR)) == 0:
             return 0
-        body = arena.cons_app(arena.shift(h2, 1, 0), arena.bvar(0))
-        return arena.cons(KIND_LAMBDA, arena.field_a(t2), body, arena.info(t2))
+        decl = arena.leaf_decl[leaf_index(head)]
+        if decl is None:
+            return 0
+        if (flags & _LF_CTOR) != 0:
+            ctor_kind = decl.kind
+            assert isinstance(ctor_kind, Constructor)
+            if arena.app_arity(h) >= ctor_kind.num_params + ctor_kind.num_fields:
+                return 0
+            ind_decl = find_decl(self.declarations, ctor_kind.induct)
+        else:
+            rec = decl.kind
+            assert isinstance(rec, Recursor)
+            major_pos = (
+                rec.num_params + rec.num_motives + rec.num_minors + rec.num_indices
+            )
+            if not rec.rules or arena.app_arity(h) != major_pos:
+                return 0
+            if rec.k != 0:
+                return self._eta_expand_term(h)
+            ind_decl = major_induct_decl(rec, decl, self.declarations, self.env.dag)
+        if ind_decl is None:
+            return 0
+        ind = ind_decl.kind
+        if not isinstance(ind, Inductive) or not ind.has_eta:
+            return 0
+        return self._eta_expand_term(h)
 
     def try_struct_eta(self, ctor_side, other_side):
         """``S.mk (S.p₁ x) … (S.pₙ x) ≟ x``."""
@@ -478,11 +495,10 @@ class _DefEqMixin(object):
                 return False
             struct_name = result_const.name
             ind_decl = self._leaf_decl(ty_head, result_const)
-            if ind_decl is None or not isinstance(ind_decl.kind, Inductive):
+            if ind_decl is None:
                 return False
             ind = ind_decl.kind
-            assert isinstance(ind, Inductive)
-            if not ind.is_non_recursive_structure():
+            if not isinstance(ind, Inductive) or not ind.has_eta:
                 return False
             if not self.def_eq(ctor_ty, self.infer(other_side, False)):
                 return False
@@ -496,26 +512,148 @@ class _DefEqMixin(object):
         finally:
             arena.unapp_pop(mark)
 
-    def def_eq_unit(self, h1, h2):
+    @dont_inline
+    def _peel_ctor_params(self, head_const, ctor_decl, mark, np):
+        """Instantiate the leading ``np`` parameter binders of ``ctor_decl``
+        from ``arena._spine_buf[mark : mark + np]``, or return 0 on failure."""
+        dag = self.env.dag
+        if dag is None or ctor_decl.type_id < 0:
+            return 0
         arena = self.arena
-        t1 = self.whnf(self.infer(h1, False))
-        t1_head = arena.head(t1)
-        const = arena.const_leaf(t1_head)
+        ctor_type = arena.import_const_dag(
+            head_const, ctor_decl, dag, ctor_decl.type_id,
+        )
+        plen = 0
+        i = np - 1
+        while i >= 0:
+            if arena.kind(ctor_type) != KIND_FORALL:
+                if plen > 0:
+                    ctor_type = arena.inst_buf_d0(
+                        ctor_type, mark + i + 1, plen,
+                    )
+                    plen = 0
+                ctor_type = self.whnf(ctor_type)
+                if arena.kind(ctor_type) != KIND_FORALL:
+                    return 0
+            ctor_type = arena.field_b(ctor_type)
+            if arena.loose_bvar_range(ctor_type) == 0:
+                plen = 0
+            else:
+                plen += 1
+            i -= 1
+        if plen > 0:
+            ctor_type = arena.inst_buf_d0(ctor_type, mark, plen)
+        return ctor_type
+
+    @dont_inline
+    def _check_unit_like_whnf(self, ty):
+        arena = self.arena
+        if arena.kind(ty) == KIND_FORALL:
+            body = arena.field_b(ty)
+            if arena.loose_bvar_range(body) == 0:
+                return self._is_unit_like(body)
+            fv = self._open_fvar(ty, arena.field_a(ty))
+            try:
+                return self._is_unit_like(arena.instantiate(body, fv, 0))
+            finally:
+                self._close_fvar(fv)
+        t_head = arena.head(ty)
+        const = arena.const_leaf(t_head)
         if const is None:
             return False
-        decl = self._leaf_decl(t1_head, const)
+        decl = self._leaf_decl(t_head, const)
         if decl is None:
             return False
         ind = decl.kind
-        if not isinstance(ind, Inductive):
+        if (not isinstance(ind, Inductive) or not ind.has_eta
+                or ind.num_indices != 0 or not ind.ctor_names):
             return False
-        if not ind.is_non_recursive_structure():
+        ctor_decl = ind._proj_ctor
+        if ctor_decl is None:
+            ctor_decl = find_decl(self.declarations, ind.ctor_names[0])
+        if (ctor_decl is None
+                or len(const.levels) != len(ctor_decl.levels)
+                or not _decl_visible(self.decl, ctor_decl)
+                or (self.stage_block is not None and self.decl is not None
+                    and self.decl.group >= 0 and decl.group == self.decl.group)):
             return False
-        if ind.num_indices != 0:
+        ctor_kind = ctor_decl.kind
+        assert isinstance(ctor_kind, Constructor)
+        np = ctor_kind.num_params
+        nf = ctor_kind.num_fields
+        if nf == 0:
+            return arena.app_arity(ty) == np
+        mark = arena._spine_top
+        arena.unapp_push(ty)
+        try:
+            if arena._spine_top - mark != np:
+                return False
+            ctor_type = self._peel_ctor_params(const, ctor_decl, mark, np)
+        finally:
+            arena.unapp_pop(mark)
+        if ctor_type == 0:
             return False
-        first_ctor = constructor_decls(ind, self.declarations)[0].kind
-        assert isinstance(first_ctor, Constructor)
-        if first_ctor.num_fields != 0:
+        fvars = []
+        try:
+            fi = 0
+            while fi < nf:
+                if arena.kind(ctor_type) != KIND_FORALL:
+                    ctor_type = self.whnf(ctor_type)
+                    if arena.kind(ctor_type) != KIND_FORALL:
+                        return False
+                dom = arena.field_a(ctor_type)
+                if not self._is_unit_like(dom):
+                    return False
+                body = arena.field_b(ctor_type)
+                if fi + 1 < nf:
+                    if arena.loose_bvar_range(body) > 0:
+                        fv = self._open_fvar(ctor_type, dom)
+                        fvars.append(fv)
+                        ctor_type = arena.instantiate(body, fv, 0)
+                    else:
+                        ctor_type = body
+                fi += 1
+            return True
+        finally:
+            if len(fvars) > 0:
+                self._close_fvars(fvars)
+
+    def _is_unit_like(self, ty_h):
+        """Whether ``ty_h`` is a unit-like type (a `Prop`, a function type into
+        a unit-like type, or a `hasEta` structure whose fields are all unit-like
+        types or proofs; Lean PR #15372 / #16896), with positive, negative, and
+        in-progress cycle-guard memoization."""
+        cached = self._unit_like_cache.get(ty_h, 0)
+        if cached != 0:
+            return cached == 1
+        s = self.infer(ty_h, False)
+        if s != self.h_prop:
+            s = self.whnf(s)
+        if s == self.h_prop:
+            self._unit_like_cache.set(ty_h, 1)
+            return True
+        ty = self.whnf(ty_h)
+        if ty != ty_h:
+            cached = self._unit_like_cache.get(ty, 0)
+            if cached != 0:
+                if cached != 3:
+                    self._unit_like_cache.set(ty_h, cached)
+                return cached == 1
+        self._unit_like_cache.set(ty, 3)
+        try:
+            res = self._check_unit_like_whnf(ty)
+        except:
+            self._unit_like_cache.set(ty, 0)
+            raise
+        val = 1 if res else 2
+        self._unit_like_cache.set(ty, val)
+        if ty != ty_h:
+            self._unit_like_cache.set(ty_h, val)
+        return res
+
+    def def_eq_unit(self, h1, h2):
+        t1 = self.infer(h1, False)
+        if not self._is_unit_like(t1):
             return False
         return self.def_eq(t1, self.infer(h2, False))
 

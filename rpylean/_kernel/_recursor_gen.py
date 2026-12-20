@@ -277,38 +277,8 @@ class RecursorSpec(object):
 class _RecursorGenMixin(object):
     """Recursor universe/K-target/rule synthesis methods mixed into `_Block`."""
 
-    def elim_only_into_prop(self):
-        if self.result_level.is_not_zero():
-            return False
-        if len(self.members) > 1:
-            return True
-        ctors = self.members[0].ctors
-        if len(ctors) > 1:
-            return True
-        if len(ctors) == 0:
-            return False
-        ctor = ctors[0]
-        checker = self.checker
-        arena = checker.arena
-        for field in ctor.fields:
-            sort = checker.infer_sort(_local_type_id(arena, field))
-            if sort is None:
-                raise self.fail(
-                    "a field of %s is not a type" % ctor.name.str(),
-                )
-            if sort.level.eq(LEVEL_ZERO):
-                continue
-            found = False
-            for each in ctor.result_indices:
-                if each == field:
-                    found = True
-                    break
-            if not found:
-                return True
-        return False
-
     def init_elim_level(self):
-        if self.elim_only_into_prop():
+        if not self.first_kind.has_large_elim:
             return
         name = Name.simple("u")
         i = 1
@@ -323,14 +293,6 @@ class _RecursorGenMixin(object):
             if each.syntactic_eq(name):
                 return True
         return False
-
-    def is_k_target(self):
-        if len(self.members) != 1:
-            return False
-        if not self.result_level.eq(LEVEL_ZERO):
-            return False
-        ctors = self.members[0].ctors
-        return len(ctors) == 1 and len(ctors[0].fields) == 0
 
     # -- the recursors ------------------------------------------------
 
@@ -397,7 +359,8 @@ class _RecursorGenMixin(object):
 
         specs = []
         minor_index = 0
-        k = self.is_k_target()
+        k = self.first_kind.is_k
+        generate_rules = self.first_kind.has_large_elim
         prefix_binders = self.params + motives + minors
         spec_dag = FlatDAG.new_interning(32)
         memo = {}
@@ -415,33 +378,34 @@ class _RecursorGenMixin(object):
                 )
 
                 rules = []
-                for ctor in member.ctors:
-                    ihs = []
-                    for j in range(len(ctor.rec_fields)):
-                        target = members[ctor.rec_member[j]]
-                        xs = ctor.rec_xs[j]
-                        rec_h = arena.const_for(target.rec_name, rec_levels)
-                        rec_h = _mk_app_id(arena, rec_h, self.params)
-                        rec_h = _mk_app_id(arena, rec_h, motives)
-                        rec_h = _mk_app_id(arena, rec_h, minors)
-                        rec_h = _mk_app_id(arena, rec_h, ctor.rec_indices[j])
-                        rec_h = arena.cons_app(
-                            rec_h, _mk_app_id(arena, ctor.rec_fields[j], xs),
+                if generate_rules:
+                    for ctor in member.ctors:
+                        ihs = []
+                        for j in range(len(ctor.rec_fields)):
+                            target = members[ctor.rec_member[j]]
+                            xs = ctor.rec_xs[j]
+                            rec_h = arena.const_for(target.rec_name, rec_levels)
+                            rec_h = _mk_app_id(arena, rec_h, self.params)
+                            rec_h = _mk_app_id(arena, rec_h, motives)
+                            rec_h = _mk_app_id(arena, rec_h, minors)
+                            rec_h = _mk_app_id(arena, rec_h, ctor.rec_indices[j])
+                            rec_h = arena.cons_app(
+                                rec_h, _mk_app_id(arena, ctor.rec_fields[j], xs),
+                            )
+                            ihs.append(_mk_binders_id(arena, xs, rec_h, False))
+                        rhs_h = _mk_app_id(
+                            arena,
+                            _mk_app_id(arena, minors[minor_index], ctor.fields),
+                            ihs,
                         )
-                        ihs.append(_mk_binders_id(arena, xs, rec_h, False))
-                    rhs_h = _mk_app_id(
-                        arena,
-                        _mk_app_id(arena, minors[minor_index], ctor.fields),
-                        ihs,
-                    )
-                    rhs_h = _mk_binders_id(
-                        arena, prefix_binders + ctor.fields, rhs_h, False,
-                    )
-                    rhs_id = arena.export_to_dag(rhs_h, spec_dag, memo)
-                    rules.append(
-                        RecRule(ctor.name, len(ctor.fields), None, rhs_id=rhs_id),
-                    )
-                    minor_index += 1
+                        rhs_h = _mk_binders_id(
+                            arena, prefix_binders + ctor.fields, rhs_h, False,
+                        )
+                        rhs_id = arena.export_to_dag(rhs_h, spec_dag, memo)
+                        rules.append(
+                            RecRule(ctor.name, len(ctor.fields), None, rhs_id=rhs_id),
+                        )
+                        minor_index += 1
 
                 existing = find_decl(self.checker.declarations, member.rec_name)
                 if existing is not None and not _matches_block_recursor(

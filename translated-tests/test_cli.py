@@ -41,9 +41,34 @@ INVALID_EXPORT = exporter.to_str([
 ])
 
 _LEAN_PREFIX = detect_prefix()
+
+
+def _lean_version_tuple():
+    if _LEAN_PREFIX is None:
+        return None
+    lean_bin = os.path.join(_LEAN_PREFIX, "bin", "lean")
+    try:
+        out = subprocess.check_output([lean_bin, "--version"])
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    marker = "version "
+    idx = out.find(marker)
+    if idx < 0:
+        return None
+    ver = out[idx + len(marker):].split(",")[0].split("-")[0]
+    parts = ver.split(".")
+    if len(parts) < 2:
+        return None
+    try:
+        return (int(parts[0]), int(parts[1]))
+    except ValueError:
+        return None
+
+
+_LEAN_VERSION = _lean_version_tuple()
 requires_lean = pytest.mark.skipif(
-    _LEAN_PREFIX is None,
-    reason="`lean` not on PATH (and $LEAN_PREFIX not set)",
+    _LEAN_PREFIX is None or _LEAN_VERSION is None or _LEAN_VERSION < (4, 38),
+    reason="`lean` >= 4.38 not on PATH (found %r)" % (_LEAN_VERSION,),
 )
 
 
@@ -145,8 +170,8 @@ def test_ffi_export_roundtrips_through_check(tmpdir):
 @requires_lean
 def test_ffi_export_decodes_big_nat_literals():
     """`UInt64.size = 2^64` — a literal that overflows a 63-bit word
-    and lives in Lean's runtime as a `LeanMPZ` heap object. Exercises
-    the GMP-limb decode path in `_read_mpz`."""
+    and lives in Lean 4.38's runtime as a little-endian `LeanScalarArray`
+    bignum (tag 248). Exercises `read_nat` / `sarray_bytes`."""
     process = rpylean(
         "ffi", "export", "-m", "--filter", "UInt64.size", "Init",
     )
@@ -381,8 +406,8 @@ def test_ffi_repl_lean_file(tmpdir):
 @requires_lean
 def test_ffi_export_lean_warning_and_litstr_roundtrip(tmpdir):
     """Warnings/`#check` from Lean go to stderr (never corrupting NDJSON stdout),
-    and `LitStr` kernel-reduction dependencies (`String.ofList`, `Char.ofNat`)
-    are included so exported string proofs check cleanly."""
+    and `LitStr` kernel-reduction dependencies (`ByteArray`, `Array`, `List`,
+    `UInt8`, `UInt8.ofNat`) are included so exported string proofs check cleanly."""
     lean_file = tmpdir.join("warn_str.lean")
     lean_file.write(dedent("""\
         #check Nat

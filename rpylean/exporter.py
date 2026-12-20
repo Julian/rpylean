@@ -3,7 +3,7 @@ Emit a `lean4export`-format NDJSON stream from rpylean's declarations.
 
 The format is documented at
 https://github.com/leanprover/lean4export/blob/master/format_ndjson.md
-(version 3.1.0). Each line is a self-contained JSON record; names,
+(version 3.2.0). Each line is a self-contained JSON record; names,
 levels, and expressions are emitted with integer IDs and referenced
 by those IDs from later records. Anonymous Name has id 0 reserved;
 Level.zero has id 0 reserved.
@@ -66,6 +66,7 @@ from rpylean.objects import (
     LevelParam,
     LevelSucc,
     LevelZero,
+    LitByteArray,
     LitNat,
     LitStr,
     Name,
@@ -76,7 +77,20 @@ from rpylean.objects import (
     syntactic_eq,
 )
 
-EXPORT_VERSION = "3.1.0"
+EXPORT_VERSION = "3.2.0"
+_HEX_DIGITS = "0123456789abcdef"
+
+
+def _encode_hex_bytes(data):
+    n = len(data)
+    out = [''] * (n * 2)
+    i = 0
+    while i < n:
+        b = ord(data[i])
+        out[i * 2] = _HEX_DIGITS[b >> 4]
+        out[i * 2 + 1] = _HEX_DIGITS[b & 0xF]
+        i += 1
+    return "".join(out)
 
 
 def _level_eq(a, b):
@@ -94,18 +108,21 @@ def _level_dict():
 
 _NAT_NAME = Name.simple("Nat")
 _STRING_NAME = Name.simple("String")
-_STRING_OF_LIST_NAME = _STRING_NAME.child("ofList")
+_BYTE_ARRAY_NAME = Name.simple("ByteArray")
+_ARRAY_NAME = Name.simple("Array")
 _LIST_NAME = Name.simple("List")
-_CHAR_NAME = Name.simple("Char")
-_CHAR_OF_NAT_NAME = _CHAR_NAME.child("ofNat")
+_UINT8_NAME = Name.simple("UInt8")
+_UINT8_OF_NAT_NAME = _UINT8_NAME.child("ofNat")
 
-_LIT_STR_PRELUDE_NAMES = [
-    _STRING_NAME,
+_LIT_BYTE_ARRAY_PRELUDE_NAMES = [
+    _BYTE_ARRAY_NAME,
+    _ARRAY_NAME,
     _LIST_NAME,
-    _CHAR_NAME,
-    _CHAR_OF_NAT_NAME,
-    _STRING_OF_LIST_NAME,
+    _UINT8_NAME,
+    _UINT8_OF_NAT_NAME,
 ]
+
+_LIT_STR_PRELUDE_NAMES = [_STRING_NAME] + _LIT_BYTE_ARRAY_PRELUDE_NAMES
 
 
 def enqueue_dep(name, out, seen):
@@ -155,6 +172,11 @@ def collect_dag_deps(dag, root_id, out, seen, lit_flags=None):
             elif isinstance(lit, LitStr):
                 lit_flags[1] = True
                 for pname in _LIT_STR_PRELUDE_NAMES:
+                    enqueue_dep(pname, out, seen)
+            elif isinstance(lit, LitByteArray):
+                if len(lit_flags) > 2:
+                    lit_flags[2] = True
+                for pname in _LIT_BYTE_ARRAY_PRELUDE_NAMES:
                     enqueue_dep(pname, out, seen)
 
 
@@ -224,13 +246,17 @@ def collect_decl_deps(decl, dag, queue, seen, lit_flags=None):
 @specialize.argtype(0)
 def lit_prelude_roots(decls, lit_flags):
     """Return extra prelude root names present in ``decls`` that must be
-    emitted ahead of user roots whenever `LitNat` / `LitStr` terms appear
-    (indicated by ``lit_flags = [has_lit_nat, has_lit_str]``)."""
+    emitted ahead of user roots whenever `LitNat` / `LitStr` / `LitByteArray`
+    terms appear (indicated by ``lit_flags = [has_nat, has_str, has_ba]``)."""
     extra_roots = []
     if lit_flags[0] and _NAT_NAME in decls:
         extra_roots.append(_NAT_NAME)
     if lit_flags[1]:
         for name in _LIT_STR_PRELUDE_NAMES:
+            if name in decls:
+                extra_roots.append(name)
+    elif len(lit_flags) > 2 and lit_flags[2]:
+        for name in _LIT_BYTE_ARRAY_PRELUDE_NAMES:
             if name in decls:
                 extra_roots.append(name)
     return extra_roots
@@ -697,11 +723,14 @@ class Exporter(object):
             lit = dag.node_lit(nid)
             if isinstance(lit, LitNat):
                 body = '"natVal":%s' % json_string(lit.val.str())
-            elif isinstance(lit, LitStr):
+                return self._emit_or_reuse(body, True)
+            if isinstance(lit, LitStr):
                 body = '"strVal":%s' % json_string(lit.val)
-            else:
-                raise RuntimeError("emit_expr: unsupported literal")
-            return self._emit_or_reuse(body, True)
+                return self._emit_or_reuse(body, True)
+            if isinstance(lit, LitByteArray):
+                body = '"byteArrayVal":"%s"' % _encode_hex_bytes(lit.val)
+                return self._emit_or_reuse(body, False)
+            raise RuntimeError("emit_expr: unsupported literal")
         raise RuntimeError("emit_expr: unsupported expression")
 
     def _emit_dag_compound(self, dag, nid, tag, id_cache):
@@ -850,12 +879,17 @@ class Exporter(object):
         all_ids = self._name_ids_json(kind.all)
         ctor_ids = self._name_ids_json(self._ctors_of.get(decl.name, []))
         return (
-            '{"all":%s,"ctors":%s,"isRec":%s,"isReflexive":%s,'
-            '"isUnsafe":%s,"levelParams":%s,"name":%d,'
+            '{"all":%s,"ctors":%s,"hasEta":%s,"hasLargeElim":%s,'
+            '"hasProjections":%s,"isImpredicative":%s,"isK":%s,'
+            '"isRec":%s,"isUnsafe":%s,"levelParams":%s,"name":%d,'
             '"numIndices":%d,"numNested":%d,"numParams":%d,"type":%d}'
             % (all_ids, ctor_ids,
+               _json_bool(kind.has_eta),
+               _json_bool(kind.has_large_elim),
+               _json_bool(kind.has_projections),
+               _json_bool(kind.is_impredicative),
+               _json_bool(kind.is_k),
                _json_bool(kind.is_recursive),
-               _json_bool(kind.is_reflexive),
                _json_bool(decl.is_unsafe()),
                levels_json, nid,
                kind.num_indices, kind.num_nested, kind.num_params, tid)

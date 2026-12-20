@@ -187,10 +187,13 @@ def test_nat_shift_huge_counts_in_eval():
 
 
 def test_litstr_lazy_expansion():
-    """String literals expand lazily through `String.ofList` on projection."""
+    """String literals project to `VLitByteArray` and expand lazily through
+    `ByteArray.data` -> `Array.mk UInt8 [UInt8.ofNat ...]`."""
+    from rpylean.objects import BYTE_ARRAY, LitByteArray
+
     u = Name.simple("u")
     u_lvl = u.as_level_param()
-    alpha, a, h, t, cs = names("α", "a", "h", "t", "cs")
+    alpha, a, h, t = names("α", "a", "h", "t")
     List = Name.simple("List")
     type_u = u_lvl.succ().sort()
     alpha_fv = alpha.binder(type_u).fvar()
@@ -215,49 +218,54 @@ def test_litstr_lazy_expansion():
         num_params=1, is_recursive=True,
     )
 
-    Char = Name.simple("Char")
-    char_mk = Char.child("mk").constructor(type=arrow(NAT, Char.const()))
-    char_ind = Char.structure(type=TYPE, constructor=char_mk)
-    char_of_nat = Char.child("ofNat").definition(
-        type=arrow(NAT, Char.const()),
-        value=fun(a.binder(NAT))(char_mk.app(BVar(0))),
+    Array = Name.simple("Array")
+    array_u = Array.const([u_lvl])
+    array_mk = Array.child("mk").constructor(
+        levels=[u],
+        type=forall(alpha_fv)(arrow(list_u.app(alpha_fv), array_u.app(alpha_fv))),
+        num_params=1, cidx=0,
     )
+    array_ind = Array.structure(
+        levels=[u], type=arrow(type_u, type_u), constructor=array_mk, num_params=1,
+    )
+
+    UInt8 = Name.simple("UInt8")
+    uint8_mk = UInt8.child("mk").constructor(type=arrow(NAT, UInt8.const()))
+    uint8_ind = UInt8.structure(type=TYPE, constructor=uint8_mk)
+    uint8_of_nat = UInt8.child("ofNat").definition(
+        type=arrow(NAT, UInt8.const()),
+        value=fun(a.binder(NAT))(uint8_mk.app(BVar(0))),
+    )
+
+    ByteArray = BYTE_ARRAY.name
+    array_uint8 = Array.const([LEVEL_ZERO]).app(UInt8.const())
+    ba_mk = ByteArray.child("mk").constructor(type=arrow(array_uint8, BYTE_ARRAY))
+    ba_ind = ByteArray.structure(type=TYPE, constructor=ba_mk)
 
     String = Name.simple("String")
-    list_char = List.const([LEVEL_ZERO]).app(Char.const())
-    str_mk = String.child("mk").constructor(type=arrow(list_char, String.const()))
-    str_ind = String.structure(type=TYPE, constructor=str_mk)
-    str_of_list = String.child("ofList").definition(
-        type=arrow(list_char, String.const()),
-        value=fun(cs.binder(list_char))(str_mk.app(BVar(0))),
+    str_of_ba = String.child("ofByteArray").constructor(
+        type=arrow(BYTE_ARRAY, String.const()),
     )
+    str_ind = String.structure(type=TYPE, constructor=str_of_ba)
 
     env = _bool_nat_env(extra=[
-        list_ind, char_ind, char_of_nat, str_ind, str_of_list,
+        list_ind, array_ind, uint8_ind, uint8_of_nat, ba_ind, str_ind,
     ])
-    # ("AB".0) -> List.cons (Char.mk 65) (List.cons (Char.mk 66) List.nil)
-    # Project head char (field 0 of List.cons) then field 0 of Char.mk -> 65 ('A').
+    # ("AB".0) -> b"AB"; (b"AB".0.0) -> [UInt8.mk 65, UInt8.mk 66]
     lit = LitStr("AB")
-    data = String.proj(0, lit)
-    first_char = List.proj(0, data)
-    first_code = Char.proj(0, first_char)
-    assert syntactic_eq(env.eval_scalar(first_code), LitNat.int(ord("A")))
-    # Second char via tail projection -> 66 ('B') (reuses cached expansion).
-    second_char = List.proj(0, List.proj(1, data))
-    assert syntactic_eq(env.eval_scalar(Char.proj(0, second_char)), LitNat.int(ord("B")))
+    data = Array.proj(0, ByteArray.proj(0, String.proj(0, lit)))
+    first_byte = UInt8.proj(0, List.proj(0, data))
+    assert syntactic_eq(env.eval_scalar(first_byte), LitNat.int(ord("A")))
+    # Second byte via tail projection -> 66 ('B') (reuses cached expansion).
+    second_byte = UInt8.proj(0, List.proj(0, List.proj(1, data)))
+    assert syntactic_eq(env.eval_scalar(second_byte), LitNat.int(ord("B")))
 
-    # Non-ASCII UTF-8 string ("é€😀"): 2-, 3-, and 4-byte codepoints decode to
-    # scalar values [0xE9, 0x20AC, 0x1F600] rather than raw UTF-8 bytes.
-    utf8_lit = LitStr("\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80")
-    utf8_data = String.proj(0, utf8_lit)
-    c0 = Char.proj(0, List.proj(0, utf8_data))
-    tail1 = List.proj(1, utf8_data)
-    c1 = Char.proj(0, List.proj(0, tail1))
-    tail2 = List.proj(1, tail1)
-    c2 = Char.proj(0, List.proj(0, tail2))
-    assert syntactic_eq(env.eval_scalar(c0), LitNat.int(0xE9))
-    assert syntactic_eq(env.eval_scalar(c1), LitNat.int(0x20AC))
-    assert syntactic_eq(env.eval_scalar(c2), LitNat.int(0x1F600))
+    # Direct LitByteArray projection and UTF-8 raw bytes ("\xc3\xa9" = "é").
+    ba_data = Array.proj(0, ByteArray.proj(0, LitByteArray("\xc3\xa9")))
+    b0 = UInt8.proj(0, List.proj(0, ba_data))
+    b1 = UInt8.proj(0, List.proj(0, List.proj(1, ba_data)))
+    assert syntactic_eq(env.eval_scalar(b0), LitNat.int(0xC3))
+    assert syntactic_eq(env.eval_scalar(b1), LitNat.int(0xA9))
 
 
 def test_direct_lam_def_and_rec_binding_paths():
@@ -1341,6 +1349,7 @@ def _eq_env(extra=None):
         constructors=[eq_refl],
         num_params=2,
         num_indices=1,
+        is_k=True,
     )
     motive_ty = forall(b_fv, h.binder(eq_u.app(alpha_fv, a_fv, b_fv)))(v_l.sort())
     motive_fv = motive.binder(motive_ty).fvar()

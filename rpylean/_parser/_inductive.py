@@ -5,7 +5,6 @@ general ``rjson.Cursor`` lean4export decoder.
 All fields on every entry in ``types``, ``ctors``, and ``recs`` are validated
 up front so a malformed record never partially registers declarations into
 ``builder.env``. Registration order matches `MutualInductive.compile`:
-  - reflexive sanity check
   - register each constructor
   - register each recursor
   - register each inductive itself
@@ -15,10 +14,13 @@ from __future__ import absolute_import
 
 from rpylean import objects
 from rpylean._objects import _decls
-from rpylean.exceptions import MalformedLine, ReflexiveKError
+from rpylean.exceptions import MalformedLine
 
 _IND_TYPE_UINTS = ["name", "numIndices", "numNested", "numParams", "type"]
-_IND_TYPE_BOOLS = ["isRec", "isReflexive", "isUnsafe"]
+_IND_TYPE_FLAGS = [
+    "isImpredicative", "isK", "hasProjections", "hasEta", "hasLargeElim",
+]
+_IND_TYPE_BOOLS = ["isRec", "isUnsafe"] + _IND_TYPE_FLAGS
 _IND_TYPE_LISTS = ["all", "ctors", "levelParams"]
 
 _CTOR_UINTS = ["cidx", "induct", "name", "numFields", "numParams", "type"]
@@ -149,21 +151,6 @@ def _check_inductive_names(builder, types, type_names, first_all):
         builder.check_name(first_all[0].child("rec_%d" % k))
 
 
-def _check_reflexive_k(builder, types, type_names, rec_records):
-    first_k_rec = None
-    for rec in rec_records:
-        if rec.get_bool("k"):
-            first_k_rec = rec
-            break
-    if first_k_rec is not None:
-        for i in range(len(types)):
-            if types[i].get_bool("isReflexive"):
-                raise ReflexiveKError(
-                    type_names[i],
-                    builder.get_name(first_k_rec.get_uint("name")),
-                )
-
-
 def parse_inductive(ind, builder):
     """Parse `{"inductive":{...}}`."""
     _check_nonempty(ind, "inductive")
@@ -175,6 +162,13 @@ def parse_inductive(ind, builder):
             t, "inductive type",
             _IND_TYPE_UINTS, _IND_TYPE_BOOLS, _IND_TYPE_LISTS,
         )
+        if "isReflexive" in t.fields:
+            raise MalformedLine(
+                "inductive type uses removed field isReflexive"
+            )
+        for fk in _IND_TYPE_FLAGS:
+            if fk not in t.fields:
+                raise MalformedLine("inductive type missing %s" % fk)
     for c in ctors:
         _validate_fields(
             c, "constructor", _CTOR_UINTS, _CTOR_BOOLS, _CTOR_LISTS,
@@ -200,7 +194,6 @@ def _register_inductive_block(
 ):
     first_all, type_names = _validate_mutual_block(builder, types)
     _check_inductive_names(builder, types, type_names, first_all)
-    _check_reflexive_k(builder, types, type_names, rec_records)
 
     ntypes = len(types)
     allowed_by_ind = objects.name_dict()
@@ -257,11 +250,15 @@ def _register_inductive_block(
             num_nested=t.get_uint("numNested"),
             num_params=t.get_uint("numParams"),
             num_indices=t.get_uint("numIndices"),
-            is_reflexive=t.get_bool("isReflexive"),
             is_recursive=t.get_bool("isRec"),
             ctor_names=ctor_names_by_type[i],
             is_unsafe=t.get_bool("isUnsafe"),
             type_id=ind_type_id,
+            is_impredicative=t.get_bool("isImpredicative"),
+            is_k=t.get_bool("isK"),
+            has_projections=t.get_bool("hasProjections"),
+            has_eta=t.get_bool("hasEta"),
+            has_large_elim=t.get_bool("hasLargeElim"),
         )
         builder.register_declaration(inductive, group=block)
 

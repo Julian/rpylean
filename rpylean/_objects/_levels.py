@@ -116,23 +116,76 @@ def _mk_level_param(name):
 
 
 
-def _leq(fn):
-    def leq(self, other, balance=0):
-        if self is other or syntactic_eq(self, other):
-            return balance >= 0
-        return fn(self, other, balance)
+def _find_imax_param(lvl):
+    """Return a `LevelParam` occurring as the rhs of a `LevelIMax` inside
+    the normalized level ``lvl``, or ``None`` if none exists."""
+    while True:
+        if isinstance(lvl, LevelIMax):
+            rhs = lvl.rhs
+            assert isinstance(rhs, LevelParam)
+            return rhs
+        if isinstance(lvl, LevelSucc):
+            lvl = lvl.parent
+        elif isinstance(lvl, LevelMax):
+            lvl = lvl.lhs if lvl.lhs.has_imax else lvl.rhs
+        else:
+            return None
 
-    return leq
+
+def _leq_norm(n1, n2, balance):
+    """Complete decision procedure for ``n1 ≤ n2 + balance`` on normalized
+    levels (case-splitting on any `LevelIMax` rhs parameter, Lean PR #15198)."""
+    if n1 is n2:
+        return balance >= 0
+    while isinstance(n1, LevelSucc):
+        n1 = n1.parent
+        balance -= 1
+    while isinstance(n2, LevelSucc):
+        n2 = n2.parent
+        balance += 1
+    if isinstance(n1, LevelMax):
+        return (
+            _leq_norm(n1.lhs, n2, balance)
+            and _leq_norm(n1.rhs, n2, balance)
+        )
+    if isinstance(n1, LevelZero) and balance >= 0:
+        return True
+    if n1 is n2 or syntactic_eq(n1, n2):
+        return balance >= 0
+    if not n1.has_imax and not n2.has_imax:
+        if isinstance(n2, LevelMax):
+            return (
+                _leq_norm(n1, n2.lhs, balance)
+                or _leq_norm(n1, n2.rhs, balance)
+            )
+        return False
+    p = _find_imax_param(n1) if n1.has_imax else _find_imax_param(n2)
+    assert p is not None
+    params = [p.name]
+    zero = LEVEL_ZERO._singleton_list
+    if not _leq_norm(
+        n1.subst_levels_lists(params, zero).normalize(),
+        n2.subst_levels_lists(params, zero).normalize(),
+        balance,
+    ):
+        return False
+    succ = p.succ()._singleton_list
+    return _leq_norm(
+        n1.subst_levels_lists(params, succ).normalize(),
+        n2.subst_levels_lists(params, succ).normalize(),
+        balance,
+    )
 
 
 # Based on https://github.com/gebner/trepplein/blob/c704ffe81941779dacf9efa20a75bf22832f98a9/src/main/scala/trepplein/level.scala#L100
 class Level(_Item):
     _attrs_ = [
         '_hash', '_normal', '_sort_cache', '_succ_cache', '_param_name',
-        '_singleton_list', 'has_param', '_subst_tag',
+        '_singleton_list', 'has_param', 'has_imax', '_subst_tag',
     ]
     _immutable_fields_ = [
-        '_hash', '_param_name', '_singleton_list', 'has_param', '_subst_tag',
+        '_hash', '_param_name', '_singleton_list', 'has_param', 'has_imax',
+        '_subst_tag',
     ]
 
     #: The normal form, once computed (levels are immutable and
@@ -184,9 +237,16 @@ class Level(_Item):
             return True
         n1 = self.normalize()
         n2 = other.normalize()
-        if syntactic_eq(n1, n2):
+        if n1 is n2 or syntactic_eq(n1, n2):
             return True
-        return n1.leq(n2) and n2.leq(n1)
+        return _leq_norm(n1, n2, 0) and _leq_norm(n2, n1, 0)
+
+    def leq(self, other, balance=0):
+        """Whether ``self ≤ other + balance`` for every assignment of
+        universe parameters."""
+        if self is other or syntactic_eq(self, other):
+            return balance >= 0
+        return _leq_norm(self.normalize(), other.normalize(), balance)
 
     def to_offset(self):
         """``(base, k)`` with ``self = base + k`` and ``base`` not a successor."""
@@ -272,18 +332,7 @@ class Level(_Item):
     def gt(self, other, balance):
         """Whether ``other + balance ≤ self``; every `leq` is
         ``self ≤ other + balance``, so the two convert with a sign flip."""
-        raise NotImplementedError
-
-    def imax_leq(self, imax, other, balance):
-        """Check imax ≤ other when self is the imax's rhs: both sides of
-        the imax must fit, since it is their max unless this rhs is
-        zero (when it is zero itself)."""
-        return imax.lhs.leq(other, balance) and self.leq(other, balance)
-
-    def imax_gt(self, imax, other, balance):
-        """Check other ≤ imax when self is the imax's rhs: only the rhs
-        can be relied on, since a zero rhs zeroes the whole imax."""
-        return self.gt(other, balance)
+        return other.leq(self, -balance)
 
     def max(self, other):
         """
@@ -326,25 +375,13 @@ class LevelZero(Level):
     def __init__(self):
         self._hash = 0x4C5A  # arbitrary distinct from other level kinds
         self.has_param = False
+        self.has_imax = False
         self._subst_tag = _LVL_CLOSED
         self._normal = self
         self._init_singleton()
 
     def __repr__(self):
         return "<Level 0>"
-
-    @_leq
-    def leq(self, other, balance):
-        if balance >= 0:
-            return True
-        if isinstance(other, LevelParam):
-            return balance >= 0
-        return other.gt(self, -balance)
-
-    def gt(self, other, balance):
-        if isinstance(other, LevelZero):
-            return balance <= 0
-        return False
 
     def pretty_parts(self):
         return "", 0
@@ -373,6 +410,7 @@ class LevelSucc(Level):
     def __init__(self, parent):
         self.parent = parent
         self.has_param = parent.has_param
+        self.has_imax = parent.has_imax
         if not parent.has_param:
             self._subst_tag = _LVL_CLOSED
         elif isinstance(parent, LevelParam):
@@ -393,13 +431,6 @@ class LevelSucc(Level):
     def __repr__(self):
         joined = " + ".join(str(part) for part in self.pretty_parts() if part)
         return "<Level {}>".format(joined)
-
-    @_leq
-    def leq(self, other, balance):
-        return self.parent.leq(other, balance - 1)
-
-    def gt(self, lhs, balance):
-        return lhs.leq(self.parent, -balance + 1)
 
     def to_offset(self):
         base, k = self.parent.to_offset()
@@ -450,11 +481,12 @@ class _BinaryLevel(Level):
     _immutable_fields_ = ['lhs', 'rhs']
     _normal_under_succ = False
 
-    def _init_binary(self, lhs, rhs, salt):
+    def _init_binary(self, lhs, rhs, salt, is_imax=False):
         self.lhs = lhs
         self.rhs = rhs
         hp = lhs.has_param or rhs.has_param
         self.has_param = hp
+        self.has_imax = True if is_imax else (lhs.has_imax or rhs.has_imax)
         self._subst_tag = _LVL_COMPLEX if hp else _LVL_CLOSED
         h = (lhs.hash() * 1000003) ^ rhs.hash()
         self._hash = ((h * 1000003) ^ salt) & 0xFFFFFFFF
@@ -495,28 +527,13 @@ class LevelMax(_BinaryLevel):
     _attrs_ = []
 
     def __init__(self, lhs, rhs):
-        self._init_binary(lhs, rhs, 0x6D4A)
+        self._init_binary(lhs, rhs, 0x6D4A, False)
 
     def _combine(self, lhs, rhs):
         return lhs.max(rhs)
 
     def __repr__(self):
         return "<Level max({!r} {!r})>".format(self.lhs, self.rhs)
-
-    @_leq
-    def leq(self, other, balance):
-        return self.lhs.leq(other, balance) and self.rhs.leq(other, balance)
-
-    def gt(self, other, balance):
-        return (
-            other.leq(self.lhs, -balance) or other.leq(self.rhs, -balance)
-        )
-
-    def imax_leq(self, imax, other, balance):
-        return (
-            imax.lhs.imax(self.lhs).leq(other, balance)
-            and imax.lhs.imax(self.rhs).leq(other, balance)
-        )
 
     def norm_kind(self):
         return 2
@@ -586,31 +603,13 @@ class LevelIMax(_BinaryLevel):
     _attrs_ = []
 
     def __init__(self, lhs, rhs):
-        self._init_binary(lhs, rhs, 0x694D)
+        self._init_binary(lhs, rhs, 0x694D, True)
 
     def _combine(self, lhs, rhs):
         return lhs.imax(rhs)
 
     def __repr__(self):
         return "<Level imax({!r} {!r})>".format(self.lhs, self.rhs)
-
-    @_leq
-    def leq(self, other, balance):
-        # A max on the right may contain this imax outright; look
-        # there before decomposing the imax, which loses information.
-        if (isinstance(other, LevelMax)
-                and (self.leq(other.lhs, balance) or self.leq(other.rhs, balance))):
-            return True
-        return self.rhs.imax_leq(self, other, balance)
-
-    def gt(self, other, balance):
-        return self.rhs.imax_gt(self, other, balance)
-
-    def imax_leq(self, imax, other, balance):
-        return (
-            imax.lhs.imax(self.rhs).leq(other, balance)
-            and self.lhs.imax(self.rhs).leq(other, balance)
-        )
 
     def norm_kind(self):
         return 3
@@ -634,9 +633,9 @@ class LevelIMax(_BinaryLevel):
             ).normalize_at(k)
         result = lhs.imax(rhs)
         if not isinstance(result, LevelIMax):
-            # The imax turned into a max (or a side) that the flattening
-            # and sorting of normal forms still has to reach.
-            result = result.normalize()
+            # The imax turned into a max (or a side) that the flattening,
+            # sorting, and succ-pushing of normal forms still has to reach.
+            return result.succ_n(k).normalize()
         return result.succ_n(k)
 
     def pretty_parts(self):
@@ -655,6 +654,7 @@ class LevelParam(Level):
         self.name = name
         self._param_name = name
         self.has_param = True
+        self.has_imax = False
         self._subst_tag = _LVL_PARAM
         self._hash = ((name.hash() * 1000003) ^ 0x5041) & 0xFFFFFFFF
         self._normal = self
@@ -668,25 +668,6 @@ class LevelParam(Level):
 
     def __repr__(self):
         return "<Level {}>".format(self.name.str())
-
-    @_leq
-    def leq(self, other, balance):
-        if isinstance(other, LevelZero):
-            return False
-
-        if isinstance(other, LevelParam):
-            return balance >= 0 and syntactic_eq(self.name, other.name)
-        if isinstance(other, LevelMax):
-            return self.leq(other.lhs, balance) or self.leq(other.rhs, balance)
-
-        return other.gt(self, -balance)
-
-    def gt(self, other, balance):
-        if isinstance(other, LevelZero):
-            return balance <= 0
-        if isinstance(other, LevelParam):
-            return balance <= 0 and syntactic_eq(self.name, other.name)
-        return False
 
     def pretty_parts(self):
         return self.name.str(), 0
@@ -727,35 +708,6 @@ class LevelParam(Level):
     def norm_lt_same_kind(self, other):
         assert isinstance(other, LevelParam)
         return self.name.str() < other.name.str()
-
-    def imax_leq(self, imax, other, balance):
-        """Check imax ≤ other by case-splitting on this param."""
-        params = [self.name]
-        zero = LEVEL_ZERO._singleton_list
-        succ = self.succ()._singleton_list
-        return (
-            imax.subst_levels_lists(params, zero).leq(
-                other.subst_levels_lists(params, zero), balance,
-            )
-            and imax.subst_levels_lists(params, succ).leq(
-                other.subst_levels_lists(params, succ), balance,
-            )
-        )
-
-    def imax_gt(self, imax, other, balance):
-        """Check other ≤ imax by case-splitting on this param."""
-        params = [self.name]
-        zero = LEVEL_ZERO._singleton_list
-        succ = self.succ()._singleton_list
-        # `gt` carries its offset on the other side from `leq`.
-        return (
-            other.subst_levels_lists(params, zero).leq(
-                imax.subst_levels_lists(params, zero), -balance,
-            )
-            and other.subst_levels_lists(params, succ).leq(
-                imax.subst_levels_lists(params, succ), -balance,
-            )
-        )
 
 
 LEVEL_ONE = LEVEL_ZERO.succ()

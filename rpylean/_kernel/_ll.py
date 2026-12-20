@@ -267,7 +267,9 @@ def _level_subst_eq(lvl, params, clevels, target_lvl):
 #:   bit 10 (1024) : _LF_FVAR_OPEN       -- FVar currently open in local context
 #:   bit 11 (2048) : _LF_CTOR_BODY_KNOWN -- `_CtorBody` status has been cached
 #:   bit 12 (4096) : _LF_CTOR_BODY       -- delta head has a `_CtorBody`
-#:   bits 13..15   : unused
+#:   bit 13 (8192) : _LF_BYTEARRAY_SIZE  -- ByteArray.size constant
+#:   bit 14 (16384): _LF_BYTEARRAY_GET   -- ByteArray.getAsNat! constant
+#:   bit 15        : unused
 _LF_CLASSIFIED = 1
 _LF_RECURSOR = 2
 _LF_QUOT_LIFT = 4
@@ -281,6 +283,9 @@ _LF_QUOT_MK = 512
 _LF_FVAR_OPEN = 1024
 _LF_CTOR_BODY_KNOWN = 2048
 _LF_CTOR_BODY = 4096
+_LF_BYTEARRAY_SIZE = 8192
+_LF_BYTEARRAY_GET = 16384
+_LF_BYTEARRAY_OP = _LF_BYTEARRAY_SIZE | _LF_BYTEARRAY_GET
 _LF_HINT_SHIFT = 16
 _LF_HINT_OVF = 65535
 #: Tag bits (60..61) of `ExprArena.leaf_delta_body[j]` for fast unfolds that

@@ -244,7 +244,7 @@ class TestFlatDAG(object):
         from rpylean.parser import EnvironmentBuilder, try_prescan_dag
 
         lines = [
-            '{"meta":{"format":{"version":"3.1.0"}}}',
+            '{"meta":{"format":{"version":"3.2.0"}}}',
             '{"in":1,"str":{"pre":0,"str":"P"}}',
             '{"in":2,"str":{"pre":0,"str":"x"}}',
             '{"in":3,"str":{"pre":0,"str":"id_prop"}}',
@@ -450,7 +450,7 @@ class TestFlatDAG(object):
         # subexpressions, valid theorems, a persistent definition, and one
         # intentionally failing theorem.
         lines = [
-            '{"meta":{"format":{"version":"3.1.0"}}}',
+            '{"meta":{"format":{"version":"3.2.0"}}}',
             '{"in":1,"str":{"pre":0,"str":"P"}}',
             '{"in":2,"str":{"pre":0,"str":"x"}}',
             '{"il":1,"succ":0}',
@@ -696,7 +696,7 @@ class TestFlatDAG(object):
             '{"thm":{"levelParams":[],"name":11,"type":1,"value":18}}',
         ]
         body = "\n".join(body_lines) + "\n"
-        full = '{"meta":{"format":{"version":"3.1.0"}}}\n' + body
+        full = '{"meta":{"format":{"version":"3.2.0"}}}\n' + body
         p = tmpdir.join("rem_kinds.ndjson")
         p.write(full)
 

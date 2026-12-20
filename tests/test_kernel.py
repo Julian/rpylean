@@ -3655,7 +3655,7 @@ class TestDirectArenaQuotientSpecs(object):
 
         eq_ast = forall(alpha_fv)(arrow(alpha_fv, alpha_fv, PROP))
         refl_ast = forall(alpha_fv, a_fv)(Eq_u.app(alpha_fv, a_fv, a_fv))
-        quot_ast = forall(alpha_fv, r_fv)(u_lvl.sort())
+        quot_ast = forall(alpha_fv, r_fv)(LEVEL_ONE.max(u_lvl).sort())
         mk_ast = forall(alpha_fv, r_fv, a_fv)(Quot_u.app(alpha_fv, r_fv))
         sanity = forall(a_fv, b_fv)(
             arrow(
@@ -3815,17 +3815,14 @@ class TestDirectArenaQuotientSpecs(object):
             env4.close()
 
 
-def _expected_litstr_expr(raw):
-    from rpylean._rlib.rutf8 import decode_codepoints
-
-    char_const = Name.simple("Char").const()
-    cons = Name.from_str("List.cons").const([LEVEL_ZERO]).app(char_const)
-    expr = Name.from_str("List.nil").const([LEVEL_ZERO]).app(char_const)
-    char_of_nat = Name.from_str("Char.ofNat")
-    codepoints = decode_codepoints(raw)
-    for i in range(len(codepoints) - 1, -1, -1):
-        expr = cons.app(char_of_nat.app(LitNat.int(codepoints[i]))).app(expr)
-    return Name.from_str("String.ofList").app(expr)
+def _expected_litbytearray_data_expr(raw):
+    uint8_const = Name.simple("UInt8").const()
+    cons = Name.from_str("List.cons").const([LEVEL_ZERO]).app(uint8_const)
+    expr = Name.from_str("List.nil").const([LEVEL_ZERO]).app(uint8_const)
+    uint8_of_nat = Name.from_str("UInt8.ofNat")
+    for i in range(len(raw) - 1, -1, -1):
+        expr = cons.app(uint8_of_nat.app(LitNat.int(ord(raw[i])))).app(expr)
+    return Name.from_str("Array.mk").const([LEVEL_ZERO]).app(uint8_const, expr)
 
 
 class TestDirectArenaLiteralExpansion(object):
@@ -3843,28 +3840,26 @@ class TestDirectArenaLiteralExpansion(object):
             assert h == store.import_expr(expected_ast)
             assert syntactic_eq(store.export_expr(h), expected_ast)
 
-    def test_expand_litstr_empty_ascii_utf8_and_invalid_bytes(self, store):
-        from rpylean._kernel._reduce import _expand_litstr
+    def test_expand_litbytearray_data_empty_ascii_and_raw_bytes(self, store):
+        from rpylean._kernel._reduce import _expand_litbytearray_data
+        from rpylean.objects import LitByteArray
 
         samples = [
             "",
             "A",
             "hello",
-            "\xce\xb1\xe2\x82\xac\xf0\x9f\x98\x80",  # 2-, 3-, 4-byte UTF-8
-            "\xff",                                    # lone invalid byte
-            "a\xc0\xafb",                              # overlong 2-byte UTF-8
-            "\xe2\x82",                                # truncated 3-byte UTF-8
-            "\xed\xa0\x80",                            # UTF-16 surrogate bytes
+            "\x00\xce\xb1\xe2\x82\xac\xf0\x9f\x98\x80\xff",
         ]
         for raw in samples:
-            lit = LitStr(raw)
-            h = _expand_litstr(store, lit)
-            expected_ast = _expected_litstr_expr(raw)
+            lit = LitByteArray(raw)
+            h = _expand_litbytearray_data(store, lit)
+            expected_ast = _expected_litbytearray_data_expr(raw)
             assert h == store.import_expr(expected_ast)
             assert syntactic_eq(store.export_expr(h), expected_ast)
 
     def test_litnat_and_litstr_def_eq_and_proj(self):
         from rpylean.environment import Environment
+        from rpylean.objects import BYTE_ARRAY, LitByteArray
 
         nat_decl = NAT.name.inductive(
             type=TYPE,
@@ -3873,11 +3868,11 @@ class TestDirectArenaLiteralExpansion(object):
                 NAT_SUCC.name.constructor(type=arrow(NAT, NAT), cidx=1),
             ],
         )
-        Char = Name.simple("Char")
-        char_of_nat = Char.child("ofNat").constructor(
-            type=arrow(NAT, Char.const()), cidx=0,
+        UInt8 = Name.simple("UInt8")
+        uint8_of_nat = UInt8.child("ofNat").constructor(
+            type=arrow(NAT, UInt8.const()), cidx=0,
         )
-        char_decl = Char.structure(type=TYPE, constructor=char_of_nat)
+        uint8_decl = UInt8.structure(type=TYPE, constructor=uint8_of_nat)
         u_name = Name.simple("u")
         u_lvl = u_name.as_level_param()
         a_fv = Name.simple("α").binder(u_lvl.sort()).fvar()
@@ -3906,14 +3901,36 @@ class TestDirectArenaLiteralExpansion(object):
             constructors=[list_nil, list_cons],
             num_params=1,
         )
-        String = Name.simple("String")
-        list_char = List.const([LEVEL_ZERO]).app(Char.const())
-        str_of_list = String.child("ofList").constructor(
-            type=arrow(list_char, String.const()), cidx=0,
+        Array = Name.simple("Array")
+        array_mk = Array.child("mk").constructor(
+            levels=[u_name],
+            type=forall(a_fv)(
+                arrow(List.const([u_lvl]).app(a_fv), Array.const([u_lvl]).app(a_fv)),
+            ),
+            num_params=1,
+            cidx=0,
         )
-        str_decl = String.structure(type=TYPE, constructor=str_of_list)
+        array_decl = Array.structure(
+            levels=[u_name],
+            type=arrow(u_lvl.sort(), u_lvl.sort()),
+            constructor=array_mk,
+            num_params=1,
+        )
+        ByteArray = BYTE_ARRAY.name
+        array_uint8 = Array.const([LEVEL_ZERO]).app(UInt8.const())
+        ba_mk = ByteArray.child("mk").constructor(
+            type=arrow(array_uint8, BYTE_ARRAY), cidx=0,
+        )
+        ba_decl = ByteArray.structure(type=TYPE, constructor=ba_mk)
+        String = Name.simple("String")
+        str_of_ba = String.child("ofByteArray").constructor(
+            type=arrow(BYTE_ARRAY, String.const()), cidx=0,
+        )
+        str_decl = String.structure(type=TYPE, constructor=str_of_ba)
 
-        env = Environment.having([nat_decl, char_decl, list_decl, str_decl])
+        env = Environment.having([
+            nat_decl, uint8_decl, list_decl, array_decl, ba_decl, str_decl,
+        ])
         try:
             assert env.def_eq(LitNat.int(0), NAT_ZERO)
             assert env.def_eq(NAT_ZERO, LitNat.int(0))
@@ -3923,20 +3940,25 @@ class TestDirectArenaLiteralExpansion(object):
             )
             assert not env.def_eq(LitNat.int(0), NAT_SUCC.app(NAT_ZERO))
 
-            for raw in ("", "hi", "\xce\xb1", "\xff"):
+            for raw in ("", "hi", "\xce\xb1"):
                 lit = LitStr(raw)
-                expanded = _expected_litstr_expr(raw)
-                assert env.def_eq(lit, expanded)
-                assert env.def_eq(expanded, lit)
+                ba_lit = LitByteArray(raw)
+                expanded_ba = ba_mk.app(_expected_litbytearray_data_expr(raw))
+                assert env.def_eq(lit, str_of_ba.app(ba_lit))
+                assert env.def_eq(str_of_ba.app(ba_lit), lit)
+                assert env.def_eq(ba_lit, expanded_ba)
+                assert env.def_eq(expanded_ba, ba_lit)
+                assert env.def_eq(lit, str_of_ba.app(expanded_ba))
 
-            # Projection `String.0` on a `LitStr` expands directly in arena.
-            expected_list = List.child("cons").const([LEVEL_ZERO]).app(
-                Char.const(),
-                char_of_nat.app(LitNat.int(0x3B1)),
-                List.child("nil").const([LEVEL_ZERO]).app(Char.const()),
+            # Projection `String.0` on a `LitStr` reduces to `LitByteArray`;
+            # `ByteArray.0` on `LitByteArray` expands to `Array.mk UInt8 [...]`.
+            assert syntactic_eq(
+                env.whnf(String.proj(0, LitStr("\xce\xb1"))),
+                LitByteArray("\xce\xb1"),
             )
             assert syntactic_eq(
-                env.whnf(String.proj(0, LitStr("\xce\xb1"))), expected_list,
+                env.whnf(ByteArray.proj(0, LitByteArray("\xce\xb1"))),
+                _expected_litbytearray_data_expr("\xce\xb1"),
             )
         finally:
             env.close()

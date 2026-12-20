@@ -124,6 +124,11 @@ def unbox(o):
     return rffi.cast(lltype.Unsigned, o) >> 1
 
 
+def ptr_other(o):
+    """The auxiliary header byte (`m_other`, byte 6 of the header)."""
+    return rffi.cast(lltype.Signed, rffi.cast(rffi.UCHARP, o)[6])
+
+
 def ptr_tag(o):
     """The constructor tag of a heap object (byte 7 of the header)."""
     return rffi.cast(lltype.Signed, rffi.cast(rffi.UCHARP, o)[7])
@@ -213,6 +218,28 @@ def string_cstr(o):
             rffi.ptradd(rffi.cast(rffi.CCHARP, o), STRING_HDR_SIZE),
         ),
         n - 1,
+    )
+
+
+def sarray_bytes(o):
+    """Read a `ByteArray` / big-`Nat` (`lean_sarray_object` with tag 248 and
+    `elem_size == 1`) as a Python str."""
+    if is_scalar(o) or ptr_tag(o) != 248:
+        raise FFIError("sarray_bytes: expected LeanScalarArray (tag 248)")
+    elem_size = ptr_other(o) & 0x7F
+    if elem_size != 1:
+        raise FFIError(
+            "sarray_bytes: expected elem_size=1, got %d" % elem_size
+        )
+    n = array_size(o)
+    if n <= 0:
+        return ""
+    return rffi.charpsize2str(
+        rffi.cast(
+            rffi.CCHARP,
+            rffi.ptradd(rffi.cast(rffi.CCHARP, o), ARRAY_HDR_SIZE),
+        ),
+        n,
     )
 
 

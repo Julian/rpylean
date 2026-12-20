@@ -301,6 +301,13 @@ class FFI(object):
         Loaded-env shapes (ConstantInfo, forallE) are probed separately
         in `_deep_self_test` on the first `import_modules` call.
         """
+        try:
+            dlsym(self.leanshared, "lean_inductive_val_is_impredicative")
+        except KeyError:
+            raise FFIError(
+                "Lean %s predates 4.38 (InductiveVal lacks isImpredicative); "
+                "rpylean requires Lean >= 4.38" % self.lean_version,
+            )
         probe = self._build_name("rpylean")
         try:
             if _lean.is_scalar(probe):
@@ -342,7 +349,8 @@ class FFI(object):
                                "(inductInfo)")
             # ConstantInfo.inductInfo wraps an InductiveVal whose field 0 is
             # `toConstantVal`. ConstantVal's first field is `name`.
-            cval = _lean.ctor_get(_lean.ctor_get(ci, 0), 0)
+            ind_val = _lean.ctor_get(ci, 0)
+            cval = _lean.ctor_get(ind_val, 0)
             nat_name = _lean.ctor_get(cval, 0)
             if _lean.is_scalar(nat_name) or _lean.ptr_tag(nat_name) != 1:
                 raise FFIError("deep self-test: Nat ConstantVal.name should be "
@@ -350,6 +358,9 @@ class FFI(object):
             if _lean.string_cstr(_lean.ctor_get(nat_name, 1)) != "Nat":
                 raise FFIError("deep self-test: ConstantVal.name field 1 should "
                                "be the suffix string \"Nat\"")
+            if _lean.ctor_get_byte(ind_val, 6, 6) != 1:
+                raise FFIError("deep self-test: Nat InductiveVal.hasLargeElim "
+                               "scalar byte 6 should be 1")
         finally:
             self.release(opt)
 

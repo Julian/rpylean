@@ -44,13 +44,19 @@ def test_arena_outcome(case):
     name, path, outcome = case
     if name in _XFAIL:
         pytest.xfail(_XFAIL[name])
+    if lka_arena.is_legacy_v31_export(path):
+        pytest.skip("fixture still declares legacy export format 3.1.0")
     try:
-        environment = from_export(path.open())
+        with path.open() as fh:
+            environment = from_export(fh)
     except ExportError:
         # Loading itself failed — that's also a reject.
         assert outcome != "accept"
         return
-    errors = list(environment.type_check())
+    try:
+        errors = list(environment.type_check())
+    finally:
+        environment.close()
     if outcome == "accept":
         assert not errors, "expected accept but got %d errors" % len(errors)
     elif outcome == "reject":

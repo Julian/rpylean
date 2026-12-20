@@ -6,7 +6,7 @@ Tests from https://github.com/leanprover/lean4export/blob/master/Test.lean
 import pytest
 
 from rpylean.environment import Environment
-from rpylean.exceptions import ReflexiveKError, UnknownQuotient
+from rpylean.exceptions import UnknownQuotient
 from rpylean.objects import (
     LEVEL_ONE,
     LEVEL_ZERO,
@@ -218,7 +218,7 @@ def test_dump_large_natlit():
         {"ie":33,"lam":{"binderInfo":"default","body":32,"name":10,"type":16}}
         {"ie":34,"lam":{"binderInfo":"default","body":33,"name":9,"type":7}}
         {"ie":35,"lam":{"binderInfo":"default","body":34,"name":7,"type":4}}
-        {"inductive":{"ctors":[{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":2,"numFields":0,"numParams":0,"type":1},{"cidx":1,"induct":1,"isUnsafe":false,"levelParams":[],"name":3,"numFields":1,"numParams":0,"type":2}],"recs":[{"all":[1],"isUnsafe":false,"k":false,"levelParams":[6],"name":5,"numIndices":0,"numMinors":2,"numMotives":1,"numParams":0,"rules":[{"ctor":2,"nfields":0,"rhs":24},{"ctor":3,"nfields":1,"rhs":35}],"type":21}],"types":[{"all":[1],"ctors":[2,3],"isRec":true,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}
+        {"inductive":{"ctors":[{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[],"name":2,"numFields":0,"numParams":0,"type":1},{"cidx":1,"induct":1,"isUnsafe":false,"levelParams":[],"name":3,"numFields":1,"numParams":0,"type":2}],"recs":[{"all":[1],"isUnsafe":false,"k":false,"levelParams":[6],"name":5,"numIndices":0,"numMinors":2,"numMotives":1,"numParams":0,"rules":[{"ctor":2,"nfields":0,"rhs":24},{"ctor":3,"nfields":1,"rhs":35}],"type":21}],"types":[{"all":[1],"ctors":[2,3],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":true,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}
         {"ie":36,"natVal":"100000000000000023456789"}
         """,
     )
@@ -403,7 +403,7 @@ def test_dump_constant_list():
         {"ie":53,"lam":{"binderInfo":"default","body":52,"name":12,"type":17}}
         {"ie":54,"lam":{"binderInfo":"default","body":53,"name":10,"type":14}}
         {"ie":55,"lam":{"binderInfo":"default","body":54,"name":3,"type":0}}
-        {"inductive":{"ctors":[{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[2],"name":4,"numFields":0,"numParams":1,"type":5},{"cidx":1,"induct":1,"isUnsafe":false,"levelParams":[2],"name":5,"numFields":2,"numParams":1,"type":12}],"recs":[{"all":[1],"isUnsafe":false,"k":false,"levelParams":[9,2],"name":8,"numIndices":0,"numMinors":2,"numMotives":1,"numParams":1,"rules":[{"ctor":4,"nfields":0,"rhs":39},{"ctor":5,"nfields":2,"rhs":55}],"type":35}],"types":[{"all":[1],"ctors":[4,5],"isRec":true,"isReflexive":false,"isUnsafe":false,"levelParams":[2],"name":1,"numIndices":0,"numNested":0,"numParams":1,"type":1}]}}
+        {"inductive":{"ctors":[{"cidx":0,"induct":1,"isUnsafe":false,"levelParams":[2],"name":4,"numFields":0,"numParams":1,"type":5},{"cidx":1,"induct":1,"isUnsafe":false,"levelParams":[2],"name":5,"numFields":2,"numParams":1,"type":12}],"recs":[{"all":[1],"isUnsafe":false,"k":false,"levelParams":[9,2],"name":8,"numIndices":0,"numMinors":2,"numMotives":1,"numParams":1,"rules":[{"ctor":4,"nfields":0,"rhs":39},{"ctor":5,"nfields":2,"rhs":55}],"type":35}],"types":[{"all":[1],"ctors":[4,5],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":true,"isUnsafe":false,"levelParams":[2],"name":1,"numIndices":0,"numNested":0,"numParams":1,"type":1}]}}
         """,
     ).finish()
     rec = Name.of(["List", "rec"]).recursor(
@@ -525,23 +525,6 @@ def test_unknown_quotient():
         ).finish()
 
     assert str(e.value) == "Unknown quotient declaration: Quot.something"
-
-
-def test_reflexive_inductive_cannot_have_k_like_recursor():
-    with pytest.raises(ReflexiveKError) as e:
-        from_str(
-            """
-            {"in":1,"str":{"pre":0,"str":"Bad"}}
-            {"in":2,"str":{"pre":1,"str":"rec"}}
-            {"il":1,"succ":0}
-            {"ie":0,"sort":1}
-            {"inductive":{"ctors":[],"recs":[{"all":[1],"isUnsafe":false,"k":true,"levelParams":[],"name":2,"numIndices":0,"numMinors":0,"numMotives":1,"numParams":0,"rules":[],"type":8}],"types":[{"all":[1],"ctors":[],"isRec":false,"isReflexive":true,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}
-            """
-        ).finish()
-    assert (
-        str(e.value)
-        == "Invalid declaration Bad: declaration is reflexive but recursor Bad.rec claims to support k-like reduction"
-    )
 
 
 def test_name_index_gap_is_stored_at_its_index():

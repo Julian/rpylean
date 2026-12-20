@@ -27,9 +27,10 @@ def default_training_corpora() -> list[Path]:
     found: list[Path] = []
     if tests_dir is not None:
         for name in ("init.ndjson", "cedar.ndjson"):
-            p = tests_dir / name
-            if p.is_file():
-                found.append(p)
+            for p in (tests_dir / "good" / name, tests_dir / name):
+                if p.is_file():
+                    found.append(p)
+                    break
     if not found:
         # Fallback to any bundled fixture in tests/
         for p in sorted((repo_root() / "tests").rglob("*.ndjson")):

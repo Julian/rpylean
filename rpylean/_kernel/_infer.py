@@ -26,7 +26,6 @@ from rpylean._kernel._ll import (
     MEMO_SLOTS,
     _inst_fvars_rev,
     _s32,
-    _subst_level_fast,
     _u32,
     is_leaf,
     leaf_index,
@@ -44,13 +43,14 @@ from rpylean.exceptions import (
     TypeMismatch,
 )
 from rpylean.objects import (
-    LEVEL_ZERO,
+    BYTE_ARRAY,
     NAT,
     SAFETY_SAFE,
     STRING,
     Const,
     FVar,
     Inductive,
+    LitByteArray,
     LitNat,
     LitStr,
     Sort,
@@ -312,6 +312,8 @@ class _InferMixin(object):
             self._check_lit_leaf(j, self.h_nat, NAT)
         elif isinstance(e, LitStr):
             self._check_lit_leaf(j, self.h_string, STRING)
+        elif isinstance(e, LitByteArray):
+            self._check_lit_leaf(j, self.h_byte_array, BYTE_ARRAY)
         else:
             arena.leaf_checked[j] = _u32(self.check_gen)
             self._saw_nonperm = True
@@ -341,6 +343,10 @@ class _InferMixin(object):
             if check:
                 self._check_lit_leaf(j, self.h_string, STRING)
             t = self.h_string
+        elif isinstance(e, LitByteArray):
+            if check:
+                self._check_lit_leaf(j, self.h_byte_array, BYTE_ARRAY)
+            t = self.h_byte_array
         elif isinstance(e, FVar):
             t = arena.import_expr(e.binder.type)
             arena.leaf_checked[j] = _u32(self.check_gen)
@@ -524,42 +530,7 @@ class _InferMixin(object):
     # ---- projection inference --------------------------------------------
 
     @dont_inline
-    def _infer_proj_peel_params(
-        self, h, ctor_decl, head_const, tmark, nt, ctx, chain,
-    ):
-        arena = self.arena
-        dag = self.env.dag
-        assert dag is not None and ctor_decl.type_id >= 0
-        ctor_type = arena.import_const_dag(
-            head_const, ctor_decl, dag, ctor_decl.type_id,
-        )
-        # Batch-instantiate leading type arguments left to right using `_spine_buf`.
-        plen = 0
-        i = nt - 1
-        while i >= 0:
-            if arena.kind(ctor_type) != KIND_FORALL:
-                if plen > 0:
-                    ctor_type = arena.inst_buf_d0(ctor_type, tmark + i + 1, plen)
-                    plen = 0
-                ctor_type = self.whnf(ctor_type)
-                if arena.kind(ctor_type) != KIND_FORALL:
-                    self._raise_invalid_proj(
-                        InvalidProjection.OUT_OF_BOUNDS, h, ctx, chain, 0,
-                    )
-            ctor_type = arena.field_b(ctor_type)
-            if arena.loose_bvar_range(ctor_type) == 0:
-                plen = 0
-            else:
-                plen += 1
-            i -= 1
-        if plen > 0:
-            ctor_type = arena.inst_buf_d0(ctor_type, tmark, plen)
-        return ctor_type
-
-    @dont_inline
-    def _infer_proj_peel_fields(
-        self, h, ctor_type, is_prop_type, ctx, chain, check,
-    ):
+    def _infer_proj_peel_fields(self, h, ctor_type, ctx, chain):
         arena = self.arena
         struct = arena.field_a(h)
         field_index = arena.proj_index(h)
@@ -574,10 +545,6 @@ class _InferMixin(object):
                     )
             body = arena.field_b(ctor_type)
             if arena.loose_bvar_range(body) > 0:
-                if is_prop_type and not self._is_prop(arena.field_a(ctor_type), check):
-                    self._raise_invalid_proj(
-                        InvalidProjection.NON_PROP_FIELD, h, ctx, chain,
-                    )
                 if mat_struct == 0:
                     mat_struct = self._materialize(struct, ctx, chain)
                 ctor_type = arena.instantiate(
@@ -591,12 +558,7 @@ class _InferMixin(object):
                 self._raise_invalid_proj(
                     InvalidProjection.OUT_OF_BOUNDS, h, ctx, chain, field_index,
                 )
-        field_type = arena.field_a(ctor_type)
-        if is_prop_type and not self._is_prop(field_type, check):
-            self._raise_invalid_proj(
-                InvalidProjection.NON_PROP_FIELD, h, ctx, chain,
-            )
-        return field_type
+        return arena.field_a(ctor_type)
 
     def _infer_proj(self, h, ctx, chain, check):
         arena = self.arena
@@ -635,6 +597,10 @@ class _InferMixin(object):
                 self._raise_invalid_proj(
                     InvalidProjection.NOT_AN_INDUCTIVE, h, ctx, chain,
                 )
+            if not struct_kind.has_projections:
+                self._raise_invalid_proj(
+                    InvalidProjection.NO_PROJECTIONS, h, ctx, chain,
+                )
             if len(struct_kind.ctor_names) != 1:
                 self._raise_invalid_proj(
                     InvalidProjection.NOT_A_STRUCTURE,
@@ -672,29 +638,10 @@ class _InferMixin(object):
             if check and self.decl is not None and ctor_decl.safety > self.decl.safety:
                 self._raise_unsafe_reference(ctor_decl.name.const(), ctor_decl)
             if struct_kind._proj_ctor is None:
-                init_proj_cache(struct_kind, struct_decl, ctor_decl, self.env.dag)
-
-            rsort = struct_kind._proj_result_sort
-            if rsort is not None and len(head_const.levels) == len(struct_decl.levels):
-                rlvl = rsort.level
-                if rlvl.is_not_zero():
-                    is_prop_type = False
-                elif not rsort.has_level_param():
-                    is_prop_type = rlvl.eq(LEVEL_ZERO)
-                else:
-                    is_prop_type = _subst_level_fast(
-                        rlvl, struct_decl.levels, head_const.levels,
-                    ).eq(LEVEL_ZERO)
-            else:
-                st_sort_h = self.whnf(self.infer(struct_type, False))
-                ind_sort = arena.sort_leaf(st_sort_h)
-                if ind_sort is None:
-                    self._raise_not_a_sort(struct_type, st_sort_h)
-                is_prop_type = ind_sort.level.eq(LEVEL_ZERO)
+                init_proj_cache(struct_kind, ctor_decl, self.env.dag)
 
             field_ids = struct_kind._proj_field_ids
-            if (not is_prop_type
-                    and field_ids is not None
+            if (field_ids is not None
                     and nt == struct_kind.num_params
                     and 0 <= field_index < len(field_ids)
                     and len(head_const.levels) == len(ctor_decl.levels)):
@@ -734,16 +681,11 @@ class _InferMixin(object):
                     j += 1
                 return arena.instantiate_multi_buf(ft_h, base, field_index + nt, 0)
 
-            ctor_type = self._infer_proj_peel_params(
-                h, ctor_decl, head_const, tmark, nt, ctx, chain,
-            )
+            ctor_type = self._peel_ctor_params(head_const, ctor_decl, tmark, nt)
+            if ctor_type == 0:
+                self._raise_invalid_proj(
+                    InvalidProjection.OUT_OF_BOUNDS, h, ctx, chain, 0,
+                )
         finally:
             arena.unapp_pop(tmark)
-        return self._infer_proj_peel_fields(
-            h, ctor_type, is_prop_type, ctx, chain, check,
-        )
-
-    def _is_prop(self, h, check):
-        """Whether the type ``h`` lives in `Prop`."""
-        sort = self.arena.sort_leaf(self.whnf(self.infer(h, check)))
-        return sort is not None and sort.level.eq(LEVEL_ZERO)
+        return self._infer_proj_peel_fields(h, ctor_type, ctx, chain)

@@ -10,6 +10,7 @@ from rpython.rlib.rarithmetic import LONG_BIT
 from rpylean._env._analyses import (
     _pm_decl_ret_sort,
     init_prop_mask,
+    major_induct_decl,
 )
 from rpylean._env._lookup import find_decl
 from rpylean._objects._dag import (
@@ -25,7 +26,8 @@ from rpylean._objects._dag import (
     FlatDAG,
 )
 from rpylean._objects._exprs import (
-    _CHAR_CONST,
+    _BYTE_ARRAY_GET_NAME,
+    _BYTE_ARRAY_SIZE_NAME,
     _EQ_NAME,
     _EQ_REC_NAME,
     _EQ_REFL_NAME,
@@ -35,6 +37,7 @@ from rpylean._objects._exprs import (
     _QUOT_MK_NAME,
     _QUOT_REC_NAME,
     _canonical_const,
+    _mk_litbytearray,
 )
 from rpylean._objects._ir import (
     KIND_APP,
@@ -45,7 +48,6 @@ from rpylean._objects._ir import (
     KIND_PROJ,
     is_leaf,
 )
-from rpylean._rlib.rutf8 import decode_codepoints
 from rpylean._scalar._analysis import (
     _is_cbvar_idx,
     _peel_capp,
@@ -92,6 +94,7 @@ from rpylean._scalar._nodes import (
     VCtor1,
     VCtor2,
     VCtorN,
+    VLitByteArray,
     VLitStr,
     VSmallNat,
     _bvar_uses_zero,
@@ -103,10 +106,12 @@ from rpylean._scalar._nodes import (
 from rpylean.objects import (
     BOOL_FALSE,
     BOOL_TRUE,
+    BYTE_ARRAY,
     LEVEL_ZERO,
     NAT_OP_NONE as OP_NONE,
     NAT_ZERO,
     SAFETY_SAFE,
+    STRING,
     BVar,
     Const,
     Constructor,
@@ -114,6 +119,7 @@ from rpylean.objects import (
     Definition,
     Inductive,
     LevelParam,
+    LitByteArray,
     LitNat,
     LitStr,
     Name,
@@ -124,10 +130,11 @@ from rpylean.objects import (
     syntactic_eq,
 )
 
+_ARRAY_MK_0 = Name.from_str("Array.mk").const([LEVEL_ZERO])
 _LIST_CONS_0 = Name.from_str("List.cons").const([LEVEL_ZERO])
 _LIST_NIL_0 = Name.from_str("List.nil").const([LEVEL_ZERO])
-_CHAR_OF_NAT_CONST = Name.from_str("Char.ofNat").const()
-_STRING_OF_LIST_CONST = Name.from_str("String.ofList").const()
+_UINT8_CONST = Name.simple("UInt8").const()
+_UINT8_OF_NAT_CONST = Name.from_str("UInt8.ofNat").const()
 
 
 # ---- CodeCache (persistent per Environment) ------------------------------
@@ -733,12 +740,15 @@ class _ConstCompiler(DeclKindWalker):
         )
 
     def visit_recursor(self, kind):
+        nrules = len(kind.rules)
+        if nrules == 0:
+            self.result = _C_OPAQUE
+            return
         const = self.const
         decl = self.decl
         name = const.name
         cache = self.cache
         lparams, llevels = _level_subst_lists(decl, const)
-        nrules = len(kind.rules)
         rules_rhs = [None] * nrules
         rules_nfields = [0] * nrules
         rules_ctor_ids = [0] * nrules
@@ -797,7 +807,7 @@ class _ConstCompiler(DeclKindWalker):
                 if (isinstance(ikind, Inductive)
                         and ikind.num_params == 2
                         and ikind.num_indices == 1
-                        and not ikind.is_reflexive
+                        and ikind.is_k
                         and len(ikind.ctor_names) == 1
                         and ikind.ctor_names[0].syntactic_eq(_EQ_REFL_NAME)
                         and isinstance(rkind, Constructor)
@@ -807,6 +817,33 @@ class _ConstCompiler(DeclKindWalker):
                         and _is_eq_refl_type(dag, refl_decl)
                         and _is_4lam_bvar0(dag, kind.rules[0].rhs_id, kind.rules[0].rhs)):
                     is_eq_rec = True
+        if not is_eq_rec:
+            maj_decl = major_induct_decl(
+                kind, decl, cache.declarations, cache.store.dag,
+            )
+            if maj_decl is None and kind.all:
+                maj_decl = find_decl(cache.declarations, kind.all[0])
+            if maj_decl is not None:
+                maj_ind = maj_decl.kind
+                if isinstance(maj_ind, Inductive) and (maj_ind.has_eta or maj_ind.is_k):
+                    _, rlvl = _pm_decl_ret_sort(maj_decl, cache.store.dag)
+                    if rlvl is None:
+                        self.result = _C_OPAQUE
+                        return
+                    n_ind = len(maj_decl.levels)
+                    n_rec = len(const.levels)
+                    if n_ind > 0 and n_rec >= n_ind:
+                        start = n_rec - n_ind
+                        assert start >= 0
+                        ind_lvl = rlvl.subst_levels_lists(
+                            maj_decl.levels,
+                            const.levels[start:],
+                        )
+                    else:
+                        ind_lvl = rlvl
+                    if not ind_lvl.is_not_zero():
+                        self.result = _C_OPAQUE
+                        return
         skip = keep + kind.num_indices
         node = CRec(
             name_str=name.str(),
@@ -865,6 +902,11 @@ class _ConstCompiler(DeclKindWalker):
         decl = self.decl
         cache = self.cache
         if kind.has_delta_reduce_target():
+            if (not decl.levels
+                    and (const.name.syntactic_eq(_BYTE_ARRAY_GET_NAME)
+                         or const.name.syntactic_eq(_BYTE_ARRAY_SIZE_NAME))):
+                self.result = _C_OPAQUE
+                return
             op_id = nat_op_id(const.name) if not decl.levels else OP_NONE
             def_node = CDef(const, decl, op_id)
             if (op_id == OP_NONE
@@ -887,13 +929,15 @@ class CodeCache(object):
     """Persistent immutable `CodeNode` compiler attached to an `Environment`."""
 
     _attrs_ = [
-        'store', 'declarations', 'prop_masks', '_consts', '_induct_ids', '_ctor_ids', '_str_vals',
+        'store', 'declarations', 'prop_masks', '_consts', '_induct_ids', '_ctor_ids',
+        'string_id', 'byte_array_id', '_str_vals', '_ba_vals',
         '_type_fin_memo', 'v_true', 'v_false',
         '_ch_stack_h', '_ch_stack_st', '_ch_memo',
         '_rec_compiling_depth', '_rec_inserted', '_const_compiler',
     ]
     _immutable_fields_ = [
-        'store', 'declarations', 'prop_masks', 'v_true?', 'v_false?', '_const_compiler',
+        'store', 'declarations', 'prop_masks', 'string_id', 'byte_array_id',
+        'v_true?', 'v_false?', '_const_compiler',
     ]
 
     def __init__(self, store):
@@ -903,7 +947,10 @@ class CodeCache(object):
         self._consts = r_dict(_const_eq, _const_hash)
         self._induct_ids = name_dict()
         self._ctor_ids = name_dict()
+        self.string_id = self._intern_id(self._induct_ids, STRING.name)
+        self.byte_array_id = self._intern_id(self._induct_ids, BYTE_ARRAY.name)
         self._str_vals = {}
+        self._ba_vals = {}
         self._type_fin_memo = name_dict()
         self.v_true = None
         self.v_false = None
@@ -914,10 +961,18 @@ class CodeCache(object):
         self._rec_inserted = []
         self._const_compiler = _ConstCompiler(self)
 
+    def litbytearray_val(self, lit):
+        val = self._ba_vals.get(lit.val, None)
+        if val is None:
+            val = VLitByteArray(lit)
+            self._ba_vals[lit.val] = val
+        return val
+
     def litstr_val(self, lit):
         val = self._str_vals.get(lit.val, None)
         if val is None:
-            val = VLitStr(lit)
+            ba = self.litbytearray_val(_mk_litbytearray(lit.val))
+            val = VLitStr(lit, ba)
             self._str_vals[lit.val] = val
         return val
 
@@ -1099,6 +1154,9 @@ class CodeCache(object):
         if cls is LitStr:
             assert isinstance(lit, LitStr)
             return CVal(self.litstr_val(lit))
+        if cls is LitByteArray:
+            assert isinstance(lit, LitByteArray)
+            return CVal(self.litbytearray_val(lit))
         if cls is Sort:
             return CVal(VClosedAtom())
         return _C_ATOM
@@ -1174,31 +1232,39 @@ class CodeCache(object):
         def_node.is_compiled = True
         return body
 
-    def compile_litstr(self, lit):
-        """Compile a `LitStr` to `String.ofList (List.cons (Char.ofNat c) ...)`
+    def compile_litbytearray_data(self, lit):
+        """Compile field 0 (`ByteArray.data`) of a `LitByteArray` to
+        `Array.mk.{0} UInt8 (List.cons.{0} UInt8 (UInt8.ofNat b) ...)`
         directly as `CodeNode`s without materializing an `Expr` AST."""
-        char_node = self.const_node(_CHAR_CONST)
+        uint8_node = self.const_node(_UINT8_CONST)
         nil_node = self.const_node(_LIST_NIL_0)
         cons_node = self.const_node(_LIST_CONS_0)
-        char_of_nat = self.const_node(_CHAR_OF_NAT_CONST)
-        str_of_list = self.const_node(_STRING_OF_LIST_CONST)
+        of_nat_node = self.const_node(_UINT8_OF_NAT_CONST)
+        array_mk_node = self.const_node(_ARRAY_MK_0)
+        if (array_mk_node is _C_OPAQUE
+                or nil_node is _C_OPAQUE
+                or cons_node is _C_OPAQUE
+                or of_nat_node is _C_OPAQUE):
+            raise _EvalBail()
         if isinstance(nil_node, CCtor) and nil_node.total_arity == 1:
-            lst = _compile_full_ctor(nil_node, [char_node], True)
+            lst = _compile_full_ctor(nil_node, [uint8_node], True)
         else:
-            lst = CApp(nil_node, [char_node])
+            lst = CApp(nil_node, [uint8_node])
         cons_ctor = (
             cons_node
             if (isinstance(cons_node, CCtor) and cons_node.total_arity == 3)
             else None
         )
-        codepoints = decode_codepoints(lit.val)
-        for i in range(len(codepoints) - 1, -1, -1):
-            ch = CApp(char_of_nat, [CVal(mk_small_nat(codepoints[i]))])
+        bs = lit.val
+        for i in range(len(bs) - 1, -1, -1):
+            byte_node = CApp(of_nat_node, [CVal(mk_small_nat(ord(bs[i])))])
             if cons_ctor is not None:
-                lst = _compile_full_ctor(cons_ctor, [char_node, ch, lst], True)
+                lst = _compile_full_ctor(cons_ctor, [uint8_node, byte_node, lst], True)
             else:
-                lst = CApp(cons_node, [char_node, ch, lst])
-        return CApp(str_of_list, [lst])
+                lst = CApp(cons_node, [uint8_node, byte_node, lst])
+        if isinstance(array_mk_node, CCtor) and array_mk_node.total_arity == 2:
+            return _compile_full_ctor(array_mk_node, [uint8_node, lst], True)
+        return CApp(array_mk_node, [uint8_node, lst])
 
     @jit.dont_look_inside
     def compile_expr(self, expr, lparams=None, llevels=None):

@@ -1,5 +1,5 @@
 """
-Tests for `rpylean.exporter` (lean4export 3.1.0 NDJSON emission).
+Tests for `rpylean.exporter` (lean4export 3.2.0 NDJSON emission).
 """
 
 from StringIO import StringIO
@@ -416,10 +416,11 @@ class TestDependencyHelpers(object):
             assert peer in queue
             assert Name.simple("Nat") in queue
             assert Name.simple("String") in queue
-            assert Name.from_str("String.ofList") in queue
+            assert Name.simple("ByteArray") in queue
+            assert Name.simple("Array") in queue
             assert Name.simple("List") in queue
-            assert Name.simple("Char") in queue
-            assert Name.from_str("Char.ofNat") in queue
+            assert Name.simple("UInt8") in queue
+            assert Name.from_str("UInt8.ofNat") in queue
 
             # Theorem + Opaque (with value and with dropped value_id=-1).
             opq_val = Name.simple("OpqVal")
@@ -490,25 +491,49 @@ class TestDependencyHelpers(object):
 
         nat = Name.simple("Nat")
         string = Name.simple("String")
+        byte_array = Name.simple("ByteArray")
+        array = Name.simple("Array")
         list_nm = Name.simple("List")
-        char = Name.simple("Char")
-        char_of_nat = Name.from_str("Char.ofNat")
-        str_of_list = Name.from_str("String.ofList")
+        uint8 = Name.simple("UInt8")
+        uint8_of_nat = Name.from_str("UInt8.ofNat")
 
         decls = name_dict()
-        for nm in [nat, string, list_nm, char, char_of_nat, str_of_list]:
+        for nm in [nat, string, byte_array, array, list_nm, uint8, uint8_of_nat]:
             decls[nm] = nm.axiom(type=TYPE)
 
-        assert lit_prelude_roots(decls, [False, False]) == []
-        assert lit_prelude_roots(decls, [True, False]) == [nat]
-        assert lit_prelude_roots(decls, [False, True]) == [
-            string, list_nm, char, char_of_nat, str_of_list,
+        assert lit_prelude_roots(decls, [False, False, False]) == []
+        assert lit_prelude_roots(decls, [True, False, False]) == [nat]
+        assert lit_prelude_roots(decls, [False, True, False]) == [
+            string, byte_array, array, list_nm, uint8, uint8_of_nat,
         ]
-        assert lit_prelude_roots(decls, [True, True]) == [
-            nat, string, list_nm, char, char_of_nat, str_of_list,
+        assert lit_prelude_roots(decls, [False, False, True]) == [
+            byte_array, array, list_nm, uint8, uint8_of_nat,
+        ]
+        assert lit_prelude_roots(decls, [True, True, True]) == [
+            nat, string, byte_array, array, list_nm, uint8, uint8_of_nat,
         ]
 
         partial = name_dict()
         partial[string] = decls[string]
-        partial[str_of_list] = decls[str_of_list]
-        assert lit_prelude_roots(partial, [True, True]) == [string, str_of_list]
+        partial[byte_array] = decls[byte_array]
+        assert lit_prelude_roots(partial, [True, True, True]) == [string, byte_array]
+
+        # collect_decl_deps tracks LitByteArray via lit_flags[2].
+        from rpylean._objects._dag import FlatDAG
+        from rpylean.exporter import collect_decl_deps
+        from rpylean.objects import LitByteArray
+
+        dag = FlatDAG.new_interning(16)
+        try:
+            ba_def = self._intern(dag, Name.simple("baDef").definition(
+                type=byte_array.const(), value=LitByteArray("\xab\xcd"),
+            ))
+            q = []
+            seen = name_dict()
+            flags = [False, False, False]
+            collect_decl_deps(ba_def, dag, q, seen, flags)
+            assert flags == [False, False, True]
+            assert byte_array in q
+            assert uint8_of_nat in q
+        finally:
+            dag.free()

@@ -189,6 +189,8 @@ class TestInductive(object):
             constructors=[refl_ctor],
             num_params=1,
             num_indices=2,
+            is_impredicative=True,
+            has_large_elim=False,
         )
 
         env = Environment.having([Eq_decl])
@@ -494,10 +496,17 @@ class TestTypeError(object):
         )
 
     def test_prop_inductive_allows_type_field(self):
-        """Prop inductives are exempt from the universe level check."""
+        """Impredicative Prop inductives are exempt from the universe level check."""
         ind_name = Name.simple("Ind")
         ctor = ind_name.child("mk").constructor(type=arrow(TYPE, ind_name.const()))
-        ind = ind_name.structure(type=PROP, constructor=ctor)
+        ind = ind_name.structure(
+            type=PROP,
+            constructor=ctor,
+            is_impredicative=True,
+            has_projections=False,
+            has_eta=False,
+            has_large_elim=False,
+        )
         env = Environment.having([ind])
         assert list(env.type_check()) == []
 
@@ -539,7 +548,7 @@ class TestTypeError(object):
             {"in":3,"str":{"pre":0,"str":"Rogue"}}
             {"ie":0,"sort":0}
             {"const":{"name":1,"us":[]},"ie":1}
-            {"inductive":{"ctors":[{"cidx":0,"induct":3,"isUnsafe":false,"levelParams":[],"name":3,"numFields":0,"numParams":0,"type":1}],"recs":[],"types":[{"all":[1,2],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0},{"all":[1,2],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":2,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}
+            {"inductive":{"ctors":[{"cidx":0,"induct":3,"isUnsafe":false,"levelParams":[],"name":3,"numFields":0,"numParams":0,"type":1}],"recs":[],"types":[{"all":[1,2],"ctors":[],"hasEta":false,"hasLargeElim":false,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0},{"all":[1,2],"ctors":[],"hasEta":false,"hasLargeElim":false,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":2,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}
             """,
         ).finish()
         errors = list(env.type_check())
@@ -779,7 +788,7 @@ class TestRecursorRuleShape(object):
         tt = B.child("true").constructor(
             type=B.const(), num_params=0, num_fields=0, cidx=1,
         )
-        ind = B.inductive(type=PROP, constructors=[ff, tt])
+        ind = B.inductive(type=PROP, constructors=[ff, tt], has_large_elim=False)
         motive_binder = Name.simple("motive").binder(type=PROP)
         m_false = Name.simple("m_false").binder(type=B.const())
         m_true = Name.simple("m_true").binder(type=B.const())
@@ -1026,7 +1035,7 @@ class TestInvalidDeclaration(object):
             def bad : N :=
               fun x ↦ x.0
                       ^^^
-                      N is not a structure (it has 2 constructors)""",
+                      N does not support projections""",
         )
 
     def test_invalid_projection_out_of_bounds_diagnostic(self):
@@ -1780,7 +1789,7 @@ class TestSafety(object):
             '{"ie":6,"app":{"arg":5,"fn":4}}',
             '{"ie":7,"forallE":{"binderInfo":"default","body":6,"name":4,"type":1}}',
             '{"ie":8,"forallE":{"binderInfo":"implicit","body":7,"name":3,"type":3}}',
-            '{"inductive":{"types":[{"name":1,"levelParams":[],"type":0,"all":[1],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"numIndices":0,"numNested":0,"numParams":0}],"ctors":[],"recs":[{"name":2,"levelParams":[5],"type":8,"all":[1],"k":false,"isUnsafe":false,"numIndices":0,"numMinors":0,"numMotives":1,"numParams":0,"rules":[]}]}}',
+            '{"inductive":{"types":[{"name":1,"levelParams":[],"type":0,"all":[1],"ctors":[],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"numIndices":0,"numNested":0,"numParams":0}],"ctors":[],"recs":[{"name":2,"levelParams":[5],"type":8,"all":[1],"k":false,"isUnsafe":false,"numIndices":0,"numMinors":0,"numMotives":1,"numParams":0,"rules":[]}]}}',
             '{"def":{"all":[6],"hints":"opaque","levelParams":[],"name":6,"safety":"unsafe","type":0,"value":1}}',
             '{"ie":9,"natVal":"0"}',
             '{"thm":{"all":[7],"levelParams":[],"name":7,"type":1,"value":9}}',
@@ -1998,7 +2007,7 @@ def _valid_quot_decls(u_name=None, v_name=None):
     quot_decl = Quot.quotient(
         levels=[u_name],
         kind=Quotient.KIND_TYPE,
-        type=forall(alpha_fv, r_fv)(u.sort()),
+        type=forall(alpha_fv, r_fv)(LEVEL_ONE.max(u).sort()),
     )
     mk_decl = Quot_mk.quotient(
         levels=[u_name],
@@ -2260,12 +2269,14 @@ class TestEnvironmentAPI(object):
         pfalse_decl = PFalse.inductive(type=PROP)
         PTrue = Name.simple("PTrue")
         ptrue_intro = PTrue.child("intro").constructor(type=PTrue.const())
-        ptrue_decl = PTrue.structure(type=PROP, constructor=ptrue_intro)
+        ptrue_decl = PTrue.structure(type=PROP, constructor=ptrue_intro, is_k=True)
         # Non-subsingleton Prop (2 ctors): Prop-only elimination (elim_name is None)
         POr = Name.simple("POr")
         por_l = POr.child("l").constructor(type=POr.const(), cidx=0)
         por_r = POr.child("r").constructor(type=POr.const(), cidx=1)
-        por_decl = POr.inductive(type=PROP, constructors=[por_l, por_r])
+        por_decl = POr.inductive(
+            type=PROP, constructors=[por_l, por_r], has_large_elim=False,
+        )
         env = Environment.having([pfalse_decl, ptrue_decl, por_decl])
 
         pfalse_recs = env.add_recursors(pfalse_decl)
@@ -2760,9 +2771,9 @@ class TestWaveA1SoundnessHardening(object):
             '{"ie":24,"lam":{"binderInfo":"default","body":23,"name":10,"type":17}}',
             '{"ie":25,"lam":{"binderInfo":"default","body":24,"name":9,"type":14}}',
             # False, then A (with recs=[]), then B
-            '{"inductive":{"ctors":[],"recs":[],"types":[{"all":[1],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
-            '{"inductive":{"ctors":[{"cidx":0,"induct":2,"isUnsafe":false,"levelParams":[],"name":3,"numFields":1,"numParams":0,"type":9}],"recs":[],"types":[{"all":[2],"ctors":[3],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":2,"numIndices":0,"numNested":0,"numParams":0,"type":1}]}}',
-            '{"inductive":{"ctors":[{"cidx":0,"induct":5,"isUnsafe":false,"levelParams":[],"name":6,"numFields":1,"numParams":0,"type":10}],"recs":[],"types":[{"all":[5],"ctors":[6],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":5,"numIndices":0,"numNested":0,"numParams":0,"type":1}]}}',
+            '{"inductive":{"ctors":[],"recs":[],"types":[{"all":[1],"ctors":[],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":1,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
+            '{"inductive":{"ctors":[{"cidx":0,"induct":2,"isUnsafe":false,"levelParams":[],"name":3,"numFields":1,"numParams":0,"type":9}],"recs":[],"types":[{"all":[2],"ctors":[3],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":2,"numIndices":0,"numNested":0,"numParams":0,"type":1}]}}',
+            '{"inductive":{"ctors":[{"cidx":0,"induct":5,"isUnsafe":false,"levelParams":[],"name":6,"numFields":1,"numParams":0,"type":10}],"recs":[],"types":[{"all":[5],"ctors":[6],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":5,"numIndices":0,"numNested":0,"numParams":0,"type":1}]}}',
         ]
         a_rec_obj = (
             '{"all":[2],"isUnsafe":false,"k":false,"levelParams":[8],"name":4,'
@@ -2773,7 +2784,7 @@ class TestWaveA1SoundnessHardening(object):
             # Variant A: standalone top-level `rec` record after `B`
             '{"rec":' + a_rec_obj + '}',
             # Variant B: foreign `A.rec` smuggled inside dummy inductive `C`'s `recs`
-            '{"inductive":{"ctors":[],"recs":[' + a_rec_obj + '],"types":[{"all":[14],"ctors":[],"isRec":false,"isReflexive":false,"isUnsafe":false,"levelParams":[],"name":14,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
+            '{"inductive":{"ctors":[],"recs":[' + a_rec_obj + '],"types":[{"all":[14],"ctors":[],"hasEta":false,"hasLargeElim":true,"hasProjections":false,"isImpredicative":false,"isK":false,"isRec":false,"isUnsafe":false,"levelParams":[],"name":14,"numIndices":0,"numNested":0,"numParams":0,"type":0}]}}',
         ]
         for tail in variants:
             env = parser.from_str("\n".join(base_lines + [tail])).finish()

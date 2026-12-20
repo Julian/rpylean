@@ -995,9 +995,11 @@ class TestCheckCLI(object):
         from rpython.rlib.rarithmetic import r_uint
         from rpython.rtyper.lltypesystem import lltype, rffi
 
+        from rpylean._objects._lean_abi import (
+            limbs_to_bigint as _mpz_limbs_to_bigint,
+        )
         from rpylean._rlib import rraw
         from rpylean.ffi._lltypes import OBJ_HDR_SIZE, Object, ctor_get_uint32
-        from rpylean.ffi._runtime import _mpz_limbs_to_bigint
 
         # 1. Divide-and-conquer GMP limb assembly across 1..10 limbs (64-bit ABI).
         if rraw.IS_64BIT:
@@ -1035,6 +1037,45 @@ class TestCheckCLI(object):
                     assert ctor_get_uint32(obj, 0, offset) == expected
             finally:
                 lltype.free(raw, flavor='raw')
+
+        # 3. Lean 4.38 LeanScalarArray (tag 248) sarray_bytes & read_nat validation.
+        if rraw.IS_64BIT and rraw.IS_LITTLE_ENDIAN:
+            import pytest
+
+            from rpylean.ffi._lltypes import ARRAY_HDR_SIZE, FFIError, sarray_bytes
+            from rpylean.ffi._runtime import read_nat
+
+            def _make_sarray(tag, other, payload):
+                buf = lltype.malloc(
+                    rffi.CCHARP.TO, ARRAY_HDR_SIZE + max(len(payload), 1), flavor='raw',
+                )
+                rraw.copy_str_to_raw_buf(buf, 0, "\x00" * 6 + chr(other) + chr(tag))
+                sz = rraw.pack_u32_le(len(payload)) + rraw.pack_u32_le(0)
+                rraw.copy_str_to_raw_buf(buf, OBJ_HDR_SIZE, sz + sz)
+                if payload:
+                    rraw.copy_str_to_raw_buf(buf, ARRAY_HDR_SIZE, payload)
+                return buf
+
+            # Valid elem_size=1, both unmarked (0x01) and linearity-marked (0x81).
+            for other in (0x01, 0x81):
+                buf = _make_sarray(248, other, "\x00\x00\x00\x00\x00\x00\x00\x00\x01")
+                try:
+                    obj = rffi.cast(Object, buf)
+                    assert sarray_bytes(obj) == "\x00" * 8 + "\x01"
+                    assert read_nat(obj).str() == str(1 << 64)
+                finally:
+                    lltype.free(buf, flavor='raw')
+
+            # Reject scalar, wrong tag, and elem_size != 1.
+            with pytest.raises(FFIError):
+                sarray_bytes(rffi.cast(Object, 1))
+            for bad_tag, bad_other in ((249, 1), (248, 8), (248, 0)):
+                buf = _make_sarray(bad_tag, bad_other, "\x01\x02")
+                try:
+                    with pytest.raises(FFIError):
+                        sarray_bytes(rffi.cast(Object, buf))
+                finally:
+                    lltype.free(buf, flavor='raw')
 
 
 class TestPrinter(object):
@@ -1516,7 +1557,7 @@ class TestShortOptionsAndJobs(object):
         # Parallel batching must still reject D1 identically to -j 1.
         export = tmpdir.join("fwd.ndjson")
         export.write(
-            '{"meta":{"format":{"version":"3.1.0"}}}\n'
+            '{"meta":{"format":{"version":"3.2.0"}}}\n'
             '{"il":1,"succ":0}\n'
             '{"in":1,"str":{"pre":0,"str":"D1"}}\n'
             '{"in":2,"str":{"pre":0,"str":"D2"}}\n'
@@ -1593,7 +1634,7 @@ class TestShortOptionsAndJobs(object):
         # With --jobs 4, D1 must still be checked before reporting ExportError.
         export = tmpdir.join("dup.ndjson")
         export.write(
-            '{"meta":{"format":{"version":"3.1.0"}}}\n'
+            '{"meta":{"format":{"version":"3.2.0"}}}\n'
             '{"il":1,"succ":0}\n'
             '{"in":1,"str":{"pre":0,"str":"D1"}}\n'
             '{"ie":0,"sort":0}\n'

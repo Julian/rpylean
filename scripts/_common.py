@@ -116,10 +116,11 @@ def resolve_corpus(
             f"Corpus '{spec}' is not a file path and lean-kernel-arena `_build/tests` "
             "was not found. Pass --tests-dir PATH or set LEAN_KERNEL_ARENA_TESTS."
         )
-    candidate = tests_dir / (spec if spec.endswith(".ndjson") else f"{spec}.ndjson")
-    if not candidate.is_file():
-        raise error_cls(f"Corpus not found: {candidate}")
-    return candidate.stem, candidate
+    rel = spec if spec.endswith(".ndjson") else f"{spec}.ndjson"
+    for candidate in (tests_dir / "good" / rel, tests_dir / rel):
+        if candidate.is_file():
+            return candidate.stem, candidate
+    raise error_cls(f"Corpus not found: {tests_dir / 'good' / rel} or {tests_dir / rel}")
 
 
 def binary_supports_jobs(path: Path) -> bool:

@@ -14,7 +14,7 @@ import sys
 from rpython.rlib.objectmodel import always_inline, dont_inline
 from rpython.rlib.rbigint import rbigint
 from rpython.rlib.rstring import StringBuilder
-from rpython.rlib.rutf8 import unichr_as_utf8_append
+from rpython.rlib.rutf8 import CheckError, check_utf8, unichr_as_utf8_append
 
 _HEX = "0123456789abcdef"
 _MAX_DIV10 = sys.maxint // 10
@@ -403,15 +403,21 @@ class Cursor(object):
         n = self.length
         i = self.pos + 1
         start = i
+        has_high = False
         while i < n:
             c = line[i]
             if c == '"':
+                if has_high:
+                    _validate_utf8_span(line, start, i)
                 self.pos = i + 1
                 return start, i
             if c == '\\':
                 return -1, -1
-            if ord(c) < 0x20:
+            oc = ord(c)
+            if oc < 0x20:
                 raise JSONError("unescaped control character at pos %d" % i)
+            if oc >= 0x80:
+                has_high = True
             i += 1
         raise JSONError("unterminated string at pos %d" % start)
 
@@ -768,26 +774,44 @@ def decode_escapes(line, start=0, end=-1):
                 if i + 5 > end:
                     raise JSONError("truncated \\u escape")
                 code = _parse_hex4(line, i + 1)
-                if (
-                    0xD800 <= code <= 0xDBFF
-                    and i + 11 <= end
-                    and line[i + 5] == '\\'
-                    and line[i + 6] == 'u'
-                ):
+                if 0xD800 <= code <= 0xDBFF:
+                    if (
+                        i + 11 > end
+                        or line[i + 5] != '\\'
+                        or line[i + 6] != 'u'
+                    ):
+                        raise JSONError("lone high surrogate in \\u escape")
                     low = _parse_hex4(line, i + 7)
-                    if 0xDC00 <= low <= 0xDFFF:
-                        code = (
-                            0x10000
-                            + ((code - 0xD800) << 10)
-                            + (low - 0xDC00)
-                        )
-                        i += 6
-                unichr_as_utf8_append(builder, code, allow_surrogates=True)
+                    if not (0xDC00 <= low <= 0xDFFF):
+                        raise JSONError("lone high surrogate in \\u escape")
+                    code = (
+                        0x10000
+                        + ((code - 0xD800) << 10)
+                        + (low - 0xDC00)
+                    )
+                    i += 6
+                elif 0xDC00 <= code <= 0xDFFF:
+                    raise JSONError("lone low surrogate in \\u escape")
+                unichr_as_utf8_append(builder, code, allow_surrogates=False)
                 i += 4
             else:
                 raise JSONError("bad escape \\%s" % ec)
             i += 1
+        elif ord(c) >= 0x80:
+            raw_start = i
+            i += 1
+            while i < end and line[i] != '\\':
+                i += 1
+            _validate_utf8_span(line, raw_start, i)
+            builder.append_slice(line, raw_start, i)
         else:
             builder.append(c)
             i += 1
     return builder.build()
+
+
+def _validate_utf8_span(line, start, end):
+    try:
+        check_utf8(line, False, start, end)
+    except CheckError:
+        raise JSONError("invalid UTF-8 in string at pos %d" % start)

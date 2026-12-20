@@ -7,6 +7,7 @@ from rpython.rlib.objectmodel import always_inline, dont_inline
 
 from rpylean._env._analyses import init_ctor_body
 from rpylean._kernel._ll import (
+    _LF_BYTEARRAY_OP,
     _LF_CLASSIFIED,
     _LF_CTOR_BODY,
     _LF_CTOR_BODY_KNOWN,
@@ -154,6 +155,7 @@ class _DefEqDeltaMixin(object):
                 return False
             f1 = self._leaf_flags(head1)
             f2 = self._leaf_flags(head2)
+
             d1 = (f1 & _LF_DELTA) != 0
             d2 = (f2 & _LF_DELTA) != 0
             if d1:
@@ -268,10 +270,18 @@ class _DefEqDeltaMixin(object):
 
     @always_inline
     def _unfold_or_nat(self, h):
-        """Try native Nat arithmetic before delta-unfolding a closed Nat op."""
+        """Try native Nat/ByteArray reduction before delta-unfolding."""
         arena = self.arena
-        if arena.kind(h) == KIND_APPS and not arena.has_fvar(h):
+        hk = arena.kind(h)
+        if hk == KIND_APPS and not arena.has_fvar(h):
             reduced = self.try_reduce_nat(h)
+            if reduced != 0:
+                if not self.tracer.recording:
+                    arena.set_memo(h, M_WHNF, reduced)
+                return reduced
+        if (hk == KIND_APP or hk == KIND_APPS) and (
+                self._leaf_flags(arena.field_a(h)) & _LF_BYTEARRAY_OP) != 0:
+            reduced = self.try_reduce_byte_array(h)
             if reduced != 0:
                 if not self.tracer.recording:
                     arena.set_memo(h, M_WHNF, reduced)
@@ -508,9 +518,32 @@ class _DefEqDeltaMixin(object):
                         h2 = reduced
                         continue
 
+            if ((f1 | f2) & _LF_BYTEARRAY_OP) != 0:
+                if (f1 & _LF_BYTEARRAY_OP) != 0:
+                    reduced = self.try_reduce_byte_array(h1, True)
+                    if reduced != 0:
+                        h1 = reduced
+                        continue
+                if (f2 & _LF_BYTEARRAY_OP) != 0:
+                    reduced = self.try_reduce_byte_array(h2, True)
+                    if reduced != 0:
+                        h2 = reduced
+                        continue
+
             d1 = (f1 & _LF_DELTA) != 0
             d2 = (f2 & _LF_DELTA) != 0
             if not d1 and not d2:
+                if ((f1 | f2) & _LF_BYTEARRAY_OP) != 0:
+                    if (f1 & _LF_BYTEARRAY_OP) != 0:
+                        reduced = self.try_reduce_byte_array(h1)
+                        if reduced != 0:
+                            h1 = reduced
+                            continue
+                    if (f2 & _LF_BYTEARRAY_OP) != 0:
+                        reduced = self.try_reduce_byte_array(h2)
+                        if reduced != 0:
+                            h2 = reduced
+                            continue
                 self._ld_h1 = h1
                 self._ld_h2 = h2
                 return _LD_UNDEF
@@ -546,10 +579,10 @@ class _DefEqDeltaMixin(object):
                     nat1 = (f1 & _LF_NAT_BINOP) != 0
                     nat2 = (f2 & _LF_NAT_BINOP) != 0
                     if self._nat_binop_depth < _NAT_BINOP_DEPTH_LIMIT:
-                        if nat2 and not nat1:
-                            new1 = self.try_unfold_head(h1)
-                        elif nat1 and not nat2:
-                            new2 = self.try_unfold_head(h2)
+                        if nat2 and not nat1 and not arena.has_fvar(h2):
+                            new1 = self._unfold_or_nat(h1)
+                        elif nat1 and not nat2 and not arena.has_fvar(h1):
+                            new2 = self._unfold_or_nat(h2)
                     if new1 == 0 and new2 == 0:
                         if hint1 > hint2:
                             side = 1

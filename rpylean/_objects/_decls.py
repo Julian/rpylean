@@ -601,9 +601,11 @@ class Inductive(DeclarationKind):
     _attrs_ = [
         'name', 'all', 'constructors', 'recursors',
         'num_nested', 'num_params', 'num_indices',
-        'is_reflexive', 'is_recursive', 'ctor_names',
+        'is_recursive', 'ctor_names',
+        'is_impredicative', 'is_k',
+        'has_projections', 'has_eta', 'has_large_elim',
         '_proj_ctor', '_proj_field_ids',
-        '_proj_field_uses_earlier', '_proj_result_sort',
+        '_proj_field_uses_earlier',
     ]
 
     def group_key(self, name, safety):
@@ -613,7 +615,9 @@ class Inductive(DeclarationKind):
     _immutable_fields_ = [
         'name', 'all', 'recursors',
         'num_nested', 'num_params', 'num_indices',
-        'is_reflexive', 'is_recursive', 'ctor_names',
+        'is_recursive', 'ctor_names',
+        'is_impredicative', 'is_k',
+        'has_projections', 'has_eta', 'has_large_elim',
     ]
 
     def __init__(
@@ -625,9 +629,13 @@ class Inductive(DeclarationKind):
         num_nested,
         num_params,
         num_indices,
-        is_reflexive,
         is_recursive,
         ctor_names=None,
+        is_impredicative=False,
+        is_k=False,
+        has_projections=False,
+        has_eta=False,
+        has_large_elim=True,
     ):
         #: This inductive's own name. NOT `all[0]`: in a mutual block
         #: every member shares the same `all` list, so constructor
@@ -642,8 +650,13 @@ class Inductive(DeclarationKind):
         self.num_nested = num_nested
         self.num_params = num_params
         self.num_indices = num_indices
-        self.is_reflexive = is_reflexive
         self.is_recursive = is_recursive
+        #: Export format 3.2.0 per-inductive feature flags (Lean PR #16595).
+        self.is_impredicative = is_impredicative
+        self.is_k = is_k
+        self.has_projections = has_projections
+        self.has_eta = has_eta
+        self.has_large_elim = has_large_elim
         #: The constructor names in their source-declaration order, as
         #: stored on Lean's `InductiveVal.ctors`. This is authoritative
         #: for "what constructors does this inductive have, in what
@@ -656,19 +669,6 @@ class Inductive(DeclarationKind):
         self._proj_ctor = None
         self._proj_field_ids = None
         self._proj_field_uses_earlier = None
-        self._proj_result_sort = None
-
-    def is_non_recursive_structure(self):
-        """
-        Whether this inductive is a *structure* whose recursor admits
-        struct-eta reduction on a stuck major: exactly one constructor,
-        no indices, and not (mutually) recursive.
-        """
-        return (
-            len(self.ctor_names) == 1
-            and self.num_indices == 0
-            and not self.is_recursive
-        )
 
     def accept(self, visitor):
         visitor.visit_inductive(self)
@@ -687,9 +687,13 @@ class Inductive(DeclarationKind):
             num_nested=self.num_nested,
             num_params=self.num_params,
             num_indices=self.num_indices,
-            is_reflexive=self.is_reflexive,
             is_recursive=self.is_recursive,
             ctor_names=self.ctor_names,
+            is_impredicative=self.is_impredicative,
+            is_k=self.is_k,
+            has_projections=self.has_projections,
+            has_eta=self.has_eta,
+            has_large_elim=self.has_large_elim,
         )
 
     def is_opaque_type_head(self):
@@ -718,7 +722,7 @@ class Constructor(DeclarationKind):
 class Recursor(DeclarationKind):
     _attrs_ = [
         'k', 'num_params', 'num_indices', 'num_motives', 'num_minors',
-        '_rules_by_ctor', 'all', 'rules',
+        '_rules_by_ctor', '_major_induct_name', 'all', 'rules',
     ]
 
     def accept(self, visitor):
@@ -771,6 +775,7 @@ class Recursor(DeclarationKind):
         # `rule_for_ctor` call so iota lookup is O(1) instead of a
         # linear scan over `rules`.
         self._rules_by_ctor = None
+        self._major_induct_name = None
         #: The inductives this recursor targets (just `[parent]` for a
         #: non-mutual recursor like `Foo.rec` → `[Foo]`). Matches
         #: Lean's `RecursorVal.all`.
@@ -854,12 +859,16 @@ class _NameDeclMethods(object):
         num_nested=0,
         num_params=0,
         num_indices=0,
-        is_reflexive=False,
         is_recursive=False,
         levels=None,
         ctor_names=None,
         is_unsafe=False,
         type_id=-1,
+        is_impredicative=False,
+        is_k=False,
+        has_projections=False,
+        has_eta=False,
+        has_large_elim=True,
     ):
         """
         Make an inductive type declaration with this name.
@@ -876,17 +885,32 @@ class _NameDeclMethods(object):
             num_nested=num_nested,
             num_params=num_params,
             num_indices=num_indices,
-            is_reflexive=is_reflexive,
             is_recursive=is_recursive,
             ctor_names=ctor_names,
+            is_impredicative=is_impredicative,
+            is_k=is_k,
+            has_projections=has_projections,
+            has_eta=has_eta,
+            has_large_elim=has_large_elim,
         )
         return self.declaration(
             type=type, kind=inductive, levels=levels,
             safety=_safety_of(is_unsafe), type_id=type_id,
         )
 
-    def structure(self, type, constructor, levels=None, num_params=-1,
-                  recursors=None):
+    def structure(
+        self,
+        type,
+        constructor,
+        levels=None,
+        num_params=-1,
+        recursors=None,
+        is_impredicative=False,
+        is_k=False,
+        has_projections=True,
+        has_eta=True,
+        has_large_elim=True,
+    ):
         """
         Make a structure declaration with this name.
 
@@ -905,6 +929,11 @@ class _NameDeclMethods(object):
             num_params=num_params,
             num_indices=0,
             levels=levels,
+            is_impredicative=is_impredicative,
+            is_k=is_k,
+            has_projections=has_projections,
+            has_eta=has_eta,
+            has_large_elim=has_large_elim,
         )
 
     def definition(self, type, value, hint=1, levels=None,

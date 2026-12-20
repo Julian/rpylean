@@ -885,23 +885,6 @@ class TestRUtf8(object):
         # 4-byte emoji U+1F600
         assert rutf8.codepoint_count("\xf0\x9f\x98\x80") == 1
 
-    def test_decode_codepoints_and_rfc3629_invalid_fallback(self):
-        assert rutf8.decode_codepoints("A") == [65]
-        # é (U+00E9), ∀ (U+2200), 😀 (U+1F600)
-        s = "\xc3\xa9\xe2\x88\x80\xf0\x9f\x98\x80"
-        assert rutf8.decode_codepoints(s) == [0xE9, 0x2200, 0x1F600]
-        # Invalid byte falls back to raw byte value
-        assert rutf8.decode_codepoints("\xffa") == [0xFF, ord("a")]
-        # Overlong '/' (\xc0\xaf) must not decode to 0x2f
-        assert rutf8.decode_codepoints("\xc0\xaf") == [0xC0, 0xAF]
-        # Overlong 3-byte (\xe0\x80\xaf) and UTF-16 surrogate (\xed\xa0\x80)
-        assert rutf8.decode_codepoints("\xe0\x80\xaf") == [0xE0, 0x80, 0xAF]
-        assert rutf8.decode_codepoints("\xed\xa0\x80") == [0xED, 0xA0, 0x80]
-        # Out-of-range > U+10FFFF (\xf4\x90\x80\x80)
-        assert rutf8.decode_codepoints("\xf4\x90\x80\x80") == [
-            0xF4, 0x90, 0x80, 0x80,
-        ]
-
 
 # ---- rsignal, rgcstats, rterminal, rdynload, rstack, rcli, core -----------
 

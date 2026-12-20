@@ -83,6 +83,8 @@ def _mk_bvar(idx):
 
 
 _LITSTR_TABLE = {}  # str -> LitStr
+_LITBYTEARRAY_TABLE = {}  # str -> LitByteArray
+_HEX_LOWER = "0123456789abcdef"
 
 
 def _mk_litstr(val):
@@ -91,6 +93,15 @@ def _mk_litstr(val):
         return existing
     e = LitStr(val)
     _LITSTR_TABLE[val] = e
+    return e
+
+
+def _mk_litbytearray(val):
+    existing = _LITBYTEARRAY_TABLE.get(val, None)
+    if existing is not None:
+        return existing
+    e = LitByteArray(val)
+    _LITBYTEARRAY_TABLE[val] = e
     return e
 
 
@@ -475,20 +486,21 @@ class FVar(Expr):
         return self.id == other.id and syntactic_eq(self.binder, other.binder)
 
 
-class LitStr(Expr):
+class _LitExpr(Expr):
+    _attrs_ = []
+
+
+class _BytesLit(_LitExpr):
     _attrs_ = ['val']
     _immutable_fields_ = ['val']
 
-    def __init__(self, val):
+    def _init_bytes(self, val, salt):
         assert isinstance(val, str)
         self.val = val
-        self._packed = ((compute_hash(val) * 1000003) ^ 0x57A5) & 0xFFFFFFFF
+        self._packed = ((compute_hash(val) * 1000003) ^ salt) & 0xFFFFFFFF
 
-    def __repr__(self):
-        return repr(self.val)
-
-    def str(self):
-        result = ['"']
+    def _format_bytes(self, prefix, escape_non_ascii):
+        result = [prefix]
         for c in self.val:
             if c == '"':
                 result.append('\\"')
@@ -500,14 +512,45 @@ class LitStr(Expr):
                 result.append("\\t")
             elif c == "\r":
                 result.append("\\r")
+            elif escape_non_ascii and not (0x20 <= ord(c) < 0x7F):
+                o = ord(c)
+                result.append("\\x")
+                result.append(_HEX_LOWER[o >> 4])
+                result.append(_HEX_LOWER[o & 0xF])
             else:
                 result.append(c)
         result.append('"')
         return "".join(result)
 
     def syntactic_eq(self, other):
-        assert isinstance(other, LitStr)
+        assert isinstance(other, _BytesLit)
         return self.val == other.val
+
+
+class LitStr(_BytesLit):
+    _attrs_ = []
+
+    def __init__(self, val):
+        self._init_bytes(val, 0x57A5)
+
+    def __repr__(self):
+        return repr(self.val)
+
+    def str(self):
+        return self._format_bytes('"', False)
+
+
+class LitByteArray(_BytesLit):
+    _attrs_ = []
+
+    def __init__(self, val):
+        self._init_bytes(val, 0xBA7E)
+
+    def __repr__(self):
+        return "b%r" % (self.val,)
+
+    def str(self):
+        return self._format_bytes('b"', True)
 
 
 class Sort(Expr):
@@ -725,6 +768,7 @@ NAT_XOR = NAT.child("xor")
 NAT_SHIFT_LEFT = NAT.child("shiftLeft")
 NAT_SHIFT_RIGHT = NAT.child("shiftRight")
 STRING = Name.simple("String").const()
+BYTE_ARRAY = Name.simple("ByteArray").const()
 
 BOOL = Name.simple("Bool").const()
 BOOL_TRUE = BOOL.child("true")
@@ -733,6 +777,8 @@ BOOL_FALSE = BOOL.child("false")
 _NAT_NAME = NAT.name
 _NAT_SUCC_NAME = NAT_SUCC.name
 _NAT_REC_NAME = _NAT_NAME.child("rec")
+_BYTE_ARRAY_SIZE_NAME = BYTE_ARRAY.name.child("size")
+_BYTE_ARRAY_GET_NAME = BYTE_ARRAY.name.child("getAsNat!")
 _QUOT_LIFT_NAME = Name.from_str("Quot.lift")
 _QUOT_MK_NAME = Name.from_str("Quot.mk")
 _QUOT_REC_NAME = Name.from_str("Quot.rec")
@@ -746,7 +792,7 @@ _BIG_ONE = rbigint.fromint(1)
 _REDUCE_POW_MAX_EXP = rbigint.fromint(1 << 24)
 
 
-class LitNat(Expr):
+class LitNat(_LitExpr):
     _attrs_ = ['val']
     _immutable_fields_ = ['val']
 
@@ -975,9 +1021,6 @@ class App(Expr):
             lhs = lhs.fn
             rhs = rhs.fn
         return syntactic_eq(lhs, rhs)
-
-
-_CHAR_CONST = Name.simple("Char").const()
 
 
 def _expr_is(a, b):

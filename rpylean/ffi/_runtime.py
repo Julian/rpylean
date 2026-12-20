@@ -50,7 +50,8 @@ Every `*Val` has `toConstantVal` at field 0 — Lean's `extends` is
     OpaqueVal      [toConstantVal, value, all] + scalar byte isUnsafe
     QuotVal        [toConstantVal] + scalar byte kind
     InductiveVal   [toConstantVal, numParams, numIndices, all, ctors,
-                    numNested] + scalar bytes isRec/isUnsafe/isReflexive
+                    numNested] + scalar bytes isRec/isUnsafe/isImpredicative/
+                    isK/hasProjections/hasEta/hasLargeElim
     ConstructorVal [toConstantVal, induct, cidx, numParams, numFields]
                    + scalar byte isUnsafe
     RecursorVal    [toConstantVal, all, numParams, numIndices, numMotives,
@@ -63,8 +64,8 @@ and letE's is `[data:8 bytes, nondep:1 byte]`. The `data` doesn't
 matter for walking but it shifts the offset to the byte we do read.
 
 `Nat` is small-encoded as a scalar when it fits in a word; larger
-Nats use `LeanMPZ`, which we decode by reading the GMP `mpz_t`
-limbs directly out of the heap object — see `_read_mpz`.
+Nats are stored in a `LeanScalarArray` (tag 248) of little-endian
+unsigned magnitude bytes (Lean 4.38+, replacing `LeanMPZ`).
 """
 from __future__ import print_function
 
@@ -80,6 +81,7 @@ from rpylean._objects._dag import (
 )
 from rpylean._objects._decls import _freeze_level_names
 from rpylean._objects._exprs import (
+    _mk_litbytearray,
     _mk_litnat,
     _mk_litstr,
 )
@@ -114,6 +116,7 @@ from rpylean._objects._lean_abi import (
     LEVEL_TAG_SUCC,
     LEVEL_TAG_ZERO,
     LIST_TAG_CONS,
+    LIT_TAG_BYTE_ARRAY,
     LIT_TAG_NAT,
     LIT_TAG_STR,
     NAME_TAG_NUM,
@@ -121,7 +124,6 @@ from rpylean._objects._lean_abi import (
     SAFETY_FROM_LEAN,
     binder_style_from_lean as _binder_style,
     def_mutual_all,
-    limbs_to_bigint as _mpz_limbs_to_bigint,
 )
 from rpylean.ffi import _lltypes as _lean
 from rpylean.objects import (
@@ -155,43 +157,17 @@ def read_nat_int(o):
     if _lean.is_scalar(o):
         return intmask(_lean.unbox(o))
     try:
-        return _read_mpz(o).toint()
+        return read_nat(o).toint()
     except OverflowError:
         raise _lean.FFIError("read_nat_int: Nat overflows machine int")
 
 
 def read_nat(o):
-    """Decode a Lean.Nat (scalar small or LeanMPZ heap) into an rbigint."""
+    """Decode a Lean 4.38 `Nat` (boxed scalar or little-endian
+    `LeanScalarArray` bignum) into an `rbigint`."""
     if _lean.is_scalar(o):
         return rbigint.fromint(intmask(_lean.unbox(o)))
-    # Big nat: decode the GMP `mpz_t` payload directly. We can't go
-    # through Lean's `Nat.reprFast` because it dereferences the
-    # statically-allocated `Nat.reprArray`, which isn't reliably
-    # set up when we call into the runtime from FFI (the access
-    # SIGBUSes on macOS arm64 even with `lean_io_mark_end_initialization`
-    # done).
-    return _read_mpz(o)
-
-
-def _read_mpz(o):
-    # `mpz_object`: lean_object header (8 bytes), then `mpz` wrapping
-    # `mpz_t` = `__mpz_struct[1]`:
-    #   int _mp_alloc;   // 4 bytes
-    #   int _mp_size;    // 4 bytes, signed: |size| = #limbs, sign = sign
-    #   mp_limb_t *_mp_d;  // 8 bytes pointer; each limb is 8 bytes on
-    #                         a 64-bit target
-    base = rffi.cast(rffi.CCHARP, o)
-    size_p = rffi.cast(rffi.INTP,
-                       rffi.ptradd(base, _lean.OBJ_HDR_SIZE + 4))
-    n_limbs = intmask(size_p[0])
-    if n_limbs == 0:
-        return rbigint.fromint(0)
-    if n_limbs < 0:
-        # `Nat` is non-negative; a negative mpz would be a kernel bug.
-        raise _lean.FFIError("read_nat: negative LeanMPZ")
-    limbs_pp = rffi.cast(rffi.CArrayPtr(rffi.ULONGP),
-                         rffi.ptradd(base, _lean.OBJ_HDR_SIZE + 8))
-    return _mpz_limbs_to_bigint(limbs_pp[0], 0, n_limbs)
+    return rbigint.frombytes(_lean.sarray_bytes(o), "little", False)
 
 
 # `List α` walkers, specialised per element type and per call location.
@@ -382,6 +358,10 @@ class _WalkState(object):
                 lit_obj = _mk_litnat(read_nat(_lean.ctor_get(lit, 0)))
             elif ltag == LIT_TAG_STR:
                 lit_obj = _mk_litstr(_lean.string_cstr(_lean.ctor_get(lit, 0)))
+            elif ltag == LIT_TAG_BYTE_ARRAY:
+                lit_obj = _mk_litbytearray(
+                    _lean.sarray_bytes(_lean.ctor_get(lit, 0)),
+                )
             else:
                 raise _lean.FFIError("read_expr: unexpected literal tag=%d" % ltag)
             nid = dag.alloc_intern_slot()
@@ -465,7 +445,11 @@ class _WalkState(object):
             num_nested = read_nat_int(_lean.ctor_get(val, 5))
             is_rec = _lean.ctor_get_byte(val, 6, 0) != 0
             is_unsafe = _lean.ctor_get_byte(val, 6, 1) != 0
-            is_reflexive = _lean.ctor_get_byte(val, 6, 2) != 0
+            is_impredicative = _lean.ctor_get_byte(val, 6, 2) != 0
+            is_k = _lean.ctor_get_byte(val, 6, 3) != 0
+            has_projections = _lean.ctor_get_byte(val, 6, 4) != 0
+            has_eta = _lean.ctor_get_byte(val, 6, 5) != 0
+            has_large_elim = _lean.ctor_get_byte(val, 6, 6) != 0
             return name.inductive(
                 type=None,
                 all=all_names if all_names else None,
@@ -473,11 +457,15 @@ class _WalkState(object):
                 num_indices=num_indices,
                 num_nested=num_nested,
                 is_recursive=is_rec,
-                is_reflexive=is_reflexive,
                 ctor_names=ctor_names,
                 levels=levels,
                 is_unsafe=is_unsafe,
                 type_id=type_id,
+                is_impredicative=is_impredicative,
+                is_k=is_k,
+                has_projections=has_projections,
+                has_eta=has_eta,
+                has_large_elim=has_large_elim,
             )
         if tag == CI_TAG_CTOR:
             induct = self.read_name(_lean.ctor_get(val, 1))

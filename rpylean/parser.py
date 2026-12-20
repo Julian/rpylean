@@ -65,7 +65,6 @@ from rpylean._rlib.rjson import Cursor
 from rpylean.environment import DeclarationHook, Environment  # noqa: F401
 from rpylean.exceptions import (  # noqa: F401
     ExportVersionError,
-    ReflexiveKError,
     UnknownQuotient,
 )
 
@@ -419,8 +418,7 @@ def _validate_quotient_name(name):
 
 def _link_ltar_inductives(ordered, env):
     """Populate `Inductive.constructors` and `Inductive.recursors` for
-    inductive blocks loaded from `.ltar` and reject reflexive inductives
-    whose recursor claims K-like reduction."""
+    inductive blocks loaded from `.ltar`."""
     env_decls = env.declarations
     for decl in ordered:
         kind = decl.kind
@@ -438,8 +436,6 @@ def _link_ltar_inductives(ordered, env):
                 if ind_decl is not None:
                     ind_kind = ind_decl.kind
                     if isinstance(ind_kind, objects.Inductive):
-                        if ind_kind.is_reflexive and kind.k:
-                            raise ReflexiveKError(ind_decl.name, decl.name)
                         ind_kind.recursors.append(decl)
 
 

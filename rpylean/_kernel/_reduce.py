@@ -7,11 +7,13 @@ from rpython.rlib.objectmodel import dont_inline
 from rpython.rlib.rbigint import rbigint
 
 from rpylean._env._analyses import (
-    major_induct_name_dag,
+    major_induct_decl,
     simple_minor,
 )
-from rpylean._env._lookup import constructor_decls, find_decl, get_decl
+from rpylean._env._lookup import find_decl, get_decl
 from rpylean._kernel._ll import (
+    _LF_BYTEARRAY_GET,
+    _LF_BYTEARRAY_SIZE,
     _LF_CTOR,
     _LF_DELTA,
     _LF_NAT_BINOP,
@@ -38,7 +40,6 @@ from rpylean._objects._exprs import (
     _NAT_SUCC_NAME,
     _mk_litnat,
 )
-from rpylean._rlib.rutf8 import decode_codepoints
 from rpylean._scalar._vm import eval_closed_scalar
 from rpylean.objects import (
     LEVEL_ZERO,
@@ -47,16 +48,17 @@ from rpylean.objects import (
     Constructor,
     Definition,
     Inductive,
+    LitByteArray,
     Name,
     Recursor,
     nat_binop_value,
 )
 
-_CHAR_NAME = Name.simple("Char")
 _LIST_CONS_NAME = Name.from_str("List.cons")
 _LIST_NIL_NAME = Name.from_str("List.nil")
-_CHAR_OF_NAT_NAME = Name.from_str("Char.ofNat")
-_STRING_OF_LIST_NAME = Name.from_str("String.ofList")
+_ARRAY_MK_NAME = Name.from_str("Array.mk")
+_UINT8_NAME = Name.simple("UInt8")
+_UINT8_OF_NAT_NAME = Name.from_str("UInt8.ofNat")
 
 
 @dont_inline
@@ -72,45 +74,33 @@ def _expand_litnat_one_step(arena, lit):
 
 
 @dont_inline
-def _expand_litstr_loop(arena, codepoints, cons_head, char_of_nat_h, char_h,
-                        expr_h, smark):
-    i = len(codepoints) - 1
-    while i >= 0:
-        char_expr_h = arena.cons_app(
-            char_of_nat_h, arena.lit_for(_mk_litnat(rbigint.fromint(codepoints[i]))),
-        )
-        buf = arena._spine_buf
-        buf[smark] = _u32(expr_h)
-        buf[smark + 1] = _u32(char_expr_h)
-        buf[smark + 2] = _u32(char_h)
-        expr_h = arena.cons_apps_buf(cons_head, buf, smark, 3)
-        i -= 1
-    return expr_h
-
-
-@dont_inline
-def _expand_litstr(arena, lit):
-    """Expand a `LitStr` to `String.ofList (List.cons (Char.ofNat c) ... List.nil)`
-    directly into ``arena`` handles without building AST `App` trees."""
-    char_h = arena.const0_for(_CHAR_NAME)
+def _expand_litbytearray_data(arena, lit):
+    """Expand field 0 (`ByteArray.data`) of a `LitByteArray` to
+    `Array.mk.{0} UInt8 (List.cons.{0} UInt8 (UInt8.ofNat b0) ... List.nil.{0} UInt8)`."""
+    uint8_h = arena.const0_for(_UINT8_NAME)
     expr_h = arena.cons_app(
-        arena._const_leaf1(_LIST_NIL_NAME, LEVEL_ZERO), char_h,
+        arena._const_leaf1(_LIST_NIL_NAME, LEVEL_ZERO), uint8_h,
     )
-    codepoints = decode_codepoints(lit.val)
-    if len(codepoints) > 0:
-        cons_head = arena._const_leaf1(_LIST_CONS_NAME, LEVEL_ZERO)
-        char_of_nat_h = arena.const0_for(_CHAR_OF_NAT_NAME)
-        smark = arena._spine_top
-        arena.ensure_spine_room(3)
-        arena._spine_top = smark + 3
-        try:
-            expr_h = _expand_litstr_loop(
-                arena, codepoints, cons_head, char_of_nat_h, char_h,
-                expr_h, smark,
+    bs = lit.val
+    if len(bs) > 0:
+        cons_u8 = arena.cons_app(
+            arena._const_leaf1(_LIST_CONS_NAME, LEVEL_ZERO), uint8_h,
+        )
+        of_nat_h = arena.const0_for(_UINT8_OF_NAT_NAME)
+        i = len(bs) - 1
+        while i >= 0:
+            byte_h = arena.cons_app(
+                of_nat_h,
+                arena.lit_for(_mk_litnat(rbigint.fromint(ord(bs[i])))),
             )
-        finally:
-            arena.unapp_pop(smark)
-    return arena.cons_app(arena.const0_for(_STRING_OF_LIST_NAME), expr_h)
+            expr_h = arena.cons_app(arena.cons_app(cons_u8, byte_h), expr_h)
+            i -= 1
+    return arena.cons_app(
+        arena.cons_app(
+            arena._const_leaf1(_ARRAY_MK_NAME, LEVEL_ZERO), uint8_h,
+        ),
+        expr_h,
+    )
 
 
 class _ReduceMixin(object):
@@ -123,8 +113,55 @@ class _ReduceMixin(object):
         return _expand_litnat_one_step(self.arena, lit)
 
     @dont_inline
-    def _expand_litstr(self, lit):
-        return _expand_litstr(self.arena, lit)
+    def _expand_litbytearray_data(self, lit):
+        return _expand_litbytearray_data(self.arena, lit)
+
+    @dont_inline
+    def try_reduce_byte_array(self, h, cheap=False):
+        """Native reduction of `ByteArray.size` and `ByteArray.getAsNat!`
+        on `LitByteArray` literals (Lean PR #16917), or 0.
+
+        When ``cheap`` is True, inspects literal arguments without calling
+        `whnf` (safe ahead of same-head matching in `_try_lazy_delta`)."""
+        arena = self.arena
+        k = arena.kind(h)
+        if k == KIND_APP:
+            if (self._leaf_flags(arena.field_a(h)) & _LF_BYTEARRAY_SIZE) == 0:
+                return 0
+            arg = arena.field_b(h)
+            if not cheap:
+                arg = self.whnf(arg)
+            if not is_leaf(arg):
+                return 0
+            lit = arena.leaf(arg)
+            if not isinstance(lit, LitByteArray):
+                return 0
+            return arena.lit_for(_mk_litnat(rbigint.fromint(len(lit.val))))
+        if k == KIND_APPS and arena.info(h) == 2:
+            if (self._leaf_flags(arena.field_a(h)) & _LF_BYTEARRAY_GET) == 0:
+                return 0
+            off = arena.field_b(h)
+            b_arg = _s32(arena.app_args[off + 1])
+            if not cheap:
+                b_arg = self.whnf(b_arg)
+            if not is_leaf(b_arg):
+                return 0
+            lit = arena.leaf(b_arg)
+            if not isinstance(lit, LitByteArray):
+                return 0
+            idx_h = _s32(arena.app_args[off])
+            idx_val = (
+                self._nat_value_cheap(idx_h)
+                if cheap else self._nat_value(self.whnf(idx_h))
+            )
+            if idx_val is None:
+                return 0
+            bs = lit.val
+            byte_val = 0
+            if idx_val.get_sign() >= 0 and idx_val.int_lt(len(bs)):
+                byte_val = ord(bs[idx_val.toint()])
+            return arena.lit_for(_mk_litnat(rbigint.fromint(byte_val)))
+        return 0
 
     def _apply_minor_extra(self, minor, mark, extra, allow_beta=True):
         arena = self.arena
@@ -210,6 +247,8 @@ class _ReduceMixin(object):
         assert rec_decl is not None
         rec = rec_decl.kind
         assert isinstance(rec, Recursor)
+        if not rec.rules or rec.k != 0:
+            return 0
         minor_bvars = cases.minor_bvars
         assert minor_bvars is not None
         mark = arena._spine_top
@@ -219,34 +258,33 @@ class _ReduceMixin(object):
             if n < cases.m:
                 return 0
             extra = n - cases.m
-            major = self.whnf(arena.spine_arg(mark + extra + cases.major_bvar))
-            lit = arena.litnat_leaf(major)
-            if lit is not None:
-                if rec_decl.name.syntactic_eq(_NAT_REC_NAME):
-                    is_zero = lit.val.eq(_BIG_ZERO)
-                    rule = rec.rule_for_ctor(
-                        NAT_ZERO.name if is_zero else _NAT_SUCC_NAME,
-                    )
-                    if rule is None or rule._simple_minor < 0:
-                        return 0
-                    mb = minor_bvars[rule._simple_minor]
-                    if mb < 0:
-                        return 0
-                    if tracer.recording:
-                        tracer.delta(const.name)
-                        tracer.iota(rec_decl.name)
-                    minor = arena.spine_arg(mark + extra + mb)
-                    if is_zero:
-                        return self._apply_minor_extra(minor, mark, extra)
-                    pred = arena.leaf_for(
-                        _mk_litnat(lit.val.sub(_BIG_ONE)),
-                    )
-                    return self._apply_minor_one(minor, pred, mark, extra)
-                major = self._expand_litnat_one_step(lit)
-            elif rec.k == 0:
-                expanded = self._to_cnstr_when_structure(rec_decl, rec, major)
-                if expanded != 0:
-                    major = expanded
+            raw_major = arena.spine_arg(mark + extra + cases.major_bvar)
+            major = self._try_eta_major_before_whnf(rec_decl, rec, raw_major)
+            if major == 0:
+                major = self.whnf(raw_major)
+                lit = arena.litnat_leaf(major)
+                if lit is not None:
+                    if rec_decl.name.syntactic_eq(_NAT_REC_NAME):
+                        is_zero = lit.val.eq(_BIG_ZERO)
+                        rule = rec.rule_for_ctor(
+                            NAT_ZERO.name if is_zero else _NAT_SUCC_NAME,
+                        )
+                        if rule is None or rule._simple_minor < 0:
+                            return 0
+                        mb = minor_bvars[rule._simple_minor]
+                        if mb < 0:
+                            return 0
+                        if tracer.recording:
+                            tracer.delta(const.name)
+                            tracer.iota(rec_decl.name)
+                        minor = arena.spine_arg(mark + extra + mb)
+                        if is_zero:
+                            return self._apply_minor_extra(minor, mark, extra)
+                        pred = arena.leaf_for(
+                            _mk_litnat(lit.val.sub(_BIG_ONE)),
+                        )
+                        return self._apply_minor_one(minor, pred, mark, extra)
+                    major = self._expand_litnat_one_step(lit)
             cmark = arena._spine_top
             ctor_head = arena.unapp_push(major)
             try:
@@ -356,6 +394,8 @@ class _ReduceMixin(object):
         `_spine_buf[mark .. mark + n_args)` (outermost-first), or 0."""
         arena = self.arena
         tracer = self.tracer
+        if not rec.rules:
+            return 0
         skip = rec.num_params + rec.num_indices + rec.num_minors + rec.num_motives
         major_idx = n_args - 1 - skip
         if major_idx < 0:
@@ -401,20 +441,18 @@ class _ReduceMixin(object):
                 )
                 return arena.apply_buf_rev(res, mark, major_idx - 1)
 
-        major = self.whnf(arena.spine_arg(mark + major_idx))
-
+        raw_major = arena.spine_arg(mark + major_idx)
         if rec.k == 1:
-            major = self._to_cnstr_when_k(rec, mark, n_args, major)
+            major = self._to_cnstr_when_k(rec, mark, n_args, raw_major)
             if major == 0:
                 return 0
-
-        lit = arena.litnat_leaf(major)
-        if lit is not None:
-            major = self._expand_litnat_one_step(lit)
-        elif rec.k == 0:
-            expanded = self._to_cnstr_when_structure(decl, rec, major)
-            if expanded != 0:
-                major = expanded
+        else:
+            major = self._try_eta_major_before_whnf(decl, rec, raw_major)
+            if major == 0:
+                major = self.whnf(raw_major)
+                lit = arena.litnat_leaf(major)
+                if lit is not None:
+                    major = self._expand_litnat_one_step(lit)
 
         cmark = arena._spine_top
         ctor_head = arena.unapp_push(major)
@@ -611,55 +649,44 @@ class _ReduceMixin(object):
             tracer.klike(tracer.KLIKE_FIRED)
         return ctor
 
-    def _to_cnstr_when_structure(self, rec_decl, rec, major):
-        """
-        A stuck major of non-recursive-structure type, eta-expanded to
-        its constructor applied to its projections so the rule can
-        fire; 0 when that doesn't apply.
-        """
-        arena = self.arena
-        induct_name = (
-            major_induct_name_dag(rec, self.env.dag, rec_decl.type_id)
-            if rec_decl.type_id >= 0 and self.env.dag is not None
-            else None
-        )
-        if induct_name is None:
+    def _try_eta_major_before_whnf(self, rec_decl, rec, raw_major):
+        """For `hasEta` structures, return ``raw_major`` if already a
+        constructor app, or its structure eta-expansion without calling
+        `whnf(raw_major)` (Lean PR #15371); return 0 otherwise."""
+        if len(rec.rules) != 1:
             return 0
-        ind_decl = find_decl(self.declarations, induct_name)
+        ind_decl = major_induct_decl(rec, rec_decl, self.declarations, self.env.dag)
         if ind_decl is None:
             return 0
         ind = ind_decl.kind
-        if not isinstance(ind, Inductive):
+        if not isinstance(ind, Inductive) or not ind.has_eta or not ind.ctor_names:
             return 0
-        if not ind.is_non_recursive_structure():
-            return 0
-        if (self._leaf_flags(arena.head(major)) & _LF_CTOR) != 0:
-            return 0
-        e_type = self.whnf(self.infer(major, False))
-        if len(rec_decl.levels) <= len(ind_decl.levels) and self._is_prop(e_type, False):
-            return 0
+        arena = self.arena
+        if (self._leaf_flags(arena.head(raw_major)) & _LF_CTOR) != 0:
+            return raw_major
+        e_type = self.whnf(self.infer(raw_major, False))
         type_head, type_args = arena.unapp(e_type)
         type_const = arena.const_leaf(type_head)
-        if type_const is None:
+        if type_const is None or not type_const.name.syntactic_eq(ind_decl.name):
             return 0
-        if not type_const.name.syntactic_eq(induct_name):
+        ctor_decl = ind._proj_ctor
+        if ctor_decl is None:
+            ctor_decl = find_decl(self.declarations, ind.ctor_names[0])
+        if ctor_decl is None or len(type_const.levels) != len(ctor_decl.levels):
             return 0
-        ctor_decl = constructor_decls(ind, self.declarations)[0]
         ctor_kind = ctor_decl.kind
         assert isinstance(ctor_kind, Constructor)
-        num_params = ctor_kind.num_params
         n = len(type_args)
-        if n != num_params:
+        if n != ctor_kind.num_params:
             return 0
-        result = arena.leaf_for(ctor_decl.name.const(type_const.levels))
+        result = arena.const_for(ctor_decl.name, type_const.levels)
         i = n - 1
-        stop = n - 1 - num_params
-        while i > stop:
+        while i >= 0:
             result = arena.cons_app(result, type_args[i])
             i -= 1
         for i in range(ctor_kind.num_fields):
             result = arena.cons_app(
-                result, arena.proj(induct_name, i, major),
+                result, arena.proj(ind_decl.name, i, raw_major),
             )
         return result
 

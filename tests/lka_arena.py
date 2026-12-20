@@ -9,6 +9,7 @@ source the arena builds into an export under ``_build/tests`` (``lka.py
 build-test NAME``); a built export is picked up from there when present.
 """
 
+import json
 import os
 
 import py
@@ -30,6 +31,23 @@ _CORPORA = [
 ]
 
 
+def is_legacy_v31_export(path):
+    """Return True iff ``path`` declares legacy export format version 3.1.0."""
+    with path.open() as fh:
+        first_line = fh.readline()
+    try:
+        obj = json.loads(first_line)
+        if not isinstance(obj, dict):
+            return False
+        meta = obj.get("meta")
+        if not isinstance(meta, dict):
+            return False
+        fmt = meta.get("format")
+        return isinstance(fmt, dict) and fmt.get("version") == "3.1.0"
+    except (ValueError, AttributeError):
+        return False
+
+
 def cases():
     """
     Triples of (name, ndjson path, expected outcome) from the arena
@@ -42,17 +60,36 @@ def cases():
         name = yaml.relto(_ARENA)[:-len(".yaml")]
         if name in _CORPORA:
             continue
-        ndjson = yaml.new(ext=".ndjson")
-        if not ndjson.isfile():
-            ndjson = _BUILT.join(name + ".ndjson")
-            if not ndjson.isfile():
-                continue
         outcome = None
+        multiple = False
         for line in yaml.readlines():
             line = line.strip()
             if line.startswith("outcome:"):
                 outcome = line.split(":", 1)[1].strip()
-                break
+            elif line == "multiple: true":
+                multiple = True
+        if multiple:
+            for subdir, sub_outcome in (("good", "accept"), ("bad", "reject")):
+                d = _BUILT.join(subdir, name)
+                if not d.isdir():
+                    d = _BUILT.join(name, subdir)
+                if d.isdir():
+                    for ndjson in sorted(d.listdir("*.ndjson")):
+                        sub_name = "%s/%s" % (name, ndjson.purebasename)
+                        cases.append((sub_name, ndjson, sub_outcome))
+            continue
+        ndjson = yaml.new(ext=".ndjson")
+        if not ndjson.isfile():
+            for cand in (
+                _BUILT.join("good", name + ".ndjson"),
+                _BUILT.join("bad", name + ".ndjson"),
+                _BUILT.join(name + ".ndjson"),
+            ):
+                if cand.isfile():
+                    ndjson = cand
+                    break
+            else:
+                continue
         if outcome in ("accept", "reject", "either"):
             cases.append((name, ndjson, outcome))
     return cases

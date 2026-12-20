@@ -94,8 +94,11 @@ class TestLitStr(object):
 
     def test_eq_expanded(self):
         """
-        "ok" = String.ofList (List.nil.cons (Char.ofNat 107) |>.cons <| Char.ofNat 111)
+        "ok" = String.ofByteArray b"ok"
+             = String.ofByteArray (ByteArray.mk (Array.mk [UInt8.ofNat 111, UInt8.ofNat 107]))
         """
+        from rpylean.objects import BYTE_ARRAY, LitByteArray
+
         alpha_fv = Name.simple("α").implicit_binder(type=u.succ().sort()).fvar()
         head, tail = names("head", "tail")
 
@@ -122,30 +125,49 @@ class TestLitStr(object):
             is_recursive=True,
         )
 
-        Char, ofNat, String_mk = names("Char", "Char.ofNat", "String.ofList")
+        ArrayFn = Name.simple("Array").const(levels=[u])
+        array_mk = Name.of(["Array", "mk"]).constructor(
+            type=forall(alpha_fv)(arrow(ListFn.app(alpha_fv), ArrayFn.app(alpha_fv))),
+            levels=[u.name],
+            num_params=1,
+        )
+        Array = Name.simple("Array").structure(
+            type=arrow(u.succ().sort(), u.succ().sort()),
+            constructor=array_mk,
+            levels=[u.name],
+            num_params=1,
+        )
 
-        # List.{0} Char = List Char
-        List_Char = Name.simple("List").const([LEVEL_ZERO]).app(Char.const())
-
+        UInt8, ofNat, ByteArray_mk, String_mk = names(
+            "UInt8", "UInt8.ofNat", "ByteArray.mk", "String.ofByteArray",
+        )
+        Array_UInt8 = Name.simple("Array").const([LEVEL_ZERO]).app(UInt8.const())
+        ByteArray = BYTE_ARRAY.name.structure(
+            type=TYPE,
+            constructor=ByteArray_mk.constructor(type=arrow(Array_UInt8, BYTE_ARRAY)),
+        )
         String = Name.simple("String").structure(
             type=TYPE,
-            constructor=String_mk.constructor(type=arrow(List_Char, STRING)),
+            constructor=String_mk.constructor(type=arrow(BYTE_ARRAY, STRING)),
         )
 
         env = Environment.having([
             List,
+            Array,
+            ByteArray,
             String,
-            Char.axiom(type=TYPE),
+            UInt8.axiom(type=TYPE),
             NAT.name.axiom(type=TYPE),
-            ofNat.axiom(type=arrow(NAT, Char.const())),
+            ofNat.axiom(type=arrow(NAT, UInt8.const())),
         ])
 
         o = ofNat.app(LitNat.char("o"))
         k = ofNat.app(LitNat.char("k"))
-        nil = nil_ctor.const([LEVEL_ZERO]).app(Char.const())
-        cons = cons_ctor.const([LEVEL_ZERO]).app(Char.const())
-        o_k = cons.app(o, cons.app(k, nil))
-        assert env.def_eq(LitStr("ok"), String_mk.app(o_k))
+        nil = nil_ctor.const([LEVEL_ZERO]).app(UInt8.const())
+        cons = cons_ctor.const([LEVEL_ZERO]).app(UInt8.const())
+        o_k = array_mk.const([LEVEL_ZERO]).app(UInt8.const(), cons.app(o, cons.app(k, nil)))
+        assert env.def_eq(LitStr("ok"), String_mk.app(LitByteArray("ok")))
+        assert env.def_eq(LitStr("ok"), String_mk.app(ByteArray_mk.app(o_k)))
 
 
 class TestSort(object):

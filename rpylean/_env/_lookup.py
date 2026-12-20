@@ -146,23 +146,3 @@ def _decl_visible(current, target):
     if current.group >= 0 and target.group == current.group:
         return True
     return target.index <= current.index
-
-
-def constructor_decls(ind, declarations):
-    """
-    The constructor `Declaration`s of `ind`, in `ctor_names` order.
-
-    `ind.constructors` is complete whenever the parser registered this
-    inductive (blocks register types and ctors together), but the FFI walk
-    hands constructors out as separate constants in hash order — so when the
-    walked list is short, derive it from the authoritative `ctor_names` via
-    `get_decl`, which demand-loads under `ffi check`.
-    """
-    constructors = ind.constructors
-    if len(constructors) == len(ind.ctor_names):
-        return constructors
-    constructors = [
-        get_decl(declarations, each) for each in ind.ctor_names
-    ]
-    ind.constructors = constructors
-    return constructors

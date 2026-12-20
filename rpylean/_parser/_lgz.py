@@ -385,12 +385,16 @@ class _LgzDecoder(object):
                 num_nested=num_nested,
                 num_params=num_params,
                 num_indices=num_indices,
-                is_reflexive=_sc_byte(sc0, 16) != 0,
                 is_recursive=_sc_byte(sc0, 0) != 0,
                 levels=levels,
                 ctor_names=ctor_names,
                 is_unsafe=_sc_byte(sc0, 8) != 0,
                 type_id=type_id,
+                is_impredicative=_sc_byte(sc0, 16) != 0,
+                is_k=_sc_byte(sc0, 24) != 0,
+                has_projections=_sc_byte(sc0, 32) != 0,
+                has_eta=_sc_byte(sc0, 40) != 0,
+                has_large_elim=_sc_byte(sc0, 48) != 0,
             )
         elif ci_tag == CI_TAG_CTOR:
             induct = self._dec_name_obj()
