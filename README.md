@@ -4,41 +4,36 @@ A [Lean (4)](https://lean-lang.org/) type checker written in [(R)Python](https:/
 
 ## Installing
 
-Binaries of `rpylean` are built via GitHub Actions, so you should be able to download and run one for your OS by visiting the [latest release](https://github.com/Julian/rpylean/releases/latest).
-
-## Development
-
-### Prerequisites
-
-You'll need to install PyPy (2) and *also* to have a [checkout of PyPy](https://github.com/pypy/pypy) which contains the [RPython toolchain](https://rpython.readthedocs.io) in order to work on `rpylean`.
-
-### Translation
-
-Any RPython interpreter (program) can be run "untranslated" -- meaning as if it were a "normal" Python program on top of another Python interpreter -- or "translated", meaning as a standalone binary.
-The former is great because it allows use of any Python tool to work on the interpreter, and critically, any Python *error handling* is propagated as normal.
-A translated binary on the other hand is fast and self-contained, and doesn't depend on a Python interpreter at all.
-So, the former is what you often use while developing, and the latter is what we build for actual use.
-The translated binary has a JIT inserted; pass `--jit off` at runtime to disable it (or `--jit help` to see other tunable parameters).
-
-To run `rpylean` untranslated (i.e. on top of a Python interpreter) run:
+Prebuilt binaries of `rpylean` are published on GitHub Actions for Linux (`x64`, `arm64`) and macOS (`x64`, `arm64`).
+Download the `.tar.gz` archive for your platform from the [latest release](https://github.com/Julian/rpylean/releases/latest) (each archive contains an executable `rpylean` binary, accompanied by `SHA256SUMS` and Sigstore build provenance):
 
 ```sh
-PYTHONPATH=<pypy-checkout>/ pypy -m rpylean check <path/to/lean4export/file>
+gh attestation verify rpylean-Linux-x64.tar.gz --repo Julian/rpylean
+tar -xzf rpylean-Linux-x64.tar.gz
 ```
 
-or
+### Dependencies
+
+`rpylean`'s binaries have no Python runtime dependency.
+Reading `.ltar` archives dynamically loads `libzstd` at runtime, and the `ffi` subcommand requires a Lean `>= 4.38` toolchain.
+
+## Usage
+
+`rpylean` checks exported Lean 4 environments (both [`lean4export`](https://github.com/leanprover/lean4export/) NDJSON format `3.2.0` and `.ltar` archives):
 
 ```sh
-just rpylean <any CLI args>
+rpylean check path/to/export.ndjson            # type-check an export (parallel by default)
+rpylean check -j 1 --stats export.ndjson       # single-threaded with reduction statistics
+rpylean check --filter Nat.succ export.ndjson  # check specific declaration(s)
+rpylean dump export.ndjson Nat.succ            # pretty-print declarations (or --export to NDJSON)
+rpylean repl export.ndjson                     # open an interactive REPL (or --command ...)
 ```
 
-(if you follow the section below on `just`).
+The translated binary includes a JIT; pass `--jit off` at runtime to disable it (or `--jit help` to see tunable parameters).
 
-The argument you pass should be a file exported via [`lean4export`](https://github.com/leanprover/lean4export/).
+### Directly against a Lean toolchain
 
-#### Directly against a Lean toolchain
-
-The `ffi` subcommand talks to a real Lean toolchain via FFI, elaborating `.lean` source files in-process (skipping Lean's kernel so `rpylean` is the sole type checker) or importing compiled modules directly:
+The `ffi` subcommand talks to a real Lean toolchain (`>= 4.38`, see [`lean-toolchain`](lean-toolchain)) via FFI, elaborating `.lean` source files in-process (skipping Lean's kernel so `rpylean` is the sole type checker) or importing compiled modules directly:
 
 ```sh
 rpylean ffi check foo.lean                     # elaborate & type-check local decls in foo.lean
@@ -56,9 +51,35 @@ rpylean ffi repl -m Init                       # REPL with `Init` loaded
 
 The Lean prefix is auto-detected from `$LEAN_PREFIX` or `lean --print-prefix`. Pass `--prefix /path/to/lean` to override. For Lake projects with dependencies, run under `lake env rpylean ffi check ...` so `$LEAN_PATH` is populated.
 
-### Translating
+## Development
 
-To translate `rpylean` and build a binary run:
+### Prerequisites
+
+You'll need to install [PyPy 2.7](https://pypy.org/download.html) and *also* have a [checkout of PyPy](https://github.com/pypy/pypy) (which contains the [RPython toolchain](https://rpython.readthedocs.io)) in order to work on `rpylean`.
+A Lean toolchain matching [`lean-toolchain`](lean-toolchain) (e.g. via `elan`) is needed for `ffi` functionality and tests (otherwise FFI tests are skipped).
+
+### Running untranslated vs. translating
+
+Any RPython interpreter (program) can be run "untranslated" -- meaning as if it were a "normal" Python program on top of another Python interpreter -- or "translated", meaning as a standalone binary.
+The former is great because it allows use of any Python tool to work on the interpreter, and critically, any Python *error handling* is propagated as normal.
+A translated binary on the other hand is fast and self-contained, and doesn't depend on a Python interpreter at all.
+So, the former is what you often use while developing, and the latter is what we build for actual use.
+
+To run `rpylean` untranslated (i.e. on top of a Python interpreter) run:
+
+```sh
+PYTHONPATH=<pypy-checkout>/ pypy -m rpylean check <path/to/export/file>
+```
+
+or
+
+```sh
+just rpylean <any CLI args>
+```
+
+(if you follow the section below on `just`).
+
+To translate `rpylean` into a standalone `rpylean-c` binary run:
 
 ```sh
 pypy <pypy-checkout>/rpython/bin/rpython --opt=jit targetrpylean.py
@@ -70,16 +91,18 @@ or
 just translate
 ```
 
-which will output a standalone `rpylean-c` binary usable with the same CLI as above.
-Pass `--jit off` at runtime to disable the JIT.
+For release-grade performance (PGO + ThinLTO, matching CI builds with `--no-native`), run:
+
+```sh
+just translate-pgo
+```
 
 ### Testing
 
 It's extremely important to write tests (in general) but certainly when working on RPython projects.
-Translating can take around 30 seconds, so doing so each time you make a change is unrealistic.
-Running the entire test suite however (as a normal Python program) takes less than a second.
+Translating takes several minutes, so doing so after every small change is impractical; running targeted untranslated tests under PyPy is much faster (a single test file finishes in seconds, while the full suite — including arena tutorial/renovation fixtures and Lean FFI tests — runs ~1,500 tests in a couple of minutes).
 
-There are some tests for `rpylean` which can be run via:
+Run the untranslated test suite via:
 
 ```sh
 pypy <pypy-checkout>/pytest.py <rpylean-checkout>/tests
@@ -91,17 +114,24 @@ or
 just test
 ```
 
+After translating `rpylean-c`, run the post-translation test suite via:
+
+```sh
+just test-translated
+```
+
 ### `justfile`
 
-There's a `justfile` alongside this README which can be used to perform all of the commands mentioned above.
-To use it, after [installing `just`](https://github.com/casey/just?tab=readme-ov-file#dotenv-settings) and cloning PyPy and `lean4export`, create a [`.env` file](https://github.com/casey/just?tab=readme-ov-file#dotenv-settings) containing:
+There's a `justfile` alongside this README covering common development workflows.
+To use it, after [installing `just`](https://github.com/casey/just?tab=readme-ov-file#dotenv-settings) and cloning PyPy, create a [`.env` file](https://github.com/casey/just?tab=readme-ov-file#dotenv-settings) containing:
 
 ```sh
 PYPY_CHECKOUT=/path/to/pypy/checkout
+# Optional: only needed for `just lean4export` and `just export-simple`
 LEAN4EXPORT_CHECKOUT=/path/to/lean4export/checkout
 ```
 
-You can then run `just rpylean`, `just translate` and/or `just test`.
+You can then run `just rpylean`, `just translate`, `just translate-pgo`, `just test`, `just test-translated`, `just repl`, `just bench`, or `just xray` (see `just --list` for all recipes).
 
 ## Authorship
 
