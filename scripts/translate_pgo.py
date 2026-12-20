@@ -32,7 +32,19 @@ def default_training_corpora() -> list[Path]:
                     found.append(p)
                     break
     if not found:
-        # Fallback to any bundled fixture in tests/
+        # Fallback to the largest cached arena renovation/tutorial fixtures
+        # populated by `just test` / `just _ensure-tutorial-cache`.
+        cache_root = repo_root() / ".cache"
+        for sub in ("renovation", "tutorial"):
+            good_dir = cache_root / sub / "good"
+            if good_dir.is_dir():
+                ranked = sorted(
+                    good_dir.glob("*.ndjson"),
+                    key=lambda p: (-p.stat().st_size, p.name),
+                )
+                found.extend(ranked[:5])
+    if not found:
+        # Final fallback to any bundled fixture in tests/.
         for p in sorted((repo_root() / "tests").rglob("*.ndjson")):
             found.append(p)
             if len(found) >= 5:
@@ -43,10 +55,11 @@ def default_training_corpora() -> list[Path]:
 def parse_makefile_var(makefile_text: str, name: str) -> str:
     """Extract a (possibly backslash-continued) variable value from Makefile."""
     lines = makefile_text.splitlines()
-    prefix = f"{name} ="
+    pattern = re.compile(rf"^{re.escape(name)}\s*[:+?]?=(.*)$")
     for i, line in enumerate(lines):
-        if line.startswith(prefix):
-            parts = [line[len(prefix) :].strip()]
+        m = pattern.match(line)
+        if m is not None:
+            parts = [m.group(1).strip()]
             while parts[-1].endswith("\\") and i + 1 < len(lines):
                 parts[-1] = parts[-1][:-1].strip()
                 i += 1
@@ -128,14 +141,33 @@ def run_rpython_source(
     return source_dir
 
 
-def clean_build_dir(build_dir: Path, target_name: str) -> None:
+def clean_compile_outputs(
+    build_dir: Path,
+    objects: list[str],
+    precompiled_headers: list[str],
+    target_name: str,
+) -> None:
+    for rel in (*objects, *precompiled_headers):
+        (build_dir / rel).unlink(missing_ok=True)
     for p in build_dir.glob("*.o"):
         p.unlink(missing_ok=True)
+    for p in build_dir.glob("*.gch"):
+        p.unlink(missing_ok=True)
+    (build_dir / target_name).unlink(missing_ok=True)
+
+
+def clean_build_dir(
+    build_dir: Path,
+    objects: list[str],
+    precompiled_headers: list[str],
+    target_name: str,
+) -> None:
+    clean_compile_outputs(build_dir, objects, precompiled_headers, target_name)
     for p in build_dir.glob("*.profraw"):
         p.unlink(missing_ok=True)
     for p in build_dir.glob("*.gcda"):
         p.unlink(missing_ok=True)
-    (build_dir / target_name).unlink(missing_ok=True)
+    shutil.rmtree(build_dir / "pgo_data", ignore_errors=True)
     (build_dir / "rpylean.profdata").unlink(missing_ok=True)
 
 
@@ -227,6 +259,10 @@ def main(argv: list[str] | None = None) -> int:
     makefile_text = (build_dir / "Makefile").read_text()
     cc = parse_makefile_var(makefile_text, "CC") or "cc"
     target_name = parse_makefile_var(makefile_text, "TARGET") or "rpylean-c"
+    objects = parse_makefile_var(makefile_text, "OBJECTS").split()
+    precompiled_headers = parse_makefile_var(
+        makefile_text, "PRECOMPILEDHEADERS"
+    ).split()
     base_cflags = parse_makefile_var(makefile_text, "CFLAGSEXTRA")
     base_ldflags = parse_makefile_var(makefile_text, "LDFLAGSEXTRA")
 
@@ -245,32 +281,35 @@ def main(argv: list[str] | None = None) -> int:
     if not args.no_lto:
         lto_flags = "-flto=thin" if compiler == "clang" else "-flto=auto"
 
-    clean_build_dir(build_dir, target_name)
+    clean_build_dir(build_dir, objects, precompiled_headers, target_name)
     exe = build_dir / target_name
 
     train_env = os.environ.copy()
     if compiler == "clang":
         profdata = build_dir / "rpylean.profdata"
         gen_flag = "-fprofile-instr-generate"
+        gen_extra_cflags: tuple[str, ...] = ()
         use_flag = f"-fprofile-instr-use={profdata}"
         use_extra_cflags = (
             "-Wno-profile-instr-out-of-date",
             "-Wno-profile-instr-unprofiled",
         )
+        use_extra_ldflags: tuple[str, ...] = ()
         train_env["LLVM_PROFILE_FILE"] = str(build_dir / "train_%p.profraw")
     else:
         profdir = build_dir / "pgo_data"
-        shutil.rmtree(profdir, ignore_errors=True)
         profdir.mkdir(exist_ok=True)
         gen_flag = f"-fprofile-generate={profdir}"
+        gen_extra_cflags = ("-fprofile-update=prefer-atomic",)
         use_flag = f"-fprofile-use={profdir}"
-        use_extra_cflags = ("-fprofile-correction",)
+        use_extra_cflags = ("-fprofile-correction", "-Wno-missing-profile")
+        use_extra_ldflags = use_extra_cflags
 
     # Pass 1: build instrumented binary and collect training profiles.
     run_make(
         build_dir,
         args.jobs,
-        _join_flags(base_cflags, lto_flags, arch_flags, gen_flag),
+        _join_flags(base_cflags, lto_flags, arch_flags, gen_flag, *gen_extra_cflags),
         _join_flags(base_ldflags, lto_flags, gen_flag),
     )
     run_training(exe, corpora, train_env)
@@ -289,17 +328,17 @@ def main(argv: list[str] | None = None) -> int:
             f"[pgo] merging {len(profraws)} profile files", file=sys.stderr, flush=True
         )
         subprocess.run(merge_cmd, check=True)
+    elif not any(profdir.rglob("*.gcda")):
+        raise SystemExit("error: no .gcda files produced during PGO training")
 
     # Pass 2: rebuild with collected profile data.
-    for p in build_dir.glob("*.o"):
-        p.unlink(missing_ok=True)
-    exe.unlink(missing_ok=True)
+    clean_compile_outputs(build_dir, objects, precompiled_headers, target_name)
 
     run_make(
         build_dir,
         args.jobs,
         _join_flags(base_cflags, lto_flags, arch_flags, use_flag, *use_extra_cflags),
-        _join_flags(base_ldflags, lto_flags, use_flag),
+        _join_flags(base_ldflags, lto_flags, use_flag, *use_extra_ldflags),
     )
 
     tmp_out = output.with_name(output.name + ".pgo.tmp")
